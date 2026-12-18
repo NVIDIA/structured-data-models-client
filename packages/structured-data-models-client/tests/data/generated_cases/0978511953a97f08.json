@@ -29,7 +29,7 @@
     ]
    }
   ],
-  "task": "multiclass_classification"
+  "task": "regression"
  },
  "indices": [
   {

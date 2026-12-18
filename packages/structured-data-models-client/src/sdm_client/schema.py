@@ -366,12 +366,32 @@ class _TableShape:
         return getattr(self, '_unique_columns', ())
 
     def metadata_report(self) -> TableMetadata:
-        """Snapshot existing metadata without reading table rows."""
+        """Snapshot existing metadata without reading table rows, with
+        where each type and the key came from where the schema recorded
+        it."""
         key = self.primary_key
+        held = getattr(self, '_schema', None)
+        holds = held is not None and any(
+            table is self for table in vars(held).get('_tables', {}).values()
+        )
+        state = (getattr(held, '_inference', None) if holds else None) or {}
+        declared = state.get('stype_declared')
+        given = (
+            None
+            if declared is None
+            else {
+                ref['column'] for ref in declared if ref['table'] == self.name
+            }
+        )
         return TableMetadata(
             self.name,
             tuple(
-                ColumnMetadata(c.name, c.dtype, c.stype)
+                ColumnMetadata(
+                    c.name,
+                    c.dtype,
+                    c.stype,
+                    None if given is None else c.name not in given,
+                )
                 for c in self.columns.values()
             ),
             ()
@@ -381,6 +401,7 @@ class _TableShape:
             else tuple(key),
             self.time_column,
             getattr(self, 'end_time_column', None),
+            self.name in state.get('key_inferred', ()),
         )
 
     def print_metadata(self) -> None:

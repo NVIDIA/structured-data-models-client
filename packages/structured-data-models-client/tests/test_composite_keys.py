@@ -615,7 +615,8 @@ def test_inferring_links_takes_the_link_of_two_columns_the_catalog_declares(
     route, tmp_path
 ):
     """`infer_links` takes the link of two columns the source's catalog
-    declares, recorded as declared.
+    declares, recorded as declared. No name links `lines.product_id`, a
+    column of that link, to `products` alone.
 
     Assumptions:
     - The schema is given no relationship.
@@ -626,6 +627,11 @@ def test_inferring_links_takes_the_link_of_two_columns_the_catalog_declares(
     assert pairs_listed(schema) == [LINES_TO_OFFERS]
     origins = {each.relationship: each.origin for each in schema.link_origins}
     assert origins[LINES_TO_OFFERS] == 'declared'
+    assert not [
+        r
+        for r in schema.relationships
+        if (r.source_table, r.source_column) == ('lines', 'product_id')
+    ], schema.relationships
 
 
 def test_setting_a_key_of_two_columns_finds_no_link_by_names():
@@ -813,10 +819,9 @@ def test_for_each_one_column_of_the_key_predicts_per_value(route, tmp_path):
     Assumptions:
     - A middle table's time plays no part: line 4, sold March 16, counts
       though its offer (4, 0) is listed April 10, after the window.
-    - `offers.offer_id` is declared an ID, so its values name groups.
+    - No semantic type is declared: a column of the key reads as an ID.
     """
     schema, _ = described(route, tmp_path)
-    schema['offers']['offer_id'].stype = 'ID'
     labels = context_labels(FOR_EACH_OFFER, schema)
     assert set(labels.entity) <= set(range(OFFER_IDS))
     assert len(set(labels.entity)) > 1
@@ -824,19 +829,46 @@ def test_for_each_one_column_of_the_key_predicts_per_value(route, tmp_path):
     assert labels.label.any()
 
 
-def test_one_column_of_the_key_names_groups_only_as_a_group_type(tmp_path):
-    """A number that is one column of a key names no groups until its
-    semantic type says so: `FOR EACH offers.offer_id` is refused, naming
-    the column and its type.
+def test_one_column_of_the_key_names_groups_on_frames_as_on_a_source(
+    tmp_path,
+):
+    """On frames, `offers.offer_id`, one column of the key, reads as an ID,
+    as on a source: `FOR EACH offers.offer_id` answers with the labels
+    DuckDB gives.
 
     Assumptions:
-    - On frames, `offers.offer_id` keeps its inferred numerical type.
+    - No semantic type is declared on `offers.offer_id`.
+    - DuckDB's catalog declares the keys and links the frames are given.
     """
-    schema, _ = described('frames', tmp_path)
-    with pytest.raises(StructuredDataError) as refused:
-        PredictiveQuery(FOR_EACH_OFFER, schema).labels(10, anchor_time=ANCHOR)
-    assert refused.value.details['reason'] == 'PQL_SCHEMA_GROUP_COLUMN_TYPE'
-    assert 'offers.offer_id is numerical' in str(refused.value)
+    labels = []
+    for route in ('frames', 'duckdb'):
+        schema, _ = described(route, tmp_path)
+        assert schema['offers']['offer_id'].stype == 'ID', route
+        found = context_labels(FOR_EACH_OFFER, schema)
+        labels.append(
+            found.sort_values(['entity', 'anchor']).reset_index(drop=True)
+        )
+    assert len(labels[0]), 'no context rows'
+    pd.testing.assert_frame_equal(*labels)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+@pytest.mark.parametrize('aggregation', ['SUM', 'AVG'])
+def test_a_sum_or_mean_of_one_column_of_the_key_is_refused(
+    route, aggregation, tmp_path
+):
+    """`offers.offer_id`, one column of the key, is an ID on frames as on a
+    source: its sum and its mean are refused as an aggregation of a key.
+
+    Assumptions:
+    - No semantic type is declared on `offers.offer_id`.
+    """
+    schema, _ = described(route, tmp_path)
+    query = (
+        f'PREDICT {aggregation}(offers.offer_id, 0, 30, days) '
+        'FOR EACH products.product_id'
+    )
+    assert refused(query, schema) == 'PQL_TYPE_AGGREGATION_ON_KEY_COLUMN'
 
 
 # --- every part of a key folds exactly -------------------------------------

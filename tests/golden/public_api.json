@@ -206,9 +206,11 @@
       "ColumnMetadata": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "stype_inferred"
+        ],
         "public_methods": {},
-        "signature": "(name: 'str', dtype: 'str', stype: 'str') -> None"
+        "signature": "(name: 'str', dtype: 'str', stype: 'str', stype_inferred: 'bool | None' = None) -> None"
       },
       "ContextDraw": {
         "bases": [],
@@ -423,7 +425,9 @@
           "sdm_client.errors.StructuredDataError"
         ],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "reason"
+        ],
         "public_methods": {},
         "signature": "(extra: 'str', package: 'str') -> 'None'"
       },
@@ -452,7 +456,9 @@
           "sdm_client.errors.StructuredDataError"
         ],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "reason"
+        ],
         "public_methods": {},
         "signature": "(status_code: 'int', *, code: 'str | None', message: 'str', details: 'dict[str, Any] | None' = None) -> 'None'"
       },
@@ -710,9 +716,11 @@
           "builtins.Exception"
         ],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "reason"
+        ],
         "public_methods": {},
-        "signature": "(message: 'str', *, code: 'str | None' = None, details: 'dict[str, Any] | None' = None) -> 'None'"
+        "signature": "(message: 'str', *, code: 'str | None' = None, details: 'dict[str, Any] | None' = None, reason: 'str | None' = None) -> 'None'"
       },
       "Table": {
         "bases": [
@@ -739,14 +747,15 @@
         ],
         "kind": "class",
         "public_attributes": [
-          "end_time_column"
+          "end_time_column",
+          "primary_key_inferred"
         ],
         "public_methods": {
           "print": "(self) -> 'None'",
           "to_pandas": "(self) -> 'pd.DataFrame'",
           "to_text": "(self) -> 'str'"
         },
-        "signature": "(name: 'str', columns: 'tuple[ColumnMetadata, ...]', primary_key: 'tuple[str, ...]', time_column: 'str | None', end_time_column: 'str | None' = None) -> None"
+        "signature": "(name: 'str', columns: 'tuple[ColumnMetadata, ...]', primary_key: 'tuple[str, ...]', time_column: 'str | None', end_time_column: 'str | None' = None, primary_key_inferred: 'bool' = False) -> None"
       },
       "TableSanitizationReport": {
         "bases": [],
@@ -779,7 +788,9 @@
           "sdm_client.errors.StructuredDataError"
         ],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "reason"
+        ],
         "public_methods": {},
         "signature": "(model: 'str', known: 'list[str]') -> 'None'"
       },
@@ -788,7 +799,9 @@
           "sdm_client.errors.StructuredDataError"
         ],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "reason"
+        ],
         "public_methods": {},
         "signature": "(message: 'str', *, details: 'dict[str, Any] | None' = None) -> 'None'"
       },
@@ -1156,21 +1169,17 @@
         "kind": "class",
         "public_attributes": [
           "binary_order",
-          "cutoff",
-          "floats",
-          "stored"
+          "floats"
         ],
         "public_methods": {},
-        "signature": "(columns: 'tuple[str, ...]', sides: 'tuple[GroupedSide, ...]', cutoff: 'int | None' = None, stored: 'Value | None' = None, binary_order: 'bool' = False, floats: 'bool' = False) -> None"
+        "signature": "(columns: 'tuple[str, ...]', sides: 'tuple[GroupedSide, ...]', binary_order: 'bool' = False, floats: 'bool' = False) -> None"
       },
       "GroupedSide": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [
-          "members"
-        ],
+        "public_attributes": [],
         "public_methods": {},
-        "signature": "(table: 'Relation', columns: 'tuple[str, ...]', members: 'bool' = False) -> None"
+        "signature": "(table: 'Relation', columns: 'tuple[str, ...]') -> None"
       },
       "HasRows": {
         "bases": [],

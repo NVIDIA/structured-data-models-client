@@ -4,6 +4,8 @@
 
 """An order's nested item count never reads another order's items."""
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from customer_journeys import ANCHOR, SOURCES, frame, purchases
@@ -327,30 +329,88 @@ def test_nested_counts_can_follow_another_nested_level(source, tmp_path):
     assert labels.set_index('ENTITY').TARGET.to_dict() == {1: 26.0, 2: 39.0}
 
 
-def test_other_nested_aggregations_remain_refused(tmp_path):
+@pytest.mark.parametrize('source', ['frames', 'duckdb'])
+def test_a_nested_sum_chooses_the_entities(source: str, tmp_path: Path) -> None:
+    """A SUM in a count's filter keeps the customers with a paid order
+    whose X items are worth more than 5 together.
+
+    Assumptions:
+    - Order 12 (customer 1) holds two X items worth 1 each, 2 together.
+    - Order 13 (customer 2) holds an X item worth 7; order 14 (customer 2)
+      one worth 2.
+    - Every other item is worth 9: order 10's is a Y, orders 11 and 16
+      are open, and item 7 has no order.
+    - Only customer 2 is kept. Its sales in the 30 days after ANCHOR are
+      (2 + 3 + 3 + 5) * 3 = 39.
+    """
     data, options = shop()
-    data['OrderItems']['Value'] = range(len(data['OrderItems']))
-    nested_target = (
+    worth = {2: 1.0, 3: 1.0, 4: 7.0, 5: 2.0}
+    data['OrderItems']['Value'] = (
+        data['OrderItems'].ItemKey.map(worth).fillna(9.0)
+    )
+    text = QUERY.replace(
+        f'{INNER} > 0',
+        "SUM(OrderItems.Value WHERE OrderItems.ProductKey = 'X', -INF, 0) > 5",
+    )
+    with described(source, data, options, tmp_path) as schema:
+        labels = PredictiveQuery(text, schema).labels(100, anchor_time=ANCHOR)
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {2: 39.0}
+
+
+def test_a_nested_target_window_that_ends_early_is_refused(
+    tmp_path: Path,
+) -> None:
+    """A count in the target's filter whose window ends before the
+    target's is refused, with the window to write instead.
+
+    Assumptions:
+    - The nested window ends at the anchor; the target's ends 30 days
+      after it.
+    - materialize's refusal names the rule in its words only: its details
+      carry no rule code.
+    """
+    data, options = shop()
+    text = (
         f'PREDICT COUNT(Orders.* WHERE {INNER} > 0, 0, 30) '
         'FOR EACH Customers.CustomerKey'
     )
     with described('frames', data, options, tmp_path) as schema:
-        for text in [
-            QUERY.replace(
-                INNER,
-                INNER.replace('COUNT(OrderItems.*', 'SUM(OrderItems.Value'),
-            ),
-            nested_target,
-        ]:
-            with pytest.raises(
-                StructuredDataError, match='[Nn]ested|[Nn]esting'
-            ):
-                PredictiveQuery(text, schema).materialize(
-                    model=KumoRelational(),
-                    indices=[1, 2],
-                    anchor_time=ANCHOR,
-                    lag_timesteps=2,
-                )
+        with pytest.raises(StructuredDataError) as error:
+            PredictiveQuery(text, schema).materialize(
+                model=KumoRelational(),
+                indices=[1, 2],
+                anchor_time=ANCHOR,
+                lag_timesteps=2,
+            )
+    assert error.value.code == 'INVALID_REQUEST'
+    assert (
+        "Its window ends at 0, before 30. Write 'COUNT(OrderItems.* WHERE "
+        "OrderItems.ProductKey = 'X', -INF, 30, days)' instead."
+    ) in str(error.value)
+
+
+def test_nesting_in_assuming_remains_refused(tmp_path: Path) -> None:
+    """A count in another count's filter in ASSUMING is refused, with
+    words that say where nesting is taken.
+
+    Assumptions:
+    - The target and the entity filter hold no nesting.
+    """
+    data, options = shop()
+    text = (
+        'PREDICT COUNT(Orders.*, 0, 30, days) FOR EACH Customers.CustomerKey '
+        'ASSUMING COUNT(Orders.* WHERE COUNT(OrderItems.*, 0, 7, days) > 0, '
+        '0, 7, days) > 0'
+    )
+    with described('frames', data, options, tmp_path) as schema:
+        with pytest.raises(StructuredDataError) as error:
+            PredictiveQuery(text, schema).labels(100, anchor_time=ANCHOR)
+    assert error.value.details['reason'] == 'PQL_MODEL_NO_NESTED_AGGREGATION'
+    assert (
+        "'COUNT(OrderItems.*, 0, 7, days)' is in the filter of another "
+        "aggregation, in ASSUMING. An aggregation can be in another's "
+        'filter in the entity filter and in the target, not in ASSUMING.'
+    ) in str(error.value)
 
 
 def test_nested_count_refuses_an_outer_table_without_row_identity(tmp_path):

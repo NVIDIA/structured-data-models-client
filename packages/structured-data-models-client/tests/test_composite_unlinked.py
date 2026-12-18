@@ -64,8 +64,12 @@ def world():
 
 
 def notices(caught):
+    """The reports of a link whose unlinked rows were counted."""
     return [
-        str(w.message) for w in caught if 'unmatched' in str(w.message).lower()
+        str(w.message)
+        for w in caught
+        if str(w.message).startswith('[UNLINKED_ROWS]')
+        and 'not counted' not in str(w.message)
     ]
 
 
@@ -79,6 +83,15 @@ def uncounted(caught):
 def test_unmatched_and_missing_pairs_are_reported_without_partial_matches(
     source, operation, tmp_path
 ):
+    """A sale whose pair is empty or names no budget counts for no budget,
+    even where its store matches one. The run reports them once, naming
+    the link by its columns.
+
+    Assumptions:
+    - Sale 5 has no month; sales 3 and 6 name no budget, though sale 6's
+      store holds budgets.
+    - Sale 4 is outside the window.
+    """
     data, options = world()
     with described(source, data, options, tmp_path) as schema:
         with warnings.catch_warnings(record=True) as caught:
@@ -106,23 +119,39 @@ def test_unmatched_and_missing_pairs_are_reported_without_partial_matches(
                 assert sorted(context.TARGET) == [10.0, 20.0, 30.0]
     found = notices(caught)
     assert len(found) == 1, [str(w.message) for w in caught]
-    assert '1 missing' in found[0] and '2 unmatched' in found[0]
+    assert '1 row has no value' in found[0]
+    assert '2 rows match no row' in found[0]
     assert 'StoreKey' in found[0] and 'Month' in found[0]
     assert 'Sales' in found[0] and 'Budget' in found[0]
     assert '__kumo' not in found[0]
 
 
 def test_composite_diagnostic_reads_current_source_pairs():
+    """Each request counts the pairs the source holds then: once the two
+    sales naming no budget name one, only the empty pair is reported.
+
+    Assumptions:
+    - The source's `Sales` changes between the two requests.
+    """
     data, options = world()
     source = PartialPartnerSource({n: arrow(t) for n, t in data.items()})
     schema = Schema.from_source(source, **options)
     q = PredictiveQuery(QUERY, schema)
-    for unmatched in (2, 0):
+    for said in (
+        (
+            '[UNLINKED_ROWS] Sales.(StoreKey, Month): 1 row has no value and '
+            '2 rows match no row of Budget.(StoreKey, Month). These rows '
+            'count for no entity.'
+        ),
+        (
+            '[UNLINKED_ROWS] Sales.(StoreKey, Month): 1 row has no value. '
+            'This row counts for no entity.'
+        ),
+    ):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             q.labels(30, anchor_time=ANCHOR)
-        assert len(notices(caught)) == 1
-        assert f'{unmatched} unmatched' in notices(caught)[0]
+        assert notices(caught) == [said]
         data['Sales'].loc[[3, 6], ['StoreKey', 'Month']] = ['S2', 3]
         source.tables['Sales'] = arrow(data['Sales'])
 
@@ -155,9 +184,9 @@ def test_composite_diagnostic_respects_scan_limits():
         with pytest.raises(StructuredDataError) as stopped:
             PredictiveQuery(QUERY, schema).labels(30, anchor_time=ANCHOR)
     assert uncounted(caught) == [
-        '[FRAME_SCHEMA] The rows of Sales.(StoreKey, Month) that link to no '
-        'row of Budget.(StoreKey, Month) were not counted: reading them '
-        'would pass max_rows (5). Such rows contribute to no linked total.'
+        '[UNLINKED_ROWS] Sales.(StoreKey, Month): the rows that match no row '
+        'of Budget.(StoreKey, Month) were not counted, because reading them '
+        'would pass max_rows (5). Such rows count for no entity.'
     ]
     assert stopped.value.code == 'UNSUPPORTED_REQUEST'
     details = stopped.value.details
@@ -200,8 +229,7 @@ def test_composite_diagnostic_respects_frame_memory(monkeypatch):
     }
     assert notices(caught) == []
     assert uncounted(caught) == [
-        '[FRAME_SCHEMA] The rows of Sales.(StoreKey, Month) that link to no '
-        'row of Budget.(StoreKey, Month) were not counted: reading them '
-        f'would pass max_bytes ({least:,}). Such rows contribute to no '
-        'linked total.'
+        '[UNLINKED_ROWS] Sales.(StoreKey, Month): the rows that match no row '
+        'of Budget.(StoreKey, Month) were not counted, because reading them '
+        f'would pass max_bytes ({least:,}). Such rows count for no entity.'
     ]

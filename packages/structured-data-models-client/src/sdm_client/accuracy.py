@@ -139,7 +139,7 @@ class _HeldBack:
         from sdm_client._rust import s0
         from sdm_client._rust.spec import held_schema
 
-        accepted, _, _, facts, _ = s0.validate(
+        accepted, _, _, facts, _, _ = s0.validate(
             self._query.text, held_schema(self._query.schema), 'RELATIONAL'
         )
         if not accepted or facts is None:
@@ -150,6 +150,7 @@ class _HeldBack:
                 'known answer per held-back row, and a ranking has no such '
                 'answer to compare',
                 code='UNSUPPORTED_REQUEST',
+                reason='unsupported_theme',
             )
         if facts.problem_type == 'forecast' or facts.num_forecasts > 1:
             raise StructuredDataError(
@@ -157,6 +158,7 @@ class _HeldBack:
                 'known answer per held-back row at one past date, and a '
                 'forecast answers several periods',
                 code='UNSUPPORTED_REQUEST',
+                reason='unsupported_theme',
             )
         return facts.windowed
 

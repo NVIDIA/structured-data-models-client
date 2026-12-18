@@ -20,6 +20,7 @@ from customer_journeys import (
 from generated_sources import InMemorySource, arrow, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client._rust.errors import render
 from sdm_client.errors import StructuredDataError
 
 QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey'
@@ -180,11 +181,19 @@ def test_inferred_clock_validation_respects_available_memory(monkeypatch):
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('hops', [1, 2])
 @pytest.mark.parametrize(
-    'missing', ['null_link', 'unmatched_link', 'null_date', 'invalid_number']
+    'missing', ['null_link', 'unmatched_link', 'null_date']
 )
 def test_missing_resolved_dates_count_source_facts(
     source, hops, missing, tmp_path
 ):
+    """Sales whose linked date is missing are counted, once, in one report
+    naming the linked date by its written path.
+
+    Assumptions:
+    - A date goes missing by a null link, a link to no row, or an empty
+      `Dates.Date`; a number naming no date stops the run instead
+      (`test_a_linked_date_naming_no_date_stops_the_run`).
+    """
     data, options = linked_data(hops)
     sales = data['Sales']
     if missing in ('null_link', 'unmatched_link'):
@@ -196,13 +205,7 @@ def test_missing_resolved_dates_count_source_facts(
     else:
         key = int(sales.OrderDateKey.iloc[0])
         missing_count = int((sales.OrderDateKey == key).sum())
-        if missing == 'invalid_number':
-            data['Dates']['Date'] = (
-                data['Dates'].Date.dt.strftime('%Y%m%d').astype('int64')
-            )
-            data['Dates'].loc[key, 'Date'] = 20240230
-        else:
-            data['Dates'].loc[key, 'Date'] = pd.NaT
+        data['Dates'].loc[key, 'Date'] = pd.NaT
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with described(source, data, options, tmp_path) as schema:
@@ -215,6 +218,36 @@ def test_missing_resolved_dates_count_source_facts(
     # The report names the linked date by its written path.
     assert LINKED[hops] in reports[0]
     assert 'TIME_VALUES_UNREAD' in reports[0] and '__kumo_' not in reports[0]
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('hops', [1, 2])
+def test_a_linked_date_naming_no_date_stops_the_run(source, hops, tmp_path):
+    """A linked date held as a `YYYYMMDD` number that names no date stops
+    the run, naming the number.
+
+    Assumptions:
+    - `Dates.Date` holds `YYYYMMDD` numbers; the row of the first sale's
+      date holds 20240230.
+    - Frames and DuckDB meet the number reading `Dates.Date` itself; the
+      other sources meet it through the link, and name the path.
+    """
+    data, options = linked_data(hops)
+    key = int(data['Sales'].OrderDateKey.iloc[0])
+    dates = data['Dates']
+    dates['Date'] = dates.Date.dt.strftime('%Y%m%d').astype('int64')
+    dates.loc[key, 'Date'] = 20240230
+
+    with pytest.raises(StructuredDataError) as caught:
+        with described(source, data, options, tmp_path) as schema:
+            PredictiveQuery(query(hops), schema).labels(24, anchor_time=ANCHOR)
+
+    named = 'Dates.Date' if source in ('frames', 'duckdb') else LINKED[hops]
+    assert caught.value.code == 'INVALID_REQUEST'
+    assert caught.value.message == render(
+        'time_number_no_date',
+        {'column': named, 'example': '20240230', 'format': 'YYYYMMDD'},
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)

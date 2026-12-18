@@ -237,13 +237,18 @@ class QueryFacts:
     text: str | None
     columns: QueryColumns | None = None
     composite_entity: bool = False
+    #: What a result says of the query (the contract's ``ResultQuery``),
+    #: as a plain object: a result's ``metadata['query']``.
+    result_query: Mapping[str, Any] | None = dataclasses.field(
+        default=None, hash=False
+    )
 
     @classmethod
     def from_contract(cls, value: Any) -> QueryFacts:
         read = _fields(
             value,
             "a query's facts",
-            ('entity_table', 'windowed', 'num_forecasts'),
+            ('entity_table', 'windowed', 'num_forecasts', 'result_query'),
             ('problem_type', 'text', 'columns', 'composite_entity'),
         )
         return cls(
@@ -258,7 +263,30 @@ class QueryFacts:
             columns=None
             if read['columns'] is None
             else QueryColumns.from_contract(read['columns']),
+            result_query=_result_query(read['result_query']),
         )
+
+
+def _result_query(value: Any) -> dict[str, Any]:
+    r"""The contract's ``ResultQuery``, checked field by field."""
+    read = _fields(
+        value,
+        'a result query',
+        ('text', 'entity', 'filters', 'window', 'on'),
+        ('anchor_time',),
+    )
+    for window in _list(read['window'], 'window'):
+        _fields(window, 'a result window', ('start', 'end', 'unit'))
+    return {
+        'text': _text(read['text'], 'text'),
+        'entity': _text(read['entity'], 'entity'),
+        'filters': [
+            _text(each, 'filter') for each in _list(read['filters'], 'filters')
+        ],
+        'window': [dict(each) for each in read['window']],
+        'on': [_text(each, 'on') for each in _list(read['on'], 'on')],
+        'anchor_time': _maybe(read['anchor_time'], _text, 'anchor_time'),
+    }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -272,6 +300,9 @@ class Diagnostic:
     #: How to resolve the refusal in the caller's schema, as a note the
     #: core words (its ``sentence`` and ``fields``); none where it cannot.
     remedy: Mapping[str, Any] | None = None
+    #: Why the query was refused, in one word a program acts on (the
+    #: contract's ``RefusalReason``); none where none fits.
+    refusal_reason: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,7 +321,7 @@ def _validated(read: dict[str, Any]) -> Validated:
             each,
             'a diagnostic',
             ('code', 'message', 'severity'),
-            ('span', 'remedy'),
+            ('span', 'remedy', 'refusal_reason'),
         )
         remedy = found['remedy']
         if remedy is not None and not isinstance(remedy, Mapping):
@@ -301,6 +332,9 @@ def _validated(read: dict[str, Any]) -> Validated:
                 message=_text(found['message'], 'message'),
                 severity=_text(found['severity'], 'severity'),
                 remedy=remedy,
+                refusal_reason=_maybe(
+                    found['refusal_reason'], _text, 'refusal_reason'
+                ),
             )
         )
     return Validated(
@@ -960,6 +994,11 @@ class CoreQuery:
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
     composite_entity: bool = False
+    #: What a result says of the query, as validated: its
+    #: ``metadata['query']`` where materialize says no more.
+    result_query: Mapping[str, Any] | None = dataclasses.field(
+        default=None, hash=False
+    )
 
     def to_string(self) -> str:
         r"""The query's text, which the request keeps as its query."""

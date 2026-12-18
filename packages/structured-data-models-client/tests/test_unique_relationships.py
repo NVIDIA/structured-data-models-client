@@ -83,17 +83,23 @@ def shop() -> dict[str, pd.DataFrame]:
 
 
 def report(missing: int, unmatched: int) -> str:
-    """The words reporting sales that reach no product."""
-    return (
-        f'Sales.ProductCode has {missing} missing and {unmatched} unmatched '
-        'keys for Products.ProductCode'
-    )
+    """The words reporting sales that reach no product: `missing` with no
+    code, `unmatched` naming no product."""
+    return {
+        (1, 0): 'Sales.ProductCode: 1 row has no value.',
+        (0, 1): (
+            'Sales.ProductCode: 1 row matches no row of Products.ProductCode.'
+        ),
+    }[missing, unmatched]
 
 
 def unlinked(caught) -> list[str]:
-    """The reports among the warnings `caught`."""
+    """The reports among the warnings `caught` that count the sales."""
     return [
-        str(w.message) for w in caught if 'unmatched keys' in str(w.message)
+        str(w.message)
+        for w in caught
+        if str(w.message).startswith('[UNLINKED_ROWS]')
+        and 'not counted' not in str(w.message)
     ]
 
 
@@ -553,9 +559,9 @@ def test_sales_too_many_to_count_are_said_uncounted_and_the_run_goes_on(
     assert unlinked(caught) == []
     assert [w.category for w in said] == [SDMWarning]
     assert str(said[0].message) == (
-        '[FRAME_SCHEMA] The rows of Sales.ProductCode that link to no row of '
-        'Products.ProductCode were not counted: reading them would pass '
-        'max_bytes (8,000). Such rows contribute to no linked total.'
+        '[UNLINKED_ROWS] Sales.ProductCode: the rows that match no row of '
+        'Products.ProductCode were not counted, because reading them would '
+        'pass max_bytes (8,000). Such rows count for no entity.'
     )
 
 
@@ -575,10 +581,10 @@ def test_the_report_of_unlinked_sales_is_one_warning(tmp_path):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             PredictiveQuery(QUERY, schema).labels(1000, anchor_time=ANCHOR)
-    reports = [w for w in caught if 'unmatched keys' in str(w.message)]
+    reports = [w for w in caught if unlinked([w])]
     assert [w.category for w in reports] == [SDMWarning]
     assert str(reports[0].message) == (
-        '[FRAME_SCHEMA] Sales.ProductCode has 1 missing and 1 unmatched keys '
-        'for Products.ProductCode. These rows remain unlinked and contribute '
-        'to no linked total.'
+        '[UNLINKED_ROWS] Sales.ProductCode: 1 row has no value and 1 row '
+        'matches no row of Products.ProductCode. These rows count for no '
+        'entity.'
     )

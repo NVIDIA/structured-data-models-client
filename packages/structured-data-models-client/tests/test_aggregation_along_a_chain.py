@@ -340,10 +340,13 @@ def test_a_null_key_on_the_required_target_path_counts_for_nobody():
     assert_every_entity_at_the_anchor(labels)
     assert labels.label.tolist() == expected(labels, TWO_HOPS, 'SUM')
     reports = [
-        str(w.message) for w in caught if 'unmatched keys' in str(w.message)
+        str(w.message)
+        for w in caught
+        if str(w.message).startswith('[UNLINKED_ROWS]')
+        and 'not counted' not in str(w.message)
     ]
     assert [
-        any(f'{link} has 1 missing and 0 unmatched keys' in t for t in reports)
+        any(f'{link}: 1 row has no value.' in t for t in reports)
         for link in ('details.oid', 'orders.tid')
     ] == [True, True]
     assert len(reports) == 2

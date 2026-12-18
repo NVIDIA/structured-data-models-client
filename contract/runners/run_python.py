@@ -327,8 +327,8 @@ def _cut(document: Any, lists: Any) -> Any:
 def _indices(given: dict[str, Any]) -> str | None:
     r"""An entity key is a JSON integer literal of any size, or a string,
     in ``indices`` and ``candidates`` alike; ``top_k`` and ``fail_call``
-    are integers (``rows_per_call`` and ``lag_timesteps`` are passed as
-    written, whatever they are).
+    are integers (``rows_per_call``, ``max_groups`` and ``lag_timesteps``
+    are passed as written, whatever they are).
 
     JSON Schema counts ``1.0`` as an integer; ``json`` reads it as a float,
     and a bool is no index either, so the type read is checked too, as
@@ -4336,6 +4336,7 @@ def _materialize_arguments(spec: dict[str, Any]) -> dict[str, Any]:
         arguments['top_k'] = spec['top_k']
     for key in (
         'rows_per_call',
+        'max_groups',
         'lag_timesteps',
         # The quickstart's context size.
         'num_context_samples',

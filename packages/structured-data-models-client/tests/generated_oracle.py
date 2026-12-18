@@ -774,13 +774,14 @@ def task_of(question: Any) -> str:
             else 'multiclass_classification'
         )
     if target in ('MIN', 'MAX'):
-        # A number's extreme is a number, unless the number is an ID; a
-        # value that is not a number is one of its classes.
+        # A number's extreme is a number, also where the number is declared
+        # a category or an ID (as on main); a value that is not a number is
+        # one of its classes.
         numbers = question.dtype in ('int', 'float', 'decimal')
         return (
             'regression'
             if question.stype == 'numerical'
-            or (numbers and question.stype == 'categorical')
+            or (numbers and question.stype in ('categorical', 'ID'))
             else 'multiclass_classification'
         )
     return 'regression'

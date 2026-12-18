@@ -189,7 +189,9 @@ def test_timestamp_failure_stage_and_code(name: str) -> None:
                     "SELECT epoch_us(CAST('2262-04-11 23:47:16.854775806'::TIMESTAMP_NS AS TIMESTAMP))"
                 ).fetchall()
             assert us * 1000 > 2**63 - 1
-    if valid:
+    # A date of the time column outside the years 1677 to 2262 is left out
+    # of the run and reported (`time_values_far`, ruling 13).
+    if valid or (name.startswith('time.') and name not in TIME_BOUNDS):
         assert got == {'result': 'success', 'stage': 'predict'}
         return
     assert (got['result'], got['stage'], got.get('error')) == (

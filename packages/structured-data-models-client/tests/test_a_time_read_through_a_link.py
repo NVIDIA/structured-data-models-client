@@ -11,7 +11,8 @@ owner, 1 and 3 Dec).
   several, it is refused, listing them. A schema time spelled through a
   link is no column.
 - A `YYYYMMDD` integer: `time_columns={'orders': 'date_id'}` reads
-  `20240301` as 1 March 2024, and a number that is no date as no time.
+  `20240301` as 1 March 2024. A number that is no date stops the run; one
+  naming a date outside the years 1677 to 2262 leaves its row out, said.
 - The key: `dates` keyed by its `YYYYMMDD` integer is timed by it too.
 
 Every orders row's own timestamp `at` is the date its `date_id` names, so
@@ -39,6 +40,7 @@ from shop_on_three_sources import (
 )
 
 from sdm_client import PredictiveQuery, Relationship, Schema
+from sdm_client._rust.errors import render
 from sdm_client.errors import StructuredDataError
 
 COUNT = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
@@ -128,17 +130,54 @@ def test_two_paths_to_a_time_are_refused_naming_both() -> None:
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_number_that_is_no_date_is_no_time(
+def test_a_number_that_is_no_date_stops_the_run(
     source: str, tmp_path: Path
 ) -> None:
+    """A `YYYYMMDD` number that names no date stops the run, naming the
+    column and the first such number.
+
+    Assumptions:
+    - Two orders of user 1 hold 20241301 and then 0; every other order's
+      `date_id` names its date.
+    """
     shop = tables()
     orders = shop['orders']
-    # Two orders of user 1 whose day is no date: neither is counted.
     wrong = orders.index[orders['user_id'] == 1][:2]
     orders.loc[wrong, 'date_id'] = [20241301, 0]
     shop['orders'] = orders
+
+    got = asked(COUNT, source, tmp_path, data=shop, times={'orders': 'date_id'})
+
+    assert got.error is not None
+    assert got.error.code == 'INVALID_REQUEST'
+    assert got.error.message == render(
+        'time_number_no_date',
+        {
+            'column': 'orders.date_id',
+            'example': '20241301',
+            'format': 'YYYYMMDD',
+        },
+    )
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_number_naming_a_far_date_is_left_out_and_said(
+    source: str, tmp_path: Path
+) -> None:
+    """A `YYYYMMDD` number naming a date outside the years 1677 to 2262
+    leaves its row out of the run, said once with the rows left out.
+
+    Assumptions:
+    - Two orders of user 1 hold 30000101 and 10000101, real dates outside
+      those years; every other order's `date_id` names its date.
+    """
+    shop = tables()
+    orders = shop['orders']
+    far = orders.index[orders['user_id'] == 1][:2]
+    orders.loc[far, 'date_id'] = [30000101, 10000101]
+    shop['orders'] = orders
     clean = tables()
-    clean['orders'] = orders.drop(index=wrong)
+    clean['orders'] = orders.drop(index=far)
 
     got = asked(COUNT, source, tmp_path, data=shop, times={'orders': 'date_id'})
     want = asked(
@@ -146,6 +185,11 @@ def test_a_number_that_is_no_date_is_no_time(
     )
 
     assert examples(got) == examples(want)
+    said = render(
+        'time_values_far',
+        {'table': 'orders', 'column': 'orders.date_id', 'rows': 2},
+    )
+    assert got.said.count(f'[TIME_VALUES_UNREAD] {said}') == 1, got.said
 
 
 @pytest.mark.parametrize('source', SOURCES)

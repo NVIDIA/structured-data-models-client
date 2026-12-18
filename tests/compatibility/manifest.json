@@ -4914,7 +4914,8 @@
           "packages/structured-data-models-connectors/tests/test_errors.py::test_unexpected_connect_kwarg_maps_to_invalid_args",
           "packages/structured-data-models-connectors/tests/test_errors.py::test_a_cursor_close_failure_does_not_mask_result",
           "packages/structured-data-models-connectors/tests/test_errors.py::test_driver_guard_passes_connector_error_through",
-          "packages/structured-data-models-connectors/tests/test_errors.py::test_driver_guard_uses_type_name_for_empty_message"
+          "packages/structured-data-models-connectors/tests/test_errors.py::test_driver_guard_uses_type_name_for_empty_message",
+          "packages/structured-data-models-client/tests/test_refusal_reasons.py"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#aCallPast16MiBIsSentAsTheBytesGiven",
@@ -4922,7 +4923,8 @@
           "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#aRefusalIsTheEndpointsAndIsNotTriedAgain",
           "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#anAnswerThatIsNoJsonObjectIsAFailedTransport",
           "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#anEmptyAnswerIsAnEmptyObject",
-          "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#anAnswerWhoseBodyIsHeldBackTimesOut"
+          "java/src/test/java/com/nvidia/sdm/internal/TransportTest.java#anAnswerWhoseBodyIsHeldBackTimesOut",
+          "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java"
         ]
       },
       "ownership": {
@@ -5102,7 +5104,8 @@
         ],
         "java": [
           "RelationalMaterializer",
-          "SdmClient.predictCandidates"
+          "SdmClient.predictCandidates",
+          "MaterializeOptions.Builder.maxGroups"
         ]
       },
       "tests": {
@@ -5138,7 +5141,8 @@
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#failedDeleteCanRetryAndClientCloseAttemptsEverySession",
           "java/src/test/java/com/nvidia/sdm/CompleteContextWindowsTest.java",
           "java/src/test/java/com/nvidia/sdm/RelatedValueLookupsTest.java",
-          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java"
+          "java/src/test/java/com/nvidia/sdm/CandidatePredictionTest.java",
+          "java/src/test/java/com/nvidia/sdm/MaxGroupsTest.java"
         ]
       },
       "ownership": {
@@ -6406,7 +6410,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "c59730801788e8421ff7cd7588456f6f1c4ca0f9a4a578cff9f3d7c57691c148",
+  "public_api_snapshot_sha256": "69fc013a6ad806fc8823cd61e3aa0535740b4e614a9e6337821ffe2ea4f8ce68",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -6592,6 +6596,19 @@
           {
             "test": "packages/structured-data-models-client/tests/test_reports.py::test_shared_metadata_fixture",
             "behavior": "Constructed metadata/link descriptors produce the independent fixture text and directed-link rows."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_reports.py::test_the_report_says_where_each_type_and_key_came_from",
+            "behavior": "Each report line says whether its semantic type was inferred or declared, and a key the client picked says so; the report table holds both as columns."
+          }
+        ]
+      },
+      "sdm_client.ColumnMetadata.stype_inferred": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_reports.py::test_the_report_says_where_each_type_and_key_came_from",
+            "behavior": "Each report line says whether its semantic type was inferred or declared, and a key the client picked says so; the report table holds both as columns."
           }
         ]
       },
@@ -7116,6 +7133,15 @@
       "sdm_client.MissingExtraError": {
         "capability": "errors"
       },
+      "sdm_client.MissingExtraError.reason": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_every_error_class_has_a_reason",
+            "behavior": "MissingExtraError, built by its own constructor, has the reason None."
+          }
+        ]
+      },
       "sdm_client.Model": {
         "capability": "direct-dtypes-options"
       },
@@ -7136,6 +7162,15 @@
       },
       "sdm_client.NimRequestError": {
         "capability": "errors"
+      },
+      "sdm_client.NimRequestError.reason": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_every_error_class_has_a_reason",
+            "behavior": "NimRequestError, built by its own constructor, has the reason None."
+          }
+        ]
       },
       "sdm_client.PostgresSource": {
         "capability": "readers",
@@ -7962,7 +7997,34 @@
         "capability": "request-inspection"
       },
       "sdm_client.StructuredDataError": {
-        "capability": "errors"
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_an_error_made_by_hand_has_no_reason_unless_given",
+            "behavior": "An error built by hand has no reason unless one is given, and keeps the one given."
+          }
+        ]
+      },
+      "sdm_client.StructuredDataError.reason": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_a_key_not_in_the_table_is_an_unknown_value",
+            "behavior": "An index no entity holds is refused with reason unknown_value; details['reason'] keeps the rule's tag."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_an_anchor_before_the_data_has_not_enough_history",
+            "behavior": "An anchor before the data is refused with reason not_enough_history."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_a_part_the_model_does_not_serve_is_an_unsupported_theme",
+            "behavior": "A part the model does not serve is refused with reason unsupported_theme by materialize and labels; labels keeps the PQL code in details['reason']."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_a_refusal_no_reason_fits_has_none",
+            "behavior": "A query that does not parse is refused with no reason."
+          }
+        ]
       },
       "sdm_client.Table": {
         "capability": "schema-edits",
@@ -8033,6 +8095,19 @@
           {
             "test": "packages/structured-data-models-client/tests/test_reports.py::test_shared_metadata_fixture",
             "behavior": "Constructed metadata/link descriptors produce the independent fixture text and directed-link rows."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_reports.py::test_the_report_says_where_each_type_and_key_came_from",
+            "behavior": "Each report line says whether its semantic type was inferred or declared, and a key the client picked says so; the report table holds both as columns."
+          }
+        ]
+      },
+      "sdm_client.TableMetadata.primary_key_inferred": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_reports.py::test_the_report_says_where_each_type_and_key_came_from",
+            "behavior": "Each report line says whether its semantic type was inferred or declared, and a key the client picked says so; the report table holds both as columns."
           }
         ]
       },
@@ -8099,8 +8174,26 @@
       "sdm_client.UnknownModelError": {
         "capability": "errors"
       },
+      "sdm_client.UnknownModelError.reason": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_every_error_class_has_a_reason",
+            "behavior": "UnknownModelError, built by its own constructor, has the reason None."
+          }
+        ]
+      },
       "sdm_client.UnsupportedRequestError": {
         "capability": "errors"
+      },
+      "sdm_client.UnsupportedRequestError.reason": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_refusal_reasons.py::test_every_error_class_has_a_reason",
+            "behavior": "UnsupportedRequestError, built by its own constructor, has the reason None."
+          }
+        ]
       },
       "sdm_client.__version__": {
         "capability": "release-metadata",
@@ -9737,15 +9830,6 @@
           }
         ]
       },
-      "sdm_client.provider.Grouped.cutoff": {
-        "capability": "data-providers",
-        "assertions": [
-          {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
-            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
-          }
-        ]
-      },
       "sdm_client.provider.Grouped.floats": {
         "capability": "data-providers",
         "assertions": [
@@ -9755,25 +9839,7 @@
           }
         ]
       },
-      "sdm_client.provider.Grouped.stored": {
-        "capability": "data-providers",
-        "assertions": [
-          {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
-            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
-          }
-        ]
-      },
       "sdm_client.provider.GroupedSide": {
-        "capability": "data-providers",
-        "assertions": [
-          {
-            "test": "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_read_and_written_again_is_the_request_sent",
-            "behavior": "Shared vectors retain typed grouped/masked relations, nested key attachments, derived clocks and exact path requests without SQL."
-          }
-        ]
-      },
-      "sdm_client.provider.GroupedSide.members": {
         "capability": "data-providers",
         "assertions": [
           {
@@ -10658,6 +10724,15 @@
       "com.nvidia.sdm.ColumnMetadata#public com.nvidia.sdm.ColumnMetadata(java.lang.String, java.lang.String, java.lang.String);": {
         "capability": "metadata-explanation-reports"
       },
+      "com.nvidia.sdm.ColumnMetadata#public com.nvidia.sdm.ColumnMetadata(java.lang.String, java.lang.String, java.lang.String, java.lang.Boolean);": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReportsTest.java#theReportSaysWhereEachTypeAndKeyCameFrom",
+            "behavior": "Schema.metadataReport builds each column's record with whether its semantic type was inferred."
+          }
+        ]
+      },
       "com.nvidia.sdm.ColumnMetadata#public final boolean equals(java.lang.Object);": {
         "capability": "metadata-explanation-reports"
       },
@@ -10666,6 +10741,15 @@
       },
       "com.nvidia.sdm.ColumnMetadata#public final java.lang.String toString();": {
         "capability": "metadata-explanation-reports"
+      },
+      "com.nvidia.sdm.ColumnMetadata#public java.lang.Boolean stypeInferred();": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReportsTest.java#theReportSaysWhereEachTypeAndKeyCameFrom",
+            "behavior": "stypeInferred() is true for an inferred type and false for a declared one."
+          }
+        ]
       },
       "com.nvidia.sdm.ColumnMetadata#public java.lang.String dtype();": {
         "capability": "metadata-explanation-reports"
@@ -11477,6 +11561,23 @@
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder inferenceConfig(com.nvidia.sdm.InferenceConfig);": {
         "capability": "typed-inference-settings"
       },
+      "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder maxGroups(long);": {
+        "capability": "relational-materialization",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/MaxGroupsTest.java#aRequestForGroupsSaysItsGroupsCallsAndLimit",
+            "behavior": "A request for each value of a column states its groups, model calls and the limit: maxGroups as given, or 10,000."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/MaxGroupsTest.java#pastTheLimitARequestForGroupsIsRefused",
+            "behavior": "Past maxGroups a request is refused before any model call, INVALID_REQUEST with reason too_many_combinations, the counts in its details and the advice spelled maxGroups(groups)."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/MaxGroupsTest.java#aMaxGroupsBelowOneIsRefused",
+            "behavior": "A maxGroups below one is refused, naming the field, in the core's words."
+          }
+        ]
+      },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder model(java.lang.String);": {
         "capability": "direct-dtypes-options"
       },
@@ -12221,7 +12322,13 @@
         "capability": "metadata-explanation-reports"
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.MetadataReport metadataReport();": {
-        "capability": "metadata-explanation-reports"
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReportsTest.java#theReportSaysWhereEachTypeAndKeyCameFrom",
+            "behavior": "Each line says whether its semantic type was inferred or declared, and a key the client picked says so."
+          }
+        ]
       },
       "com.nvidia.sdm.Schema#public com.nvidia.sdm.Request materializeExamples(com.nvidia.sdm.RelationalTask, org.apache.arrow.vector.table.Table, org.apache.arrow.vector.table.Table);": {
         "capability": "custom-examples"
@@ -12528,6 +12635,15 @@
       "com.nvidia.sdm.StructuredDataException#public boolean retryable();": {
         "capability": "errors"
       },
+      "com.nvidia.sdm.StructuredDataException#public com.nvidia.sdm.StructuredDataException(java.lang.String, java.lang.String, java.util.Map<java.lang.String, ?>, java.lang.String, boolean, java.lang.String, java.lang.Throwable);": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#anErrorMadeByHandHasNoReasonUnlessGiven",
+            "behavior": "An error built with a reason keeps it as given; its details stay its own."
+          }
+        ]
+      },
       "com.nvidia.sdm.StructuredDataException#public com.nvidia.sdm.StructuredDataException(java.lang.String, java.lang.String, java.util.Map<java.lang.String, ?>, java.lang.String, boolean, java.lang.Throwable);": {
         "capability": "errors"
       },
@@ -12545,6 +12661,31 @@
       },
       "com.nvidia.sdm.StructuredDataException#public java.util.Map<java.lang.String, java.lang.Object> details();": {
         "capability": "errors"
+      },
+      "com.nvidia.sdm.StructuredDataException#public java.util.Optional<java.lang.String> reason();": {
+        "capability": "errors",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#aKeyNotInTheTableIsAnUnknownValue",
+            "behavior": "An index no entity holds is refused with reason unknown_value; details' reason keeps the rule's tag."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#anAnchorBeforeTheDataHasNotEnoughHistory",
+            "behavior": "An anchor before the data is refused with reason not_enough_history."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#aPartTheModelDoesNotServeIsAnUnsupportedTheme",
+            "behavior": "A part the model does not serve is refused with reason unsupported_theme by materialize and labels; labels keeps the PQL code in details' reason."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#aRefusalNoReasonFitsHasNone",
+            "behavior": "A query that does not parse is refused with no reason."
+          },
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RefusalReasonsTest.java#anErrorMadeByHandHasNoReasonUnlessGiven",
+            "behavior": "An error built without a reason has none."
+          }
+        ]
       },
       "com.nvidia.sdm.StructuredDataException#public java.util.Optional<org.apache.arrow.vector.ipc.ArrowReader> answered(org.apache.arrow.memory.BufferAllocator);": {
         "capability": "errors"
@@ -12600,11 +12741,29 @@
       "com.nvidia.sdm.TableMetadata": {
         "capability": "metadata-explanation-reports"
       },
+      "com.nvidia.sdm.TableMetadata#public boolean primaryKeyInferred();": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReportsTest.java#theReportSaysWhereEachTypeAndKeyCameFrom",
+            "behavior": "primaryKeyInferred() is true for a key picked from values and false for a key named."
+          }
+        ]
+      },
       "com.nvidia.sdm.TableMetadata#public com.nvidia.sdm.TableMetadata(java.lang.String, java.util.List<com.nvidia.sdm.ColumnMetadata>, java.util.List<java.lang.String>, java.lang.String);": {
         "capability": "metadata-explanation-reports"
       },
       "com.nvidia.sdm.TableMetadata#public com.nvidia.sdm.TableMetadata(java.lang.String, java.util.List<com.nvidia.sdm.ColumnMetadata>, java.util.List<java.lang.String>, java.lang.String, java.lang.String);": {
         "capability": "end-time"
+      },
+      "com.nvidia.sdm.TableMetadata#public com.nvidia.sdm.TableMetadata(java.lang.String, java.util.List<com.nvidia.sdm.ColumnMetadata>, java.util.List<java.lang.String>, java.lang.String, java.lang.String, boolean);": {
+        "capability": "metadata-explanation-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReportsTest.java#theReportSaysWhereEachTypeAndKeyCameFrom",
+            "behavior": "Schema.metadataReport builds each table's record with whether the client picked its key."
+          }
+        ]
       },
       "com.nvidia.sdm.TableMetadata#public final boolean equals(java.lang.Object);": {
         "capability": "metadata-explanation-reports"
@@ -14075,12 +14234,12 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest. Adds StructuredDataError.reason, the same attribute of each error subclass, ColumnMetadata.stype_inferred and TableMetadata.primary_key_inferred, each with an assertion; StructuredDataError gains an assertion of its own. Removes provider.Grouped.cutoff, provider.Grouped.stored and provider.GroupedSide.members: the table of groups holds only its key, and a source answers a grouped relation with its distinct values alone. Java: adds StructuredDataException.reason() and a constructor that takes the reason, MaterializeOptions.Builder.maxGroups, ColumnMetadata.stypeInferred and TableMetadata.primaryKeyInferred with a constructor each, each with an assertion; the old constructors stay. Schema.metadataReport marks where each type and key came from."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -14116,6 +14275,16 @@
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_exceptions",
       "reason": "accuracy-report has no Java API yet; the Java client mirrors it in its own pass and removes this exception. Java: the accuracy-report exception is removed, as the Java client now has the report."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/errors",
+      "reason": "Every error has a reason, in one word a program acts on: unknown_value, too_many_combinations, not_enough_history or unsupported_theme, or None where none fits; details['reason'] keeps its meaning. test_refusal_reasons.py checks each reason the core gives and the default on every error class. Java: StructuredDataException.reason() gives the same reasons; the group lists RefusalReasonsTest, the same cases."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/relational-materialization",
+      "reason": "Java: MaterializeOptions.Builder.maxGroups passes max_groups, the most groups a request for each value of a column predicts for; the group names it and lists MaxGroupsTest, the cases of test_max_groups.py."
     }
   ],
   "capabilities": [

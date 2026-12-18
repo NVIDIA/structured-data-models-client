@@ -54,55 +54,21 @@ class OptimizedSource(InMemorySource):
 
     def relation(self, relation):
         if relation.group is not None:
+            # The distinct non-null values across sides, and nothing else.
             group = relation.group
-            values, members = set(), []
+            values = set()
             dtype = None
             for side in group.sides:
                 table = self.relation(side.table)
                 dtype = table[side.columns[0]].type
-                for row in table.to_pylist():
-                    value = row[side.columns[0]]
-                    if value is None:
-                        continue
-                    values.add(value)
-                    if side.members:
-                        time = (
-                            row[side.columns[1]]
-                            if len(side.columns) > 1
-                            else None
-                        )
-                        if (
-                            group.cutoff is None
-                            or time is not None
-                            and pd.Timestamp(time).value <= group.cutoff
-                        ):
-                            members.append((value, time))
-            ordered = sorted(values)
-            arrays = [
-                pa.array(ordered, type=dtype),
-                pa.array(
-                    [sum(v == value for v, _ in members) for value in ordered],
-                    type=pa.int64(),
-                ),
-            ]
-            if len(group.columns) > 2:
-                arrays.append(
-                    pa.array(
-                        [
-                            min(
-                                (
-                                    t
-                                    for v, t in members
-                                    if v == value and t is not None
-                                ),
-                                default=None,
-                            )
-                            for value in ordered
-                        ],
-                        type=pa.timestamp('ns'),
-                    )
+                values.update(
+                    value
+                    for value in table[side.columns[0]].to_pylist()
+                    if value is not None
                 )
-            table = pa.Table.from_arrays(arrays, names=group.columns)
+            table = pa.Table.from_arrays(
+                [pa.array(sorted(values), type=dtype)], names=group.columns
+            )
         else:
             table = self.tables[relation.table]
         if relation.mask is not None:
@@ -345,6 +311,14 @@ def test_optional_path_totals_match_bounded_fallback(aggregation, expected):
     [{}, {'paths': True}, {'groups': True}, {'paths': True, 'groups': True}],
 )
 def test_grouped_masked_paths_keep_duplicate_facts_and_filters(capabilities):
+    """Each segment adds up its active users' events, duplicates kept,
+    whatever the source declares; only a source declaring grouped relations
+    is asked for the table of segments.
+
+    Assumptions:
+    - A grouped answer holds only the distinct values.
+    - Scans return extra rows (`extra`), so the core applies its filters.
+    """
     source, schema = fixture(extra=True, **capabilities)
     labels = PredictiveQuery(
         'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment WHERE users.active = 1',

@@ -996,9 +996,6 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
     else:
         entity = f'{entity_table}.{entity_table}_id'
         indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
-    if t.entity == 'composite':
-        # One column of a key of several names groups as an ID.
-        stypes[(entity_table, f'{entity_table}_id')] = 'ID'
     route, waits = None, None
     if hops is not None and (question.windowed or question.filter == 'entity'):
         waits = _waits(t)

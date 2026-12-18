@@ -254,9 +254,12 @@ class PredictiveQuery:
             **options: Relational sampling options, such as ``num_neighbors``
                 and ``anchor_time``; ``prediction_statistic``: what a
                 regression's prediction reports of its predicted distribution,
-                ``'median'`` (the default) or ``'mean'``; and
+                ``'median'`` (the default) or ``'mean'``;
                 ``rows_per_call``: how many entities one call scores, 10,000
-                by default, taken as asked. ``data_coverage`` maps table names
+                by default, taken as asked; and ``max_groups``: the most
+                groups a ``FOR EACH`` on a column that is not a key predicts
+                for, 10,000 by default. A request for more is refused before
+                any model call. ``data_coverage`` maps table names
                 to confirmed recording intervals, each a pair of ISO date or
                 timestamp strings with an inclusive start and exclusive end.
                 Temporal context uses complete intervals without changing
@@ -659,6 +662,7 @@ class PredictiveQuery:
             ),
         )
         carrier._asked = self.text
+        carrier._result_query = whole._result_query
         return carrier
 
     def _kept_as_steps(
@@ -704,6 +708,7 @@ class PredictiveQuery:
             parts=tuple((query, step) for _, query, step in gathered),
         )
         carrier._asked = self.text
+        carrier._result_query = whole._result_query
         return carrier
 
     def _resolve(
@@ -724,7 +729,7 @@ class PredictiveQuery:
                 **({'defer_refusal_warnings': True} if route_composite else {}),
             )
 
-        accepted, messages, held, resolved, remedy = validate(profile)
+        accepted, messages, held, resolved, remedy, reason = validate(profile)
         if not accepted and route_composite:
             # A tuple query may use relational-only expressions or filters.
             # Retry that profile only after Tabular refuses; retain its usual
@@ -735,10 +740,10 @@ class PredictiveQuery:
                 and alternative[3] is not None
                 and alternative[3].composite_entity
             ):
-                accepted, messages, held, resolved, remedy = alternative
+                accepted, messages, held, resolved, remedy, reason = alternative
         errors.warn_held(held)
         if not accepted:
-            raise self._refusal(messages, profile, remedy)
+            raise self._refusal(messages, profile, remedy, reason)
         return CoreQuery(
             text=str(
                 (None if resolved is None else resolved.text) or self.text
@@ -747,10 +752,15 @@ class PredictiveQuery:
             refusal=None,
             columns=None if resolved is None else resolved.columns,
             composite_entity=resolved is not None and resolved.composite_entity,
+            result_query=None if resolved is None else resolved.result_query,
         )
 
     def _refusal(
-        self, messages: list[str], profile: str, remedy: str
+        self,
+        messages: list[str],
+        profile: str,
+        remedy: str,
+        reason: str | None = None,
     ) -> StructuredDataError:
         r"""The refusal of a query the language does not accept.
 
@@ -771,6 +781,7 @@ class PredictiveQuery:
             f'{self._why_the_target_is_text(reasons, profile)}'
             f'{remedy}',
             code='INVALID_REQUEST',
+            reason=reason,
         )
         # The refusal the core gives an unresolved query, named alike
         # whichever side words it.

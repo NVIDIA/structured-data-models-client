@@ -542,15 +542,9 @@ def _grouped(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Grouped:
     return p.Grouped(
         tuple(wire['columns']),
         tuple(
-            p.GroupedSide(
-                _relation(s['table'], keys),
-                tuple(s['columns']),
-                s.get('members') is True,
-            )
+            p.GroupedSide(_relation(s['table'], keys), tuple(s['columns']))
             for s in wire['sides']
         ),
-        wire.get('cutoff'),
-        None if wire.get('stored') is None else _value(wire['stored']),
         wire.get('binary_order') is True,
         wire.get('floats') is True,
     )
@@ -832,15 +826,10 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
                 {
                     'table': _write_relation(side.table, keys),
                     'columns': list(side.columns),
-                    **({'members': True} if side.members else {}),
                 }
                 for side in group.sides
             ],
         }
-        if group.cutoff is not None:
-            given['cutoff'] = group.cutoff
-        if group.stored is not None:
-            given['stored'] = write_value(group.stored)
         if group.binary_order:
             given['binary_order'] = True
         if group.floats:

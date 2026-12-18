@@ -701,11 +701,8 @@ class Case:
     printed: tuple[str, ...] = ()
     #: A foreign key part is of another type than the parent's.
     drifts: bool = False
-    #: Semantic types declared once the schema is described: (table,
-    #: column, type).
-    stypes: tuple[tuple[str, str, str], ...] = ()
-    #: The child rows reported as reaching no parent: (missing, unmatched).
-    unlinked: tuple[int, int] | None = None
+    #: What the one report of child rows reaching no parent says.
+    unlinked: str | None = None
 
 
 def _cases() -> Iterator[tuple[str, Case]]:
@@ -766,7 +763,8 @@ CASES: dict[str, Case] = {
             child_types=[pa.float64()],
         ),
         indices=(0, 1, 2),
-        unlinked=(8, 4),
+        unlinked='children.a: 8 rows have no value and 4 rows match no row '
+        'of parents.a.',
     ),
     # 1.50 meets nothing: 4 unmatched rows.
     'decimal key to int key': Case(
@@ -777,7 +775,7 @@ CASES: dict[str, Case] = {
             child_types=[pa.decimal128(10, 2)],
         ),
         indices=(0, 1),
-        unlinked=(0, 4),
+        unlinked='children.a: 4 rows match no row of parents.a.',
     ),
     'pairs in another order': Case(
         pairs_world,
@@ -816,8 +814,6 @@ CASES: dict[str, Case] = {
         ROWS.format(entity='a', value='1.0'),
         indices=[1],
         entities=[1, 2, 3],
-        # A number names groups once it is declared to.
-        stypes=(('parents', 'a', 'ID'),),
     ),
     'a part is a link of its own': Case(
         stores_world,
@@ -885,10 +881,12 @@ def test_each_label_is_the_plain_join(
     name: str, route: tuple[str, str], tmp_path: Path
 ) -> None:
     """Each label is its entity's rows of the case's SQL join, aggregated.
+    Where the case names unlinked rows, one report says so.
 
     Assumptions:
     - The query writes its path, from the entity's table down, where the
       case's query holds `{path}`.
+    - No semantic type is declared: a key's columns read as IDs.
     """
     case = CASES[name]
     world = case.world()
@@ -900,8 +898,6 @@ def test_each_label_is_the_plain_join(
     if '{path}' in query:
         query = query.format(path=world.path(*case.path))
     with opened(world, route, tmp_path, given) as got:
-        for table_name, column, stype in case.stypes:
-            got.schema[table_name][column].stype = stype
         answer = ask(got, query, indices=list(case.indices))
         rows = case.rows
         if '{join}' in rows:
@@ -910,13 +906,8 @@ def test_each_label_is_the_plain_join(
         assert_labels(answer, rows, case.aggregation, case.entities)
         assert not [t for t in answer.said if 'repeat' in t.lower()]
         if case.unlinked is not None:
-            missing, unmatched = case.unlinked
-            reported = [t for t in answer.said if 'unmatched keys' in t]
-            assert [
-                f'children.a has {missing} missing and {unmatched} unmatched '
-                'keys for parents.a' in t
-                for t in reported
-            ] == [True], reported
+            reported = [t for t in answer.said if '[UNLINKED_ROWS]' in t]
+            assert [case.unlinked in t for t in reported] == [True], reported
         if case.printed:
             printed = got.schema.link_report().to_text()
             assert any(p in printed for p in case.printed), printed
@@ -990,22 +981,28 @@ def test_an_entity_filter_through_the_key(
             assert before.any(), (entity, anchor)
 
 
-def test_one_part_names_groups_only_once_declared_to(tmp_path: Path) -> None:
-    """A number that is one part of a key names no groups until its
-    semantic type says so: `FOR EACH parents.a` is refused on frames.
+def test_one_part_names_groups_on_frames_as_on_a_source(
+    tmp_path: Path,
+) -> None:
+    """A number that is one part of a key names groups on frames as on a
+    source: `FOR EACH parents.a` answers with the labels DuckDB's catalog
+    gives.
 
     Assumptions:
-    - On frames, `parents.a` keeps its inferred numerical type.
+    - No semantic type is declared on `parents.a`.
     """
     keys = [(1, 1), (1, 2), (2, 1)]
     world = keyed_world(keys, keys, [INT, INT])
-    with opened(world, ('frames', 'user'), tmp_path) as got:
-        answer = ask(
-            got, 'PREDICT COUNT(children.*, 0, 30, days) FOR EACH parents.a'
+    query = 'PREDICT COUNT(children.*, 0, 30, days) FOR EACH parents.a'
+    labels = []
+    for route in (('frames', 'user'), ('duckdb', 'describe')):
+        with opened(world, route, tmp_path) as got:
+            found = ask(got, query, indices=[1]).labels()
+        labels.append(
+            found.sort_values(['entity', 'anchor']).reset_index(drop=True)
         )
-    assert answer.error is not None
-    assert answer.error.details['reason'] == 'PQL_SCHEMA_GROUP_COLUMN_TYPE'
-    assert 'parents.a is numerical' in str(answer.error)
+    assert len(labels[0]), 'no context examples'
+    pd.testing.assert_frame_equal(*labels)
 
 
 @on(ROUTES)
@@ -1068,8 +1065,9 @@ def test_a_declared_link_to_one_part_when_the_child_holds_both_is_left_out(
 ) -> None:
     """A catalog's `children.a -> parents.a` names one part of `(a, b)`.
     `children` holds `b` too, yet the link is not read as the whole key:
-    it is left out, with a warning naming the link and the key, and a
-    count of the children per group is refused.
+    it is left out, with a warning naming the link and the key and saying
+    to give the link as pairs or declare the column unique. A count of the
+    children per group is refused.
 
     Assumptions:
     - The catalog declares the link to one part and no link of pairs.
@@ -1084,7 +1082,10 @@ def test_a_declared_link_to_one_part_when_the_child_holds_both_is_left_out(
             Relationship('parents', 'gid', 'groups', 'gid')
         ]
         assert any(
-            'children.a refers to parents.a' in t and "'a' and 'b'" in t
+            'The source declares children.a -> parents.a.' in t
+            and "'a' and 'b'" in t
+            and 'give the relationship as pairs' in t
+            and 'declare that column unique' in t
             for t in got.said
         ), got.said
         assert ask(got, COUNTS).error is not None

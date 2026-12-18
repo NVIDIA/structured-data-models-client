@@ -40,11 +40,13 @@ def query_for(broken: str) -> str:
 
 def unlinked(caught) -> list[str]:
     """The reports of rows reaching no parent, among the warnings `caught`,
-    each up to its counts."""
+    each up to its counts. A report that the rows were not counted is left
+    out."""
     return [
-        re.sub(r'\. These rows .*', '', str(w.message))
+        re.sub(r'\. (These rows|This row) .*', '', str(w.message))
         for w in caught
-        if 'unmatched keys' in str(w.message)
+        if str(w.message).startswith('[UNLINKED_ROWS]')
+        and 'not counted' not in str(w.message)
     ]
 
 
@@ -56,43 +58,45 @@ def labelled(schema, query: str = QUERY, n: int = 4) -> tuple[dict, list]:
     return labels.set_index('ENTITY').TARGET.to_dict(), unlinked(caught)
 
 
-def report(source: str, target: str, missing: int, unmatched: int) -> str:
-    return (
-        f'[FRAME_SCHEMA] {source} has {missing} missing and {unmatched} '
-        f'unmatched keys for {target}'
-    )
-
-
 #: Each product's sales in the window, (ANCHOR, ANCHOR + 30 days]: days 1,
 #: 10, 10 and 30, spending 2, 3, 3 and 5 times its key, 13 times in all.
 #: Categories 10, 20 and 30 hold products 1 and 2, 3, and 4: 39, 39, 52.
 VALID = {10: 39.0, 20: 39.0, 30: 52.0, 40: 0.0}
 #: Through the bridge, category 20 also holds product 2: 26 + 39.
 BRIDGED = {10: 39.0, 20: 65.0, 30: 52.0, 40: 0.0}
-SALES = ('Sales.ProductKey', 'Products.ProductKey')
-PRODUCTS = ('Products.CategoryKey', 'Categories.CategoryKey')
 #: Each broken fixture's labels and report. The day-10 sales (2 of each
 #: product) name no product: each product keeps 2 + 5 times its key.
 #: Product 4 names no category, or the bridge holds no row of it: category
 #: 30 gets 0. An extra bridge row names no category and counts for nobody.
 BROKEN = {
-    'sale': ({10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0}, [report(*SALES, 0, 8)]),
+    'sale': (
+        {10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0},
+        [
+            '[UNLINKED_ROWS] Sales.ProductKey: 8 rows match no row of '
+            'Products.ProductKey'
+        ],
+    ),
     'sale-null': (
         {10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0},
-        [report(*SALES, 8, 0)],
+        ['[UNLINKED_ROWS] Sales.ProductKey: 8 rows have no value'],
     ),
-    'product': ({**VALID, 30: 0.0}, [report(*PRODUCTS, 0, 1)]),
-    'product-null': ({**VALID, 30: 0.0}, [report(*PRODUCTS, 1, 0)]),
+    'product': (
+        {**VALID, 30: 0.0},
+        [
+            '[UNLINKED_ROWS] Products.CategoryKey: 1 row matches no row of '
+            'Categories.CategoryKey'
+        ],
+    ),
+    'product-null': (
+        {**VALID, 30: 0.0},
+        ['[UNLINKED_ROWS] Products.CategoryKey: 1 row has no value'],
+    ),
     'bridge': ({**BRIDGED, 30: 0.0}, []),
     'bridge-extra': (
         BRIDGED,
         [
-            report(
-                'ProductCategories.CategoryKey',
-                'Categories.CategoryKey',
-                0,
-                1,
-            )
+            '[UNLINKED_ROWS] ProductCategories.CategoryKey: 1 row matches no '
+            'row of Categories.CategoryKey'
         ],
     ),
 }
@@ -429,6 +433,12 @@ def test_multi_hop_entity_filter_does_not_inherit_target_integrity(
 
 
 def test_target_path_validation_is_fresh_for_the_next_request():
+    """The next request reads the links again: once product 4 names no
+    category, the labels and the report say so.
+
+    Assumptions:
+    - The source's `Products` changes between the two requests.
+    """
     from customer_journeys import PartialPartnerSource
     from generated_sources import arrow
     from test_chain_aggregation_integrity import KEYS
@@ -540,13 +550,21 @@ def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             labels = query.labels(30, anchor_time=ANCHOR)
-    said = [str(w.message) for w in caught if 'unmatched' in str(w.message)]
+    said = unlinked(caught)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
         10: 20.0 if broken_downstream else 30.0,
         20: 30.0,
         30: 0.0,
     }
-    downstream = report('Budget.CategoryKey', 'Categories.CategoryKey', 0, 1)
+    downstream = (
+        '[UNLINKED_ROWS] Budget.CategoryKey: 1 row matches no row of '
+        'Categories.CategoryKey'
+    )
     assert [s.startswith(downstream) for s in said].count(True) == int(
         broken_downstream
     ), said
+    pairs = (
+        '[UNLINKED_ROWS] Sales.(StoreKey, Month): 1 row has no value and 2 '
+        'rows match no row of Budget.(StoreKey, Month)'
+    )
+    assert said.count(pairs) == 1, said

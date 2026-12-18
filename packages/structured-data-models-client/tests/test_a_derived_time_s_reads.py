@@ -29,6 +29,7 @@ from sql_source import Engine, SqlSource
 
 from sdm_client import DuckDBSource, KumoRelational, PredictiveQuery, Schema
 from sdm_client import provider as p
+from sdm_client._rust.errors import render
 from sdm_client.errors import StructuredDataError
 
 COUNT = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
@@ -144,49 +145,62 @@ def test_a_derived_time_s_rows_are_read_by_key(
         assert sum(n for _, n in got.scans) == sum(n for _, n in own.scans)
 
 
-def test_a_number_naming_no_date_inside_the_bounds_is_still_no_time() -> None:
+def test_a_number_naming_no_date_inside_the_bounds_stops_the_run() -> None:
+    """A `YYYYMMDD` number naming no date that sorts inside a window's
+    bounds stops the run on every source, naming the number.
+
+    Assumptions:
+    - Three orders of user 1 hold 20240230, which sorts between two dates
+      of the window and names none.
+    """
     connection = shop()
-    # 20240230 sorts between two dates of the window and names none.
     connection.execute(
         'UPDATE orders SET date_id = 20240230 WHERE order_id IN '
         '(SELECT order_id FROM orders WHERE user_id = 1 LIMIT 3)'
     )
-    clean = shop()
-    clean.execute(
-        'DELETE FROM orders WHERE order_id IN '
-        '(SELECT order_id FROM orders WHERE user_id = 1 LIMIT 3)'
-    )
+    sources = [Recording(connection, given) for given in OPTIONAL.values()]
 
-    for optional in OPTIONAL.values():
-        assert labels(Recording(connection, optional), 'date_id') == labels(
-            Recording(clean, optional), 'date_id'
-        )
-    assert labels(DuckDBSource(connection), 'date_id') == labels(
-        DuckDBSource(clean), 'date_id'
-    )
+    for source in [*sources, DuckDBSource(connection)]:
+        with pytest.raises(StructuredDataError) as error:
+            labels(source, 'date_id')
+        assert error.value.code == 'INVALID_REQUEST'
+        assert error.value._sentence == 'time_number_no_date'
+        assert error.value.details['example'] == '20240230'
 
 
 def test_a_number_naming_no_date_is_said_on_every_source() -> None:
+    """The run a number naming no date stops says the column and the
+    number, on a source of the caller's own and on DuckDB.
+
+    Assumptions:
+    - Three orders of user 1 hold 20240230, which names no date.
+    """
     connection = shop()
     connection.execute(
         'UPDATE orders SET date_id = 20240230 WHERE order_id IN '
         '(SELECT order_id FROM orders WHERE user_id = 1 LIMIT 3)'
     )
     for source in (Recording(connection, ()), DuckDBSource(connection)):
-        with warnings.catch_warnings(record=True) as said:
-            warnings.simplefilter('always')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
             schema = Schema.from_source(
                 source,
                 primary_keys=KEYS,
                 time_columns={'orders': 'date_id'},
                 relationships=LINKS,
             )
-            PredictiveQuery(COUNT, schema).materialize(
-                indices=[1, 2], model=KumoRelational(), anchor_time=ANCHOR
-            )
-        unread = [w for w in said if 'TIME_VALUES_UNREAD' in str(w.message)]
-        assert unread, [str(w.message) for w in said]
-        assert '20240230' in str(unread[0].message)
+            with pytest.raises(StructuredDataError) as error:
+                PredictiveQuery(COUNT, schema).materialize(
+                    indices=[1, 2], model=KumoRelational(), anchor_time=ANCHOR
+                )
+        assert error.value.message == render(
+            'time_number_no_date',
+            {
+                'column': 'orders.date_id',
+                'example': '20240230',
+                'format': 'YYYYMMDD',
+            },
+        )
 
 
 @pytest.mark.parametrize(

@@ -134,6 +134,17 @@ def gradient_explanation() -> Callable[..., dict[str, Any]]:
 
 
 @pytest.fixture
+def answered_metadata() -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    """A result's metadata as the endpoint answered it: without `query`,
+    what the result says of its query, which the client adds."""
+
+    def answered(metadata: Mapping[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in metadata.items() if key != 'query'}
+
+    return answered
+
+
+@pytest.fixture
 def fields_sent() -> Callable[[list[dict]], list[list[str]]]:
     """Read the output fields each recorded call asked for, in order."""
 

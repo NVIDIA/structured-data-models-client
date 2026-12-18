@@ -279,7 +279,8 @@ def test_more_rows_asked_than_have_answers_holds_back_them_all(
 def test_a_forecast_and_a_ranking_are_refused_before_any_read(
     query, said, tmp_path, requests_mock, source_reads
 ):
-    """A forecast and a ranking get no report; nothing is read or sent.
+    """A forecast and a ranking get no report, refused as a theme the
+    report does not serve; nothing is read or sent.
 
     Assumptions:
     - The shop is in DuckDB, so each read is counted.
@@ -294,6 +295,7 @@ def test_a_forecast_and_a_ranking_are_refused_before_any_read(
                 client, model=KumoRelational()
             )
     assert refused.value.code == 'UNSUPPORTED_REQUEST'
+    assert refused.value.reason == 'unsupported_theme'
     assert str(refused.value) == f'[UNSUPPORTED_REQUEST] {said}'
     assert len(source_reads) == before
     assert not requests_mock.called

@@ -412,11 +412,12 @@ CASES = [
         None,
         refusal=UNSUPPORTED,
     ),
+    # A number's extreme is a number, though the number is declared an ID.
     Case(
         'max of an ID number',
         'MAX(orders.code, 0, 30, days)',
         ('code', 'ID'),
-        'multiclass_classification',
+        'regression',
         ('code', pd.Series.max),
         warning='PQL_TYPE_AGGREGATION_WANTS_NUMERIC_TEXT_OR_TIME',
     ),

@@ -156,6 +156,7 @@ ADVICE: dict[str, Callable[..., str]] = {
     'nothing': lambda: 'None',
     'optimize_indices': lambda: 'KumoRelational(graph, optimize=True)',
     'predict_call': lambda: 'predict()',
+    'raise_max_groups': lambda groups: f'materialize(..., max_groups={groups})',
     'raise_most_parts': lambda: 'raise sdm_client.decompose.MOST_PARTS',
     'semantic_model': lambda name: f'source.semantic_model({name!r})',
     'set_primary_key': lambda table, column: (
@@ -666,6 +667,7 @@ def error_from_core(
         cls = StructuredDataError
     made = _instance(cls, said, code, details)
     made._sentence = sentence
+    made.reason = error.get('refusal_reason')
     return made
 
 

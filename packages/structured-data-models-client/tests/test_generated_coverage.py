@@ -88,12 +88,21 @@ class Known:
     refused: Callable[[str], bool] = lambda reason: False
 
 
-#: A report of a link's rows that reach no parent: child, empty rows,
-#: unmatched rows, parent.
+#: A report of a link's rows that reach no parent: the child, its rows
+#: with no value, and its rows matching no row of the parent. Each count
+#: is said only where it is not 0; the parent only with the unmatched.
 UNLINKED = re.compile(
-    r'\[FRAME_SCHEMA\] (.+) has (\d+) missing and (\d+) unmatched keys '
-    r'for (.+?)\. These rows remain unlinked'
+    r'\[UNLINKED_ROWS\] (?P<child>.+?): '
+    r'(?:(?P<missing>[\d,]+) rows? (?:has|have) no value)?(?: and )?'
+    r'(?:(?P<unmatched>[\d,]+) rows? match(?:es)? no row of (?P<parent>.+?))?'
+    r'\. (?:This row counts|These rows count) for no entity\.'
 )
+
+
+def _count(said: str | None) -> int:
+    """A count as the report writes it, or 0 where it says none."""
+    return int(said.replace(',', '')) if said else 0
+
 
 #: What the generator found and is not fixed yet; the first entry that
 #: applies marks the case. Strict: a case that starts passing fails the
@@ -223,9 +232,18 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         return [*problems, f'answered where the oracle refuses: {reason}']
     reported = {}
     for said in outcome.said:
-        for child, missing, unmatched, parent in UNLINKED.findall(said):
-            reported[(child, parent)] = (int(missing), int(unmatched))
-    want_reports = oracle.unlinked(looked, expected)
+        for found in UNLINKED.finditer(said):
+            reported[(found['child'], found['parent'])] = (
+                _count(found['missing']),
+                _count(found['unmatched']),
+            )
+    # The report names the parent only where some row matches none of it.
+    want_reports = {
+        (child, parent if unmatched else None): (missing, unmatched)
+        for (child, parent), (missing, unmatched) in oracle.unlinked(
+            looked, expected
+        ).items()
+    }
     if reported != want_reports:
         problems.append(f'reports {reported}, the oracle counts {want_reports}')
     request = outcome.request
@@ -320,6 +338,12 @@ def _context(
 def test_a_generated_case_is_answered_as_the_oracle_says(
     case: Case, tmp_path: Path
 ):
+    """Each case is answered as the oracle says, its unlinked rows reported
+    as the oracle counts them, or refused as the register allows.
+
+    Assumptions:
+    - The case runs on the source it names.
+    """
     outcome = run(case, tmp_path)
     problems = judge(case, outcome)
     route = ''
@@ -349,7 +373,11 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
 )
 def test_complete_and_incomplete_paths_on_a_partial_source(case, tmp_path):
     """Scan fallback with partial filter support, shuffled batches and
-    extra source rows: the same independent expected labels/refusals."""
+    extra source rows: the same independent expected labels/refusals.
+
+    Assumptions:
+    - The partner source declares `IN` and `COMPARE` and applies neither.
+    """
     case = replace(case, source='partner')
     problems = judge(case, run(case, tmp_path))
     assert not problems, f'{case.query}: ' + '; '.join(problems)
@@ -578,7 +606,11 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
     Java replays the cases Python runs: `<stem>.json`, the case's name,
     what to ask and what the answer must be, and `<stem>.arrows`, its
     tables (`stem`: a case's name is too long for a file name on
-    Windows)."""
+    Windows).
+
+    Assumptions:
+    - The answer is read on frames, and judged as the generated case is.
+    """
     data, spans = tables_bytes(case)
     held = saved(case, tmp_path)
     held['spans'] = spans

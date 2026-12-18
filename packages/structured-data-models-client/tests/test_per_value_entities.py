@@ -8,9 +8,8 @@
 a link, makes the entity the distinct non-null values of the column: one
 prediction per city. Each city's members are the customers holding it, and
 a target reached through them, such as the amount of their transactions, is
-added up per city. The graph the model sees gains a table of the values, with
-a size feature that counts only the members it may see, and a link from each
-member to its value.
+added up per city. The graph the model sees gains a table of the values, which
+holds only the value, and a link from each member to its value.
 
 The column's semantic type must be an ID, a category or a time. A column
 read as another, such as numerical, is refused until declared one of these.
@@ -76,9 +75,8 @@ CITIES = [
     'Nice ',
 ]
 CORPORATE = {1, 2, 4, 5, 7, 11}
-# Days from ANCHOR. Three customers join inside the window at ANCHOR, so the
-# size feature counts fewer members than the table holds; every city has a
-# member before ANCHOR.
+# Days from ANCHOR. Three customers join inside the window at ANCHOR; every
+# city has a member before ANCHOR.
 JOINED = [-100, -90, -80, 5, -70, 15, -60, -50, 25, -40, 10, -10, -20]
 SCORES = [1.5, -0.0, 0.0, 2.5, 1.5, None, 0.0, 2.5, -0.0, 1.5, 0.0, None, 2.5]
 _BORN = [pd.Timestamp('1990-01-01'), pd.Timestamp('1985-06-15'), None]
@@ -346,30 +344,23 @@ def test_a_target_through_the_members_is_added_up_per_city():
     assert any(want), 'nothing was reached'
 
 
-# --- the size feature does not leak ------------------------------------------
+# --- the table of groups ------------------------------------------------------
 
 
-def test_the_size_feature_counts_only_members_up_to_the_earliest_anchor():
+def test_the_table_of_groups_holds_only_its_key():
+    """The table of groups the model sees holds each value and nothing else:
+    no feature counts its members.
+
+    Assumptions:
+    - Every related table also carries `instance_id`, its instance.
+    - Every city is asked, so both parts hold the table.
+    """
     request, _ = materialize(SUM_PER_CITY + CITY, schema(), ALL_CITIES)
-    anchors = [
-        pd.to_datetime(instances(request, part)['__kumo_anchor_time'])
-        .dt.tz_localize(None)
-        .min()
-        for part in ('context', 'predict')
-    ]
-    earliest = min(anchors)
-    frame = customers()
-    seen = frame[frame.joined <= earliest].groupby('city').size()
-    every = frame.groupby('city').size()
-    assert not seen.reindex(every.index, fill_value=0).equals(every), (
-        'the fixture no longer has members joining after the earliest anchor'
-    )
     name, key = value_table(request)
     for part in ('context', 'predict'):
         rows = related(request, part, name)
         assert len(rows), part
-        for value, size in zip(rows[key], rows['__kumo_rows'], strict=True):
-            assert size == seen.get(value, 0), (part, value, size)
+        assert rows.columns.tolist() == ['instance_id', key], part
 
 
 # --- nulls, empty strings and near matches ------------------------------------
@@ -923,8 +914,13 @@ def test_the_same_seed_draws_the_same_values(database, tmp_path):
 @pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL])
 def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
     """DuckDB builds the table of values in SQL, the member filter as a
-    masked column, and gives the labels, the sizes and the draw of values
-    the frames give."""
+    masked column, and gives the labels, the table of values and the draw
+    of values the frames give.
+
+    Assumptions:
+    - DuckDB's reads are recorded where the SQL kit answers them.
+    - The table of values holds only its key.
+    """
     pytest.importorskip('duckdb')
     from sdm_client._rust import sql_kit
 
@@ -942,11 +938,11 @@ def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
     assert sorted_rows(labels_of(request)) == sorted_rows(labels_of(frames))
     name, key = value_table(request)
     for part in ('context', 'predict'):
-        sizes = [
-            related(each, part, name)[[key, '__kumo_rows']].values.tolist()
+        values = [
+            related(each, part, name)[[key]].values.tolist()
             for each in (request, frames)
         ]
-        assert sizes[0] == sizes[1], part
+        assert values[0] == values[1], part
     assert context_draw(duckdb_schema(), 11) == context_draw(schema(), 11)
 
 

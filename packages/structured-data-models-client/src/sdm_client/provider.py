@@ -383,8 +383,8 @@ class Capabilities:
         derived_relations: Whether the source reads a derived
             :class:`Relation`.
         grouped_relations: Whether the source reads typed grouped and masked
-            relations exactly, including member filters and cutoffs. Unlike
-            scan filters, these filters must not return extra members.
+            relations exactly, including member filters. Unlike scan
+            filters, these filters must not return extra members.
         derived_times: Whether the source reads typed derived time columns,
             following every link and preserving missing values.
         join_paths: Whether the source answers :class:`PathTotals` exactly,
@@ -666,11 +666,10 @@ class DerivedTimeColumn:
 
 @dataclass(frozen=True)
 class GroupedSide:
-    """Values in ``columns[0]``, then the member time column where given."""
+    """A relation whose values a :class:`Grouped` holds, in ``columns[0]``."""
 
     table: Relation
     columns: tuple[str, ...]
-    members: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
@@ -678,18 +677,14 @@ class GroupedSide:
 
 @dataclass(frozen=True)
 class Grouped:
-    """Distinct non-null values across sides, member counts, and first time.
+    """One row per distinct non-null value across sides, and nothing else.
 
-    ``columns`` names the value, count, and optional earliest time columns.
-    Count only member rows at or before ``cutoff`` (zone-less nanoseconds),
-    or ``stored`` for sources comparing stored text clocks. Text uses UTF-8
-    byte order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
+    ``columns`` names the value, the relation's key. Text uses UTF-8 byte
+    order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
     """
 
     columns: tuple[str, ...]
     sides: tuple[GroupedSide, ...]
-    cutoff: int | None = None
-    stored: Value | None = None
     binary_order: bool = False
     floats: bool = False
 

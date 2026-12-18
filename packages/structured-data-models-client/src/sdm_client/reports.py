@@ -23,6 +23,8 @@ _METADATA_COLUMNS = [
     'stype',
     'primary_key',
     'time_column',
+    'stype_inferred',
+    'primary_key_inferred',
 ]
 _LINK_COLUMNS = [
     'source_table',
@@ -48,6 +50,18 @@ class ColumnMetadata:
     name: str
     dtype: str
     stype: str
+    #: Whether the semantic type was inferred (``False``: the caller gave
+    #: it); ``None`` where that is not known.
+    stype_inferred: bool | None = None
+
+    def _said(self) -> str:
+        """`name: dtype, stype`, and where the type came from, if known."""
+        said = f'{self.name}: {self.dtype}, {self.stype}'
+        if self.stype_inferred is None:
+            return said
+        return (
+            f'{said}, type {"inferred" if self.stype_inferred else "declared"}'
+        )
 
 
 @dataclass(frozen=True)
@@ -59,6 +73,9 @@ class TableMetadata(_Printable):
     primary_key: tuple[str, ...]
     time_column: str | None
     end_time_column: str | None = None
+    #: Whether the client picked the key itself, rather than the caller or
+    #: the source's own primary key.
+    primary_key_inferred: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
@@ -70,14 +87,14 @@ class TableMetadata(_Printable):
             flags = []
             if column.name in self.primary_key:
                 flags.append('primary key')
+                if self.primary_key_inferred:
+                    flags.append('inferred')
             if column.name == self.time_column:
                 flags.append('time column')
             if column.name == self.end_time_column:
                 flags.append('end time column')
             suffix = f' ({", ".join(flags)})' if flags else ''
-            lines.append(
-                f'  {column.name}: {column.dtype}, {column.stype}{suffix}'
-            )
+            lines.append(f'  {column._said()}{suffix}')
         return '\n'.join(lines)
 
     def to_pandas(self) -> pd.DataFrame:
@@ -106,6 +123,9 @@ class MetadataReport(_Printable):
                     column.stype,
                     column.name in table.primary_key,
                     column.name == table.time_column,
+                    column.stype_inferred,
+                    column.name in table.primary_key
+                    and table.primary_key_inferred,
                 )
                 for table in self.tables
                 for column in table.columns
