@@ -1,0 +1,614 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A prediction for each group across tables, the customer's question
+//! `PREDICT SUM(sales.amount, 0, 30, days) FOR EACH (customers.gender,
+//! promotions.promotion_id)`, on frames, DuckDB, SQLite and the minimal
+//! non-SQL provider (`sdm_testkit::memory`). Each combination some sale
+//! reaches along the parts' paths is a group. The model is sent the table
+//! of groups and a membership table, one row for each sale and group it
+//! counts for, dated by the sale. A group is labelled by its own sales, is
+//! a past example only once its first sale exists, and sees no row dated
+//! after its example.
+
+use std::collections::BTreeSet;
+
+use arrow_array::Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type, Int64Type};
+use arrow_schema::DataType;
+use sdm_contract::names;
+use serde_json::json;
+
+#[path = "support/groups.rs"]
+#[allow(
+    dead_code,
+    reason = "the shared group fixture serves several test files"
+)]
+mod groups;
+#[path = "support/sales.rs"]
+#[allow(
+    dead_code,
+    reason = "the shared sales fixture serves several test files"
+)]
+mod sales;
+
+use groups::{ANCHOR_NS, DAY_NS};
+use sales::{Asked, SPEND};
+
+/// Every source a group is asked on.
+const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
+
+/// A month after the prediction date, 2024-03-31: asked then, the context
+/// holds the labels at the prediction date, 2024-03-01.
+const A_MONTH_LATER: i64 = ANCHOR_NS + 30 * DAY_NS;
+
+/// The customer's two groups: female customers with promotion 1, male
+/// customers with promotion 2.
+const BOTH: [(&str, i64); 2] = [("F", 1), ("M", 2)];
+
+fn labelled(rows: &[(&str, &str, f64)]) -> Vec<(String, String, f64)> {
+    rows.iter()
+        .map(|(group, day, label)| ((*group).to_owned(), (*day).to_owned(), *label))
+        .collect()
+}
+
+fn texts<const N: usize>(rows: [[&str; N]; 3]) -> Vec<[String; N]> {
+    rows.iter().map(|row| row.map(str::to_owned)).collect()
+}
+
+/// Each group is labelled by the sales it reaches, at the prediction date
+/// and at each past date; a sale with no promotion counts for none.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31, so the context's anchors are 2024-03-01 (the
+///   prediction date), 2024-01-31, 2024-01-01 and 2023-12-02; a label sums
+///   the sales in the 30 days after its anchor.
+/// - Counted by hand: (F, 1) holds sales 1 (10, 2023-11-22), 3 (40,
+///   2024-02-20) and 5 (160, 2024-03-11): 0, 0, 40 at the past dates and
+///   160 at the prediction date. (M, 2) holds sale 2 (20, 2024-02-10): an
+///   example at 2024-03-01 only, labelled 0. Sale 4 (80, 2024-02-25), a
+///   female customer's with no promotion, adds to no label.
+#[test]
+fn each_group_is_labelled_by_the_sales_it_reaches() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        assert_eq!(
+            asked.read(&run.payload).labels(),
+            labelled(&[
+                ("F 1", "2023-12-02", 0.0),
+                ("F 1", "2024-01-01", 0.0),
+                ("F 1", "2024-01-31", 40.0),
+                ("F 1", "2024-03-01", 160.0),
+                ("M 2", "2024-03-01", 0.0),
+            ]),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// The membership table holds one row for each sale and the group it
+/// reaches, dated by the sale; the prediction input of each group holds
+/// its own sales' rows up to the prediction date.
+///
+/// Assumptions:
+/// - Asked at 2024-03-01 for both groups.
+/// - Counted by hand: (F, 1) reaches sales 1 (10, 2023-11-22) and 3 (40,
+///   2024-02-20) by then, sale 5 only later; (M, 2) reaches sale 2 (20,
+///   2024-02-10). Each sale reaches one group, so no input holds another
+///   group's rows.
+#[test]
+fn the_membership_rows_hold_each_sale_and_its_group_dated_by_the_sale() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let members: Vec<[String; 5]> = asked
+            .read(&run.payload)
+            .members("predict")
+            .into_iter()
+            .map(|(anchor, example, group, amount, day)| [anchor, example, group, amount, day])
+            .collect();
+        assert_eq!(
+            members,
+            texts([
+                ["2024-03-01", "F 1", "F 1", "10.0", "2023-11-22"],
+                ["2024-03-01", "F 1", "F 1", "40.0", "2024-02-20"],
+                ["2024-03-01", "M 2", "M 2", "20.0", "2024-02-10"],
+            ]),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// A group is a past example only once its first sale exists: (M, 2),
+/// whose one sale is on 2024-02-10, is no example at any past date before
+/// it.
+///
+/// Assumptions:
+/// - Asked at 2024-03-01: the past dates are 2023-12-02, 2024-01-01 and
+///   2024-01-31, all before 2024-02-10; (F, 1)'s first sale is on
+///   2023-11-22.
+#[test]
+fn a_group_is_no_past_example_before_its_first_sale() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let examples: Vec<(String, String)> = asked
+            .read(&run.payload)
+            .labels()
+            .into_iter()
+            .map(|(group, day, _)| (group, day))
+            .collect();
+        assert_eq!(
+            examples,
+            [
+                ("F 1".to_owned(), "2023-12-02".to_owned()),
+                ("F 1".to_owned(), "2024-01-01".to_owned()),
+                ("F 1".to_owned(), "2024-01-31".to_owned()),
+            ],
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// A sale with no value on a part's path belongs to no group: sale 4, with
+/// no promotion, is in no membership row, though the model is sent it as
+/// its customer's sale, and the run says its row reaches no entity.
+///
+/// Assumptions:
+/// - Asked at 2024-03-01; sale 4 (80, 2024-02-25) is customer 1's, who is
+///   female, and names no promotion.
+/// - The report of rows a followed link leaves unlinked names the column,
+///   `sales.promotion_id`, and counts one row with no value.
+#[test]
+fn a_sale_with_no_value_on_a_path_is_in_no_group() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let read = asked.read(&run.payload);
+        let counted: BTreeSet<String> = read
+            .members("predict")
+            .into_iter()
+            .map(|(_, _, _, amount, _)| amount)
+            .collect();
+        let sent: BTreeSet<String> = read
+            .sales("predict")
+            .into_iter()
+            .map(|(_, amount, _)| amount)
+            .collect();
+        assert!(!counted.contains("80.0"), "{}: {counted:?}", run.source);
+        assert!(sent.contains("80.0"), "{}: {sent:?}", run.source);
+        let unlinked: Vec<(String, String)> = run
+            .warnings
+            .iter()
+            .filter(|w| w["fields"].get("unmatched").is_some())
+            .map(|w| {
+                (
+                    w["fields"]["source"]["v"].as_str().unwrap_or("").to_owned(),
+                    w["fields"]["missing"]["v"].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            unlinked,
+            [("sales.promotion_id".to_owned(), "\"1\"".to_owned())],
+            "{}: {:?}",
+            run.source,
+            run.warnings
+        );
+    }
+}
+
+/// A sale reaching two groups through the bridge counts once in each, and
+/// a group it reaches by two bridge rows counts it once: sale 3 adds 40 to
+/// both (F, 1) and (F, 2), and each group's input holds one membership row
+/// of it.
+///
+/// Assumptions:
+/// - The parts are the customer's gender and the promotions of the sale
+///   through the bridge `sale_promotions`, written as a path.
+/// - Counted by hand: sale 1 (10, 2023-11-22) had promotions 1 and 2; sale
+///   3 (40, 2024-02-20) promotion 1 twice and promotion 2; sale 2 (20,
+///   2024-02-10), a male customer's, promotion 2. In the 30 days after
+///   2024-01-31: sale 3 alone of a female customer's.
+/// - A group's input also holds the other groups' rows of its own sales,
+///   reached through them; only its own rows are counted here.
+#[test]
+fn a_sale_counts_once_for_each_group_it_reaches() {
+    let asked = Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(
+            read.labels(),
+            labelled(&[
+                ("F 1", "2023-12-02", 0.0),
+                ("F 1", "2024-01-01", 0.0),
+                ("F 1", "2024-01-31", 40.0),
+                ("F 2", "2023-12-02", 0.0),
+                ("F 2", "2024-01-01", 0.0),
+                ("F 2", "2024-01-31", 40.0),
+            ]),
+            "{}",
+            run.source
+        );
+        let members: Vec<(String, String)> = read
+            .members("predict")
+            .into_iter()
+            .filter(|(_, example, group, _, _)| example == group)
+            .map(|(_, _, group, amount, _)| (group, amount))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("F 1", "10.0"),
+                ("F 1", "40.0"),
+                ("F 2", "10.0"),
+                ("F 2", "40.0"),
+                ("M 2", "20.0"),
+            ]
+            .map(|(g, a)| (g.to_owned(), a.to_owned())),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// No example's input holds a membership row or a sale dated after the
+/// example's date: sale 5, on 2024-03-11, is in the prediction input at
+/// 2024-03-31 and in no input of the past example at 2024-03-01.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31: (F, 1) is a past example at 2024-03-01 and
+///   predicted at 2024-03-31.
+#[test]
+fn no_input_holds_a_row_dated_after_its_example() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        let read = asked.read(&run.payload);
+        for half in ["context", "predict"] {
+            for (anchor, _, _, _, day) in read.members(half) {
+                assert!(
+                    day <= anchor,
+                    "{} {half}: member {day} at {anchor}",
+                    run.source
+                );
+            }
+            for (anchor, _, day) in read.sales(half) {
+                assert!(
+                    day <= anchor,
+                    "{} {half}: sale {day} at {anchor}",
+                    run.source
+                );
+            }
+        }
+        let later: Vec<(String, String)> = ["context", "predict"]
+            .into_iter()
+            .flat_map(|half| read.members(half))
+            .filter(|(_, _, _, amount, _)| amount == "160.0")
+            .map(|(anchor, example, _, _, _)| (anchor, example))
+            .collect();
+        assert_eq!(
+            later,
+            [("2024-03-31".to_owned(), "F 1".to_owned())],
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// The model is sent the table of groups, keyed by the combination with no
+/// semantic type and holding each part as a feature of its column's own
+/// types, and the membership table, linked to it and to the sales, its
+/// date a timestamp.
+///
+/// Assumptions:
+/// - `customers.gender` is text typed categorical; `promotions.promotion_id`
+///   is an integer key, typed ID.
+/// - The membership table's key is sent as the payload keys a table: its
+///   own on frames, a generated one on a source.
+#[test]
+fn the_request_sends_the_group_and_membership_tables() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    let key = names::folded_key(&["gender".to_owned(), "promotion_id".to_owned()]);
+    let declared = |rows: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
+        rows.iter()
+            .map(|(n, d, s)| ((*n).to_owned(), (*d).to_owned(), (*s).to_owned()))
+            .collect()
+    };
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(
+            read.declared("groups"),
+            declared(&[
+                ("__kumo_group_gender", "string", "categorical"),
+                ("__kumo_group_promotion_id", "int64", "ID"),
+                (&key, "string", "-"),
+                ("instance_id", "int64", "ID"),
+            ]),
+            "{}",
+            run.source
+        );
+        let members_key = run.payload["schema"]["related_tables"][names::member_table(&[
+            ("customers".to_owned(), "gender".to_owned()),
+            ("promotions".to_owned(), "promotion_id".to_owned()),
+        ])]["primary_key"][1]
+            .clone();
+        let members: Vec<(String, String, String)> = read
+            .declared("members")
+            .into_iter()
+            .filter(|(name, ..)| *name != members_key)
+            .collect();
+        assert_eq!(
+            members,
+            declared(&[
+                ("__kumo_member_group", "string", "ID"),
+                ("__kumo_member_row", "int64", "ID"),
+                ("instance_id", "int64", "ID"),
+                ("sold_at", "timestamp[us]", "timestamp"),
+            ]),
+            "{}",
+            run.source
+        );
+        let targets: Vec<(String, String)> = read
+            .links_from("members")
+            .into_iter()
+            .map(|(column, table, _)| (column, table))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("__kumo_member_group".to_owned(), "groups".to_owned()),
+                ("__kumo_member_row".to_owned(), "sales".to_owned()),
+            ],
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// The walk from a group takes two hops more than the model's own, one to
+/// the membership rows and one to their sales: by default four, so sale 4
+/// reaches (F, 1)'s prediction input through its customer, three links
+/// beyond the group.
+///
+/// Assumptions:
+/// - The run mode's default is two hops.
+/// - Sale 4 (80, 2024-02-25) is in no group; its customer, 1, bought sale
+///   1, which (F, 1) holds.
+#[test]
+fn the_walk_from_a_group_takes_two_hops_more() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let sales: Vec<(String, String, String)> = asked.read(&run.payload).sales("predict");
+        assert!(
+            sales.contains(&(
+                "2024-03-01".to_owned(),
+                "80.0".to_owned(),
+                "2024-02-25".to_owned()
+            )),
+            "{}: {sales:?}",
+            run.source
+        );
+    }
+}
+
+/// The check of the indexes a source's reads would use asks only of the
+/// source's own tables: the membership table the run makes is no table of
+/// the database, so its links count among no missing index.
+///
+/// Assumptions:
+/// - The shop's tables declare no index and no unique column: each table's
+///   key and each of the sales' two links want one, five reads on three
+///   tables, on DuckDB (one column each) and SQLite (each read's first
+///   column).
+#[test]
+fn the_index_check_counts_only_the_source_s_tables() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite"]) {
+        let missing: Vec<(String, String)> = run
+            .warnings
+            .iter()
+            .filter(|w| w["code"] == "MISSING_INDICES")
+            .map(|w| {
+                (
+                    w["fields"]["indices"]["v"].as_str().unwrap().to_owned(),
+                    w["fields"]["tables"]["v"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            missing,
+            [("5".to_owned(), "3".to_owned())],
+            "{}: {:?}",
+            run.source,
+            run.warnings
+        );
+    }
+}
+
+/// More groups asked than `max_groups` allows are refused with the reason
+/// `too_many_combinations`, naming the group, the groups and the limit.
+///
+/// Assumptions:
+/// - Both groups asked, `max_groups` 1.
+/// - A source's run records a refusal's text fields only: the numbers are
+///   read on frames.
+#[test]
+fn more_groups_than_max_groups_allows_are_refused() {
+    let asked = Asked::genders_and_promotions(&BOTH);
+    for (source, reason, fields) in asked.refusals(&SOURCES, Some("1")) {
+        assert_eq!(
+            reason.as_deref(),
+            Some("too_many_combinations"),
+            "{source}: {fields}"
+        );
+        assert_eq!(
+            fields["column"],
+            json!("(customers.gender, promotions.promotion_id)"),
+            "{source}: {fields}"
+        );
+        if source == "frames" {
+            assert_eq!(
+                [&fields["groups"], &fields["limit"]],
+                [&json!("2"), &json!("1")],
+                "{source}: {fields}"
+            );
+        }
+    }
+}
+
+/// A combination no sale reaches is refused as absent, with the reason
+/// `unknown_value`, naming the group, though each of its values is held:
+/// no female customer's sale had promotion 2.
+///
+/// Assumptions:
+/// - (F, 2) asked beside (F, 1).
+#[test]
+fn a_combination_no_sale_reaches_is_refused_as_absent() {
+    let asked = Asked::genders_and_promotions(&[("F", 1), ("F", 2)]);
+    for (source, reason, fields) in asked.refusals(&SOURCES, None) {
+        assert_eq!(
+            reason.as_deref(),
+            Some("unknown_value"),
+            "{source}: {fields}"
+        );
+        assert_eq!(
+            fields["column"],
+            json!("(customers.gender, promotions.promotion_id)"),
+            "{source}: {fields}"
+        );
+    }
+}
+
+/// The entity filter reads a part on the group itself: `WHERE
+/// customers.gender = 'F'` keeps the female group's examples and leaves
+/// out (M, 2)'s.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31: unfiltered, (M, 2) is an example at 2024-03-01
+///   ([`each_group_is_labelled_by_the_sales_it_reaches`]).
+#[test]
+fn the_entity_filter_reads_a_part_on_the_group() {
+    let asked = Asked::filtered("customers.gender = 'F'", &BOTH);
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        assert_eq!(
+            asked.read(&run.payload).labels(),
+            labelled(&[
+                ("F 1", "2023-12-02", 0.0),
+                ("F 1", "2024-01-01", 0.0),
+                ("F 1", "2024-01-31", 40.0),
+                ("F 1", "2024-03-01", 160.0),
+            ]),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// An aggregation in the entity filter counts each group's own sales, as
+/// the target does: `COUNT(sales.*, -60, 0, days) > 0` keeps an example
+/// only where its group had a sale in the 60 days up to its date.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31. Counted by hand: (F, 1)'s sales are on
+///   2023-11-22, 2024-02-20 and 2024-03-11, so it had a sale in the 60 days
+///   up to 2023-12-02, 2024-01-01 and 2024-03-01, none up to 2024-01-31;
+///   (M, 2)'s one sale, on 2024-02-10, is in the 60 days up to 2024-03-01.
+#[test]
+fn an_aggregation_in_the_entity_filter_counts_each_group_s_sales() {
+    let asked = Asked::filtered("COUNT(sales.*, -60, 0, days) > 0", &BOTH);
+    for run in asked.runs(A_MONTH_LATER, &SOURCES) {
+        assert_eq!(
+            asked.read(&run.payload).labels(),
+            labelled(&[
+                ("F 1", "2023-12-02", 0.0),
+                ("F 1", "2024-01-01", 0.0),
+                ("F 1", "2024-03-01", 160.0),
+                ("M 2", "2024-03-01", 0.0),
+            ]),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// One part written with its path is a group of its plain values: each
+/// gender's ID is the gender itself, and a sale with no promotion counts
+/// for its customer's gender.
+///
+/// Assumptions:
+/// - Asked at 2024-03-01 for `F` and `M`.
+/// - Counted by hand: female customers' sales in the 30 days after
+///   2024-01-31 are 3 (40) and 4 (80); `M`'s first sale is on 2024-02-10.
+#[test]
+fn one_part_written_with_its_path_is_a_group_of_its_values() {
+    let asked = Asked::genders(&["F", "M"]);
+    for run in asked.runs(ANCHOR_NS, &SOURCES) {
+        let read = asked.read(&run.payload);
+        assert_eq!(
+            read.entities("predict"),
+            [json!("F"), json!("M")],
+            "{}",
+            run.source
+        );
+        assert_eq!(
+            read.labels(),
+            labelled(&[
+                ("F", "2023-12-02", 0.0),
+                ("F", "2024-01-01", 0.0),
+                ("F", "2024-01-31", 120.0),
+            ]),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// The labels operation at an anchor gives each group as a tuple of its
+/// parts in the order the query writes them, with its label.
+///
+/// Assumptions:
+/// - On frames, at the prediction date 2024-03-01: (F, 1) is labelled by
+///   sale 5 (160, 2024-03-11), (M, 2) by none.
+/// - The parts written in the other order give the same groups, swapped.
+#[test]
+fn the_labels_at_an_anchor_give_each_group_as_a_tuple_in_the_order_written() {
+    for (written, names, expected) in [
+        (
+            "(customers.gender, promotions.promotion_id)",
+            ["gender", "promotion_id"],
+            [("F 1", 160.0), ("M 2", 0.0)],
+        ),
+        (
+            "(promotions.promotion_id, customers.gender)",
+            ["promotion_id", "gender"],
+            [("1 F", 160.0), ("2 M", 0.0)],
+        ),
+    ] {
+        let rows = sales::labels(&format!("{SPEND} FOR EACH {written}"), false, ANCHOR_NS);
+        let tuples = rows.column(0).as_struct();
+        let fields: Vec<&str> = tuples.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(fields, names, "{written}");
+        let part = |at: usize, row: usize| {
+            let column = tuples.column(at);
+            match column.data_type() {
+                DataType::Int64 => column.as_primitive::<Int64Type>().value(row).to_string(),
+                _ => column.as_string::<i32>().value(row).to_owned(),
+            }
+        };
+        let labels = rows.column(2);
+        let mut found: Vec<(String, f64)> = (0..rows.num_rows())
+            .map(|row| {
+                let label = match labels.data_type() {
+                    DataType::Float32 => f64::from(labels.as_primitive::<Float32Type>().value(row)),
+                    _ => labels.as_primitive::<Float64Type>().value(row),
+                };
+                assert!(labels.is_valid(row), "{written}");
+                (format!("{} {}", part(0, row), part(1, row)), label)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found, expected.map(|(g, l)| (g.to_owned(), l)), "{written}");
+    }
+}

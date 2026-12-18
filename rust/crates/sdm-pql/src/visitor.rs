@@ -23,7 +23,7 @@ use crate::parser::{
 };
 use crate::profiles::Mode;
 use crate::pyint::PyInt;
-use crate::query::ParsedQuery;
+use crate::query::{Group, GroupPart, ParsedQuery};
 use crate::syntax::{is_plain, is_space};
 use crate::types::{AggregationType, BoolOp, Dtype, MemberOp, ProblemType, RelOp, StrOp, TimeUnit};
 
@@ -265,6 +265,27 @@ impl Visitor<'_> {
             num_forecasts: forecast.unwrap_or_else(|| PyInt::from_i64(1)),
             evaluate,
             explain,
+            group: self.group(&prog.entity),
+        })
+    }
+
+    /// The group across tables `FOR EACH` writes, if it writes one: each
+    /// part's column and path as written, where the part is written.
+    fn group(&self, entity: &Entity) -> Option<Group> {
+        let Entity::Group { parts, .. } = entity else {
+            return None;
+        };
+        Some(Group {
+            summed: String::new(),
+            parts: parts
+                .iter()
+                .map(|(items, column, span)| GroupPart {
+                    column: names::split_column(self.text(*column)),
+                    path: self.path(items),
+                    location: self.interval(*span),
+                    hops: Vec::new(),
+                })
+                .collect(),
         })
     }
 
@@ -329,6 +350,7 @@ impl Visitor<'_> {
     fn entity_key(&self, entity: &Entity) -> HopKey {
         let column = match entity {
             Entity::Tuple { key, .. } => return self.key(key),
+            Entity::Group { parts, .. } => parts[0].1,
             Entity::Column(column) => *column,
             Entity::Filtered(filtered) => filtered.column,
             Entity::List { column, .. } | Entity::FilteredList { column, .. } => *column,
@@ -353,6 +375,23 @@ impl Visitor<'_> {
                         stop: key.close,
                     }),
                 )?;
+                Ok((
+                    match condition {
+                        Some(test) => {
+                            ast::filter(node, self.condition(test)?, self.interval(*span))?
+                        }
+                        None => node,
+                    },
+                    None,
+                ))
+            }
+            Entity::Group {
+                parts,
+                condition,
+                span,
+            } => {
+                let (items, column, _) = &parts[0];
+                let node = self.column(items, *column)?;
                 Ok((
                     match condition {
                         Some(test) => {

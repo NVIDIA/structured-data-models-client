@@ -426,7 +426,13 @@ fn resolve_here(
     // into the schema, worked out once before the query is resolved.
     let dates = WrittenDates(schema);
     dates.read_copies(&parsed.query);
-    let planner = sdm_plan::Planner::new(schema, &hop_key(&parsed.query.entity_key));
+    // A group across tables joins the graph once its parts' paths are
+    // resolved, over the schema alone.
+    let mut planner = if parsed.query.group.is_some() {
+        sdm_plan::Planner::for_group(schema)
+    } else {
+        sdm_plan::Planner::new(schema, &hop_key(&parsed.query.entity_key))
+    };
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
@@ -462,7 +468,11 @@ fn resolve_here(
             return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
-    let query = checked_query(&validated).map_err(halted)?;
+    let group = match &validated.query.group {
+        Some(group) => Some(GroupEntity::joined(&mut planner, group).map_err(halted)?),
+        None => None,
+    };
+    let query = checked_query(&validated, group.as_ref()).map_err(halted)?;
     // The checked query keeps the copies; every text written back shows the
     // query as written.
     for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
@@ -985,9 +995,16 @@ fn result_query(
         });
         on.push(ast::HopKey::column(&dates.written(date)).written());
     }
+    // A group across tables as written: one part alone, several in
+    // parentheses.
+    let entity = match &read.group {
+        Some(group) if group.parts.len() > 1 => format!("({})", group.written()),
+        Some(group) => group.written(),
+        None => read.entity_key.written(),
+    };
     Ok(ResultQuery {
         text: read.read_as(),
-        entity: read.entity_key.written(),
+        entity,
         filters,
         window: windows,
         on,
@@ -1710,13 +1727,147 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
 
 // --- The checked query -------------------------------------------------------
 
-fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, CoreError> {
+/// A group across tables as the checked query reads it: its table, the
+/// entity, keyed by its parts; and the hops each aggregation of the summed
+/// table follows from it, through the membership table.
+struct GroupEntity {
+    table: String,
+    /// The table's columns holding each part, in the order of the parts.
+    key: Vec<String>,
+    /// Each part's column.
+    parts: Vec<ColumnRef>,
+    summed: String,
+    hops: Vec<JoinHop>,
+}
+
+impl GroupEntity {
+    /// `group`, joined into `planner`'s graph.
+    fn joined(
+        planner: &mut sdm_plan::Planner,
+        group: &parser::query::Group,
+    ) -> Result<GroupEntity, CoreError> {
+        let parts: Vec<(ColumnRef, Vec<JoinHop>)> = group
+            .parts
+            .iter()
+            .map(|p| (column_ref(&p.column), p.hops.iter().map(join_hop).collect()))
+            .collect();
+        let hops = planner.join_group(&group.summed, &parts)?;
+        let table = planner
+            .tables()
+            .last()
+            .ok_or_else(|| internal("a group was joined with no table"))?;
+        Ok(GroupEntity {
+            table: table.name.clone(),
+            key: table.key.clone(),
+            parts: table.columns.clone(),
+            summed: group.summed.clone(),
+            hops,
+        })
+    }
+
+    /// `node` read on the group's table: each part's column as the
+    /// table's column holding it, and each aggregation, of the summed
+    /// table, joined to the group along [`GroupEntity::hops`].
+    fn read(&self, node: &mut PqlNode) {
+        match &mut node.kind {
+            NodeKind::Column { column } => {
+                if let Some(at) = self.parts.iter().position(|part| part == column) {
+                    *column = ColumnRef {
+                        table: self.table.clone(),
+                        column: self.key[at].clone(),
+                    };
+                }
+            }
+            NodeKind::Aggregation { .. } => {
+                let aggregation = node.clone();
+                let (Some(first), Some(last)) = (self.hops.first(), self.hops.last()) else {
+                    return;
+                };
+                node.kind = NodeKind::Join {
+                    target: Box::new(aggregation),
+                    lhs_key: first.start.clone(),
+                    rhs_key: last.end.clone(),
+                    hops: self.hops.clone(),
+                };
+            }
+            NodeKind::Condition { target, value, .. } => {
+                self.read(target);
+                self.read(value);
+            }
+            NodeKind::Logical { left, right, .. } => {
+                self.read(left);
+                if let Some(right) = right {
+                    self.read(right);
+                }
+            }
+            NodeKind::Filter { target, condition } => {
+                self.read(target);
+                self.read(condition);
+            }
+            NodeKind::Join { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => {}
+        }
+    }
+
+    /// The entity, the group's table keyed by its parts, under `entity`'s
+    /// filter read on it.
+    fn entity(&self, mut entity: PqlNode) -> PqlNode {
+        let key = NodeKind::Key {
+            key: HopKey {
+                table: self.table.clone(),
+                columns: self.key.clone(),
+            },
+        };
+        match &mut entity.kind {
+            NodeKind::Filter { target, condition } => {
+                target.kind = key;
+                self.read(condition);
+            }
+            kind => *kind = key,
+        }
+        entity
+    }
+
+    fn value_entity(&self) -> ValueEntity {
+        ValueEntity {
+            table: self.table.clone(),
+            entity: HopKey {
+                table: self.summed.clone(),
+                columns: Vec::new(),
+            },
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+fn checked_query(
+    validated: &parser::ValidatedQuery,
+    group: Option<&GroupEntity>,
+) -> Result<CheckedQuery, CoreError> {
     let q = &validated.query;
     let optional = |n: &Option<NodeRef>| n.as_ref().map(node).transpose();
+    let (mut entity, mut target, mut assuming) = (
+        entity_node(q)?,
+        node(&q.target_ast)?,
+        optional(&q.whatif_ast)?,
+    );
+    let mut value_entity = validated
+        .values
+        .iter()
+        .find(|t| t.entity.is_some())
+        .map(value_entity)
+        .transpose()?;
+    if let Some(group) = group {
+        entity = group.entity(entity);
+        group.read(&mut target);
+        if let Some(assuming) = &mut assuming {
+            group.read(assuming);
+        }
+        value_entity = Some(group.value_entity());
+    }
     Ok(CheckedQuery {
-        entity: entity_node(q)?,
-        target: node(&q.target_ast)?,
-        assuming: optional(&q.whatif_ast)?,
+        entity,
+        target,
+        assuming,
         entity_ids: optional(&q.rfm_entity_ids)?,
         problem_type: q.problem_type.map(|p| match p {
             t::ProblemType::Rank => ProblemType::Rank,
@@ -1741,12 +1892,7 @@ fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, Cor
         },
         evaluate: q.evaluate,
         explain: q.explain,
-        value_entity: validated
-            .values
-            .iter()
-            .find(|t| t.entity.is_some())
-            .map(value_entity)
-            .transpose()?,
+        value_entity,
     })
 }
 
@@ -1869,6 +2015,11 @@ impl HiddenKeys<'_> {
             self.hops(&mut reference.hops);
             self.path(&mut reference.path);
         }
+        for group in plan.tables.iter_mut().filter_map(|t| t.group.as_mut()) {
+            for path in &mut group.paths {
+                self.path(path);
+            }
+        }
     }
 }
 
@@ -1883,6 +2034,7 @@ fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEn
             .as_ref()
             .map(hop_key)
             .ok_or_else(|| internal("a table of values predicted for names no column"))?,
+        parts: Vec::new(),
     })
 }
 
@@ -2252,9 +2404,18 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
     let references = plan.map_or(&[][..], |p| &p.references[..]);
     // A column of another table is read through its links.
     follows_foreign_key |= !references.is_empty();
-    // The tables a path passes through are read too.
+    // The tables a path passes through are read too, a group's parts' too.
     let paths = plan.map_or(&[][..], |p| &p.paths[..]);
-    for path in paths.iter().chain(references.iter().map(|r| &r.path)) {
+    let parts = plan
+        .into_iter()
+        .flat_map(|p| &p.tables)
+        .filter_map(|t| t.group.as_ref())
+        .flat_map(|g| &g.paths);
+    for path in paths
+        .iter()
+        .chain(references.iter().map(|r| &r.path))
+        .chain(parts)
+    {
         for link in path.links() {
             tables.insert(link.child.clone());
             tables.insert(link.parent.clone());

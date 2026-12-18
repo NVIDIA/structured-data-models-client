@@ -177,7 +177,7 @@ fn a_written_path_prints_as_written() {
 }
 
 /// `->` anywhere but after an item of a path, before the column it reads,
-/// is a syntax error.
+/// is a syntax error. A path after `FOR EACH` is a group's part.
 ///
 /// Assumptions:
 /// - The queries are only parsed; no schema is read.
@@ -186,7 +186,6 @@ fn a_misplaced_arrow_is_a_syntax_error() {
     for text in [
         "PREDICT COUNT(orders.* -> orders.order_id, 0, 30, days) FOR EACH employees.employee_id",
         "PREDICT COUNT(orders.employee_id ->, 0, 30, days) FOR EACH employees.employee_id",
-        "PREDICT orders.amount FOR EACH orders.order_id -> orders.customer_id",
     ] {
         let Err(Unparsed::Refused(response)) = parse(text, Mode::Training, READER).outcome else {
             panic!("{text} was not refused as text");

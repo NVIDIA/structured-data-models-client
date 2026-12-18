@@ -3198,7 +3198,11 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
         }
     }
     for edge in &graph.edges {
-        let Some(table) = graph.table(&edge.child) else {
+        // A table the run makes, a group's membership table, is no source's.
+        let Some(table) = graph
+            .table(&edge.child)
+            .filter(|t| !names::is_core_table(&t.name))
+        else {
             continue;
         };
         let joined = edge.column()?;
@@ -3309,7 +3313,11 @@ async fn check_single_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreEr
     }
     for edge in &graph.edges {
         let joined = edge.column()?;
-        if let Some(column) = graph.table(&edge.child).and_then(|t| t.column(joined))
+        // A table the run makes, a group's membership table, is no source's.
+        if let Some(column) = graph
+            .table(&edge.child)
+            .filter(|t| !names::is_core_table(&t.name))
+            .and_then(|t| t.column(joined))
             && !column.unique
         {
             add(&edge.child, joined);
@@ -6084,6 +6092,12 @@ pub(crate) async fn one(
     }
     let mut notice_values = value_names.clone();
     notice_values.extend(
+        value_tables
+            .iter()
+            .filter_map(|t| t.group.as_ref())
+            .map(|group| group.members.clone()),
+    );
+    notice_values.extend(
         original_linked
             .difference(&linked_tables(&graph, &asked.entity_table))
             .map(|table| (*table).to_owned()),
@@ -7167,14 +7181,20 @@ fn reached_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreErr
     Ok(if step.up { parent } else { child }.to_owned())
 }
 
-/// The links `plan`'s routes follow: each step of its paths and of its
-/// references' paths, once.
+/// The links `plan`'s routes follow: each step of its paths, of its
+/// references' paths and of a group's parts' paths, once.
 fn routed_links(plan: &Plan) -> Vec<&GraphLink> {
     let mut links: Vec<&GraphLink> = Vec::new();
+    let parts = plan
+        .tables
+        .iter()
+        .filter_map(|t| t.group.as_ref())
+        .flat_map(|group| &group.paths);
     let paths = plan
         .paths
         .iter()
-        .chain(plan.references.iter().map(|r| &r.path));
+        .chain(plan.references.iter().map(|r| &r.path))
+        .chain(parts);
     for step in paths.flat_map(|path| &path.steps) {
         if !links.contains(&&step.link) {
             links.push(&step.link);
@@ -7192,11 +7212,11 @@ fn climbed(target: &Shape) -> Vec<GraphLink> {
     let mut links: Vec<GraphLink> = Vec::new();
     for window in windows {
         let tables = window.path.tables();
-        if tables.iter().filter(|t| !names::is_value_table(t)).count() < 3 {
+        if tables.iter().filter(|t| !names::is_core_table(t)).count() < 3 {
             continue;
         }
         for step in window.path.steps.iter().filter(|s| s.up) {
-            if !names::is_value_table(&step.link.parent) && !links.contains(&step.link) {
+            if !names::is_core_table(&step.link.parent) && !links.contains(&step.link) {
                 links.push(step.link.clone());
             }
         }

@@ -23,6 +23,8 @@ pub struct ModelValidator<'a> {
     pub schema: &'a SchemaDefinition,
     pub mode: Mode,
     pub permits: Permits,
+    /// The columns of a group's parts, which hold its values.
+    pub values: Vec<ColumnKey>,
 }
 
 fn loc_start(node: &NodeRef) -> String {
@@ -276,7 +278,7 @@ impl ModelValidator<'_> {
     pub fn is_key_col(&self, column: &ColumnKey) -> (bool, bool) {
         // A table of values' key, and a column linked to one, hold values,
         // which a query compares and filters on as on any other column.
-        if super::values::is_value_column(self.schema, column) {
+        if super::values::is_value_column(self.schema, column) || self.values.contains(column) {
             return (false, false);
         }
         // A unique column a link points at is its table's key for that link.

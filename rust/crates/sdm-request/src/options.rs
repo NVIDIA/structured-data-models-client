@@ -687,24 +687,25 @@ impl Hops {
     }
 
     /// The hops of a walk from a table of a column's values
-    /// (`per-value-entities.md`, Decision 6): one more, the first's size
-    /// again, in front, for the hop from each value to its rows, so the
+    /// (`per-value-entities.md`, Decision 6): `added` more, each the first's
+    /// size again, in front, for the hops from each value to its rows (one;
+    /// two for a group across tables, through its membership table), so the
     /// rows' own neighborhood is as deep as for a prediction per row; at
-    /// most `most` in all, the last dropped where that adds one past it.
-    /// Whether one was dropped.
-    pub fn with_value_hop(&self, most: usize) -> (Hops, bool) {
+    /// most `most` in all, the last dropped where that adds past it.
+    /// Whether any was dropped.
+    pub fn with_value_hops(&self, added: usize, most: usize) -> (Hops, bool) {
         let Some(first) = self.listed.first().cloned() else {
             return (self.clone(), false);
         };
-        let mut listed = Vec::with_capacity(self.listed.len() + 1);
-        listed.push(first);
+        let mut listed = Vec::with_capacity(self.listed.len() + added);
+        listed.extend(std::iter::repeat_n(first, added));
         listed.extend(self.listed.iter().cloned());
         let mut hops = Hops {
             listed,
             more: self.more,
         };
         let dropped = hops.len() > most;
-        if dropped {
+        while hops.len() > most {
             if hops.more > 0 {
                 hops.more -= 1;
             } else {
@@ -1509,15 +1510,36 @@ mod tests {
     #[test]
     fn a_table_of_values_takes_one_hop_more_within_the_most() {
         let two = Hops::from(vec![Hop::Keep(32), Hop::Keep(8)]);
-        let (taken, dropped) = two.with_value_hop(6);
+        let (taken, dropped) = two.with_value_hops(1, 6);
         assert!(!dropped);
         assert_eq!(taken.sizes(), ["32", "32", "8"]);
         let six = Hops::from(vec![Hop::Keep(5); 6]);
-        let (taken, dropped) = six.with_value_hop(6);
+        let (taken, dropped) = six.with_value_hops(1, 6);
         assert!(dropped);
         assert_eq!(taken.len(), 6);
         let none = Hops::from(Vec::new());
-        assert!(none.with_value_hop(6).0.is_empty());
+        assert!(none.with_value_hops(1, 6).0.is_empty());
+    }
+
+    /// A group across tables takes two hops more in front, the first's
+    /// size each, and keeps at most the most hops, the last dropped.
+    ///
+    /// Assumptions:
+    /// - The most hops a walk takes is six.
+    #[test]
+    fn a_group_across_tables_takes_two_hops_more_within_the_most() {
+        let two = Hops::from(vec![Hop::Keep(32), Hop::Keep(8)]);
+        let (taken, dropped) = two.with_value_hops(2, 6);
+        assert!(!dropped);
+        assert_eq!(taken.sizes(), ["32", "32", "32", "8"]);
+        let six = Hops::from(vec![Hop::Keep(5), Hop::Keep(4), Hop::Keep(3), Hop::Keep(2)]);
+        let (taken, dropped) = six.with_value_hops(2, 6);
+        assert!(!dropped);
+        assert_eq!(taken.len(), 6);
+        let five = Hops::from(vec![Hop::Keep(7); 5]);
+        let (taken, dropped) = five.with_value_hops(2, 6);
+        assert!(dropped);
+        assert_eq!(taken.sizes(), ["7"; 6]);
     }
     use sdm_contract::ErrorCode;
 

@@ -67,6 +67,15 @@ impl Frames {
 /// `graph`, each number as its text ([`host::numbers_as_text`]), as a
 /// source's run records it.
 pub fn payload(graph: Attachment, call: &Value, indices: &RecordBatch) -> Value {
+    payload_warned(graph, call, indices).0
+}
+
+/// [`payload`], and the warnings the run gave, each as `{"code", "fields"}`.
+pub fn payload_warned(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+) -> (Value, Vec<Value>) {
     let (handle, result) = run(
         json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
         BTreeMap::from([
@@ -78,27 +87,50 @@ pub fn payload(graph: Attachment, call: &Value, indices: &RecordBatch) -> Value 
     let OperationResult::Materialize(materialized) = result else {
         panic!("not materialized")
     };
-    host::numbers_as_text(taken(&handle, materialized.state.payload))
+    let mut warnings = Vec::new();
+    if let Ok(Some(out)) = handle.take_warnings()
+        && let Ok(ControlMessage::Warnings { warnings: given }) = read(&out)
+    {
+        warnings.extend(
+            given
+                .into_iter()
+                .map(|w| json!({"code": w.code, "fields": w.fields})),
+        );
+    }
+    let payload = host::numbers_as_text(taken(&handle, materialized.state.payload));
+    (payload, warnings)
 }
 
 /// The error a materialize of `call` for the entities `indices` over
 /// `graph` ends with.
 pub fn refusal(graph: Attachment, call: &Value, indices: &RecordBatch) -> CoreError {
-    let operation: Operation = serde_json::from_value(
-        json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3}),
-    )
-    .unwrap();
+    refusal_given(graph, call, indices, None)
+}
+
+/// [`refusal`], the model options `values` given where they are.
+pub fn refusal_given(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+    values: Option<&Value>,
+) -> CoreError {
+    let mut operation = json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3});
+    let mut attachments = BTreeMap::from([
+        (AttachmentId(1), graph),
+        (AttachmentId(2), bytes(call)),
+        (AttachmentId(3), arrow(indices)),
+    ]);
+    if let Some(values) = values {
+        operation["values"] = json!(4);
+        attachments.insert(AttachmentId(4), bytes(values));
+    }
+    let operation: Operation = serde_json::from_value(operation).unwrap();
     let message = encode(&ControlMessage::Start(Box::new(StartRun {
         contract: CONTRACT_VERSION,
         facts: host::facts().unwrap(),
         operation,
     })))
     .unwrap();
-    let attachments = BTreeMap::from([
-        (AttachmentId(1), graph),
-        (AttachmentId(2), bytes(call)),
-        (AttachmentId(3), arrow(indices)),
-    ]);
     let failed = match HostRun::start(&default_root(), &message, attachments) {
         Err(refused) => refused,
         Ok(handle) => handle.next().expect_err("the run was not refused"),

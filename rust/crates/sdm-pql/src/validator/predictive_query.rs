@@ -8,7 +8,7 @@
 use crate::ast::{self, HopKey, Kind, Location, NodeRef};
 use crate::codes;
 use crate::profiles::{Mode, Permits};
-use crate::query::{ParsedQuery, ValidatedQuery};
+use crate::query::{Group, GroupPart, ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
 use crate::routes::Routes;
 use crate::schema::{ColumnKey, SchemaDefinition};
@@ -78,6 +78,11 @@ impl<'a> PredictiveQueryValidator<'a> {
             schema: self.schema,
             mode: self.mode,
             permits: self.permits,
+            values: query
+                .group
+                .iter()
+                .flat_map(|g| g.parts.iter().map(|p| p.column.clone()))
+                .collect(),
         };
         model.update_location_interval(&query);
         let mut response = ValidationResponse::default()
@@ -86,8 +91,12 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        self.declared_entity(&mut query);
-        response = response.merge(self.validate_group(&query));
+        if query.group.is_some() {
+            response = response.merge(self.validate_parts(&mut query));
+        } else {
+            self.declared_entity(&mut query);
+            response = response.merge(self.validate_group(&query));
+        }
         if !response.ok() {
             return Ok((None, response));
         }
@@ -169,6 +178,14 @@ impl<'a> PredictiveQueryValidator<'a> {
         for part in parts.into_iter().chain(query.whatif_ast.as_ref()) {
             path_columns(part, &mut columns);
         }
+        // A group's other parts, its first in the entity.
+        for part in query.group.iter().flat_map(|g| g.parts.iter().skip(1)) {
+            let at = part.location.unwrap_or(entity_at);
+            for written in part.path.iter().flat_map(|item| item.key.column_keys()) {
+                columns.push((written, at));
+            }
+            columns.push((part.column.clone(), at));
+        }
         for (name, location) in columns {
             let Some(definition) = self.schema.table(&name.table_name) else {
                 unknown_tables.push((name.table_name, location));
@@ -203,7 +220,8 @@ impl<'a> PredictiveQueryValidator<'a> {
             ));
         }
         let entity = &query.entity_key;
-        if response.ok() && !self.schema.key_of(&entity.table).same(entity) {
+        if response.ok() && query.group.is_none() && !self.schema.key_of(&entity.table).same(entity)
+        {
             let should = if entity.columns.len() > 1 {
                 "The columns used in 'FOR EACH' have to be its table's primary key."
             } else {
@@ -314,6 +332,170 @@ impl<'a> PredictiveQueryValidator<'a> {
                 codes::TARGET_GROUP_NOT_AGGREGATED,
                 span(&read),
             ));
+        }
+        response
+    }
+
+    /// What a group across tables needs: one summed table, where every
+    /// written path starts, else the one the target counts; every aggregation
+    /// the group asks counting it; a key on it; each part's hops from it;
+    /// parts of semantic type ID, categorical or timestamp, none on the summed
+    /// table unique; and a target that aggregates. Sets the summed table and
+    /// each part's hops.
+    pub fn validate_parts(&self, query: &mut ParsedQuery) -> ValidationResponse {
+        let mut response = ValidationResponse::default();
+        let Some(group) = query.group.clone() else {
+            return response;
+        };
+        let mut asked = Vec::new();
+        top_aggregations(&query.target_ast, &mut asked);
+        if let Kind::Filter { condition, .. } = &query.entity_ast.borrow().kind {
+            top_aggregations(condition, &mut asked);
+        }
+        if let Some(whatif) = &query.whatif_ast {
+            top_aggregations(whatif, &mut asked);
+        }
+        let first_path = group.parts.iter().find(|p| !p.path.is_empty());
+        let summed = match first_path {
+            Some(part) => part.path[0].key.table.clone(),
+            None => asked
+                .first()
+                .and_then(ast::get_target_column_name)
+                .map(|c| c.table_name)
+                .unwrap_or_default(),
+        };
+        if let Some(first) = first_path {
+            for part in &group.parts {
+                let Some(start) = part.path.first() else {
+                    continue;
+                };
+                if start.key.table != summed {
+                    let at = start.location.or(part.location);
+                    response.errors.push(ValidationError::new(
+                        "Group paths start apart",
+                        format!(
+                            "{}: The path of '{}' starts at table {}, and the path of '{}' at \
+                             table {summed}. Every path of a group starts at the table its \
+                             aggregations count: start this one at a column of table {summed}.",
+                            at.map(|l| l.message_start()).unwrap_or_default(),
+                            part.written(),
+                            start.key.table,
+                            first.written()
+                        ),
+                        codes::SCHEMA_GROUP_PATHS_START,
+                        at.and_then(Span::at),
+                    ));
+                }
+            }
+        }
+        for node in &asked {
+            let Some(counted) = ast::get_target_column_name(node) else {
+                continue;
+            };
+            if counted.table_name != summed {
+                response.errors.push(ValidationError::new(
+                    "Aggregation of another table",
+                    format!(
+                        "{}: '{}' counts table {}, and the group's paths start at table \
+                         {summed}. Every aggregation of a group counts the rows its paths start \
+                         from: aggregate table {summed}.",
+                        loc_start(node),
+                        ast::to_string(node),
+                        counted.table_name
+                    ),
+                    codes::TARGET_GROUP_OTHER_TABLE,
+                    span(node),
+                ));
+            }
+        }
+        if let Some(read) = plain_column(&query.target_ast) {
+            let rows = if summed.is_empty() {
+                "many rows".to_owned()
+            } else {
+                format!("many rows of table {summed}")
+            };
+            response.errors.push(ValidationError::new(
+                "Target not aggregated",
+                format!(
+                    "{}: '{}' is a column, not an aggregation. Each group holds {rows}, so the \
+                     target must aggregate them, such as with COUNT, SUM or LAST over a window.",
+                    loc_start(&read),
+                    ast::to_string(&read)
+                ),
+                codes::TARGET_GROUP_NOT_AGGREGATED,
+                span(&read),
+            ));
+        }
+        if !response.ok() {
+            return response;
+        }
+        let at = group.parts[0].location;
+        let key = self.schema.key_of(&summed);
+        if key.columns.is_empty() {
+            response.errors.push(ValidationError::new(
+                "Invalid entity",
+                format!(
+                    "{}: Table {summed}, which the group counts, has no primary key. Each of \
+                     its rows counts once for each group it reaches, which needs its key: \
+                     declare one.",
+                    at.map(|l| l.message_start()).unwrap_or_default()
+                ),
+                codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY,
+                at.and_then(Span::at),
+            ));
+            return response;
+        }
+        let joins = JoinValidator::new(self.schema, self.routes, None);
+        let mut parts = Vec::new();
+        for part in group.parts {
+            let at = part.location;
+            let column = &part.column;
+            let declared = self
+                .schema
+                .table(&column.table_name)
+                .and_then(|t| t.cols.iter().find(|c| c.name == column.col_name))
+                .map(|c| c.stype);
+            if let Some(stype) = declared
+                && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
+            {
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: The group's part {column} is {stype}, and each part of a group \
+                         names groups by its values, which needs a column of semantic type ID, \
+                         categorical or timestamp. Declare its semantic type as one of these \
+                         where its values name groups.",
+                        at.map(|l| l.message_start()).unwrap_or_default()
+                    ),
+                    codes::SCHEMA_GROUP_COLUMN_TYPE,
+                    at.and_then(Span::at),
+                ));
+            }
+            let unique = self
+                .schema
+                .table(&summed)
+                .is_some_and(|t| t.unique_cols.contains(&column.col_name));
+            if column.table_name == summed && (unique || key.single().as_ref() == Some(column)) {
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: {column} is unique on table {summed}, which the group counts, so \
+                         each of its values is one row and no group of rows. Group by another \
+                         column, or predict for each row with FOR EACH {}.",
+                        at.map(|l| l.message_start()).unwrap_or_default(),
+                        key.written()
+                    ),
+                    codes::SCHEMA_GROUP_UNIQUE_COLUMN,
+                    at.and_then(Span::at),
+                ));
+            }
+            match joins.group_hops(&summed, &part) {
+                Ok(hops) => parts.push(GroupPart { hops, ..part }),
+                Err(refused) => response = response.merge(refused),
+            }
+        }
+        if response.ok() {
+            query.group = Some(Group { summed, parts });
         }
         response
     }
@@ -727,6 +909,17 @@ fn plain_column(node: &NodeRef) -> Option<NodeRef> {
             plain_column(left).or_else(|| right.as_ref().and_then(plain_column))
         }
         _ => None,
+    }
+}
+
+/// The aggregations under `node` that no other aggregation holds.
+fn top_aggregations(node: &NodeRef, out: &mut Vec<NodeRef>) {
+    if ast::is_aggregation(node) {
+        out.push(node.clone());
+        return;
+    }
+    for child in ast::children(node) {
+        top_aggregations(&child, out);
     }
 }
 

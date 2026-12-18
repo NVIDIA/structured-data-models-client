@@ -1217,6 +1217,8 @@ sentences! {
     ValuesNearUnique = "values_near_unique", W::ValueEntity;
     ValuesHopTaken = "values_hop_taken", W::ValueEntity;
     ValuesNeighborDropped = "values_neighbor_dropped", W::ValueEntity;
+    GroupHopsTaken = "group_hops_taken", W::ValueEntity;
+    GroupNeighborsDropped = "group_neighbors_dropped", W::ValueEntity;
     ValuesAbsent = "values_absent", E::InvalidRequest, reason UnknownValue;
     ValuesAbsentNear = "values_absent_near", E::InvalidRequest, reason UnknownValue;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;

@@ -18,6 +18,9 @@ pub const SCHEMA_WILDCARD_POSITION: &str = "PQL_SCHEMA_WILDCARD_POSITION";
 /// time, so its values are no groups to predict for: no `codes.py`
 /// counterpart.
 pub const SCHEMA_GROUP_COLUMN_TYPE: &str = "PQL_SCHEMA_GROUP_COLUMN_TYPE";
+/// A group's paths that do not all start at one table: no `codes.py`
+/// counterpart.
+pub const SCHEMA_GROUP_PATHS_START: &str = "PQL_SCHEMA_GROUP_PATHS_START";
 /// `FOR EACH` on a column declared unique, each value one row: no `codes.py`
 /// counterpart.
 pub const SCHEMA_GROUP_UNIQUE_COLUMN: &str = "PQL_SCHEMA_GROUP_UNIQUE_COLUMN";
@@ -32,6 +35,9 @@ pub const TARGET_FILTER_ONLY_ENTITY_COLUMNS: &str = "PQL_TARGET_FILTER_ONLY_ENTI
 /// A target that reads a column for each value of a column, which many rows
 /// hold: no `codes.py` counterpart.
 pub const TARGET_GROUP_NOT_AGGREGATED: &str = "PQL_TARGET_GROUP_NOT_AGGREGATED";
+/// An aggregation of a group across tables that counts another table than
+/// the one the group's paths start at: no `codes.py` counterpart.
+pub const TARGET_GROUP_OTHER_TABLE: &str = "PQL_TARGET_GROUP_OTHER_TABLE";
 pub const TASK_TOP_K_NOT_POSITIVE: &str = "PQL_TASK_TOP_K_NOT_POSITIVE";
 pub const TASK_TOP_K_REQUIRES_RANK: &str = "PQL_TASK_TOP_K_REQUIRES_RANK";
 pub const TASK_RANK_REQUIRES_TOP_K: &str = "PQL_TASK_RANK_REQUIRES_TOP_K";
@@ -137,13 +143,14 @@ pub const VALUE_INT_OUT_OF_RANGE: &str = "PQL_VALUE_INT_OUT_OF_RANGE";
 pub const VALUE_INVALID_LITERAL: &str = "PQL_VALUE_INVALID_LITERAL";
 
 /// Every code, in the order `codes.py` defines them.
-pub const ALL: [&str; 100] = [
+pub const ALL: [&str; 102] = [
     PARSE_SYNTAX,
     SCHEMA_UNKNOWN_TABLE,
     SCHEMA_UNKNOWN_COLUMN,
     SCHEMA_ENTITY_NOT_PRIMARY_KEY,
     SCHEMA_WILDCARD_POSITION,
     SCHEMA_GROUP_COLUMN_TYPE,
+    SCHEMA_GROUP_PATHS_START,
     SCHEMA_GROUP_UNIQUE_COLUMN,
     TARGET_EMPTY,
     TARGET_IS_ENTITY_KEY,
@@ -154,6 +161,7 @@ pub const ALL: [&str; 100] = [
     TARGET_FILTER_REFERENCES_ENTITY,
     TARGET_FILTER_ONLY_ENTITY_COLUMNS,
     TARGET_GROUP_NOT_AGGREGATED,
+    TARGET_GROUP_OTHER_TABLE,
     TASK_TOP_K_NOT_POSITIVE,
     TASK_TOP_K_REQUIRES_RANK,
     TASK_RANK_REQUIRES_TOP_K,

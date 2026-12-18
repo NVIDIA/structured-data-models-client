@@ -534,3 +534,59 @@ fn a_segment_is_walked_from_the_table_it_starts_at() {
     );
     assert_eq!(walked("transactions", "merchants"), None);
 }
+
+/// A group across tables joins the graph as the table of its combinations
+/// and its membership table: an aggregation of the summed table follows
+/// its rows down to their membership rows, then up to the group; each part
+/// keeps its path from the summed table, none for a column of its own.
+///
+/// Assumptions:
+/// - The group counts sales, by their promotions' country through the
+///   bridge, and by their own status, in that order.
+#[test]
+fn a_group_counts_the_summed_rows_down_its_membership_table_then_up() {
+    let mut planner = Planner::for_group(&shop());
+    let hops = planner
+        .join_group(
+            "sales",
+            &[
+                (
+                    at("promotions.country_id"),
+                    vec![
+                        hop("sales.sale_id", "sale_promotions.sale_id"),
+                        hop("sale_promotions.promotion_id", "promotions.promotion_id"),
+                    ],
+                ),
+                (at("sales.status"), Vec::new()),
+            ],
+        )
+        .unwrap();
+    let parts = [
+        ("promotions".to_owned(), "country_id".to_owned()),
+        ("sales".to_owned(), "status".to_owned()),
+    ];
+    let (groups, members) = (names::group_table(&parts), names::member_table(&parts));
+    assert_eq!(planner.entity(), &EntityPlan::Group(groups.clone()));
+    let path = planner.path(&hops).unwrap();
+    assert_eq!(
+        (path.start.as_str(), path.goal.as_str()),
+        ("sales", groups.as_str())
+    );
+    assert_eq!(
+        text(&path),
+        format!(
+            "v{members}.{} ^{members}.{}",
+            names::MEMBER_ROW,
+            names::MEMBER_GROUP
+        )
+    );
+    let [table] = planner.tables() else {
+        panic!("{:?}", planner.tables())
+    };
+    assert_eq!(table.key, ["country_id", "status"]);
+    let group = table.group.as_ref().unwrap();
+    assert_eq!(
+        group.paths.iter().map(text).collect::<Vec<_>>(),
+        ["vsale_promotions.sale_id ^sale_promotions.promotion_id", ""]
+    );
+}

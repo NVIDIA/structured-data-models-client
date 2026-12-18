@@ -7,13 +7,59 @@
 
 use std::collections::BTreeMap;
 
-use crate::ast::{self, HopKey, Kind, Location, NodeDtype, NodeRef, Writer};
+use crate::ast::{self, HopKey, JoinHop, Kind, Location, NodeDtype, NodeRef, PathItem, Writer};
 use crate::dor::{DateOffsetRange, DorRef};
 use crate::literal::Literal;
 use crate::pyint::PyInt;
 use crate::response::ValidationResponse;
 use crate::schema::ColumnKey;
 use crate::types::{BoolOp, Dtype, Op, ProblemType, QueryType, Stype};
+
+/// A group across tables, `FOR EACH` paths from the table each group
+/// counts the rows of: the summed table.
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// The summed table: where every path starts and the table every
+    /// aggregation counts. Empty until the query is resolved.
+    pub summed: String,
+    /// The parts of the group, in the order the query writes them: the
+    /// parts of each group's ID.
+    pub parts: Vec<GroupPart>,
+}
+
+/// One part of a group across tables: a column, and the path from the
+/// summed table to it.
+#[derive(Clone, Debug)]
+pub struct GroupPart {
+    /// The column whose values name the part.
+    pub column: ColumnKey,
+    /// The path as written, its first item on the summed table; empty where
+    /// none is written.
+    pub path: Vec<PathItem>,
+    /// Where the part is written.
+    pub location: Option<Location>,
+    /// The hops from the summed table to the column's table, in order: the
+    /// written path's, else the one route; none for a column of the summed
+    /// table. Set when the query is resolved.
+    pub hops: Vec<JoinHop>,
+}
+
+impl GroupPart {
+    /// The part as written: its path, then its column.
+    pub fn written(&self) -> String {
+        let mut items: Vec<String> = self.path.iter().map(|item| item.key.written()).collect();
+        items.push(crate::names::fqn(&self.column));
+        items.join(" -> ")
+    }
+}
+
+impl Group {
+    /// The parts as `FOR EACH` writes them.
+    pub fn written(&self) -> String {
+        let parts: Vec<String> = self.parts.iter().map(GroupPart::written).collect();
+        parts.join(", ")
+    }
+}
 
 /// A query as the parser produced it: no types, no joins.
 #[derive(Clone, Debug)]
@@ -35,6 +81,10 @@ pub struct ParsedQuery {
     pub num_forecasts: PyInt,
     pub evaluate: bool,
     pub explain: bool,
+    /// A group across tables, where `FOR EACH` writes one: then the entity
+    /// is the group, and [`ParsedQuery::entity_ast`] holds its first part's
+    /// column under the entity filter.
+    pub group: Option<Group>,
 }
 
 impl ParsedQuery {
@@ -50,8 +100,13 @@ impl ParsedQuery {
         ast::column_name(&self.entity_column_obj()).unwrap_or_else(|| ColumnKey::new("", ""))
     }
 
+    /// The entity's table; for a group across tables, the group as written,
+    /// which names no table.
     pub fn entity_table(&self) -> String {
-        self.entity_column().table_name
+        match &self.group {
+            Some(group) => format!("({})", group.written()),
+            None => self.entity_column().table_name,
+        }
     }
 
     /// The entity column's node, through a filter if there is one.
@@ -119,6 +174,17 @@ impl ParsedQuery {
     /// [`Self::render_entity`], written by `writer`.
     fn entity_written(&self, writer: Writer) -> String {
         let mut text = writer.bold(&self.for_each);
+        if let Some(group) = &self.group {
+            text.push_str(&format!(" {}", group.written()));
+            if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
+                text.push_str(&format!(
+                    " {} {}",
+                    writer.bold("WHERE"),
+                    writer.node(condition)
+                ));
+            }
+            return text;
+        }
         if self.entity_key.columns.len() > 1 {
             text.push_str(&format!(" {}", self.entity_key.written()));
             if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {

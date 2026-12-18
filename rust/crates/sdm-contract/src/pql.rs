@@ -69,8 +69,13 @@ pub struct ValueEntity {
     /// The table of values, by its name in the query's plan.
     pub table: String,
     /// The columns whose values, or combinations of values, the query
-    /// predicts for, in the order the query writes them.
+    /// predicts for, in the order the query writes them; for a group
+    /// across tables, the table whose rows each group counts, no column.
     pub entity: HopKey,
+    /// The columns of a group across tables, in the order the query writes
+    /// them; none for any other table of values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ColumnRef>,
 }
 
 /// One node of a checked query.

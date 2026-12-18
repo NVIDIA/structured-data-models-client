@@ -1,0 +1,769 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// A shop's sales, each of one customer and of one promotion or none, and,
+// where asked, a bridge of the promotions each sale had: asked for each
+// group across tables on frames and on sources, and read back from the
+// request each sends. Uses the group fixture's helpers (`groups`).
+
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+    TimestampNanosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use sdm_testkit::case::{self, Case};
+use sdm_testkit::{bases, host, layer};
+use serde_json::{Value, json};
+
+use crate::groups::frames::{self, Frames};
+use crate::groups::{ANCHOR_NS, DAY_NS, context_labels, repository, text};
+use sdm_contract::names;
+use std::collections::BTreeMap;
+
+/// Customers, as `(customer_id, gender)`.
+pub const CUSTOMERS: [(i64, &str); 3] = [(1, "F"), (2, "M"), (3, "F")];
+
+/// Promotions, as `(promotion_id, name)`.
+pub const PROMOTIONS: [(i64, &str); 2] = [(1, "spring"), (2, "summer")];
+
+/// Sales, as `(sale_id, customer_id, promotion_id, amount, day)`, days
+/// counted from the anchor, 2024-03-01: sale 1 on 2023-11-22, 2 on
+/// 2024-02-10, 3 on 2024-02-20, 4 on 2024-02-25 with no promotion, 5 on
+/// 2024-03-11, after the anchor. The earliest, 100 days before the anchor,
+/// puts the context anchors at 2023-12-02, 2024-01-01 and 2024-01-31.
+pub const SALES: [(i64, i64, Option<i64>, f64, i64); 5] = [
+    (1, 1, Some(1), 10.0, -100),
+    (2, 2, Some(2), 20.0, -20),
+    (3, 3, Some(1), 40.0, -10),
+    (4, 1, None, 80.0, -5),
+    (5, 3, Some(1), 160.0, 10),
+];
+
+/// The promotions each sale had, as `(link_id, sale_id, promotion_id)`:
+/// sale 1 had both, sale 3 promotion 1 twice and promotion 2, sale 4 none.
+pub const SALE_PROMOTIONS: [(i64, i64, i64); 7] = [
+    (1, 1, 1),
+    (2, 1, 2),
+    (3, 2, 2),
+    (4, 3, 1),
+    (5, 3, 2),
+    (6, 3, 1),
+    (7, 5, 1),
+];
+
+/// What every query here predicts: each group's sales in the 30 days
+/// after an anchor.
+pub const SPEND: &str = "PREDICT SUM(sales.amount, 0, 30, days)";
+
+/// A query asked for its groups: its text, the groups as a frame's index
+/// column holds them, and whether the shop holds the bridge.
+pub struct Asked {
+    pub query: String,
+    /// The group's parts, `(table, column)`, in the order written.
+    parts: Vec<(String, String)>,
+    index: ArrayRef,
+    bridge: bool,
+}
+
+/// What a materialize on one source gave: its payload, and its warnings,
+/// each as `{"code", "fields"}`.
+pub struct Run {
+    pub source: &'static str,
+    pub payload: Value,
+    pub warnings: Vec<Value>,
+}
+
+impl Asked {
+    /// Each customer gender and promotion's sales, the customer's
+    /// question, asked for `groups`.
+    pub fn genders_and_promotions(groups: &[(&str, i64)]) -> Asked {
+        Asked::tuples(
+            format!("{SPEND} FOR EACH (customers.gender, promotions.promotion_id)"),
+            "promotions",
+            groups,
+            false,
+        )
+    }
+
+    /// [`Asked::genders_and_promotions`], its examples chosen by the
+    /// entity filter `condition`.
+    pub fn filtered(condition: &str, groups: &[(&str, i64)]) -> Asked {
+        Asked::tuples(
+            format!(
+                "{SPEND} FOR EACH (customers.gender, promotions.promotion_id) WHERE {condition}"
+            ),
+            "promotions",
+            groups,
+            false,
+        )
+    }
+
+    /// Each customer gender and promotion a sale had, through the bridge,
+    /// asked for `groups`.
+    pub fn genders_and_bridged_promotions(groups: &[(&str, i64)]) -> Asked {
+        Asked::tuples(
+            format!(
+                "{SPEND} FOR EACH (customers.gender, sales.sale_id -> sale_promotions.sale_id -> \
+                 sale_promotions.promotion_id)"
+            ),
+            "sale_promotions",
+            groups,
+            true,
+        )
+    }
+
+    /// Each customer gender's sales, one part written with its path, asked
+    /// for `genders`, each its plain value.
+    pub fn genders(genders: &[&str]) -> Asked {
+        Asked {
+            query: format!(
+                "{SPEND} FOR EACH sales.customer_id -> customers.customer_id -> customers.gender"
+            ),
+            parts: vec![("customers".into(), "gender".into())],
+            index: Arc::new(StringArray::from(genders.to_vec())),
+            bridge: false,
+        }
+    }
+
+    /// `query`, grouped by the customer's gender and `promotions`'
+    /// `promotion_id`, asked for `groups`.
+    fn tuples(query: String, promotions: &str, groups: &[(&str, i64)], bridge: bool) -> Asked {
+        let gender: ArrayRef = Arc::new(StringArray::from(
+            groups.iter().map(|g| g.0).collect::<Vec<_>>(),
+        ));
+        let promotion: ArrayRef = Arc::new(Int64Array::from(
+            groups.iter().map(|g| g.1).collect::<Vec<_>>(),
+        ));
+        let index = StructArray::from(vec![
+            (Arc::new(Field::new("gender", DataType::Utf8, true)), gender),
+            (
+                Arc::new(Field::new("promotion_id", DataType::Int64, true)),
+                promotion,
+            ),
+        ]);
+        Asked {
+            query,
+            parts: vec![
+                ("customers".into(), "gender".into()),
+                (promotions.into(), "promotion_id".into()),
+            ],
+            index: Arc::new(index),
+            bridge,
+        }
+    }
+
+    /// A payload of this query, read back by its group's tables.
+    pub fn read<'p>(&self, payload: &'p Value) -> Read<'p> {
+        Read {
+            payload,
+            groups: names::group_table(&self.parts),
+            members: names::member_table(&self.parts),
+            parts: names::group_key_parts(&self.parts)
+                .iter()
+                .map(|part| names::group_attribute(part))
+                .collect(),
+        }
+    }
+
+    /// The groups as a frame's index batch holds them.
+    fn index(&self) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "group",
+                self.index.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::clone(&self.index)],
+        )
+        .unwrap()
+    }
+
+    /// `base.binary`, its tables replaced by the shop's, asked this query
+    /// for its groups at `anchor_ns`, `max_groups` where given, run until
+    /// it is materialized: this host records no tuple among a result's
+    /// columns.
+    pub fn case(&self, anchor_ns: i64, max_groups: Option<&str>) -> Case {
+        let path = repository().join("contract/cases/s1/base.binary.json");
+        let mut given = case::load(&[path]).unwrap().remove(0).case;
+        let day = |at: i64| format!("TIMESTAMP '2024-03-01' + INTERVAL ({at}) DAY");
+        let rows = |rows: Vec<String>| rows.join(", ");
+        let mut setup = vec![
+            "DROP TABLE orders".to_owned(),
+            "DROP TABLE users".to_owned(),
+            "CREATE TABLE customers (customer_id BIGINT, gender VARCHAR)".to_owned(),
+            format!(
+                "INSERT INTO customers VALUES {}",
+                rows(
+                    CUSTOMERS
+                        .iter()
+                        .map(|(id, g)| format!("({id}, '{g}')"))
+                        .collect()
+                )
+            ),
+            "CREATE TABLE promotions (promotion_id BIGINT, name VARCHAR)".to_owned(),
+            format!(
+                "INSERT INTO promotions VALUES {}",
+                rows(
+                    PROMOTIONS
+                        .iter()
+                        .map(|(id, n)| format!("({id}, '{n}')"))
+                        .collect()
+                )
+            ),
+            "CREATE TABLE sales (sale_id BIGINT, customer_id BIGINT, promotion_id BIGINT, \
+             amount DOUBLE, sold_at TIMESTAMP)"
+                .to_owned(),
+            format!(
+                "INSERT INTO sales VALUES {}",
+                rows(
+                    SALES
+                        .iter()
+                        .map(|(id, customer, promotion, amount, at)| {
+                            let promotion = promotion.map_or("NULL".to_owned(), |p| p.to_string());
+                            format!("({id}, {customer}, {promotion}, {amount:?}, {})", day(*at))
+                        })
+                        .collect()
+                )
+            ),
+        ];
+        let mut keys = vec![
+            ("customers", "customer_id"),
+            ("promotions", "promotion_id"),
+            ("sales", "sale_id"),
+        ];
+        let mut links = vec![
+            link(("sales", "customer_id"), ("customers", "customer_id")),
+            link(("sales", "promotion_id"), ("promotions", "promotion_id")),
+        ];
+        if self.bridge {
+            setup.push(
+                "CREATE TABLE sale_promotions (link_id BIGINT, sale_id BIGINT, promotion_id BIGINT)"
+                    .to_owned(),
+            );
+            setup.push(format!(
+                "INSERT INTO sale_promotions VALUES {}",
+                rows(
+                    SALE_PROMOTIONS
+                        .iter()
+                        .map(|(id, sale, promotion)| format!("({id}, {sale}, {promotion})"))
+                        .collect()
+                )
+            ));
+            keys.push(("sale_promotions", "link_id"));
+            links.push(link(("sale_promotions", "sale_id"), ("sales", "sale_id")));
+            links.push(link(
+                ("sale_promotions", "promotion_id"),
+                ("promotions", "promotion_id"),
+            ));
+        }
+        given.input.setup = Some(setup);
+        given.input.pql = self.query.clone();
+        given.input.materialize.max_groups = max_groups.map(|m| case::Written(m.into()));
+        let core = given.core.as_mut().unwrap();
+        let primary_keys: serde_json::Map<String, Value> = keys
+            .iter()
+            .map(|(table, key)| ((*table).to_owned(), json!({"value": [key]})))
+            .collect();
+        core.describe_source.as_mut().unwrap().source = json!({
+            "tables": [],
+            "primary_keys": primary_keys,
+            "time_columns": {"sales": {"value": "sold_at"}},
+            "relationships": links
+        });
+        let materialize = core.materialize.as_mut().unwrap();
+        materialize.anchor_time =
+            json!({"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null});
+        match self.index.as_any().downcast_ref::<StringArray>() {
+            Some(values) => {
+                materialize.indices = values
+                    .iter()
+                    .map(|v| json!({"t": "utf8", "v": v.unwrap()}))
+                    .collect();
+            }
+            None => {
+                materialize.indices = Vec::new();
+                materialize.tuples = Some(Arc::clone(&self.index));
+            }
+        }
+        core.predict = None;
+        given.until = case::Until::Materialize;
+        given
+    }
+
+    /// The materialize call of this query at `anchor_ns` over frames: its
+    /// options travel in the call's values.
+    fn call(&self, anchor_ns: i64) -> Value {
+        json!({"candidate_prediction": null, "query": self.query, "candidates": null,
+            "anchor_time": {"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null},
+            "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+            "most_parts": null})
+    }
+
+    /// A materialize of this query at `anchor_ns` on each of `sources`
+    /// (`frames`, `duckdb`, `sqlite`, `memory`).
+    pub fn runs(&self, anchor_ns: i64, sources: &[&'static str]) -> Vec<Run> {
+        let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+        sources
+            .iter()
+            .map(|&source| {
+                let given = self.case(anchor_ns, None);
+                let observed = match source {
+                    "frames" => {
+                        let (payload, warnings) = frames::payload_warned(
+                            graph(self.bridge),
+                            &self.call(anchor_ns),
+                            &self.index(),
+                        );
+                        return Run {
+                            source,
+                            payload,
+                            warnings,
+                        };
+                    }
+                    "duckdb" => host::run(&given, &bases),
+                    "sqlite" => host::run_sqlite(&given, &bases, &repository()),
+                    "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    other => panic!("no source {other}"),
+                }
+                .unwrap();
+                let materialized = observed
+                    .materialized
+                    .unwrap_or_else(|| panic!("{source}: not materialized: {:?}", observed.answer));
+                Run {
+                    source,
+                    payload: materialized["payload"].clone(),
+                    warnings: observed.warnings,
+                }
+            })
+            .collect()
+    }
+
+    /// The refusal of this query at the anchor on each of `sources`, as
+    /// `(source, refusal reason, fields)`, `max_groups` where given.
+    pub fn refusals(
+        &self,
+        sources: &[&'static str],
+        max_groups: Option<&str>,
+    ) -> Vec<(&'static str, Option<String>, Value)> {
+        let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+        sources
+            .iter()
+            .map(|&source| {
+                let given = self.case(ANCHOR_NS, max_groups);
+                let observed = match source {
+                    "frames" => {
+                        let values = max_groups
+                            .map(|most| json!({"max_groups": most.parse::<u64>().unwrap()}));
+                        let refused = frames::refusal_given(
+                            graph(self.bridge),
+                            &self.call(ANCHOR_NS),
+                            &self.index(),
+                            values.as_ref(),
+                        );
+                        let reason = refused.refusal_reason.map(|r| {
+                            serde_json::to_value(r)
+                                .unwrap()
+                                .as_str()
+                                .unwrap()
+                                .to_owned()
+                        });
+                        let fields = refused
+                            .fields
+                            .iter()
+                            .map(|(name, detail)| (name.clone(), json!(shown(detail))))
+                            .collect::<serde_json::Map<_, _>>();
+                        return (source, reason, Value::Object(fields));
+                    }
+                    "duckdb" => host::run(&given, &bases),
+                    "sqlite" => host::run_sqlite(&given, &bases, &repository()),
+                    "memory" => host::run_memory(&given, &bases, &layer::root()),
+                    other => panic!("no source {other}"),
+                }
+                .unwrap();
+                let host::Answer::Error {
+                    fields,
+                    refusal_reason,
+                    ..
+                } = observed.answer
+                else {
+                    panic!("{source}: not refused: {:?}", observed.answer)
+                };
+                (source, refusal_reason, json!(fields))
+            })
+            .collect()
+    }
+}
+
+/// A refusal's field as a source's run records it: a text as it is, a
+/// number as its digits.
+fn shown(detail: &sdm_contract::Detail) -> String {
+    match detail {
+        sdm_contract::Detail::Scalar(sdm_contract::Scalar::Utf8(text)) => text.clone(),
+        sdm_contract::Detail::Scalar(sdm_contract::Scalar::UInt64(n)) => n.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The labels operation's rows for `query` at `anchor_ns` over the shop's
+/// frames, the bridge where asked.
+pub fn labels(query: &str, bridge: bool, anchor_ns: i64) -> RecordBatch {
+    let call = json!({"query": query, "size": 10, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    frames::labels(graph(bridge), &call)
+}
+
+/// The shop as a frame graph, the bridge where asked.
+fn graph(bridge: bool) -> sdm_host::Attachment {
+    shop(bridge).graph(|schema| {
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "customers" => ("customer_id", None),
+                "promotions" => ("promotion_id", None),
+                "sale_promotions" => ("link_id", None),
+                _ => ("sale_id", Some("sold_at")),
+            };
+            table["primary_key"] = json!([key]);
+            table["time_column"] = time.map_or(Value::Null, Value::from);
+        }
+        let mut links = vec![
+            link(("sales", "customer_id"), ("customers", "customer_id")),
+            link(("sales", "promotion_id"), ("promotions", "promotion_id")),
+        ];
+        if bridge {
+            links.push(link(("sale_promotions", "sale_id"), ("sales", "sale_id")));
+            links.push(link(
+                ("sale_promotions", "promotion_id"),
+                ("promotions", "promotion_id"),
+            ));
+        }
+        schema["links"] = json!(links);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = json!([]);
+        }
+    })
+}
+
+/// A link from `child`'s column to `parent`'s, each `(table, column)`.
+fn link(child: (&str, &str), parent: (&str, &str)) -> Value {
+    json!([
+        {"table": child.0, "column": child.1},
+        {"table": parent.0, "column": parent.1}
+    ])
+}
+
+/// The shop's rows as frames, the bridge where asked.
+fn shop(bridge: bool) -> Frames {
+    let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+    let texts = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
+    let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let int = |name: &str| Field::new(name, DataType::Int64, true);
+    let customers = batch(
+        vec![
+            int("customer_id"),
+            Field::new("gender", DataType::Utf8, true),
+        ],
+        vec![
+            ints(CUSTOMERS.iter().map(|c| c.0).collect()),
+            texts(CUSTOMERS.iter().map(|c| c.1).collect()),
+        ],
+    );
+    let promotions = batch(
+        vec![
+            int("promotion_id"),
+            Field::new("name", DataType::Utf8, true),
+        ],
+        vec![
+            ints(PROMOTIONS.iter().map(|p| p.0).collect()),
+            texts(PROMOTIONS.iter().map(|p| p.1).collect()),
+        ],
+    );
+    let sales = batch(
+        vec![
+            int("sale_id"),
+            int("customer_id"),
+            int("promotion_id"),
+            Field::new("amount", DataType::Float64, true),
+            Field::new(
+                "sold_at",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+        ],
+        vec![
+            ints(SALES.iter().map(|s| s.0).collect()),
+            ints(SALES.iter().map(|s| s.1).collect()),
+            Arc::new(Int64Array::from(
+                SALES.iter().map(|s| s.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                SALES.iter().map(|s| s.3).collect::<Vec<_>>(),
+            )),
+            Arc::new(TimestampNanosecondArray::from(
+                SALES
+                    .iter()
+                    .map(|s| ANCHOR_NS + s.4 * DAY_NS)
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    );
+    let mut tables = vec![
+        ("customers", customers),
+        ("promotions", promotions),
+        ("sales", sales),
+    ];
+    if bridge {
+        tables.push((
+            "sale_promotions",
+            batch(
+                vec![int("link_id"), int("sale_id"), int("promotion_id")],
+                vec![
+                    ints(SALE_PROMOTIONS.iter().map(|l| l.0).collect()),
+                    ints(SALE_PROMOTIONS.iter().map(|l| l.1).collect()),
+                    ints(SALE_PROMOTIONS.iter().map(|l| l.2).collect()),
+                ],
+            ),
+        ));
+    }
+    Frames::new(tables)
+}
+
+/// A payload of a group across tables, read back by the shop's tables:
+/// each row of a related table with its example's anchor day; a group as
+/// its parts' values, `F 1`; a sale as its amount; a time as its day.
+pub struct Read<'p> {
+    payload: &'p Value,
+    groups: String,
+    members: String,
+    /// The group table's columns holding each part, in order.
+    parts: Vec<String>,
+}
+
+impl Read<'_> {
+    /// The rows of `table` in the payload's `half`, each as its columns'
+    /// cells by name, with its example's anchor day; none where the half
+    /// sends no such table.
+    fn rows(&self, half: &str, table: &str) -> Vec<(String, BTreeMap<String, Value>)> {
+        let examples = &self.payload[half]["instance_table"];
+        let anchors: BTreeMap<String, String> = cells(examples)
+            .into_iter()
+            .map(|row| {
+                let anchor = row["__kumo_anchor_time"].as_str().unwrap()[..10].to_owned();
+                (text(&row["instance_id"]), anchor)
+            })
+            .collect();
+        let related = &self.payload[half]["related_tables"][table];
+        if related.is_null() {
+            return Vec::new();
+        }
+        cells(related)
+            .into_iter()
+            .map(|row| (anchors[&text(&row["instance_id"])].clone(), row))
+            .collect()
+    }
+
+    /// The column `table` is keyed by in the payload, beside `instance_id`.
+    fn key(&self, table: &str) -> String {
+        let key = &self.payload["schema"]["related_tables"][table]["primary_key"];
+        key[1].as_str().unwrap().to_owned()
+    }
+
+    /// Each group sent in the payload's `half`, by its example and key.
+    fn shown_groups(&self, half: &str) -> BTreeMap<(String, String), String> {
+        let key = self.key(&self.groups);
+        self.rows(half, &self.groups)
+            .into_iter()
+            .map(|(_, row)| {
+                let parts: Vec<String> = self.parts.iter().map(|p| text(&row[p])).collect();
+                (
+                    (text(&row["instance_id"]), text(&row[&key])),
+                    parts.join(" "),
+                )
+            })
+            .collect()
+    }
+
+    /// The context examples, as `(group, anchor day, label)`, sorted.
+    pub fn labels(&self) -> Vec<(String, String, f64)> {
+        let shown = self.shown_groups("context");
+        let by_key: BTreeMap<&String, &String> = shown.iter().map(|((_, k), g)| (k, g)).collect();
+        let mut labels: Vec<(String, String, f64)> = context_labels(self.payload)
+            .into_iter()
+            .map(|(key, day, label)| (by_key[&key].clone(), day, label))
+            .collect();
+        labels.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        labels
+    }
+
+    /// The sales sent in the payload's `half`, as `(anchor day, amount,
+    /// day sold)`, sorted.
+    pub fn sales(&self, half: &str) -> Vec<(String, String, String)> {
+        let mut sales: Vec<(String, String, String)> = self
+            .rows(half, "sales")
+            .into_iter()
+            .map(|(anchor, row)| (anchor, text(&row["amount"]), day(&row["sold_at"])))
+            .collect();
+        sales.sort();
+        sales
+    }
+
+    /// The membership rows sent in the payload's `half`, as `(anchor day,
+    /// the example's group, the row's group, amount of the sale it links,
+    /// day it is dated)`, sorted: each link read as the payload writes it,
+    /// the key of the row it names in the same example.
+    pub fn members(&self, half: &str) -> Vec<(String, String, String, String, String)> {
+        let groups = self.shown_groups(half);
+        let examples: BTreeMap<String, String> = cells(&self.payload[half]["instance_table"])
+            .into_iter()
+            .map(|row| {
+                let example = text(&row["instance_id"]);
+                let group = groups[&(example.clone(), text(&row["__kumo_entity_ref_0"]))].clone();
+                (example, group)
+            })
+            .collect();
+        let sales_key = self.key("sales");
+        let sales: BTreeMap<(String, String), String> = self
+            .rows(half, "sales")
+            .into_iter()
+            .map(|(_, row)| {
+                (
+                    (text(&row["instance_id"]), text(&row[&sales_key])),
+                    text(&row["amount"]),
+                )
+            })
+            .collect();
+        let mut members: Vec<(String, String, String, String, String)> = self
+            .rows(half, &self.members)
+            .into_iter()
+            .map(|(anchor, row)| {
+                let example = text(&row["instance_id"]);
+                let group = &row[names::MEMBER_GROUP];
+                let sale = &row[names::MEMBER_ROW];
+                (
+                    anchor,
+                    examples[&example].clone(),
+                    groups[&(example.clone(), text(group))].clone(),
+                    sales[&(example, text(sale))].clone(),
+                    day(&row[&self.date()]),
+                )
+            })
+            .collect();
+        members.sort();
+        members
+    }
+
+    /// The membership table's date column: the one column it sends that
+    /// is no link, key or example.
+    fn date(&self) -> String {
+        let columns = &self.payload["schema"]["related_tables"][&self.members]["columns"];
+        columns
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, spec)| spec["stype"] == "timestamp")
+            .map(|(name, _)| name.clone())
+            .unwrap()
+    }
+
+    /// Each column of `table` as the payload's schema declares it, as
+    /// `(name, dtype, stype)`, the stype `-` where none is declared,
+    /// sorted.
+    pub fn declared(&self, table: &str) -> Vec<(String, String, String)> {
+        let columns = self.payload["schema"]["related_tables"][self.table(table)]["columns"]
+            .as_object()
+            .unwrap_or_else(|| panic!("no schema of {table}"));
+        let mut found: Vec<(String, String, String)> = columns
+            .iter()
+            .map(|(name, spec)| {
+                (
+                    name.clone(),
+                    spec["dtype"].as_str().unwrap().to_owned(),
+                    spec["stype"].as_str().unwrap_or("-").to_owned(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// `groups` or `members` as the group's tables are named; any other
+    /// table as it is.
+    fn table<'n>(&'n self, table: &'n str) -> &'n str {
+        match table {
+            "groups" => &self.groups,
+            "members" => &self.members,
+            other => other,
+        }
+    }
+
+    /// Each link the payload's schema declares from `table`, as `(source
+    /// column, target table, target column)`, `groups` and `members` named
+    /// so.
+    pub fn links_from(&self, table: &str) -> Vec<(String, String, String)> {
+        let source = self.table(table);
+        let mut links: Vec<(String, String, String)> = self.payload["schema"]["relationships"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|link| link["source_table"] == source)
+            .map(|link| {
+                let target = link["target_table"].as_str().unwrap();
+                let target = if target == self.groups {
+                    "groups"
+                } else if target == self.members {
+                    "members"
+                } else {
+                    target
+                };
+                (
+                    link["source_columns"][0].as_str().unwrap().to_owned(),
+                    target.to_owned(),
+                    link["target_columns"][0].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        links.sort();
+        links
+    }
+
+    /// The keys of the examples the payload's `half` predicts for, as the
+    /// payload writes them.
+    pub fn entities(&self, half: &str) -> Vec<Value> {
+        cells(&self.payload[half]["instance_table"])
+            .into_iter()
+            .map(|row| row["__kumo_entity_ref_0"].clone())
+            .collect()
+    }
+}
+
+/// The rows of a payload table, each as its cells by column name.
+fn cells(table: &Value) -> Vec<BTreeMap<String, Value>> {
+    let columns: Vec<String> = table["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .cloned()
+                .zip(row.as_array().unwrap().iter().cloned())
+                .collect()
+        })
+        .collect()
+}
+
+/// A time a payload writes, as its day.
+fn day(cell: &Value) -> String {
+    cell.as_str().unwrap()[..10].to_owned()
+}

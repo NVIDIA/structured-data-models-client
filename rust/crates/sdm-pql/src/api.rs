@@ -129,7 +129,10 @@ pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Pe
     let mut asked = None;
     let mut query = parsed.query;
     let mut value_entity = None;
-    if let Some(table) = tables.iter().find(|t| t.entity.is_some()) {
+    // A group across tables is resolved on the schema itself.
+    if query.group.is_none()
+        && let Some(table) = tables.iter().find(|t| t.entity.is_some())
+    {
         match values::rewrite(&query, table) {
             Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
             Err(response) => return Resolved::Refused(response),

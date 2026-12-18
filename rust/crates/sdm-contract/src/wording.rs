@@ -1333,6 +1333,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::ValuesNeighborDropped => said(
             r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the hop from each value of {column} to its rows, and its last dropped to keep {hops} hops."#,
         ),
+        S::GroupHopsTaken => said(
+            r#"The two hops from each group of {column} to the rows of {table!r} it counts are two of the {hops} hops the model is shown, so the neighborhood of those rows is shallower than for a prediction per row of {table!r}."#,
+        ),
+        S::GroupNeighborsDropped => said(
+            r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the two hops from each group of {column} to the rows of {table!r} it counts, and entries at its end are dropped to keep {hops} hops."#,
+        ),
         S::ValuesAbsent => said(
             r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}."#,
         ),

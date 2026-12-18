@@ -81,6 +81,13 @@ pub enum Entity {
         condition: Option<Cond>,
         span: Span,
     },
+    /// A group across tables: each part's items, then its column, where the
+    /// part is written; the entity filter.
+    Group {
+        parts: Vec<(Vec<Item>, usize, Span)>,
+        condition: Option<Cond>,
+        span: Span,
+    },
     Column(usize),
     Filtered(Filtered),
     List {
@@ -338,7 +345,10 @@ impl Parser<'_> {
                 ));
             }
         };
-        let entity = if self.at(Kind::TupleStart) && self.tokens[for_each].kind == Kind::ForEach {
+        let for_each_entity = self.tokens[for_each].kind == Kind::ForEach;
+        let entity = if for_each_entity && let Some(group) = self.group()? {
+            group
+        } else if self.at(Kind::TupleStart) && for_each_entity {
             let key = self.key()?;
             let condition = if self.at(Kind::Where) {
                 self.pos += 1;
@@ -374,6 +384,78 @@ impl Parser<'_> {
             entity,
             whatif,
         })
+    }
+
+    /// A group across tables after `FOR EACH`, where one is written: its
+    /// parts in parentheses, two or more, or written apart by commas, or one
+    /// part written with a path. None, and nothing read, for anything else.
+    fn group(&mut self) -> Parsed<Option<Entity>> {
+        let start = self.pos;
+        let open = self.at(Kind::Open);
+        if open {
+            self.pos += 1;
+        } else if self.at(Kind::TupleStart) {
+            // A key of several columns is the entity, unless a path goes on.
+            self.key()?;
+            let path = self.at(Kind::Arrow);
+            self.pos = start;
+            if !path {
+                return Ok(None);
+            }
+        } else if !self.is_column() {
+            return Ok(None);
+        }
+        let mut parts = vec![self.group_part()?];
+        while self.at(Kind::Comma) {
+            self.pos += 1;
+            parts.push(self.group_part()?);
+        }
+        if open {
+            if parts.len() < 2 {
+                return Err(self.error("',' and another grouping column"));
+            }
+            self.expect(Kind::Close, "')' after the grouping columns")?;
+        } else if parts.len() < 2 && parts[0].0.is_empty() {
+            self.pos = start;
+            return Ok(None);
+        }
+        if let Some(&(_, wildcard, _)) = parts
+            .iter()
+            .find(|(_, column, _)| self.tokens[*column].kind != Kind::FqnColumn)
+        {
+            self.pos = wildcard;
+            return Err(self.error("a grouping column such as table.column"));
+        }
+        let condition = if self.at(Kind::Where) {
+            self.pos += 1;
+            Some(self.condition(0)?)
+        } else {
+            None
+        };
+        let span = Span {
+            start,
+            stop: self.pos - 1,
+        };
+        Ok(Some(Entity::Group {
+            parts,
+            condition,
+            span,
+        }))
+    }
+
+    /// One part of a group: the items of its path, then its column, and
+    /// where the part is written.
+    fn group_part(&mut self) -> Parsed<(Vec<Item>, usize, Span)> {
+        let start = self.pos;
+        let (path, column) = self.column_path()?;
+        Ok((
+            path,
+            column,
+            Span {
+                start,
+                stop: column,
+            },
+        ))
     }
 
     fn is_column(&self) -> bool {

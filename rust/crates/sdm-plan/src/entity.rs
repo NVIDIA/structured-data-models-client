@@ -94,6 +94,7 @@ pub(crate) fn entity(graph: &SchemaGraph, key: &HopKey) -> Entity {
                     })
                     .collect(),
                 entity: Some(key.clone()),
+                group: None,
             });
             EntityPlan::Values(name)
         }

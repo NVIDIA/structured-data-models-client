@@ -189,6 +189,7 @@ fn sample() -> CheckedQuery {
                 table: "users".into(),
                 columns: vec!["city".into(), "segment".into()],
             },
+            parts: Vec::new(),
         }),
     }
 }

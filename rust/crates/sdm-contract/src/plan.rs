@@ -278,8 +278,26 @@ pub struct QueryTable {
     /// the key; their table's rows are the table's members.
     pub columns: Vec<ColumnRef>,
     /// The entity's columns, where the query predicts for each value or
-    /// combination.
+    /// combination; for a group across tables, the summed table alone.
     pub entity: Option<HopKey>,
+    /// Where the table is a group across tables: how its rows are made.
+    pub group: Option<GroupPlan>,
+}
+
+/// A group across tables (`FOR EACH (customers.gender,
+/// promotions.promotion_id)`): its table holds one row for each
+/// combination of its parts' values some row of the summed table reaches,
+/// [`QueryTable::columns`] its parts; its membership table one row for
+/// each summed row and group it counts for, dated by the summed row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPlan {
+    /// The table whose rows each group counts.
+    pub summed: String,
+    /// The membership table's name.
+    pub members: String,
+    /// Each part's path from the summed table to its column's table, in
+    /// the order of the parts; no step for a column of the summed table.
+    pub paths: Vec<JoinPath>,
 }
 
 /// What the entity of `FOR EACH T.c` names (`ambiguous-links.md`,
@@ -291,6 +309,9 @@ pub enum EntityPlan {
     /// Any other column: the table of its values, by its name among the
     /// plan's tables.
     Values(String),
+    /// A group across tables: the table of its combinations, by its name
+    /// among the plan's tables.
+    Group(String),
     /// A table or column the schema does not hold, or one no value of
     /// which can key a table: left to the checks that name it.
     Unresolved,

@@ -10,7 +10,7 @@ use crate::ast::{self, Dated, HopKey, JoinHop, Kind, Location, NodeRef, PathItem
 use crate::codes;
 use crate::dor::DateOffsetRange;
 use crate::names;
-use crate::query::ParsedQuery;
+use crate::query::{GroupPart, ParsedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse};
 use crate::routes::Routes;
 use crate::schema::{ColumnKey, Link, SchemaDefinition};
@@ -29,6 +29,18 @@ pub struct JoinValidator<'a> {
     /// The columns `FOR EACH` names, where the entity is a table of their
     /// values: a route for each value leaves their table by its key.
     value_entity: Option<HopKey>,
+    /// The group across tables the query predicts for, where it is one.
+    group: Option<GroupHome>,
+}
+
+/// A group across tables as the joins read it: the entity's home, which
+/// names no table; the summed table its aggregations count, whose rows for
+/// each group the caller joins; and the parts, each its column and the
+/// keys of its written path, the column read as its part's value.
+struct GroupHome {
+    home: String,
+    summed: String,
+    parts: Vec<(ColumnKey, Vec<HopKey>)>,
 }
 
 /// Where a column of another table is read, one value for each row: on
@@ -66,7 +78,13 @@ impl<'a> JoinValidator<'a> {
             schema,
             routes,
             value_entity,
+            group: None,
         }
+    }
+
+    /// The group across tables whose home `home` is.
+    fn group_home(&self, home: &str) -> Option<&GroupHome> {
+        self.group.as_ref().filter(|group| group.home == home)
     }
 
     /// Puts a `Join` wherever an aggregation, or a column of another table,
@@ -76,6 +94,18 @@ impl<'a> JoinValidator<'a> {
         query: &mut ParsedQuery,
     ) -> Result<ValidationResponse, JoinFailure> {
         let entity_table = query.entity_table();
+        self.group = query.group.as_ref().map(|group| GroupHome {
+            home: entity_table.clone(),
+            summed: group.summed.clone(),
+            parts: group
+                .parts
+                .iter()
+                .map(|p| {
+                    let keys = p.path.iter().map(|item| item.key.clone()).collect();
+                    (p.column.clone(), keys)
+                })
+                .collect(),
+        });
         let (entity_ast, entity_response) =
             self.infer_joins(&query.entity_ast, &entity_table, Context::EntityFilter)?;
         query.entity_ast = entity_ast;
@@ -107,6 +137,20 @@ impl<'a> JoinValidator<'a> {
         };
         if path.is_empty() && name.table_name == home {
             return Ok((column.clone(), ValidationResponse::default()));
+        }
+        if let Some(group) = self.group_home(home) {
+            // A part's column, bare or by the part's own path, is the part's
+            // value; any other is many rows'.
+            let written: Vec<HopKey> = path.iter().map(|item| item.key.clone()).collect();
+            if group
+                .parts
+                .iter()
+                .any(|(part, keys)| *part == name && (path.is_empty() || *keys == written))
+            {
+                return Ok((column.clone(), ValidationResponse::default()));
+            }
+            let refused = self.many_rows(column, &name, home, context, condition);
+            return Ok((column.clone(), refused));
         }
         let hops = if path.is_empty() {
             self.column_key(column, &name, home, context, condition)
@@ -461,6 +505,9 @@ impl<'a> JoinValidator<'a> {
         if !self.timed(table) {
             return false;
         }
+        if let Some(group) = self.group_home(home) {
+            return table == group.summed;
+        }
         let home = match &self.value_entity {
             // A table of values reaches its column's table with no key.
             Some(entity) if self.schema.is_value_table(home) => {
@@ -495,11 +542,18 @@ impl<'a> JoinValidator<'a> {
     /// `hops` as a column's path: each start not just reached, and each end;
     /// none where a hop reaches many rows or a side can't be written.
     fn column_items(&self, hops: &[JoinHop]) -> Option<Vec<HopKey>> {
+        if !hops.iter().all(|hop| self.one_row(&hop.start, &hop.end)) {
+            return None;
+        }
+        self.route_items(hops)
+    }
+
+    /// `hops` as a path written from their first start: each start not just
+    /// reached, and each end; none where a side can't be written.
+    fn route_items(&self, hops: &[JoinHop]) -> Option<Vec<HopKey>> {
         let mut items: Vec<HopKey> = Vec::new();
         for hop in hops {
-            if !(self.writable(&hop.start) && self.writable(&hop.end))
-                || !self.one_row(&hop.start, &hop.end)
-            {
+            if !(self.writable(&hop.start) && self.writable(&hop.end)) {
                 return None;
             }
             if !items.last().is_some_and(|last| last.same(&hop.start)) {
@@ -508,6 +562,75 @@ impl<'a> JoinValidator<'a> {
             items.push(hop.end.clone());
         }
         (!items.is_empty()).then_some(items)
+    }
+
+    /// The hops from `summed` to `part`'s column, in order: its written path,
+    /// whose first item is on `summed`; else the one route from `summed` the
+    /// caller lists that can be written, refused where it lists none or
+    /// several; none for a column of `summed`.
+    pub(super) fn group_hops(
+        &self,
+        summed: &str,
+        part: &GroupPart,
+    ) -> Result<Vec<JoinHop>, ValidationResponse> {
+        let table = &part.column.table_name;
+        let column = ast::column(part.column.clone(), part.path.clone(), part.location)
+            .map_err(|e| missing_part(part, e.message()))?;
+        if let Some((first, rest)) = part.path.split_first() {
+            if rest.is_empty() {
+                return Err(incomplete(first));
+            }
+            let hops = self.written(Some(&column), first, rest, table)?;
+            return Ok(hops.into_iter().map(|(hop, _)| hop).collect());
+        }
+        if table == summed {
+            return Ok(Vec::new());
+        }
+        let read = names::fqn(&part.column);
+        let mut found: Vec<(Vec<JoinHop>, String)> = Vec::new();
+        for route in self.routes.candidates(summed, table) {
+            let Some(items) = self.route_items(&route) else {
+                continue;
+            };
+            let path = written_path(items.clone());
+            let Some((first, rest)) = path.split_first() else {
+                continue;
+            };
+            let Ok(hops) = self.written(Some(&column), first, rest, table) else {
+                continue;
+            };
+            let hops: Vec<JoinHop> = hops.into_iter().map(|(hop, _)| hop).collect();
+            if !found.iter().any(|(known, _)| *known == hops) {
+                found.push((hops, format!("'{}'", path_text(&items, &read))));
+            }
+        }
+        match found.len() {
+            1 => Ok(found.remove(0).0),
+            0 => Err(missing_part(
+                part,
+                &format!(
+                    "No path from table {summed}, which the group counts, to table {table} \
+                     within {} links can be written. Write the path from a column of table \
+                     {summed} to '{read}'.",
+                    self.routes.most_links()
+                ),
+            )),
+            several => {
+                let written: Vec<String> = found.into_iter().map(|(_, text)| text).collect();
+                Err(ValidationResponse::error(ValidationError::new(
+                    "Ambiguous link between tables",
+                    format!(
+                        "{}: Table {summed}, which the group counts, reaches table {table} by \
+                         {several} routes, so the query must write the one each of its rows \
+                         follows. Write one of these in place of '{read}': {}.",
+                        part.location.map(|l| l.message_start()).unwrap_or_default(),
+                        written.join(", ")
+                    ),
+                    codes::JOIN_AMBIGUOUS_FOREIGN_KEY,
+                    part.location.and_then(Span::at),
+                )))
+            }
+        }
     }
 
     /// The hops `node`, aggregating `table` for `source_table`'s rows, follows:
@@ -522,6 +645,11 @@ impl<'a> JoinValidator<'a> {
             Kind::Aggregation { path, .. } => path.clone(),
             _ => Vec::new(),
         };
+        // A group's rows are the summed rows its parts reach: the caller
+        // joins them, so its aggregations of the summed table join nothing.
+        if self.group_home(source_table).is_some() {
+            return Ok(Vec::new());
+        }
         let mut hops = Vec::new();
         let mut home = source_table.to_owned();
         if self.schema.is_value_table(source_table)
@@ -1150,7 +1278,7 @@ impl<'a> JoinValidator<'a> {
                     *slot = dated;
                 }
                 let hops = match hops {
-                    Ok(hops) if response.ok() => hops,
+                    Ok(hops) if response.ok() && !hops.is_empty() => hops,
                     Ok(_) => return Ok((node.clone(), response)),
                     Err(refused) => return Ok((node.clone(), response.merge(refused))),
                 };
@@ -1174,6 +1302,7 @@ impl<'a> JoinValidator<'a> {
                     .map(|c| c.table_name)
                     .unwrap_or_default();
                 let in_aggregation = matches!(context, Context::Aggregation(_));
+                let in_group = self.group_home(source_table).is_some();
                 if in_aggregation
                     && contains_aggregation(&condition)
                     && self
@@ -1200,7 +1329,7 @@ impl<'a> JoinValidator<'a> {
                 }
                 // The filter's own column, the aggregated or the entity's, is
                 // read as it stands, where a window counts another table's rows too.
-                let filter_home = if in_aggregation {
+                let filter_home = if in_aggregation || in_group {
                     source_table
                 } else {
                     &target_table
@@ -1284,6 +1413,20 @@ fn invalid_path(
         format!("{at}: {message}"),
         code,
         location.and_then(Span::at),
+    ))
+}
+
+/// A `PQL_JOIN_MISSING_FOREIGN_KEY` refusal of a group's `part`, saying why.
+fn missing_part(part: &GroupPart, explanation: &str) -> ValidationResponse {
+    ValidationResponse::error(ValidationError::new(
+        "Missing foreign key",
+        format!(
+            "{}: Encountered an error when processing '{}'. {explanation}",
+            part.location.map(|l| l.message_start()).unwrap_or_default(),
+            part.written()
+        ),
+        codes::JOIN_MISSING_FOREIGN_KEY,
+        part.location.and_then(Span::at),
     ))
 }
 

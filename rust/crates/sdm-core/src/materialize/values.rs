@@ -38,12 +38,14 @@
 //! value's rank in that order, from 1, ordered by RS-2's seeded hash of the
 //! rank, then by the rank, the first `n` kept.
 
+mod membership;
+
 use super::*;
 use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::{Relation, TieBreak, TieTerm};
 use sdm_contract::ops::DescribedColumn;
-use sdm_contract::plan::QueryTable;
+use sdm_contract::plan::{GroupPlan, QueryTable};
 use sdm_contract::pql::HopKey;
 use sdm_engine::random::hash;
 
@@ -64,6 +66,9 @@ pub(super) struct ValueTable {
     /// The entity's columns, where the query predicts for each value or
     /// combination.
     pub entity: Option<HopKey>,
+    /// Where the table is a group across tables: how its rows are made
+    /// ([`membership`]).
+    pub group: Option<GroupPlan>,
 }
 
 impl ValueTable {
@@ -72,8 +77,12 @@ impl ValueTable {
         self.parts.len() > 1
     }
 
-    /// The table holding the columns.
+    /// The table holding the columns; for a group across tables, the
+    /// table whose rows it counts.
     fn members(&self) -> Result<&str, CoreError> {
+        if let Some(group) = &self.group {
+            return Ok(&group.summed);
+        }
         self.columns
             .first()
             .map(|c| c.table.as_str())
@@ -81,8 +90,17 @@ impl ValueTable {
     }
 
     /// The columns as a message names them: `table.column`, or
-    /// `table.(a, b)` for several.
+    /// `table.(a, b)` for several; a group across tables as
+    /// [`names::group_shown`] writes it.
     fn shown(&self) -> String {
+        if self.group.is_some() {
+            let parts: Vec<(String, String)> = self
+                .columns
+                .iter()
+                .map(|c| (c.table.clone(), c.column.clone()))
+                .collect();
+            return names::group_shown(&parts);
+        }
         let table = self.members().unwrap_or(&self.name);
         match self.columns.as_slice() {
             [one] => format!("{table}.{}", one.column),
@@ -107,6 +125,7 @@ pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
             parts: t.key.clone(),
             columns: t.columns.clone(),
             entity: t.entity.clone(),
+            group: t.group.clone(),
         })
         .collect()
 }
@@ -123,6 +142,10 @@ pub(super) fn folds(tables: &[ValueTable]) -> Vec<sdm_contract::graph::FoldedKey
             column: table.key.clone(),
             parts: table.parts.clone(),
         });
+        // A group's membership table holds the folded key itself.
+        if table.group.is_some() {
+            continue;
+        }
         let parts: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
         if let Ok(members) = table.members() {
             folds.push(sdm_contract::graph::FoldedKey {
@@ -305,6 +328,12 @@ pub(super) fn add(
 ) -> Result<Vec<Option<Relation>>, CoreError> {
     let mut relations = Vec::with_capacity(tables.len());
     for table in tables {
+        // A group across tables is made in memory on every source.
+        if let Some(group) = &table.group {
+            membership::add(graph, table, group, frames)?;
+            relations.push(None);
+            continue;
+        }
         let grouped = pushed(graph, table, pushdown)?;
         let holding = graph
             .table(table.members()?)
@@ -474,6 +503,25 @@ pub(super) async fn build(
     for (table, relation) in tables.iter().zip(pushed) {
         if let Some(relation) = relation {
             built.push(scanned(asker, graph, table, relation).await?);
+            continue;
+        }
+        if let Some(group) = &table.group {
+            let made = membership::Membership {
+                asker,
+                frames,
+                graph,
+                times,
+                table,
+                group,
+            };
+            let (table_built, members) = made.build().await?;
+            // The membership table is read as the group's table is.
+            if frames.is_none() {
+                asker.hold(Relation::named(group.members.clone()), members);
+            } else {
+                replaced.insert(group.members.clone(), members);
+            }
+            built.push(table_built);
             continue;
         }
         if table.several() {
@@ -1043,13 +1091,14 @@ impl<'r> Firsts<'r> {
 
 impl Built {
     /// The table of the rows holding the values, where it has a time
-    /// column: when a value first exists is read from it.
+    /// column: when a value first exists is read from it. For a group
+    /// across tables, the table whose rows it counts.
     pub(super) fn members<'g>(&self, graph: &'g Graph) -> Option<&'g Table> {
-        self.table
-            .columns
-            .last()
-            .and_then(|c| graph.table(&c.table))
-            .filter(|t| t.time_column.is_some())
+        let members = match &self.table.group {
+            Some(group) => &group.summed,
+            None => &self.table.columns.last()?.table,
+        };
+        graph.table(members).filter(|t| t.time_column.is_some())
     }
 
     /// A seeded draw of at most `n` of the table's values meeting
@@ -1209,7 +1258,8 @@ impl Built {
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
             asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
         };
-        if self.table.entity.is_none() {
+        // A group across tables says its parts' as it is built.
+        if self.table.entity.is_none() || self.table.group.is_some() {
             return;
         }
         let Ok(members) = self.table.members() else {
@@ -1302,15 +1352,17 @@ impl Built {
 const MOST_HOPS: usize = 6;
 
 /// The hops of a walk from the table of values `built`: one more, in front,
-/// for the hop from each value to its rows, the last dropped past
-/// [`MOST_HOPS`], and said.
+/// for the hop from each value to its rows (two for a group across tables,
+/// through its membership table), the last dropped past [`MOST_HOPS`], and
+/// said.
 pub(super) fn hops(
     asker: &Asker,
     built: &Built,
     hops: options::Hops,
     listed: bool,
 ) -> options::Hops {
-    let (taken, dropped) = hops.with_value_hop(MOST_HOPS);
+    let group = built.table.group.is_some();
+    let (taken, dropped) = hops.with_value_hops(if group { 2 } else { 1 }, MOST_HOPS);
     if dropped
         && built.table.entity.is_some()
         && let Ok(members) = built.table.members()
@@ -1319,8 +1371,8 @@ pub(super) fn hops(
         let sizes = |hops: &options::Hops| {
             Detail::List(hops.sizes().into_iter().map(Scalar::Utf8).collect())
         };
-        let (sentence, fields) = if listed {
-            (
+        let (sentence, fields) = match (group, listed) {
+            (false, true) => (
                 Sentence::ValuesNeighborDropped,
                 vec![
                     ("column", Detail::text(&column)),
@@ -1328,16 +1380,33 @@ pub(super) fn hops(
                     ("read", sizes(&taken)),
                     ("hops", count(MOST_HOPS)),
                 ],
-            )
-        } else {
-            (
+            ),
+            (false, false) => (
                 Sentence::ValuesHopTaken,
                 vec![
                     ("column", Detail::text(&column)),
                     ("table", Detail::text(members)),
                     ("hops", count(MOST_HOPS)),
                 ],
-            )
+            ),
+            (true, true) => (
+                Sentence::GroupNeighborsDropped,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(members)),
+                    ("given", sizes(&hops)),
+                    ("read", sizes(&taken)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            ),
+            (true, false) => (
+                Sentence::GroupHopsTaken,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(members)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            ),
         };
         asker.warn(
             CoreWarning::new(
