@@ -21,6 +21,9 @@ struct Owner {
     // Normalized timestamps cannot retain each text value's calendar/offset
     // meaning. Keep shared input buffers for operations that need that meaning.
     original_time_text: BTreeMap<(String, String), ArrayRef>,
+    /// Each table's rows left out for a time too far to hold, as given
+    /// ([`FrameGraph::read_far_linked`]).
+    far_rows: BTreeMap<String, RecordBatch>,
     folds: Vec<sdm_contract::graph::FoldedKey>,
     /// The continuing neighbor stream, shared with the graphs a request
     /// adds tables of values to ([`FrameGraph::with_tables`]).
@@ -69,6 +72,7 @@ impl FrameGraph {
             types: Default::default(),
             received_types: BTreeMap::new(),
             original_time_text: BTreeMap::new(),
+            far_rows: BTreeMap::new(),
             folds: vec![],
             neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
             busy: AtomicBool::new(false),
@@ -131,6 +135,13 @@ impl FrameGraph {
             .filter(|((table, _), _)| !replaced.contains_key(table))
             .map(|(column, values)| (column.clone(), Arc::clone(values)))
             .collect();
+        let far_rows = self
+            .0
+            .far_rows
+            .iter()
+            .filter(|(table, _)| !replaced.contains_key(*table))
+            .map(|(table, rows)| (table.clone(), rows.clone()))
+            .collect();
         let mut input = BTreeMap::new();
         let mut primary_keys = BTreeMap::new();
         for table in &graph.tables {
@@ -156,11 +167,40 @@ impl FrameGraph {
             types: self.0.types.clone(),
             received_types: self.0.received_types.clone(),
             original_time_text,
+            far_rows,
             folds: self.0.folds.clone(),
             neighbors: Arc::clone(&self.0.neighbors),
             busy: AtomicBool::new(false),
         })))
     }
+    /// Reads, as `times` reads `table`'s time, the time `one` gives each of
+    /// `rows` through links that lead to a row left out for a date too far
+    /// to hold: each such row counted as far, as a source's is
+    /// ([`Times::warn_far`]), not as missing.
+    pub(super) fn read_far_linked(
+        &self,
+        asker: &Asker,
+        times: &Times,
+        table: &Table,
+        one: &sdm_schema::derive::Derived,
+        rows: &RecordBatch,
+    ) -> Result<(), CoreError> {
+        let Some(last) = one.steps.last() else {
+            return Ok(());
+        };
+        let Some(far) = self.0.far_rows.get(&last.parent) else {
+            return Ok(());
+        };
+        let raw = super::derived::with_raw_time(one, rows, &|name| {
+            if name == last.parent {
+                Ok(far.clone())
+            } else {
+                self.admitted(name)
+            }
+        })?;
+        times.read(asker, table, raw).map(|_| ())
+    }
+
     pub(super) fn column_type(&self, table: &str, column: &str) -> Result<DataType, CoreError> {
         self.0.snapshot.column_type(table, column)
     }
@@ -512,6 +552,7 @@ pub(crate) fn prepare(
     let mut tables = BTreeMap::new();
     let mut received_types = BTreeMap::new();
     let mut original_time_text = BTreeMap::new();
+    let mut far_rows = BTreeMap::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attachments.remove(&id) else {
             return Err(internal("frame table is not Arrow"));
@@ -547,7 +588,10 @@ pub(crate) fn prepare(
                 original_time_text.insert((name.clone(), field.name().clone()), Arc::clone(values));
             }
         }
-        let rows = times.read(asker, table, rows)?;
+        let (rows, far) = times.read_frame(asker, table, rows)?;
+        if let Some(far) = far {
+            far_rows.insert(name.clone(), far);
+        }
         if tables.insert(name, rows).is_some() {
             return Err(internal("duplicate frame table name"));
         }
@@ -609,6 +653,7 @@ pub(crate) fn prepare(
         types: read.types,
         received_types,
         original_time_text,
+        far_rows,
         folds: folded.folds,
         neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),

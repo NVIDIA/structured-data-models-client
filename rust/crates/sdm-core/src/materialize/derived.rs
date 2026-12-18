@@ -28,7 +28,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
 use sdm_contract::data::{
     Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
-    MATCHES_COLUMN, TableKey, TimeReading,
+    MATCHES_COLUMN, Relation, TableKey, TimeReading,
 };
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::types::{ColumnType, Unit};
@@ -920,13 +920,158 @@ fn whole(received: &ColumnType) -> bool {
     )
 }
 
+/// The check of a column of whole numbers a source reads as dates written
+/// `YYYYMMDD` itself: the first number that names no date, by the core's
+/// reading of one ([`sdm_engine::time::yyyymmdd`]). A time the core derives
+/// is not checked here: the core refuses such a number on each row it reads.
+struct NumberCheck<'a> {
+    asker: &'a Asker,
+    /// The numbers' table, read with its date.
+    numbers: &'a Relation,
+    /// The column of numbers, and the date the source reads from it.
+    read: &'a str,
+    column: &'a str,
+}
+
+/// What a read the source filters itself answers the check.
+enum Filtered {
+    /// No row holds a number and no date.
+    NoRow,
+    /// This number names no date.
+    NoDate(String),
+    /// The row returned holds a date: the source returned a row its filters
+    /// do not hold for, so the read says nothing of the others.
+    Unsure,
+}
+
+impl NumberCheck<'_> {
+    /// The first number that names no date, as shown; none where none does
+    /// among the rows read. A source that declares the null test is asked
+    /// for one row; any other is scanned within its fallback limits.
+    async fn first_no_date(&self) -> Result<Option<String>, CoreError> {
+        let capabilities = self.asker.capabilities()?;
+        if !capabilities.derived_times || self.asker.derives(self.numbers) {
+            return Ok(None);
+        }
+        if capabilities.filters.contains(&FilterKind::IsNull) {
+            match self.filtered().await? {
+                Filtered::NoRow => return Ok(None),
+                Filtered::NoDate(example) => return Ok(Some(example)),
+                Filtered::Unsure => {}
+            }
+        }
+        if capabilities.fallback.is_none() {
+            return Ok(None);
+        }
+        self.scanned().await
+    }
+
+    /// One row holding a number and no date, asked of the source with its
+    /// null test and a limit of one.
+    async fn filtered(&self) -> Result<Filtered, CoreError> {
+        let read = one_batch(
+            &crate::describe::ask(
+                self.asker,
+                DataRequest::Scan {
+                    table: self.numbers.clone(),
+                    columns: vec![self.read.to_owned()],
+                    filters: vec![
+                        Filter::NotNull {
+                            column: self.read.to_owned(),
+                        },
+                        Filter::IsNull {
+                            column: self.column.to_owned(),
+                        },
+                    ],
+                    limit: Some(1),
+                },
+            )
+            .await?,
+        )?;
+        if read.num_rows() == 0 {
+            return Ok(Filtered::NoRow);
+        }
+        let Some(numbers) = read.column_by_name(self.read) else {
+            return Ok(Filtered::Unsure);
+        };
+        Ok(no_date(numbers)?.map_or(Filtered::Unsure, Filtered::NoDate))
+    }
+
+    /// The first number naming no date among the rows one scan of the
+    /// column reads, a page at a time, within the provider's fallback
+    /// limits: the scan stops at that number, or at the limits.
+    async fn scanned(&self) -> Result<Option<String>, CoreError> {
+        let limits = self.asker.fallback_limits()?;
+        let mut table = self.numbers.clone();
+        table.derived_time = None;
+        let request = DataRequest::Scan {
+            table,
+            columns: vec![self.read.to_owned()],
+            filters: vec![Filter::NotNull {
+                column: self.read.to_owned(),
+            }],
+            limit: Some(limits.max_rows),
+        };
+        let budget = |rows: u64| Budget {
+            rows: limits.max_rows.saturating_sub(rows),
+            bytes: limits.max_bytes,
+            copies: 1,
+            per_row: 0,
+            past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+            past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+        };
+        let mut scan = self.asker.fetch_within(request.clone(), budget(0))?;
+        let mut rows = 0u64;
+        while let Some(reply) = scan.next_page(budget(rows)).await {
+            let data = match crate::describe::data(reply, "scan") {
+                Ok(data) => data,
+                // Rows past the limits are not read.
+                Err(error) if error.sentence == Sentence::FallbackLimit => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for batch in data.batches {
+                rows = rows.saturating_add(batch.num_rows() as u64);
+                if let Some(numbers) = batch.column_by_name(self.read)
+                    && let Some(example) = no_date(numbers)?
+                {
+                    return Ok(Some(example));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The first of `numbers` that names no date, as shown, each read as
+/// [`Times::read`] reads a whole number: one past what an int64 holds
+/// names none.
+fn no_date(numbers: &ArrayRef) -> Result<Option<String>, CoreError> {
+    let wide = arrow_cast::cast(numbers, &arrow_schema::DataType::Int64)
+        .map_err(|_| internal("whole numbers could not be read as int64"))?;
+    let wide = wide
+        .as_primitive_opt::<arrow_array::types::Int64Type>()
+        .ok_or_else(|| internal("whole numbers did not read as int64"))?;
+    let Some(row) = (0..numbers.len()).find(|&row| {
+        numbers.is_valid(row)
+            && (wide.is_null(row) || sdm_engine::time::yyyymmdd(wide.value(row)).is_none())
+    }) else {
+        return Ok(None);
+    };
+    arrow_cast::display::array_value_to_string(numbers, row)
+        .map(Some)
+        .map_err(|_| internal("a whole number could not be shown"))
+}
+
 /// Refuses, as a read computing the time does ([`Times::read`]), where
 /// whole numbers a source reads as a time of `graph`'s ([`operational`])
 /// name no date, naming the column and the first such number; then warns
-/// of the rows a time read through links is missing for, counted.
+/// of the rows a time read through links is missing for, counted, less
+/// those whose date is too far to hold, which `times` says apart
+/// ([`Times::warn_far`]).
 pub(crate) async fn warn_unread(
     asker: &Asker,
     graph: &Graph,
+    times: &Times,
     source: bool,
 ) -> Result<(), CoreError> {
     for table in &graph.tables {
@@ -946,30 +1091,15 @@ pub(crate) async fn warn_unread(
             read: time.read.clone(),
             reading: TimeReading::Yyyymmdd,
         }));
-        let read = one_batch(
-            &crate::describe::ask(
-                asker,
-                DataRequest::Scan {
-                    table: numbers,
-                    columns: vec![time.read.clone()],
-                    filters: vec![
-                        Filter::NotNull {
-                            column: time.read.clone(),
-                        },
-                        Filter::IsNull {
-                            column: time.column.clone(),
-                        },
-                    ],
-                    limit: Some(1),
-                },
-            )
-            .await?,
-        )?;
-        if read.num_columns() == 0 || read.num_rows() == 0 {
+        let check = NumberCheck {
+            asker,
+            numbers: &numbers,
+            read: &time.read,
+            column: &time.column,
+        };
+        let Some(example) = check.first_no_date().await? else {
             continue;
-        }
-        let example = arrow_cast::display::array_value_to_string(read.column(0), 0)
-            .map_err(|_| internal("a whole number could not be shown"))?;
+        };
         let column = if time.steps.is_empty() {
             format!("{}.{}", table.name, time.read)
         } else {
@@ -999,6 +1129,12 @@ pub(crate) async fn warn_unread(
         else {
             continue;
         };
+        let (steps, read) = steps_up(graph, &table.name, &path)
+            .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+        let route = written_route(&table.name, &steps, &read);
+        // A time the run derives reads a date too far to hold as none, and
+        // records each such row it reads: one count reads each row once.
+        let far_before = times.far_read(&table.name, &route);
         // Count the fact relation, never its date dimension: many facts
         // may refer to one missing date, including through several hops.
         let unread = super::row_count(
@@ -1013,7 +1149,8 @@ pub(crate) async fn warn_unread(
             )
             .await?,
         )?;
-        if unread > 0 {
+        let far = times.far_read(&table.name, &route) - far_before;
+        if unread > far {
             let rows = super::row_count(
                 &crate::describe::ask(
                     asker,
@@ -1029,10 +1166,7 @@ pub(crate) async fn warn_unread(
             let rows = rows
                 .checked_add(unread)
                 .ok_or_else(|| internal("linked time row counts exceed their population"))?;
-            let (steps, read) = steps_up(graph, &table.name, &path)
-                .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
-            let route = written_route(&table.name, &steps, &read);
-            warn_missing(asker, &table.name, &route, unread, rows);
+            warn_missing(asker, &table.name, &route, unread - far, rows);
         }
     }
     Ok(())

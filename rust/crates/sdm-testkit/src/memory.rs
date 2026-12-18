@@ -120,6 +120,10 @@ pub struct Memory {
     pub tables: Vec<Table>,
     pub declared: Option<ProviderCapabilities>,
     pub asked: Arc<Mutex<Vec<DataRequest>>>,
+    /// Whether a scan returns the rows a value filter would leave out too,
+    /// as a source that does not apply it may: else such a filter is
+    /// refused.
+    pub over_returns: bool,
 }
 
 /// The requests this provider answers itself, beside `describe` and
@@ -135,6 +139,41 @@ pub const DECLARED: &[OptionalRequest] = &[
     OptionalRequest::Neighbors,
     OptionalRequest::Lookup,
 ];
+
+/// The midnight of the date `YYYYMMDD` names, in microseconds since the
+/// epoch; none where it names no date.
+fn midnight_of(number: i64) -> Option<i64> {
+    let (year, month, day) = (number / 10_000, (number / 100) % 100, number % 100);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    if day < 1 || day > days_in[usize::try_from(month - 1).ok()?] {
+        return None;
+    }
+    // Days since 1970-01-01 of a proleptic Gregorian date.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let of_era = y - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    let days = era * 146_097 + of_era_days - 719_468;
+    days.checked_mul(86_400_000_000)
+}
 
 /// A request the source fails: a table or column it does not hold.
 fn not_held() -> ProviderError {
@@ -224,6 +263,41 @@ impl Memory {
             .ok_or_else(not_held)
     }
 
+    /// The rows of the table `relation` names, with the time its relation
+    /// derives added where the provider declares derived times: a whole
+    /// number written `YYYYMMDD` of its own row read as that date's
+    /// midnight, none where it names no date.
+    fn rows(&self, relation: &Relation) -> Result<RecordBatch, ProviderError> {
+        let rows = self.table(relation)?.rows.clone();
+        let Some(time) = relation.derived_time.as_deref() else {
+            return Ok(rows);
+        };
+        if time.reading != sdm_contract::data::TimeReading::Yyyymmdd || !time.steps.is_empty() {
+            return Err(not_read());
+        }
+        let read = &named(&rows, std::slice::from_ref(&time.read))?[0];
+        let derived: TimestampMicrosecondArray = read
+            .as_primitive_opt::<Int64Type>()
+            .ok_or_else(not_read)?
+            .iter()
+            .map(|number| number.and_then(midnight_of))
+            .collect();
+        let mut fields: Vec<Field> = rows
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields.push(Field::new(
+            &time.column,
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ));
+        let mut columns = rows.columns().to_vec();
+        columns.push(Arc::new(derived));
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_failed)
+    }
+
     /// The answer to `request`, its key sets read from `keys`, the
     /// attachments its `seeds` and filters name, by id; or the source's
     /// failure.
@@ -244,7 +318,13 @@ impl Memory {
                 filters,
                 limit,
             } => {
-                let rows = project(&filtered(&self.table(table)?.rows, filters, keys)?, columns)?;
+                // A value filter left unapplied, where the source over-returns.
+                let applied: Vec<Filter> = filters
+                    .iter()
+                    .filter(|filter| !self.over_returns || filter.kind().is_none())
+                    .cloned()
+                    .collect();
+                let rows = project(&filtered(&self.rows(table)?, &applied, keys)?, columns)?;
                 Ok(match limit {
                     Some(limit) => first(&rows, *limit),
                     None => rows,

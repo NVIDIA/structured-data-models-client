@@ -94,7 +94,15 @@ impl FrameGraph {
                 .then(|| super::derived::written_route(&one.table, &one.steps, &one.read));
             let read = times.reading(route.clone()).read(asker, table, raw)?;
             if let Some(route) = &route {
-                // A date too far to hold is said apart ([`Times::warn_far`]).
+                // A date too far to hold is said apart ([`Times::warn_far`]),
+                // read again where its row was left out of the graph.
+                self.read_far_linked(
+                    asker,
+                    &times.reading(Some(route.clone())),
+                    table,
+                    one,
+                    &rows,
+                )?;
                 let missing = super::named(&read, &one.column)?.null_count() as u64;
                 super::derived::warn_missing(
                     asker,

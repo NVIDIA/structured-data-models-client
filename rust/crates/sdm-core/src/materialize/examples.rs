@@ -272,7 +272,7 @@ async fn run(
     times.text_utc |= frames.is_some();
     times.name_routes(&graph);
     super::derived::register(&asker, &graph, &times, &derived_times)?;
-    super::derived::warn_unread(&asker, &graph, frames.is_none()).await?;
+    super::derived::warn_unread(&asker, &graph, &times, frames.is_none()).await?;
     let bounded = graph
         .tables
         .iter()

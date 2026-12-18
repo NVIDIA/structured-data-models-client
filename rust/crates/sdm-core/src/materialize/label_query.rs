@@ -365,7 +365,7 @@ pub(crate) async fn extract(
     times.text_utc |= frames.is_some();
     times.name_routes(&graph);
     super::derived::register(asker, &graph, &times, &derived_times)?;
-    super::derived::warn_unread(asker, &graph, frames.is_none()).await?;
+    super::derived::warn_unread(asker, &graph, &times, frames.is_none()).await?;
     let values = if value_tables.is_empty() {
         None
     } else {
@@ -432,7 +432,8 @@ pub(crate) async fn extract(
     let bounds = if inputs.anchor_entity || bounded.is_empty() {
         None
     } else {
-        Some(time_bounds(&mut memo, &times, &bounded).await?)
+        let read = time_bounds(&mut memo, &times, &bounded).await?;
+        Some(super::dated(asker, &times, &bounded, read).await?)
     };
     let anchor = match inputs.anchor_time {
         Some(Scalar::Timestamp {

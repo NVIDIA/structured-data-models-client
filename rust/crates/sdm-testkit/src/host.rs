@@ -846,6 +846,58 @@ pub fn run_memory_over(case: &Case, memory: &Memory, root: &CompositionRoot) -> 
     )
 }
 
+/// Runs `case`'s `describe_source` over its base copied into the minimal
+/// non-SQL provider, as [`run_memory`] does, then `labels_source` over the
+/// schema described, `call` the labels call (`LabelsCall`), as the Python
+/// host makes them for `PredictiveQuery.labels`: the warnings both gave,
+/// and the run's result or the core's error.
+pub fn labels_memory(
+    case: &Case,
+    bases: &Bases,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<(Vec<Value>, std::result::Result<OperationResult, Answer>)> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: reads no data (names no describe_source)", case.id);
+    };
+    let memory = Memory::from_duckdb(&database(case, bases)?)?;
+    let source = Source::Memory(&memory, root);
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(case, spec, source, &mut log, &[])?;
+    let Answer::Described(described) = &observed.answer else {
+        return Ok((observed.warnings, Err(observed.answer)));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, _) = source.provider(&spec.provider)?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+            provider,
+            schema: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+    ]);
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok((observed.warnings, Err(error_of(&refused)?))),
+    };
+    let outcome = drive(case, &handle, source, None, &mut observed, &mut log)?;
+    Ok((observed.warnings, outcome))
+}
+
 /// What the driver ran for a replayed fetch, recorded as run: each
 /// statement the recording names on the fetch's own cursor, the last with
 /// this host's read of the answer replayed (or its failure), as the DuckDB

@@ -1729,6 +1729,12 @@ impl Times {
         self.far.count(table, column)
     }
 
+    /// How many far times of `table` this run read in `column` (as said),
+    /// a row read twice twice.
+    pub(crate) fn far_read(&self, table: &str, column: &str) -> u64 {
+        self.far.times_read(table, column)
+    }
+
     /// Whether a row whose time is too far keeps no time, for the frame
     /// graph to leave out, in place of being taken out of the batch read.
     fn blanks_far(&self) -> bool {
@@ -1926,6 +1932,45 @@ impl Times {
             .map_err(|_| internal("rows whose time is too far could not be left out"))
     }
 
+    /// A source lookup's `batch`, of `seeds` asked, read as [`Times::read`]
+    /// reads it, and the seeds whose row it left out for a time too far to
+    /// hold: entities asked for that have no usable time, as frames say.
+    fn read_lookup(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+        seeds: usize,
+    ) -> Result<(RecordBatch, BTreeSet<usize>), CoreError> {
+        let (read, far) = self.read_marking(asker, table, batch, None)?;
+        if far.is_empty() || self.blanks_far() {
+            return Ok((read, BTreeSet::new()));
+        }
+        let positions = batches(&read, seeds)?;
+        let far_seeds = far.iter().map(|&row| positions[row]).collect();
+        let kept: Vec<usize> = (0..read.num_rows())
+            .filter(|row| far.binary_search(row).is_err())
+            .collect();
+        Ok((take_batch(&read, &kept)?, far_seeds))
+    }
+
+    /// A frame's `batch` read as [`Times::read`] reads it, and its rows
+    /// whose time is too far to hold as given, where it has any: what a
+    /// time read through links to them is read from
+    /// ([`frames::FrameGraph::read_far_linked`]).
+    fn read_frame(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+    ) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
+        let (read, far) = self.read_marking(asker, table, batch.clone(), None)?;
+        let given = (!far.is_empty())
+            .then(|| take_batch(&batch, &far))
+            .transpose()?;
+        Ok((read, given))
+    }
+
     /// `batch` read as [`Times::read`] reads it, but every row kept, one
     /// whose time is too far with none: for a caller holding the batch's
     /// row positions. `order` is a text column's reading, where known.
@@ -1977,6 +2022,10 @@ impl Times {
                 }
             }
         }
+        // A row is far once, where its time and the column it is derived
+        // from both are.
+        far.sort_unstable();
+        far.dedup();
         if let Some(time) = table.time_column.as_deref()
             && !far.is_empty()
         {
@@ -2009,8 +2058,9 @@ impl Times {
 
     /// Column `name` of `table` read to a zone-less timestamp, or `None`
     /// when it is one already or of a type no reading takes. A time too far
-    /// to hold in the table's time column is given none and its row pushed
-    /// to `far`; in any other column it is refused.
+    /// to hold in the table's time column, or in the column of its own that
+    /// time is derived from, is given none and its row pushed to `far`; in
+    /// any other column it is refused.
     fn column(
         &self,
         asker: &Asker,
@@ -2020,7 +2070,9 @@ impl Times {
         order: Option<sdm_engine::time::text::Order>,
         far: &mut Vec<usize>,
     ) -> Result<Option<ArrayRef>, CoreError> {
-        let timed = table.time_column.as_deref() == Some(name);
+        let timed = table.time_column.as_deref().is_some_and(|time| {
+            time == name || names::derived_time_written(time).as_deref() == Some(name)
+        });
         let mut beyond = |row: usize, refused: CoreError| -> Result<Option<i64>, CoreError> {
             if timed {
                 far.push(row);
@@ -3779,6 +3831,8 @@ impl LookupKeys<'_> {
 /// `counted`: whether the schema counts the table's repeated keys; a key
 /// several rows hold in a table it does not count is read as the row the
 /// source gives.
+/// A seed of `far` whose row is not found had its row left out for a time too
+/// far to hold, and is recorded as having no usable time.
 fn checked_lookup(
     entity: &Table,
     key: &str,
@@ -3786,6 +3840,7 @@ fn checked_lookup(
     requested: &LookupKeys,
     missing: &mut keys::MissingEntities,
     counted: bool,
+    far: &BTreeSet<usize>,
 ) -> Result<Vec<usize>, CoreError> {
     let start = requested.prefix();
     let examples_total = requested.seeds.len();
@@ -3859,7 +3914,7 @@ fn checked_lookup(
         .collect();
     if found.len() != examples_total {
         for at in (0..examples_total).filter(|at| !found.contains(at)) {
-            requested.record(&entity.name, missing, at, false)?;
+            requested.record(&entity.name, missing, at, far.contains(&at))?;
         }
     }
     Ok(positions)
@@ -4920,7 +4975,7 @@ pub(crate) async fn one(
     read_times.text_utc |= frames.is_some();
     read_times.name_routes(&graph);
     derived::register(asker, &graph, &read_times, &derived_times)?;
-    derived::warn_unread(asker, &graph, frames.is_none()).await?;
+    derived::warn_unread(asker, &graph, &read_times, frames.is_none()).await?;
     // Each table of values built once, over the rows of the columns linked
     // to it, and the graph read through it from here on.
     let values = if value_tables.is_empty() {
@@ -5298,7 +5353,7 @@ pub(crate) async fn one(
                             .ok_or_else(|| internal("a values seed exceeds u128"))?,
                     )?
                 } else {
-                    let rows = read_times.read(
+                    let (rows, far) = read_times.read_lookup(
                         asker,
                         entity,
                         one_batch(
@@ -5313,11 +5368,14 @@ pub(crate) async fn one(
                             )
                             .await?,
                         )?,
+                        context.len(),
                     )?;
-                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted)?;
+                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted, &far)?;
                     if let Some(error) =
                         missing.error(&entity.name, Some(&key), requested.field, || None)
                     {
+                        // A row left out for a date too far to hold is said.
+                        read_times.warn_far_counted(asker).await;
                         return Err(error);
                     }
                     rows
@@ -6159,7 +6217,7 @@ pub(crate) async fn one(
             original: &original,
             field: "indices",
         };
-        let looked_up = if let Some(frames) = &frames {
+        let (looked_up, far) = if let Some(frames) = &frames {
             let Some(rows) =
                 frames.lookup_requested(entity, &all_keys, &entity_read, |at, time| {
                     requested.record(&entity.name, &mut missing, at, time)
@@ -6167,9 +6225,9 @@ pub(crate) async fn one(
             else {
                 continue;
             };
-            rows
+            (rows, BTreeSet::new())
         } else {
-            read_times.read(
+            read_times.read_lookup(
                 asker,
                 entity,
                 one_batch(
@@ -6184,10 +6242,18 @@ pub(crate) async fn one(
                     )
                     .await?,
                 )?,
+                all_keys.len(),
             )?
         };
-        let positions =
-            checked_lookup(entity, &key, &looked_up, &requested, &mut missing, counted)?;
+        let positions = checked_lookup(
+            entity,
+            &key,
+            &looked_up,
+            &requested,
+            &mut missing,
+            counted,
+            &far,
+        )?;
         if !missing.is_empty() {
             // Finish checking subsequent batches, but the request can no longer be sent.
             continue;
@@ -6363,6 +6429,8 @@ pub(crate) async fn one(
             .as_ref()
             .and_then(frames::FrameGraph::dropped_summary)
     }) {
+        // A row left out for a date too far to hold is said.
+        read_times.warn_far_counted(asker).await;
         return Err(error);
     }
     // The rows each link of the routes leaves unlinked, said once the run
@@ -6392,6 +6460,42 @@ pub(crate) async fn one(
     // No time, or each entity's own: no one anchor to say.
     let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
     Ok(Gathered::Request(gathered, source_query, report, anchor))
+}
+
+/// `bounds`, read of the tables `bounded`. Where none of them holds a
+/// time the engine can hold, the refusal frames give a table with no
+/// usable time, naming the first table and counting its rows; the rows
+/// `times` met with a time too far to hold are said first.
+async fn dated(
+    asker: &Asker,
+    times: &Times,
+    bounded: &[&Table],
+    bounds: Bounds,
+) -> Result<Bounds, CoreError> {
+    let Some(table) = bounded.first().filter(|_| bounds.min == TIME_MAX) else {
+        return Ok(bounds);
+    };
+    times.warn_far_counted(asker).await;
+    let counted = DataRequest::CountRows {
+        table: table.source.clone(),
+        filters: Vec::new(),
+    };
+    let rows = row_count(&ask(asker, counted).await?)?;
+    let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
+    Err(CoreError::new(
+        Sentence::FrameNoValidRows,
+        "no table bounding the data holds a time the engine can hold",
+    )
+    .with_field("table", Detail::text(&table.name))
+    .with_field("input_rows", count(rows))
+    .with_field("output_rows", count(0))
+    .with_field("null_primary_key_rows", count(0))
+    .with_field("duplicate_primary_key_rows", count(0))
+    .with_field("null_time_rows", count(rows))
+    .with_field(
+        "requirements",
+        Detail::text("primary key and time column pairs"),
+    ))
 }
 
 /// The refusal of a query that does not resolve against the schema, with
@@ -6494,6 +6598,7 @@ async fn anchors_checked(
         None if bounded.is_empty() => TIME_MIN,
         None => {
             let read = time_bounds(memo, read_times, bounded).await?;
+            let read = dated(asker, read_times, bounded, read).await?;
             let max = read.max;
             bounds = Some(read);
             max
@@ -6527,7 +6632,10 @@ async fn anchors_checked(
         Some(bounds) => Some(bounds),
         None if confirmed_coverage => None,
         None if bounded.is_empty() => None,
-        None => Some(time_bounds(memo, read_times, bounded).await?),
+        None => {
+            let read = time_bounds(memo, read_times, bounded).await?;
+            Some(dated(asker, read_times, bounded, read).await?)
+        }
     };
     if let Some(bounds) = &bounds
         && !confirmed_coverage
