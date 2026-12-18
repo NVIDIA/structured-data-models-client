@@ -178,6 +178,7 @@ request = PredictiveQuery(
 ).materialize(indices=[1, 2])
 ```
 
+The rows of `Days`, a date lookup table, are not counted as events: the table is only read for each order's date.
 With one route to the date's table, `ON Days.Date` is enough; the path is needed only where several routes reach that table.
 Without `ON`, the query is refused, and the message suggests the date to name.
 
@@ -292,6 +293,11 @@ Compared with a date, that `MIN` or `MAX` is a yes-or-no question:
 ```text
 PREDICT MAX(Sales.SaleDate, 0, 30, days) > 2024-03-15 FOR EACH Customers.CustomerKey
 ```
+
+`FIRST` and `LAST` take the value of the window's earliest and latest row.
+Of rows at the same time, `FIRST` takes the least value and `LAST` the greatest, whatever order the rows arrive in.
+Text is ordered by code point, so capitals come before small letters.
+Numbers are ordered by value, and false comes before true.
 
 `SUM` and `AVG` refuse an ID column, keys and foreign keys included.
 A number that is one part of a key of several columns is summed, though it is an ID, unless it is also a foreign key of one column.
