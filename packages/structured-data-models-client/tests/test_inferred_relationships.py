@@ -20,7 +20,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from sdm_client import Schema
+from sdm_client import Schema, SDMWarning
 from sdm_client.errors import StructuredDataError
 
 
@@ -374,13 +374,15 @@ def test_a_composite_key_is_named_as_the_columns_it_is():
         {'a': [1, 2, None, 4] * 5, 'b': range(20), 'v': [1.0] * 20}
     )
 
-    with pytest.raises(StructuredDataError) as raised:
+    # A row with a missing part is no key: the key is kept, the rows
+    # counted in a warning (`composite-key-fixes.md`, rule 1).
+    with pytest.warns(SDMWarning) as caught:
         Schema.from_data({'t': frame}, primary_keys={'t': ['a', 'b']})
 
-    said = str(raised.value)
+    said = ' '.join(str(w.message) for w in caught)
     assert 't.a.b' not in said
     assert "the primary key of 't'" in said
-    assert "in 'a'" in said
+    assert "'a' and 'b'" in said
 
 
 def test_a_single_column_key_is_still_named_plainly():

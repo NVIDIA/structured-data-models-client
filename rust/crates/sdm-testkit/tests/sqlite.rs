@@ -15,6 +15,9 @@ use sdm_testkit::sql_source::SqlSource;
 use sdm_testkit::{bases, case};
 use serde_json::{Value, json};
 
+#[path = "support/shop_assertions.rs"]
+mod shop_assertions;
+
 const DATABASE: &str = "sqlite";
 
 fn relation(parts: &[&str]) -> Relation {
@@ -22,6 +25,9 @@ fn relation(parts: &[&str]) -> Relation {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
+        derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -143,16 +149,20 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
     let loaded = case::load(&[contract.join("cases/s1/base.regression.json")]).unwrap();
     let bases = bases::load(&contract.join("bases.yaml")).unwrap();
     let observed = host::run_sqlite(&loaded[0].case, &bases, &root()).unwrap();
-    assert!(matches!(observed.answer, Answer::Predicted(_)));
+    let Answer::Predicted(predicted) = &observed.answer else {
+        panic!("expected a prediction, got {:?}", observed.answer);
+    };
+    shop_assertions::assert_shop_history(&predicted["body"]);
     // Each table's catalog, keys and preview are read again at materialize;
     // the sampler's index read of each table is the keys' own statement,
-    // which the kit answers once a run.
+    // which the kit answers once a run. Text-clock inference replays four
+    // scoped reads (two clock scans, labels, history), with no extra refresh.
     let refreshes = observed
         .fetches
         .iter()
         .filter(|f| f["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
-    assert_eq!((observed.fetches.len(), refreshes), (22, 6));
+    assert_eq!((observed.fetches.len(), refreshes), (26, 6));
     let driver = observed.driver.as_ref().expect("a driver record");
     let statements = driver["capture"]["statements"].as_array().unwrap();
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
@@ -162,58 +172,167 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 12, 0)
+        (10, 16, 0)
     );
-    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(22));
+    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(26));
 
-    assert_eq!(driver["capture"]["bindings"].as_array().unwrap().len(), 3);
-    let planned = |wanted: &dyn Fn(&Value) -> bool| {
-        let found: Vec<_> = observed
+    let bindings = driver["capture"]["bindings"].as_array().unwrap();
+    assert_eq!(
+        bindings.len(),
+        5,
+        "labels twice, entity once, history twice"
+    );
+    assert_eq!(driver["query_log"]["bindings"], 5);
+    assert_eq!(driver["query_log"]["differing"], json!([]));
+    let fetched = |wanted: &dyn Fn(&Value) -> bool| {
+        observed
             .fetches
             .iter()
             .filter(|f| wanted(&f["request"]))
-            .collect();
-        assert_eq!(found.len(), 1, "one such read");
-        found[0]["plan"]["statements"].clone()
+            .collect::<Vec<_>>()
     };
+    for (filters, sql) in [
+        (json!([]), r#"SELECT "ts" FROM "orders""#),
+        (
+            json!([{"filter": "not_null", "column": "ts"}]),
+            r#"SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL"#,
+        ),
+    ] {
+        let scans = fetched(&|r| r["request"] == "scan" && r["filters"] == filters);
+        assert_eq!(scans.len(), 2, "clock inference and its replay");
+        assert_eq!(scans[0], scans[1], "replay the same clock scope");
+        assert_eq!(scans[0]["request"]["table"]["source"], json!(["orders"]));
+        assert_eq!(scans[0]["request"]["columns"], json!(["ts"]));
+        assert!(scans[0]["request"]["limit"].is_null());
+        assert_eq!(
+            scans[0]["plan"]["statements"],
+            json!([{"dialect": "sqlite", "text": sql, "params": []}])
+        );
+    }
+    assert_eq!(fetched(&|r| r["request"] == "sample_entities").len(), 1);
+    let lookups = fetched(&|r| r["request"] == "lookup");
+    assert_eq!(lookups.len(), 1, "the clock-free root is read once");
+    let lookup = lookups[0];
+    let lookup_parameter = &lookup["plan"]["statements"][0]["params"][0];
+    let lookup_relation = lookup_parameter["relation"].as_str().unwrap();
+    let lookup_attachment = lookup["request"]["seeds"]["attachment"].as_u64().unwrap();
     assert_eq!(
-        planned(&|r| r["request"] == "lookup"),
+        lookup["plan"]["statements"],
         json!([{
             "dialect": "sqlite",
-            "text": r#"SELECT s."batch" AS "__kumo_batch__", (SELECT COUNT(*) FROM "users" WHERE "user_id" == s."key") AS "__kumo_matches__", t."user_id", t."age", t."country"
-FROM temp."__sdm_seeds_19f857a1097d1e84__" s
+            "text": format!(r#"SELECT s."batch" AS "__kumo_batch__", (SELECT COUNT(*) FROM "users" WHERE "user_id" == s."key") AS "__kumo_matches__", t."user_id", t."age", t."country"
+FROM temp."{lookup_relation}" s
 JOIN "users" t
   ON t.rowid = (
     SELECT rowid
     FROM "users"
     WHERE "user_id" == s."key"
     LIMIT 1
-)"#,
-            "params": [key_set(2, "__sdm_seeds_19f857a1097d1e84__", &[])],
+)"#),
+            "params": [key_set(lookup_attachment, lookup_relation, &[])],
         }])
     );
+    let instances: usize = ["context", "predict"]
+        .iter()
+        .map(|side| {
+            predicted["body"][side]["instance_table"]["rows"]
+                .as_array()
+                .unwrap()
+                .len()
+        })
+        .sum();
+    let bound = |fetch: &Value| {
+        let parameter = &fetch["plan"]["statements"][0]["params"][0];
+        assert_eq!(parameter["keys"], fetch["request"]["seeds"]);
+        let bound: Vec<_> = bindings
+            .iter()
+            .filter(|binding| binding["name"] == parameter["relation"])
+            .collect();
+        assert_eq!(bound.len(), 1, "one binding for each keyed read");
+        assert_eq!(bound[0]["stage"], "materialize");
+        assert_eq!(bound[0]["values"]["unencodable"], json!([]));
+        bound[0]
+    };
+    assert_eq!(bound(lookup)["rows"], instances);
     assert_eq!(
-        planned(&|r| r["request"] == "neighbors" && !r["per_seed"].is_null()),
-        json!([{
-            "dialect": "sqlite",
-            "text": r#"SELECT s."batch" AS "__kumo_batch__", t."order_id", t."user_id", t."price", t."ts"
-FROM temp."__sdm_seeds_0086307c4757992b__" s
-JOIN "orders" t
-ON t.rowid IN (
-  SELECT rowid
-  FROM "orders"
-  WHERE "user_id" = s."key"
-  AND "ts" <= substr(s."time", 1, 10) || ' ' || substr(s."time", 12, 8)
-  ORDER BY "ts" DESC, "order_id"
-  LIMIT 32
-)
-ORDER BY "__kumo_batch__", t."ts" DESC, t."order_id""#,
-            "params": [key_set(3, "__sdm_seeds_0086307c4757992b__", &[json!({
-                "name": "time",
-                "type": {"type": "timestamp", "unit": "ns", "zone": null},
-                "nullable": false,
-                "metadata": {"sdm:stored_time": "2023-01-01 00:00:00"},
-            })])],
-        }])
+        bound(lookup)["schema"],
+        json!([{"name": "key", "type": "int64"}, {"name": "batch", "type": "int64"}])
     );
+    for (columns, projection, clocks, rows) in [
+        (
+            json!(["price", "ts"]),
+            r#"t."price", t."ts""#,
+            vec!["end", "start"],
+            8,
+        ),
+        (
+            json!(["order_id", "price", "ts"]),
+            r#"t."order_id", t."price", t."ts""#,
+            vec!["time"],
+            instances,
+        ),
+    ] {
+        let reads = fetched(&|r| r["request"] == "neighbors" && r["columns"] == columns);
+        assert_eq!(reads.len(), 2, "clock inference and its keyed replay");
+        let normalized = |fetch: &Value| {
+            let mut request = fetch["request"].clone();
+            request["seeds"]
+                .as_object_mut()
+                .unwrap()
+                .remove("attachment");
+            request
+        };
+        assert_eq!(normalized(reads[0]), normalized(reads[1]));
+        assert_ne!(
+            reads[0]["request"]["seeds"]["attachment"],
+            reads[1]["request"]["seeds"]["attachment"]
+        );
+        // The replay must bind exactly the same keys, batches and cutoffs.
+        assert_eq!(bound(reads[0])["values"], bound(reads[1])["values"]);
+        let more: Vec<_> = clocks
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "type": {"type": "timestamp", "unit": "ns", "zone": null},
+                    "nullable": false,
+                })
+            })
+            .collect();
+        let mut schema = vec![
+            json!({"name": "key", "type": "int64"}),
+            json!({"name": "batch", "type": "int64"}),
+        ];
+        schema.extend(
+            clocks
+                .iter()
+                .map(|name| json!({"name": name, "type": "timestamp[ns]"})),
+        );
+        for fetch in reads {
+            let request = &fetch["request"];
+            assert_eq!(request["table"]["source"], json!(["orders"]));
+            assert_eq!(request["key"], json!(["user_id"]));
+            // Raw text clocks stay out of SQL time predicates and ordering.
+            // The history oracle checks parsed windows and newest-first rows.
+            for field in ["window", "per_seed", "order"] {
+                assert!(request[field].is_null(), "raw neighbors {field}");
+            }
+            let parameter = &fetch["plan"]["statements"][0]["params"][0];
+            let relation = parameter["relation"].as_str().unwrap();
+            let attachment = request["seeds"]["attachment"].as_u64().unwrap();
+            assert_eq!(
+                fetch["plan"]["statements"],
+                json!([{
+                    "dialect": "sqlite",
+                    "text": format!(r#"SELECT s."batch" AS "__kumo_batch__", {projection}
+FROM temp."{relation}" s
+JOIN "orders" t
+  ON t."user_id" = s."key""#),
+                    "params": [key_set(attachment, relation, &more)],
+                }])
+            );
+            assert_eq!(bound(fetch)["schema"], json!(schema));
+            assert_eq!(bound(fetch)["rows"], rows);
+        }
+    }
 }

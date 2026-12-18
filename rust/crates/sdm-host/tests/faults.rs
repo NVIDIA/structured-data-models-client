@@ -29,7 +29,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use sdm_contract::data::{AttachmentId, DataRequest, ExpectedSchema, FetchPlan};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
-    Operation, Predict, ProfileName, ProfileSpec, QuerySchema, REQUEST_STATE_VERSION, RequestState,
+    HeldSchema, Operation, Predict, ProfileName, ProfileSpec, REQUEST_STATE_VERSION, RequestState,
     ValidateQuery,
 };
 use sdm_contract::run::{FetchOutcome, FetchReply, ModelOutcome, ModelReply, ReplyId, StartRun};
@@ -57,6 +57,7 @@ fn start_message(operation: Operation) -> Vec<u8> {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         },
         operation,
     })))
@@ -444,7 +445,8 @@ fn an_unreadable_attachment_s_message_is_checked_before_the_run_changes() {
         (AttachmentId(1), json(&"PREDICT t.c FOR EACH t.id")),
         (
             AttachmentId(2),
-            json(&QuerySchema {
+            json(&HeldSchema {
+                inference: None,
                 tables: vec![],
                 links: vec![],
             }),
@@ -546,7 +548,8 @@ fn canaries_reach_no_error() {
         },
     });
     let good = String::from_utf8(start_message(validate.clone())).unwrap();
-    let query_schema = json(&QuerySchema {
+    let query_schema = json(&HeldSchema {
+        inference: None,
         tables: vec![],
         links: vec![],
     });
@@ -851,6 +854,7 @@ fn a_test_only_panic_s_payload_is_the_canary() {
                     strftime_pads_year: false,
                 },
                 date_literal_range: None,
+                memory: None,
             },
             operation: Operation::Test(TestOperation::Panic {
                 at: PanicAt::Body,

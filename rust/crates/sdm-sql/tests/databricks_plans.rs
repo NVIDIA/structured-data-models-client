@@ -61,7 +61,7 @@ fn catalog_values_are_bound_and_foreign_key_roles_have_distinct_labels() {
             assert!(
                 statement
                     .text
-                    .contains("ccu.column_name AS referenced_column")
+                    .contains("rk.column_name AS referenced_column")
             );
         }
     }
@@ -179,5 +179,82 @@ fn keyed_reads_unpack_the_bound_json_parameter_by_position() {
             panic!("key parameter")
         };
         assert_eq!(keys.attachment.0, 7);
+    }
+}
+
+#[test]
+fn the_key_reader_orders_each_constraint_s_columns() {
+    let statements = plan(&DataRequest::Describe {
+        tables: vec![relation(&["main", "shop", "offers"])],
+        part: DescribePart::Keys,
+    });
+    assert_eq!(
+        statements.last().unwrap().text,
+        "SELECT tc.constraint_type, tc.constraint_name,\n       kcu.column_name\nFROM `main`.information_schema.table_constraints tc\nJOIN `main`.information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nWHERE tc.table_schema = lower(?)\n  AND tc.table_name = lower(?)\n  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')\nORDER BY tc.constraint_name, kcu.ordinal_position"
+    );
+}
+
+#[test]
+fn the_foreign_key_reader_pairs_columns_by_their_place_in_the_key() {
+    let statements = plan(&DataRequest::Describe {
+        tables: vec![relation(&["main", "shop", "lines"])],
+        part: DescribePart::ForeignKeys,
+    });
+    assert_eq!(
+        statements.last().unwrap().text,
+        "SELECT tc.constraint_name, kcu.column_name AS source_column,\n       rk.table_catalog, rk.table_schema,\n       rk.table_name, rk.column_name AS referenced_column\nFROM `main`.information_schema.table_constraints tc\nJOIN `main`.information_schema.referential_constraints rc\n  ON tc.constraint_catalog = rc.constraint_catalog\n AND tc.constraint_schema = rc.constraint_schema\n AND tc.constraint_name = rc.constraint_name\nJOIN `main`.information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nJOIN `main`.information_schema.key_column_usage rk\n  ON rc.unique_constraint_catalog = rk.constraint_catalog\n AND rc.unique_constraint_schema = rk.constraint_schema\n AND rc.unique_constraint_name = rk.constraint_name\n AND rk.ordinal_position = kcu.position_in_unique_constraint\nWHERE tc.constraint_type = 'FOREIGN KEY'\n  AND tc.table_schema = lower(?)\n  AND tc.table_name = lower(?)\nORDER BY tc.constraint_name, kcu.ordinal_position"
+    );
+}
+
+#[test]
+fn a_key_of_several_columns_unpacks_each_part_by_its_own_type() {
+    for kind in ["lookup", "neighbors"] {
+        let mut input = serde_json::json!({
+            "request":kind,"table":{"source":["main","shop","offers"]},
+            "key":["offer_id","price","day","at"],"columns":["offer_id","listed"],
+            "seeds":{"attachment":7,"columns":[
+                {"name":"key_1","nullable":false,"type":{"type":"int64"}},
+                {"name":"key_2","nullable":false,"type":{"type":"decimal128","precision":10,"scale":2}},
+                {"name":"key_3","nullable":false,"type":{"type":"date32"}},
+                {"name":"key_4","nullable":false,"type":{"type":"timestamp","unit":"us","zone":"UTC"}},
+                {"name":"batch","nullable":false,"type":{"type":"int64"}}
+            ]}
+        });
+        if kind == "neighbors" {
+            input["order"] = serde_json::Value::Null;
+            input["per_seed"] = serde_json::Value::Null;
+            input["window"] = serde_json::Value::Null;
+        }
+        let request = serde_json::from_value(input).unwrap();
+        let statements = plan(&request);
+        let statement = statements
+            .iter()
+            .find(|s| {
+                s.params
+                    .iter()
+                    .any(|p| matches!(p, SqlParam::KeySet { .. }))
+            })
+            .unwrap();
+        assert!(
+            statement.text.starts_with(
+                "WITH TMP AS (\n  SELECT CAST(pos AS BIGINT) AS `batch`, col.key_1 AS `key_1`, CAST(col.key_2 AS DECIMAL(10, 2)) AS `key_2`, CAST(col.key_3 AS DATE) AS `key_3`, CAST(CONCAT(col.key_4, 'Z') AS TIMESTAMP) AS `key_4`\n  FROM posexplode(from_json(?, 'array<struct<key_1:bigint,key_2:string,key_3:string,key_4:string>>'))\n)\n"
+            ),
+            "{kind}: {}",
+            statement.text
+        );
+        for (column, seed) in [
+            ("offer_id", "key_1"),
+            ("price", "key_2"),
+            ("day", "key_3"),
+            ("at", "key_4"),
+        ] {
+            assert!(
+                statement
+                    .text
+                    .contains(&format!("t.`{column}` = s.`{seed}`")),
+                "{kind} joins {column}: {}",
+                statement.text
+            );
+        }
     }
 }

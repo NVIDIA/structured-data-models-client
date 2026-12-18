@@ -1235,6 +1235,161 @@
             "total"
           ]
         }
+      },
+      {
+        "name": "optimized-relations",
+        "wire": {
+          "request": "scan",
+          "table": {
+            "source": [
+              "values"
+            ],
+            "group": {
+              "columns": [
+                "value",
+                "count",
+                "first"
+              ],
+              "sides": [
+                {
+                  "table": {
+                    "source": [
+                      "events"
+                    ],
+                    "mask": {
+                      "column": "category",
+                      "columns": [
+                        "category",
+                        "day"
+                      ],
+                      "filter": {
+                        "filter": "key_in",
+                        "columns": [
+                          "category"
+                        ],
+                        "keys": {
+                          "attachment": 3,
+                          "columns": [
+                            {
+                              "name": "key",
+                              "type": {
+                                "type": "int64"
+                              },
+                              "nullable": true
+                            },
+                            {
+                              "name": "batch",
+                              "type": {
+                                "type": "int64"
+                              },
+                              "nullable": false
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "columns": [
+                    "category",
+                    "day"
+                  ],
+                  "members": true
+                }
+              ],
+              "cutoff": 1700000000000000000,
+              "stored": {
+                "t": "utf8",
+                "v": "2023-11-14"
+              },
+              "binary_order": true,
+              "floats": true
+            },
+            "derived_time": {
+              "column": "clock",
+              "steps": [
+                {
+                  "link": "date_id",
+                  "table": {
+                    "source": [
+                      "dates"
+                    ]
+                  },
+                  "key": "id"
+                }
+              ],
+              "read": "day",
+              "reading": "yyyymmdd"
+            }
+          },
+          "columns": [
+            "value",
+            "count",
+            "first",
+            "clock"
+          ],
+          "filters": [],
+          "limit": null
+        }
+      },
+      {
+        "name": "path-totals",
+        "wire": {
+          "request": "path_totals",
+          "path": {
+            "seeds": {
+              "attachment": 3,
+              "columns": [
+                {
+                  "name": "key",
+                  "type": {
+                    "type": "int64"
+                  },
+                  "nullable": true
+                },
+                {
+                  "name": "batch",
+                  "type": {
+                    "type": "int64"
+                  },
+                  "nullable": false
+                }
+              ]
+            },
+            "hops": [
+              {
+                "table": {
+                  "source": [
+                    "users"
+                  ]
+                },
+                "key": "id",
+                "column": "group_id"
+              }
+            ],
+            "climb": 1,
+            "table": {
+              "source": [
+                "events"
+              ]
+            },
+            "key": "group_id",
+            "window": {
+              "column": "day",
+              "lower": {
+                "seed_column": "start",
+                "inclusive": false
+              },
+              "upper": {
+                "seed_column": "end",
+                "inclusive": true
+              }
+            }
+          },
+          "total": {
+            "aggregation": "sum",
+            "column": "amount"
+          }
+        }
       }
     ],
     "capabilities": [
@@ -1312,6 +1467,21 @@
           "text_times": "value_by_value",
           "null_order": null,
           "index_advice": "single_column"
+        }
+      },
+      {
+        "name": "optimized-non-sql",
+        "wire": {
+          "optional": [],
+          "max_keys_per_request": null,
+          "sampling": "seeded_stable",
+          "max_seed": 9223372036854775807,
+          "text_times": null,
+          "null_order": "last",
+          "index_advice": null,
+          "grouped_relations": true,
+          "derived_times": true,
+          "join_paths": true
         }
       }
     ],

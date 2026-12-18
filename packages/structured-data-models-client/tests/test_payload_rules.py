@@ -275,7 +275,7 @@ def test_classification_labels_and_leakage_follow_source_rows(
         if not temporal:
             count = source.execute('SELECT COUNT(*) FROM users').fetchone()[0]
             assert len(context) == count - len(set(requested))
-            assert got['metadata']['num_context_examples'] == count
+            assert got['metadata']['num_context_examples'] == len(context)
             assert _leaked(got['notices']) == [len(set(requested))]
 
 

@@ -47,6 +47,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> DescribedColumn {
         },
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -124,6 +126,7 @@ fn held(description: &SourceDescription) -> HeldSchema {
                         name: c.name.clone(),
                         dtype: Some(c.dtype.wire_name().into()),
                         stype: c.stype,
+                        timestamp_format: c.timestamp_format.clone(),
                         stype_before_key: c.stype_before_key,
                         source: Some(SourceFacts {
                             relation: t.source.clone(),

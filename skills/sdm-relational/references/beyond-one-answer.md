@@ -67,9 +67,11 @@ without an `outputs=` argument.
 
 `candidates` is the set to rank: every value an entity might reach, as a
 Series or a plain list. It is required, and the refusal names it if you forget.
-Each candidate costs a call, so the 200-call fan-out is counted in candidates,
-not in `k`.
-
+The client prepares one binary question per distinct supplied candidate.
+With the same schema, `LIST_DISTINCT(items.kind, 0, 30, days)` follows
+each user's orders to their items. Supply the category values from `items['kind']`
+as candidates. A channel recorded directly on orders can be ranked the same way.
+`RANK TOP k` can return more than 20 when enough candidates can be scored.
 
 A candidate whose gathered context holds only one answer cannot be scored, so
 it is left out of the ranking and named on `result.unscored_candidates`, with a
@@ -80,7 +82,9 @@ survive — so a short list means check `result.unscored_candidates`, and a full
 one does not mean every candidate was considered.
 
 A forecast asks the same question over several future windows, one call per
-step, and gives a row per entity per step. The clause goes after the target:
+step, and gives a row per entity per step. The maximum is 10,000 steps.
+Python callers can lower `sdm_client.decompose.MOST_PARTS` to set a smaller call budget.
+The clause goes after the target:
 
 ```python
 request = PredictiveQuery(

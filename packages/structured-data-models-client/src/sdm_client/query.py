@@ -42,7 +42,7 @@ from sdm_client.decompose import (
 )
 from sdm_client.errors import MissingExtraError, StructuredDataError
 from sdm_client.materializers import RelationalMaterializer
-from sdm_client.models import RELATIONAL_LIMITS, Model, spec_for
+from sdm_client.models import Model, spec_for
 from sdm_client.request import Request
 from sdm_client.schema import _MAX_CATEGORICAL_CARDINALITY as _MAX_CATEGORICAL
 from sdm_client.schema import Schema
@@ -84,6 +84,16 @@ class PredictiveQuery:
     Args:
         query: PQL query text.
         data: A schema or mapping of table names to DataFrames.
+        via: The link columns the query's paths must use, each
+            ``'table.column'``, where two tables are joined by more than one
+            path. Parallel relationships require a choice here or a link named
+            in ``FOR EACH``. Rankings also require a choice between competing
+            event paths. Other equally preferred routes use the path most rows
+            follow and warn with the ``via`` for each alternative.
+        window_on: The table whose time a window in the target counts by,
+            where several tables on the query's path have a time, e.g.
+            ``window_on='orders'``. Where exactly one does, it is used and
+            this need not be given.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -93,12 +103,32 @@ class PredictiveQuery:
         self,
         query: str,
         data: Schema | Mapping[str, pd.DataFrame],
+        *,
+        via: Sequence[str] | None = None,
+        window_on: str | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
+        if via is not None and (
+            isinstance(via, str)
+            or not isinstance(via, Sequence)
+            or not all(isinstance(v, str) and v.strip() for v in via)
+        ):
+            raise StructuredDataError(
+                "via must be a list of link columns, such as ['orders.store_id']",
+                code='INVALID_REQUEST',
+            )
         self.text = query
+        self.via: tuple[str, ...] = () if via is None else tuple(via)
+        if window_on is not None and (
+            not isinstance(window_on, str) or not window_on.strip()
+        ):
+            raise StructuredDataError(
+                'window_on must be a table name or None', code='INVALID_REQUEST'
+            )
+        self.window_on = window_on
         self.schema = (
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
@@ -136,12 +166,15 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
+            self.via,
+            self.window_on,
         )
 
     def materialize(
         self,
         *,
         indices: Sequence[Any] | None = None,
+        context_indices: Sequence[Any] | None = None,
         predict: pd.DataFrame | None = None,
         num_context_samples: int | None = None,
         model: str | Model | None = None,
@@ -175,6 +208,10 @@ class PredictiveQuery:
                 call per part and is refused rather than batched.
             predict: Rows supplied directly for scoring. Supported for
                 single-table schemas and mutually exclusive with ``indices``.
+            context_indices: Optional keys eligible to provide labelled
+                context. Selected rows still need a label and must pass the
+                query's filters. Scored rows are excluded for static targets.
+                Omitted, the existing context selection is unchanged.
             num_context_samples: For ``indices`` requests, the maximum number
                 of labelled context rows to use. Capped at what the endpoint
                 accepts. When omitted, a single-table request uses every
@@ -194,7 +231,11 @@ class PredictiveQuery:
                 regression's prediction reports of its predicted distribution,
                 ``'median'`` (the default) or ``'mean'``; and
                 ``rows_per_call``: how many entities one call scores, 10,000
-                by default, taken as asked.
+                by default, taken as asked. ``data_coverage`` maps table names
+                to confirmed recording intervals, each a pair of ISO date or
+                timestamp strings with an inclusive start and exclusive end.
+                Temporal context uses complete intervals without changing
+                forecast dates. An incomplete explicit context date is refused.
 
         Returns:
             A:class:`~sdm_client.Request` carrying the data.
@@ -220,6 +261,32 @@ class PredictiveQuery:
             or len(self.schema) > 1
             or bool(self.schema.relationships)
         )
+        asked = None
+        route_refusal = None
+        if (
+            not relational
+            and (indices is None) != (predict is None)
+            and any(
+                isinstance(table.primary_key, (tuple, list))
+                and len(table.primary_key) > 1
+                for table in self.schema.tables.values()
+            )
+        ):
+            # Only a declared tuple key can select this route. The core's
+            # existing validation decides whether the query actually names it.
+            try:
+                asked = self._resolve(TABULAR, route_composite=True)
+            except StructuredDataError as error:
+                # Routing must not move an ordinary call's argument refusal
+                # behind an invalid query just because its table has a tuple key.
+                route_refusal = error
+            if asked is not None and asked.composite_entity:
+                if spec is not None:
+                    raise StructuredDataError(
+                        'A composite entity query requires KumoRelational.',
+                        code='UNSUPPORTED_REQUEST',
+                    )
+                relational = True
         if in_place and predict is not None and relational:
             raise StructuredDataError(
                 'predict= carries rows, and a schema over tables in their '
@@ -247,7 +314,10 @@ class PredictiveQuery:
             options=options,
             bounded_by_the_core=relational,
         )
-        asked = self._resolve(RELATIONAL if relational else TABULAR)
+        if route_refusal is not None:
+            raise route_refusal
+        if asked is None:
+            asked = self._resolve(RELATIONAL if relational else TABULAR)
         if relational:
             # The call's own checks first, as for any relational query.
             if task is not None:
@@ -256,6 +326,7 @@ class PredictiveQuery:
             return self._on_the_core(
                 asked,
                 indices=indices,
+                context_indices=context_indices,
                 num_context_samples=num_context_samples,
                 candidates=candidates,
                 options=options,
@@ -274,6 +345,7 @@ class PredictiveQuery:
                 self.schema,
                 asked,
                 indices=indices,
+                context_indices=context_indices,
                 predict=predict,
                 num_context_samples=num_context_samples,
                 task=task,
@@ -425,6 +497,7 @@ class PredictiveQuery:
         asked: CoreQuery,
         *,
         indices: Sequence[Any],
+        context_indices: Sequence[Any] | None,
         num_context_samples: int | None,
         candidates: Sequence[Any] | None,
         options: dict[str, Any],
@@ -464,6 +537,7 @@ class PredictiveQuery:
                 whole = self._relational_materializer.materialize(
                     query=asked,
                     indices=indices,
+                    context_indices=context_indices,
                     num_context_samples=num_context_samples,
                     options=options,
                     candidates=given,
@@ -602,18 +676,45 @@ class PredictiveQuery:
         carrier._asked = self.text
         return carrier
 
-    def _resolve(self, profile: str) -> CoreQuery:
+    def _resolve(
+        self, profile: str, *, route_composite: bool = False
+    ) -> CoreQuery:
         """Validate and resolve the query with the shared Rust implementation."""
         from sdm_client._rust import errors, s0
         from sdm_client._rust.results import CoreQuery
-        from sdm_client._rust.spec import query_schema
+        from sdm_client._rust.spec import held_schema
 
-        accepted, messages, held, resolved = s0.validate(
-            self.text, query_schema(self.schema), profile
-        )
-        if not accepted:
-            raise self._refusal(messages, profile)
+        schema = held_schema(self.schema)
+
+        def validate(chosen: str):
+            return s0.validate(
+                self.text,
+                schema,
+                chosen,
+                self.via,
+                **(
+                    {}
+                    if self.window_on is None
+                    else {'window_on': self.window_on}
+                ),
+                **({'defer_refusal_warnings': True} if route_composite else {}),
+            )
+
+        accepted, messages, held, resolved, remedy = validate(profile)
+        if not accepted and route_composite:
+            # A tuple query may use relational-only expressions or filters.
+            # Retry that profile only after Tabular refuses; retain its usual
+            # refusal unless the core confirms a valid composite entity.
+            alternative = validate(RELATIONAL)
+            if (
+                alternative[0]
+                and alternative[3] is not None
+                and alternative[3].composite_entity
+            ):
+                accepted, messages, held, resolved, remedy = alternative
         errors.warn_held(held)
+        if not accepted:
+            raise self._refusal(messages, profile, remedy)
         return CoreQuery(
             text=str(
                 (None if resolved is None else resolved.text) or self.text
@@ -621,10 +722,13 @@ class PredictiveQuery:
             num_forecasts=None if resolved is None else resolved.num_forecasts,
             refusal=None,
             columns=None if resolved is None else resolved.columns,
+            via=self.via,
+            window_on=self.window_on,
+            composite_entity=resolved is not None and resolved.composite_entity,
         )
 
     def _refusal(
-        self, messages: list[str], profile: str
+        self, messages: list[str], profile: str, remedy: str
     ) -> StructuredDataError:
         r"""The refusal of a query the language does not accept.
 
@@ -639,61 +743,17 @@ class PredictiveQuery:
             )
             or 'the query did not resolve'
         )
-        return StructuredDataError(
+        refused = StructuredDataError(
             f'{self.text!r} is not a query {PROFILE_MODELS[profile]} '
             f'can answer: {_without_a_remedy_this_caller_cannot_run(reasons)}'
             f'{self._why_the_target_is_text(reasons, profile)}'
-            f'{self._how_to_resolve_an_ambiguous_link(reasons)}',
+            f'{remedy}',
             code='INVALID_REQUEST',
         )
-
-    def _how_to_resolve_an_ambiguous_link(self, reasons: str) -> str:
-        r"""Say how to resolve an ambiguous link, in the words of this object.
-
-        The language advises in its own vocabulary: `schema.unlink(...)`,
-        which is a call on its `SchemaDefinition` and not on the `Schema` a
-        caller holds. So the one instruction that would fix their query names
-        something they cannot do.
-
-        The reasons are read only to recognise the failure. What the competing
-        columns are is taken from the schema, which knows, rather than parsed
-        back out of a sentence that was written to be read.
-        """
-        if 'is not unique' not in reasons:
-            return ''
-        ways: dict[tuple[str, str], list[str]] = {}
-        for link in self.schema.relationships:
-            pair = (link.source_table, link.target_table)
-            ways.setdefault(pair, []).append(link.source_column)
-        ambiguous = {
-            pair: sorted(columns)
-            for pair, columns in ways.items()
-            if len(columns) > 1
-        }
-        if not ambiguous:
-            return ''
-        # Which pair the query crossed is in the refusal and nowhere else, so
-        # the tables are read from it, but only to choose among pairs the
-        # schema already knows about. Advising the first pair found sent a
-        # caller to edit a relationship their query never touched.
-        crossed = [
-            pair
-            for pair in ambiguous
-            if f'table {pair[0]} ' in reasons and f'table {pair[1]} ' in reasons
-        ]
-        if len(ambiguous) > 1 and not crossed:
-            return ''
-        (source, target), columns = sorted(
-            (pair, ambiguous[pair]) for pair in (crossed or ambiguous)
-        )[0]
-        kept, *rest = columns
-        return (
-            f' In this schema {source!r} reaches {target!r} through '
-            f'{", ".join(repr(name) for name in columns)}; to keep {kept!r}, '
-            f'schema.relationships = [link for link in schema.relationships '
-            f'if not (link.source_table == {source!r} and link.target_table '
-            f'== {target!r} and link.source_column in {rest!r})].'
-        )
+        # The refusal the core gives an unresolved query, named alike
+        # whichever side words it.
+        refused._sentence = 'unresolved'
+        return refused
 
     def _why_the_target_is_text(self, reasons: str, profile: str) -> str:
         r"""Say why a target is `text`, when that is what refused the query.
@@ -736,17 +796,6 @@ class PredictiveQuery:
             f'rather than categorical. That is fair for a feature and a poor '
             f'one for a label'
         )
-        ceiling = (
-            RELATIONAL_LIMITS['classes_max'] if profile == RELATIONAL else None
-        )
-        if ceiling is not None and distinct is not None and distinct > ceiling:
-            return (
-                f'{said}. Typing it categorical would not help here, though: '
-                f'{PROFILE_MODELS[profile]} classifies at most {ceiling} '
-                f'classes and this column holds {distinct:,}, so the send '
-                f'would be refused. Predict a column with fewer classes, or '
-                f'group these into that many first'
-            )
         return (
             f'{said}. If it is a label, say so with '
             f"schema[{table!r}][{name!r}].stype = 'categorical'"
@@ -767,7 +816,10 @@ class PredictiveQuery:
         return table, name
 
     def __repr__(self) -> str:
-        return f'PredictiveQuery({self.text!r}, {self.schema!r})'
+        via = f', via={list(self.via)!r}' if self.via else ''
+        if self.window_on is not None:
+            via += f', window_on={self.window_on!r}'
+        return f'PredictiveQuery({self.text!r}, {self.schema!r}{via})'
 
 
 #: `PREDICT <table>.<column>` is the plain column target, which is the only

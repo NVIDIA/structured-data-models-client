@@ -10,20 +10,17 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, TimestampNanosecondType};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, TimestampNanosecondArray};
+use sdm_contract::graph::GraphLink;
 use sdm_engine::frames::{Snapshot, TemporalWindow};
-use sdm_engine::graph::{Edge, Graph, Table};
+use sdm_engine::graph::{Graph, Table};
 use sdm_engine::labels::{self, Aggregation, Bounds, Values};
 
 fn integers(values: Vec<i64>) -> ArrayRef {
     Arc::new(Int64Array::from(values))
 }
 
-fn snapshot() -> (Edge, Snapshot) {
-    let edge = Edge {
-        src: "orders".into(),
-        fkey: "user_id".into(),
-        dst: "users".into(),
-    };
+fn snapshot() -> (GraphLink, Snapshot) {
+    let edge = GraphLink::one("orders", "user_id", "users", "id");
     let graph = Graph {
         tables: vec![
             Table {
@@ -192,11 +189,7 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
 
 #[test]
 fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
-    let edge = Edge {
-        src: "nodes".into(),
-        fkey: "parent".into(),
-        dst: "nodes".into(),
-    };
+    let edge = GraphLink::one("nodes", "parent", "nodes", "id");
     let graph = Graph {
         tables: vec![Table {
             name: "nodes".into(),
@@ -248,8 +241,8 @@ fn malformed_window_alignment_or_edge_is_rejected() {
             .temporal_rows(&edge, &integers(vec![1]), &[], &[])
             .is_err()
     );
-    let missing = Edge {
-        fkey: "absent".into(),
+    let missing = GraphLink {
+        child_columns: vec!["absent".into()],
         ..edge
     };
     assert!(
@@ -368,4 +361,23 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
         assert_eq!(counts.null_times, usize::from(times[1].is_none()));
         assert_eq!(snapshot.dropped_summary().is_none(), times[1].is_some());
     }
+}
+
+#[test]
+fn only_the_requested_keys_excluded_for_time_are_attributed_to_sanitization() {
+    use sdm_contract::{Detail, Scalar, Sentence};
+    let (_, snapshot) = snapshot();
+    let error = snapshot
+        .entity_rows("orders", &integers(vec![11, 404, 15]))
+        .unwrap_err();
+    let ids = |keys: &[i64]| Detail::List(keys.iter().copied().map(Scalar::Int64).collect());
+    assert_eq!(error.sentence, Sentence::FrameTaskReferences);
+    assert_eq!(error.fields["keys"], ids(&[404, 15]));
+    assert_eq!(error.fields["missing_time_keys"], ids(&[15]));
+    // The loss in orders is not evidence for the absence of a user.
+    let error = snapshot
+        .entity_rows("users", &integers(vec![404]))
+        .unwrap_err();
+    assert_eq!(error.sentence, Sentence::NotInTable);
+    assert_eq!(error.fields["keys"], ids(&[404]));
 }

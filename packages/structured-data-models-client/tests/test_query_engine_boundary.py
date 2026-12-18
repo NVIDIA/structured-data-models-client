@@ -296,7 +296,7 @@ def test_more_than_100_000_entities_are_gathered():
 
     count = 100_001
     frame = pd.DataFrame(
-        {'uid': range(count + 10), 'label': [*range(count), *[None] * 10]}
+        {'uid': range(count + 10), 'label': [None] * count + list(range(10))}
     )
     users = Schema.from_data({'users': frame}, primary_keys={'users': 'uid'})
     users['users']['label'].stype = 'numerical'
@@ -306,6 +306,7 @@ def test_more_than_100_000_entities_are_gathered():
             'PREDICT users.label FOR EACH users.uid', users
         ).materialize(
             indices=list(range(count)),
+            context_indices=list(range(count, count + 10)),
             model=KumoRelational(),
             rows_per_call=50_001,
         )

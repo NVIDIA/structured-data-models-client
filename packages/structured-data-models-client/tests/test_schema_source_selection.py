@@ -212,7 +212,7 @@ def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
     schema.relationships = []
     assert_key_types()
     with pytest.raises(
-        StructuredDataError, match='There is no foreign key'
+        StructuredDataError, match='No configured relationship path connects'
     ) as refused:
         materialize(schema, NUMERIC_IDS)
     assert refused.value.code == 'INVALID_REQUEST'

@@ -8,9 +8,8 @@ SQL kit by the provider, admitted by the core and echoed back by the test-only f
 held to ``contract/provider-vectors.json``, which the pure-Rust host's
 provider tests read too: a result the driver hands over in several batches
 is admitted as one attachment of its rows, the same as when handed over
-whole; an empty one keeps its schema; and a ``TIMESTAMPTZ`` column reads in
-the database zone's wall clock, a zone set for the source's session alone
-being seen by no read, as in the reference. a key set the core
+whole; an empty one keeps its schema; and a ``TIMESTAMPTZ`` column reads as
+UTC instants regardless of the database or source-session zone. A key set the core
 sends with a step is bound by the provider exactly: keys that collide as
 float64 (an unsigned key past int64, 38-digit and scale-18 decimals) each
 find their own row, which keys forced to float64 do not, and a
@@ -111,7 +110,7 @@ def test_an_empty_fetch_keeps_its_schema() -> None:
 
 def _bounds(zone: str | None) -> list[list[int]]:
     data, _ = _admitted(_database(zone), VECTORS['time_bounds']['request'])
-    # Zone-less: a wall clock, as counts of microseconds.
+    # UTC instants returned without a zone, as counts of microseconds.
     assert data.schema.field('min_date').type == pa.timestamp('us')
     as_counts = data.cast(
         pa.schema(
@@ -125,11 +124,9 @@ def _bounds(zone: str | None) -> list[list[int]]:
     return [list(row.values()) for row in as_counts.to_pylist()]
 
 
-def test_a_timestamptz_column_reads_in_the_database_zone_s_wall_clock() -> None:
-    assert _bounds('zone') == VECTORS['time_bounds']['rows']
-    # A zone set for the source's own session is not one its reads see, as
-    # in the reference, whose reads are on cursors too.
-    assert _bounds('session_zone') == _bounds(None)
+def test_timestamptz_bounds_keep_utc_instants_in_every_zone() -> None:
+    for zone in (None, 'zone', 'session_zone'):
+        assert _bounds(zone) == VECTORS['time_bounds']['rows']
 
 
 def _seeds(kind: dict[str, Any], values: list[str]) -> pa.Table:
@@ -169,11 +166,12 @@ def _keyed(
     )
 
     def answer(step: dict[str, Any], keys: Any) -> Any:
-        seen['step'] = step
-        seen['keys'] = _tables(keys)
-        seen['control'] = len(json.dumps(step).encode())
-        assert seen['control'] < CONTROL_CAP
-        return provider(step, dict(seen['keys']))
+        handed = _tables(keys)
+        control = len(json.dumps(step).encode())
+        assert control < CONTROL_CAP
+        if step.get('continuation') is None:
+            seen.update(step=step, keys=handed, control=control)
+        return provider(step, handed)
 
     kinds = {
         'uint64': {'type': 'uint64'},

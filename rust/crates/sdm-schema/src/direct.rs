@@ -169,6 +169,7 @@ pub fn infer_with_time(
                     _ if values::distinct(&values[at]) <= 64 => Stype::Categorical,
                     _ => Stype::Text,
                 },
+                timestamp_format: None,
                 stype_before_key: None,
                 received: ColumnType::from_arrow(field.name(), field.data_type())?,
                 nullable: field.is_nullable(),

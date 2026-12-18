@@ -98,6 +98,9 @@ public final class Capabilities {
   private final boolean columnTypesAreAffinities;
   private final boolean rereadTablesEveryRun;
   private final Optional<SemanticModel> semanticModel;
+  private final boolean groupedRelations;
+  private final boolean derivedTimes;
+  private final boolean joinPaths;
   private final boolean derivedRelations;
   private final boolean sampleByRowCount;
   private final boolean sampleByKeyType;
@@ -126,6 +129,9 @@ public final class Capabilities {
     columnTypesAreAffinities = b.columnTypesAreAffinities;
     rereadTablesEveryRun = b.rereadTablesEveryRun;
     semanticModel = b.semanticModel;
+    groupedRelations = b.groupedRelations;
+    derivedTimes = b.derivedTimes;
+    joinPaths = b.joinPaths;
     derivedRelations = b.derivedRelations;
     sampleByRowCount = b.sampleByRowCount;
     sampleByKeyType = b.sampleByKeyType;
@@ -162,6 +168,9 @@ public final class Capabilities {
     b.columnTypesAreAffinities = columnTypesAreAffinities;
     b.rereadTablesEveryRun = rereadTablesEveryRun;
     b.semanticModel = semanticModel;
+    b.groupedRelations = groupedRelations;
+    b.derivedTimes = derivedTimes;
+    b.joinPaths = joinPaths;
     b.derivedRelations = derivedRelations;
     b.sampleByRowCount = sampleByRowCount;
     b.sampleByKeyType = sampleByKeyType;
@@ -242,6 +251,12 @@ public final class Capabilities {
   public Optional<SemanticModel> semanticModel() {
     return semanticModel;
   }
+
+  public boolean groupedRelations() { return groupedRelations; }
+
+  public boolean derivedTimes() { return derivedTimes; }
+
+  public boolean joinPaths() { return joinPaths; }
 
   public boolean derivedRelations() {
     return derivedRelations;
@@ -327,6 +342,9 @@ public final class Capabilities {
     private boolean columnTypesAreAffinities;
     private boolean rereadTablesEveryRun;
     private Optional<SemanticModel> semanticModel = Optional.empty();
+    private boolean groupedRelations;
+    private boolean derivedTimes;
+    private boolean joinPaths;
     private boolean derivedRelations;
     private boolean sampleByRowCount;
     private boolean sampleByKeyType;
@@ -383,7 +401,11 @@ public final class Capabilities {
       return this;
     }
 
-    /** The limits within which the core answers undeclared optional requests in memory. */
+    /**
+     * The limits within which the core answers undeclared optional requests in memory: {@code
+     * maxRows} holds each scan, a table's rows, on its own; {@code maxBytes} everything one request
+     * holds at once.
+     */
     public Builder fallback(long maxRows, long maxBytes) {
       fallback = Optional.of(new Fallback(maxRows, maxBytes));
       return this;
@@ -391,7 +413,9 @@ public final class Capabilities {
 
     /**
      * Declares the value filters the source applies to a sample or scan; the core sends it no other
-     * kind, and checks every row it keeps itself.
+     * kind, and checks every row it keeps itself. A scan's key filter ({@code KeyIn}) is sent only
+     * to a source declaring {@code IN}, and its time range ({@code TimeRange}) only to one
+     * declaring {@code COMPARE}.
      */
     public Builder filters(DataRequest.FilterKind... kinds) {
       filters.addAll(List.of(kinds));
@@ -474,6 +498,15 @@ public final class Capabilities {
     }
 
     /** Whether the source reads a derived {@link DataRequest.Relation}. */
+    /** Whether the source reads grouped and masked relations with exact filters and cutoffs. Aggregate answers cannot be repaired locally. */
+    public Builder groupedRelations(boolean value) { groupedRelations = value; return this; }
+
+    /** Whether the source computes derived clocks through every link, preserving missing values. Aggregate answers cannot be repaired locally. */
+    public Builder derivedTimes(boolean value) { derivedTimes = value; return this; }
+
+    /** Whether the source answers PathTotals exactly, including every join and date window. Aggregate answers cannot be repaired locally. */
+    public Builder joinPaths(boolean value) { joinPaths = value; return this; }
+
     public Builder derivedRelations(boolean value) {
       derivedRelations = value;
       return this;

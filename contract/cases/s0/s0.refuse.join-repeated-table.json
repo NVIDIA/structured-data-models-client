@@ -1,0 +1,121 @@
+{
+  "format": "sdm-case/1",
+  "id": "s0.refuse.join-repeated-table",
+  "status": "acceptance",
+  "slice": "S0",
+  "paths": [
+    "query.validate/refuse/any"
+  ],
+  "routes": [
+    "query.validate/accept/any",
+    "query.validate/refuse/any"
+  ],
+  "cells": [],
+  "input": {
+    "base": "shop",
+    "pql": "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.price > 1 AND NOT orders.price > 5",
+    "materialize": {
+      "indices": [
+        0,
+        1
+      ],
+      "anchor_time": "2024-03-01"
+    }
+  },
+  "until": "materialize",
+  "core": {
+    "validate_query": {
+      "profile": {
+        "name": "RELATIONAL",
+        "model": null
+      },
+      "schema": {
+        "tables": [
+          {
+            "name": "orders",
+            "source": {
+              "source": [
+                "orders"
+              ]
+            },
+            "columns": [
+              {
+                "name": "order_id",
+                "dtype": "int",
+                "stype": "ID"
+              },
+              {
+                "name": "user_id",
+                "dtype": "int",
+                "stype": "ID"
+              },
+              {
+                "name": "price",
+                "dtype": "float",
+                "stype": "numerical"
+              },
+              {
+                "name": "ts",
+                "dtype": "time",
+                "stype": "timestamp"
+              }
+            ],
+            "primary_key": [
+              "order_id"
+            ],
+            "time_column": "ts"
+          },
+          {
+            "name": "users",
+            "source": {
+              "source": [
+                "users"
+              ]
+            },
+            "columns": [
+              {
+                "name": "user_id",
+                "dtype": "int",
+                "stype": "ID"
+              },
+              {
+                "name": "age",
+                "dtype": "int",
+                "stype": "numerical"
+              },
+              {
+                "name": "country",
+                "dtype": "string",
+                "stype": "categorical"
+              }
+            ],
+            "primary_key": [
+              "user_id"
+            ],
+            "time_column": null
+          }
+        ],
+        "links": [
+          [
+            {
+              "column": "user_id",
+              "table": "orders"
+            },
+            {
+              "column": "user_id",
+              "table": "users"
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "expect": {
+    "outcome": "refusal",
+    "stage": "materialize",
+    "error": "StructuredDataError",
+    "code": "INVALID_REQUEST"
+  },
+  "why": "A table many rows hold for each entity repeated in the entity filter other than side by side in one AND or one OR with no NOT on them: whether one row meets both comparisons is not plain (PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT)",
+  "source": "Correctness case s0.refuse.join-repeated-table using the shop fixture."
+}

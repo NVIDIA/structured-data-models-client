@@ -6,8 +6,8 @@
 //! schema completes through `HostRun`, and, by `contract/provider-vectors.json`,
 //! which the Python host's provider tests read too, a fetch the driver hands
 //! over in several batches and an empty one are admitted as the vectors
-//! say, and a `TIMESTAMPTZ` column reads in the database (`GLOBAL`) zone's wall
-//! clock, a session zone of the source's connection being seen by no read.
+//! say, and a `TIMESTAMPTZ` column reads as UTC instants regardless of the
+//! database (`GLOBAL`) or source-session zone.
 //! Each fetch is planned by the root's data layer for DuckDB and echoed back
 //! by the test-only fetch, so what is compared is what the core admitted.
 
@@ -675,6 +675,7 @@ fn bounds(zone: Option<&str>) -> (Vec<Vec<i64>>, ArrowData) {
         .downcast_ref::<TimestampMicrosecondArray>()
         .unwrap();
     assert!(low.timezone().is_none());
+    assert!(high.timezone().is_none());
     let found = (0..whole.num_rows())
         .map(|i| vec![i64::from(position.value(i)), low.value(i), high.value(i)])
         .collect();
@@ -682,13 +683,14 @@ fn bounds(zone: Option<&str>) -> (Vec<Vec<i64>>, ArrowData) {
 }
 
 #[test]
-fn a_timestamptz_column_reads_in_the_database_zone_s_wall_clock() {
+fn timestamptz_bounds_keep_utc_instants_in_every_database_and_session_zone() {
     let wanted: Vec<Vec<i64>> =
         serde_json::from_value(vectors()["time_bounds"]["rows"].clone()).unwrap();
-    assert_eq!(bounds(Some("zone")).0, wanted);
-    // A zone set for the source's own session is not one its reads see, as
-    // in the reference, whose reads are on cursors too.
-    assert_eq!(bounds(Some("session_zone")).0, bounds(None).0);
+    // The source rows span winter and summer, when New York has different
+    // offsets. Both still denote the exact UTC instants inserted.
+    for zone in [None, Some("zone"), Some("session_zone")] {
+        assert_eq!(bounds(zone).0, wanted, "{zone:?}");
+    }
 }
 
 #[test]
@@ -1092,12 +1094,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
             "params": [key_set(3, &[serde_json::json!({
                 "name": "time",
                 "type": {"type": "timestamp", "unit": "ns", "zone": null},
@@ -1719,7 +1721,17 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
                 .collect()
         })
         .collect();
-    assert_eq!(warned, [vec!["MISSING_INDICES".to_owned()], vec![], vec![]]);
+    assert_eq!(
+        warned,
+        [
+            vec![
+                "MISSING_INDICES".to_owned(),
+                "DATA_COVERAGE_UNKNOWN".to_owned()
+            ],
+            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
+            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
+        ]
+    );
     let answered: Vec<&Option<Value>> = calls.iter().map(|call| &call.materialized).collect();
     assert!(answered[0].is_some());
     assert!(answered.iter().all(|a| *a == answered[0]));

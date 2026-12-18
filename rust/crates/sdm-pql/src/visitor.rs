@@ -251,6 +251,13 @@ impl Visitor<'_> {
             problem_type = Some(ProblemType::Forecast);
         }
         Ok(ParsedQuery {
+            composite_parts: match &prog.entity {
+                Entity::Tuple { parts, .. } => parts
+                    .iter()
+                    .map(|i| names::read_name(self.text(*i)).0)
+                    .collect(),
+                _ => vec![],
+            },
             entity_ast,
             target_ast,
             whatif_ast,
@@ -285,6 +292,24 @@ impl Visitor<'_> {
     /// The entity, and the entity IDs when the query names some.
     fn entity(&self, entity: &Entity) -> Visited<(NodeRef, Option<NodeRef>)> {
         match entity {
+            Entity::Tuple {
+                table,
+                parts,
+                condition,
+                span,
+            } => {
+                let table = names::read_name(self.text(*table).strip_suffix(".(").unwrap_or("")).0;
+                let first = names::read_name(self.text(parts[0])).0;
+                let location = self.interval(*span);
+                let node = ast::column(crate::schema::ColumnKey::new(&table, &first), location)?;
+                Ok((
+                    match condition {
+                        Some(test) => ast::filter(node, self.condition(test)?, location)?,
+                        None => node,
+                    },
+                    None,
+                ))
+            }
             Entity::Column(c) => Ok((self.column(*c)?, None)),
             Entity::Filtered(f) => Ok((self.filtered(f)?, None)),
             Entity::List {

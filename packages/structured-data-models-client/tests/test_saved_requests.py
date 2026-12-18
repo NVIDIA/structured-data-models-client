@@ -147,14 +147,28 @@ def assert_scripted_answers(observed, name, rows=None):
             )
         assert answer['explanation'] == expected_explanation
         if name == 'ranking':
-            assert len(result['notices']) == 1
+            assert len(result['notices']) == 2
+            candidate_notices = [
+                notice
+                for notice in result['notices']
+                if notice.startswith('candidate 9 ')
+            ]
+            assert len(candidate_notices) == 1
             for fragment in [
                 'candidate 9',
                 'unscored',
                 'No call was sent',
                 'num_context_samples',
             ]:
-                assert fragment in result['notices'][0]
+                assert fragment in candidate_notices[0]
+            assert [
+                notice
+                for notice in result['notices']
+                if notice.startswith('This ranking ')
+            ] == [
+                'This ranking needs 3 model calls, '
+                'one for each scored candidate.'
+            ]
         elif variant and name != 'binary':
             assert len(result['notices']) == (3 if name == 'forecast' else 1)
             for notice in result['notices']:

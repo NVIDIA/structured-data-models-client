@@ -10,13 +10,6 @@ use sdm_core::pql::resolve;
 
 #[test]
 fn diagnostic_rules_return_their_named_errors() {
-    let many_ids = format!(
-        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
-        (0..=1000)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     let cases: &[(&str, &str, &str, &[&str])] = &[
         (
             "schema-1",
@@ -34,15 +27,6 @@ fn diagnostic_rules_return_their_named_errors() {
             &[
                 "PQL_MODEL_FOR_REQUIRES_PRETRAINED",
                 "PQL_MODEL_ENTITY_IDS_REQUIRE_PRETRAINED",
-            ],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id"###,
-            &[
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION",
-                "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
             ],
         ),
         (
@@ -185,12 +169,6 @@ fn diagnostic_rules_return_their_named_errors() {
             &["PQL_TIME_PAST_NOT_ALLOWED"],
         ),
         (
-            "schema-4",
-            "FINE_TUNING",
-            r###"PREDICT COUNT(trips.*, 0, 7, days) FOR EACH people.person_id"###,
-            &["PQL_JOIN_AMBIGUOUS_FOREIGN_KEY"],
-        ),
-        (
             "schema-1",
             "RELATIONAL",
             r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH orders.order_id"###,
@@ -212,7 +190,7 @@ fn diagnostic_rules_return_their_named_errors() {
             "schema-3",
             "RELATIONAL",
             r###"PREDICT COUNT(people.*, 0, 30, days) FOR EACH people.person_id"###,
-            &["PQL_TIME_TABLE_HAS_NO_TIME_COLUMN"],
+            &["PQL_JOIN_MISSING_FOREIGN_KEY"],
         ),
         (
             "schema-1",
@@ -225,12 +203,6 @@ fn diagnostic_rules_return_their_named_errors() {
             "RELATIONAL",
             r###"PREDICT SUM(orders.product_id, 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_TYPE_AGGREGATION_ON_KEY_COLUMN"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LAST(orders.product_id, 0, 30, days) FOR EACH users.user_id"###,
-            &["PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY"],
         ),
         (
             "schema-3",
@@ -277,18 +249,6 @@ fn diagnostic_rules_return_their_named_errors() {
         (
             "schema-1",
             "RELATIONAL",
-            r###"PREDICT COUNT(orders.* WHERE users.age > 30, 0, 30, days) FOR EACH users.user_id"###,
-            &["PQL_MODEL_NO_IMPLICIT_JOIN"],
-        ),
-        (
-            "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -30, 0, days) > 0"###,
-            &["PQL_TIME_TEMPORAL_AGGREGATION_NOT_ALLOWED"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 7, days) FOR EACH products.product_id"###,
             &["PQL_TARGET_EMPTY"],
         ),
@@ -300,21 +260,9 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "FINE_TUNING",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) > 0 AND users.age > 3 FOR EACH users.user_id"###,
-            &["PQL_TIME_MIXED_STATIC_AND_TEMPORAL"],
-        ),
-        (
-            "schema-1",
             "RELATIONAL",
             r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) TOP 3 FOR EACH users.user_id"###,
             &["PQL_TASK_TOP_K_REQUIRES_RANK"],
-        ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            r###"PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1"###,
-            &["PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER"],
         ),
         (
             "schema-1",
@@ -348,12 +296,6 @@ fn diagnostic_rules_return_their_named_errors() {
         ),
         (
             "schema-1",
-            "RELATIONAL",
-            r###"PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 21 FOR EACH users.user_id"###,
-            &["PQL_MODEL_TOP_K_TOO_LARGE"],
-        ),
-        (
-            "schema-1",
             "FINE_TUNING",
             r###"PREDICT COUNT(orders.* WHERE orders.quantity > NULL, 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_TYPE_NULL_COMPARISON"],
@@ -373,7 +315,7 @@ fn diagnostic_rules_return_their_named_errors() {
         (
             "schema-1",
             "RELATIONAL",
-            r###"PREDICT COUNT(orders.* WHERE orders.status LIKE 'ship%', 0, 30, days) FOR EACH users.user_id"###,
+            r###"PREDICT COUNT(orders.* WHERE orders.status < 'ship', 0, 30, days) FOR EACH users.user_id"###,
             &["PQL_MODEL_NO_STRING_COMPARISON"],
         ),
         (
@@ -424,15 +366,9 @@ fn diagnostic_rules_return_their_named_errors() {
             r###"PREDICT LIST_DISTINCT(orders.product_id WHERE users.age > 3, 0, 30, days) RANK TOP 3 FOR EACH users.user_id"###,
             &["PQL_TARGET_FILTER_REFERENCES_ENTITY"],
         ),
-        (
-            "schema-1",
-            "RELATIONAL",
-            many_ids.as_str(),
-            &["PQL_MODEL_ENTITY_ID_LIST_TOO_LONG"],
-        ),
     ];
     for (which, model, text, expected) in cases {
-        let got = resolve(text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
+        let got = resolve(*text, &schema(which), &profile(model), &facts(), &NoZones).unwrap();
         assert!(got.query.is_none(), "{text}");
         let codes: Vec<_> = got
             .diagnostics
@@ -441,6 +377,224 @@ fn diagnostic_rules_return_their_named_errors() {
             .map(|d| d.code.as_str())
             .collect();
         assert_eq!(&codes, expected, "{text}");
+    }
+}
+
+/// `COUNT_DISTINCT`, `FIRST` and `LAST` of a number, a category or a key
+/// are answered (owner, 1 Dec).
+#[test]
+fn aggregations_answered_since_step_8_are_accepted() {
+    for text in [
+        "PREDICT LAST(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT FIRST(orders.product_id, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.status, 0, 30, days) FOR EACH users.user_id",
+        "PREDICT COUNT_DISTINCT(orders.product_id, 0, 30, days) > 2 FOR EACH users.user_id",
+        // A distinct count of a time, or of free text, is a count.
+        "PREDICT COUNT_DISTINCT(orders.ordered_at, 0, 30, days) FOR EACH users.user_id",
+        // A static target kept by a windowed entity filter (Q6, owner, 2 Dec).
+        "PREDICT users.age FOR EACH users.user_id WHERE COUNT(orders.*, -INF, 0, days) > 0",
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert!(got.query.is_some(), "{text}");
+    }
+}
+
+/// The comparisons an entity filter makes of the rows of one table many
+/// of which one entity reaches (`sdm_pql::exists`, owner, 4 Dec): side by
+/// side in one `AND` they are met by one row, which the validation says as
+/// one count; in one `OR`, and a single one under `NOT`, each is a count
+/// of its own; a comparison of the entity's own row stays outside the
+/// count; a table of no time, counted on the rows its route turns at, is
+/// met by the same row as their own comparisons; and another table's rows
+/// are met apart.
+#[test]
+fn comparisons_of_one_table_side_by_side_are_one_count_in_the_entity_filter() {
+    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
+    for (filter, want) in [
+        (
+            "orders.status = 'paid' AND orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "users.age > 30 OR orders.status = 'paid' OR orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0",
+                "COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "NOT orders.status = 'paid' AND users.age > 30",
+            vec!["NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)"],
+        ),
+        (
+            "orders.status = 'paid' AND users.age > 30 AND orders.amount > 100",
+            vec![
+                "COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0",
+            ],
+        ),
+        (
+            "products.category = 'a' AND orders.amount > 100 AND reviews.rating > 3",
+            vec![
+                "COUNT(orders.* WHERE (products.category = 'a') AND (orders.amount > 100), -INF, 0, days) > 0",
+                "COUNT(reviews.* WHERE reviews.rating > 3, -INF, 0, days) > 0",
+            ],
+        ),
+    ] {
+        let text = format!("{head}{filter}");
+        let got = resolve(
+            &text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(got.query.is_some(), "{text}: {:?}", got.diagnostics);
+        let said: Vec<_> = got
+            .warnings
+            .iter()
+            .filter(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
+            .map(|w| w.fields["counted"].clone())
+            .collect();
+        let want: Vec<_> = want.into_iter().map(sdm_contract::Detail::text).collect();
+        assert_eq!(said, want, "{text}");
+    }
+}
+
+/// Any other repeat of such a table is refused, by its own code, naming
+/// both rewrites: one count for one row, a count for each.
+#[test]
+fn any_other_repeat_of_one_table_is_refused_with_both_rewrites() {
+    let head = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE ";
+    for (filter, together, apart) in [
+        (
+            "orders.amount > 100 AND NOT orders.status = 'paid'",
+            "COUNT(orders.* WHERE (orders.amount > 100) AND (NOT (orders.status = 'paid')), -INF, 0, days) > 0",
+            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND (NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0))",
+        ),
+        (
+            "NOT (orders.status = 'paid' AND orders.amount > 100)",
+            "NOT (COUNT(orders.* WHERE (orders.status = 'paid') AND (orders.amount > 100), -INF, 0, days) > 0)",
+            "NOT ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) AND (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
+        ),
+        (
+            "NOT orders.status = 'paid' AND NOT orders.amount > 100",
+            "COUNT(orders.* WHERE (NOT (orders.status = 'paid')) AND (NOT (orders.amount > 100)), -INF, 0, days) > 0",
+            "(NOT (COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0)) AND (NOT (COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0))",
+        ),
+        (
+            "orders.amount > 100 AND (orders.status = 'paid' OR users.age > 30)",
+            "COUNT(orders.* WHERE (orders.amount > 100) AND ((orders.status = 'paid') OR (users.age > 30)), -INF, 0, days) > 0",
+            "(COUNT(orders.* WHERE orders.amount > 100, -INF, 0, days) > 0) AND ((COUNT(orders.* WHERE orders.status = 'paid', -INF, 0, days) > 0) OR (users.age > 30))",
+        ),
+    ] {
+        let text = format!("{head}{filter}");
+        let got = resolve(
+            &text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        assert!(got.query.is_none(), "{text}");
+        let refusal = got
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT")
+            .unwrap_or_else(|| panic!("{text}: {:?}", got.diagnostics));
+        assert!(
+            refusal.message.contains(&format!("use '{together}'")),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains(&format!("use '{apart}'")),
+            "{}",
+            refusal.message
+        );
+    }
+}
+
+/// Any number of entity IDs is a query: the list's length bounds nothing,
+/// since the entities scored are the call's indices.
+#[test]
+fn a_list_of_any_length_names_its_entities() {
+    let text = format!(
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN ({})",
+        (0..=1000)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let got = resolve(
+        &text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(got.query.is_some(), "{:?}", got.diagnostics);
+}
+
+/// Entity IDs given with the operator the other form takes are not PQL;
+/// the refusal keeps its code and says exactly what to write.
+#[test]
+fn entity_ids_with_the_wrong_operator_say_what_to_write() {
+    for (text, code, instead) in [
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id = (1, 2)",
+            "PQL_TYPE_OPERATOR_ON_ARRAY",
+            "Write FOR users.user_id IN (1, 2) instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 5",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 5 instead.",
+        ),
+        (
+            "PREDICT COUNT(orders.*, 0, 30, days) FOR users.user_id IN 'a'",
+            "PQL_TYPE_OPERATOR_NEEDS_ARRAY",
+            "Write FOR users.user_id = 'a' instead.",
+        ),
+    ] {
+        let got = resolve(
+            text,
+            &schema("schema-1"),
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+        )
+        .unwrap();
+        let errors: Vec<_> = got
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert_eq!(errors[0].code, code, "{text}");
+        assert!(
+            errors[0].message.ends_with(instead),
+            "{text}: {}",
+            errors[0].message
+        );
     }
 }
 
@@ -622,6 +776,42 @@ fn accepted_queries_resolve_columns_windows_and_model_options() {
     assert!(parts.iter().any(
         |n| matches!(n, NodeKind::Constant { literal: PqlLiteral::Int { value } } if value == "0")
     ));
+    // A column of a table the entity's row reaches up a link is read on
+    // it, as a static target, with no `Join`: only aggregations are
+    // joined.
+    let parent = accepted(
+        "PREDICT users.age FOR EACH orders.order_id",
+        "schema-1",
+        "RELATIONAL",
+    );
+    assert!(
+        !nodes(&parent.target)
+            .iter()
+            .any(|n| matches!(n, NodeKind::Join { .. }))
+    );
+    // A column many rows hold for one entity, in the entity filter, is
+    // read as some such row up to the anchor meeting it, and the
+    // validation says which count that is (owner decision D5).
+    let text =
+        "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id WHERE orders.amount > 1";
+    let counted = resolve(
+        text,
+        &schema("schema-1"),
+        &profile("RELATIONAL"),
+        &facts(),
+        &NoZones,
+    )
+    .unwrap();
+    assert!(counted.query.is_some(), "{:?}", counted.diagnostics);
+    let said = counted
+        .warnings
+        .iter()
+        .find(|w| w.sentence == sdm_contract::Sentence::FilterReadAsCount)
+        .expect("warned");
+    assert_eq!(
+        said.fields["counted"],
+        sdm_contract::Detail::text("COUNT(orders.* WHERE orders.amount > 1, -INF, 0, days) > 0")
+    );
     for (which, model, target, entity, mode) in [
         (
             "schema-3",

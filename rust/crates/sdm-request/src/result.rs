@@ -189,6 +189,7 @@ pub fn plan(parts: &[MergeDescriptor]) -> Result<ResultMergePlan, CoreError> {
         .map(crate::gradients::manual_records)
         .collect::<Result<Vec<_>, _>>()?;
     let mut plan = ResultMergePlan {
+        candidate_summary: merge_candidate_summaries(parts),
         columns: merge_columns(parts)?,
         single: parts.len() == 1,
         batches: parts.len(),
@@ -267,11 +268,59 @@ pub fn plan(parts: &[MergeDescriptor]) -> Result<ResultMergePlan, CoreError> {
     Ok(plan)
 }
 
+pub fn candidate_summary(
+    metadata: &sdm_wire::json::Value,
+) -> Option<sdm_contract::result::CandidateSummary> {
+    use sdm_wire::json::Value;
+    if metadata.get("sdm_candidate_prediction") != Some(&Value::int(1)) {
+        return None;
+    }
+    metadata.get("candidate_count")?;
+    metadata.get("model_calls")?;
+    let Value::Bool(complete) = metadata.get("complete")? else {
+        return None;
+    };
+    let count = |name| match metadata.get(name) {
+        Some(Value::Number(value)) => value.parse::<u64>().ok(),
+        _ => None,
+    };
+    Some(sdm_contract::result::CandidateSummary {
+        candidate_count: count("candidate_count"),
+        model_calls: count("model_calls"),
+        complete: *complete,
+    })
+}
+
+fn merge_candidate_summaries(
+    parts: &[MergeDescriptor],
+) -> Option<sdm_contract::result::CandidateSummary> {
+    if !parts.iter().any(|part| part.candidate_summary.is_some()) {
+        return None;
+    }
+    let mut summary = sdm_contract::result::CandidateSummary {
+        candidate_count: Some(0),
+        model_calls: Some(0),
+        complete: true,
+    };
+    for part in parts {
+        let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
+        let next = part.candidate_summary.as_ref();
+        summary.candidate_count = add(
+            summary.candidate_count,
+            next.and_then(|v| v.candidate_count),
+        );
+        summary.model_calls = add(summary.model_calls, next.and_then(|v| v.model_calls));
+        summary.complete &= next.is_some_and(|v| v.complete) && part.candidates.is_empty();
+    }
+    Some(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn descriptor(candidates: Vec<C>) -> MergeDescriptor {
         MergeDescriptor {
+            candidate_summary: None,
             columns: None,
             manual_gradients: vec![],
             model: "m".into(),

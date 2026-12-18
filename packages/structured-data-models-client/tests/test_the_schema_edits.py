@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import pkgutil
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 import duckdb
 import pytest
 
+import sdm_client._rust as rust_bindings
 from sdm_client import (
     DuckDBSource,
     PredictiveQuery,
@@ -133,12 +136,9 @@ SEQUENCES: dict[str, list[Edit]] = {
     ],
     'refused': [
         lambda s: setattr(s['users'], 'primary_key', 'nope'),
-        lambda s: setattr(s['users'], 'primary_key', 'signup'),
         lambda s: setattr(s['orders'], 'primary_key', []),
         lambda s: setattr(s['orders'], 'primary_key', {'order_id'}),
         lambda s: setattr(s['orders'], 'primary_key', 7),
-        lambda s: setattr(s['users'], 'time_column', 'age'),
-        lambda s: setattr(s['users'], 'time_column', 'user_id'),
         lambda s: setattr(s['users'], 'time_column', 'nope'),
         lambda s: setattr(s['users'], 'time_column', 7),
         lambda s: setattr(s['users']['age'], 'stype', 'banana'),
@@ -148,7 +148,7 @@ SEQUENCES: dict[str, list[Edit]] = {
         lambda s: s['orders'].__delitem__('ts'),
         lambda s: s['orders'].__delitem__('nope'),
         lambda s: setattr(
-            s, 'relationships', [_link('orders', 'user_id', 'users', 'age')]
+            s, 'relationships', [_link('orders', 'user_id', 'users', 'nope')]
         ),
         lambda s: setattr(s, 'relationships', ['orders.user_id']),
         lambda s: s.relationships.append(
@@ -183,7 +183,14 @@ def _walk(schema: Schema, steps: list[Edit]) -> list[Any]:
 
 @pytest.fixture
 def started(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    r"""The operation of every core run started, in order."""
+    r"""The operation of every core run started, in order.
+
+    Every module of the core's bindings is imported first: one first
+    imported while the wrapper stands would bind it for good, and a later
+    test's warnings would then name this file as their caller.
+    """
+    for module in pkgutil.iter_modules(rust_bindings.__path__):
+        importlib.import_module(f'{rust_bindings.__name__}.{module.name}')
     seen: list[str] = []
     real = runs.run
 

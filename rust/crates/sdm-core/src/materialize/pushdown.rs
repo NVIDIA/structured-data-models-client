@@ -25,57 +25,105 @@
 //! a null meets no comparison; a negated float comparison, which a NaN may
 //! meet in the labels and not in SQL, or a negated membership, is not
 //! written.
+//!
+//! A column of a table the entity's row reaches up its links (a reference
+//! read, [`Use::Read`]) is written as the entity's row reaching a row of
+//! that table meeting the condition, nested along the links
+//! ([`Filter::HasRows`]). It is not written negated: an entity whose link
+//! is null or names no row reads a null there, which meets the negation,
+//! and reaches no row to check.
 
 use sdm_contract::data::{Bound, CompareOp, Filter};
 
 use super::*;
 
-/// The value filters choosing the context examples by the entity's own
-/// row: each of the query's choosing conditions (its entity filter and its
-/// assumption, [`Asked::choosing`]) that can be written, and, for a target
-/// of the entity's own column, that column holding a value, since an
-/// example without one has no label.
-pub(super) fn entity_filters(asked: &Asked, entity: &Table) -> Vec<Filter> {
+/// What the columns of the entity's row are read from: the tables it
+/// reaches along the plan's references, and the tables of values the
+/// core builds, which no source holds.
+pub(super) struct Reach<'a> {
+    pub graph: &'a Graph,
+    pub plan: &'a Plan,
+    pub values: &'a BTreeSet<String>,
+}
+
+impl Reach<'_> {
+    /// The column `name` of `home`'s rows, read along a reference up its
+    /// links, as `home`'s rows reaching a row of the reference's table
+    /// that `inner` writes a filter for (given that table and its
+    /// column's name). None for a column of `home`'s own, a reference of
+    /// another home or not read up links, or where [`chain`] is none.
+    fn along(
+        &self,
+        home: &Table,
+        name: &str,
+        inner: impl FnOnce(&Table, &str) -> Option<Filter>,
+    ) -> Option<Filter> {
+        let Some(names::Hidden::Reference { index, column }) = names::decode(name) else {
+            return None;
+        };
+        let reference = self.plan.references.get(index)?;
+        if reference.home != home.name || reference.uses != Use::Read {
+            return None;
+        }
+        let reached = self.graph.table(&reference.table)?;
+        let filter = inner(reached, &column)?;
+        let hops = sdm_plan::hops(&reference.path, sdm_plan::End::Start)?;
+        chain(&hops, self.graph, self.values, vec![filter], 1)
+    }
+}
+
+/// The value filters choosing the context examples by the entity's row:
+/// each of the query's choosing conditions (its entity filter and its
+/// assumption, [`Asked::choosing`]) that can be written, and, for a static
+/// target, its column holding a value, since an example without one has
+/// no label.
+pub(super) fn entity_filters(asked: &Asked, entity: &Table, reach: &Reach) -> Vec<Filter> {
     let mut filters: Vec<Filter> = asked
         .choosing
         .iter()
-        .filter_map(|shape| written(shape, entity, false))
+        .filter_map(|shape| written(shape, entity, Some(reach), false))
         .collect();
     if let Shape::Column(column) = &asked.target {
-        filters.push(Filter::NotNull {
-            column: column.clone(),
-        });
+        let not_null = |column: &str| Filter::NotNull {
+            column: column.to_owned(),
+        };
+        if entity.column(column).is_some() {
+            filters.push(not_null(column));
+        } else {
+            filters.extend(reach.along(entity, column, |_, column| Some(not_null(column))));
+        }
     }
     filters
 }
 
-/// `shape` as a value filter holding wherever it does (or, `negated`,
-/// wherever it does not), or none where that is not certain.
-fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
+/// `shape` as a value filter on `table`'s rows holding wherever it does
+/// (or, `negated`, wherever it does not), or none where that is not
+/// certain; a column read along a reference is written where `reach` is
+/// given ([`Reach::along`]).
+fn written(shape: &Shape, table: &Table, reach: Option<&Reach>, negated: bool) -> Option<Filter> {
     match shape {
         Shape::Condition { target, test } => {
             let Shape::Column(column) = target.as_ref() else {
                 // A condition of an aggregation reads other tables' rows.
                 return None;
             };
-            let kind = Kind::of(&entity.column(column)?.received)?;
-            match test {
-                Test::Compare(op, Some(constant)) => {
-                    compared(column, kind, rel(*op), constant, negated)
-                }
-                // `= NULL` meets no row in the labels; not written.
-                Test::Compare(_, None) => None,
-                Test::In(values) if !negated => member(column, kind, values),
-                Test::In(_) => None,
+            if table.column(column).is_some() {
+                return tested(table, column, test, negated);
             }
+            if negated {
+                return None;
+            }
+            reach?.along(table, column, |reached, column| {
+                tested(reached, column, test, false)
+            })
         }
-        Shape::Not(inner) => written(inner, entity, !negated),
+        Shape::Not(inner) => written(inner, table, reach, !negated),
         Shape::Both { op, left, right } => {
             // `NOT (a AND b)` is `NOT a OR NOT b`, and `NOT (a OR b)` is
             // `NOT a AND NOT b`.
             let conjunction = matches!(op, labels::BoolOp::And) != negated;
-            let left = written(left, entity, negated);
-            let right = written(right, entity, negated);
+            let left = written(left, table, reach, negated);
+            let right = written(right, table, reach, negated);
             if conjunction {
                 // Each part kept narrows it; one not written leaves the
                 // other.
@@ -97,14 +145,77 @@ fn written(shape: &Shape, entity: &Table, negated: bool) -> Option<Filter> {
     }
 }
 
-/// A window of rows of a table referring to the entity's that an example
+/// `test` of `table`'s `column`, or of its negation, as a value filter,
+/// or none where that is not certain.
+fn tested(table: &Table, column: &str, test: &Test, negated: bool) -> Option<Filter> {
+    let kind = Kind::of(&table.column(column)?.received)?;
+    match test {
+        Test::Compare(op, Some(constant)) => compared(column, kind, rel(*op), constant, negated),
+        // `= NULL` meets no row in the labels; not written.
+        Test::Compare(_, None) => None,
+        Test::In(values) if !negated => member(column, kind, values),
+        Test::In(_) | Test::Text(..) => None,
+    }
+}
+
+/// The parts of `filter` a source applying the filter kinds `taken`
+/// applies: a conjunction keeps the parts taken, and the rows a check
+/// asks of keep the filters taken; a disjunction, or any other filter, is
+/// kept whole or not at all, a time range only where `compare` is taken
+/// and a key filter only where `in` is, as a scan sends them. What is
+/// kept holds wherever `filter` does.
+pub(super) fn kept(
+    filter: Filter,
+    taken: &BTreeSet<sdm_contract::data::FilterKind>,
+) -> Option<Filter> {
+    if filter.kind().is_some_and(|kind| !taken.contains(&kind)) {
+        return None;
+    }
+    let all = |filters: Vec<Filter>| -> Vec<Filter> {
+        filters.into_iter().filter_map(|f| kept(f, taken)).collect()
+    };
+    match filter {
+        Filter::AllOf { filters } => {
+            let mut parts = all(filters);
+            match parts.len() {
+                0 => None,
+                1 => parts.pop(),
+                _ => Some(Filter::AllOf { filters: parts }),
+            }
+        }
+        Filter::HasRows {
+            column,
+            table,
+            key,
+            filters,
+            at_least,
+        } => Some(Filter::HasRows {
+            column,
+            table,
+            key,
+            filters: all(filters),
+            at_least,
+        }),
+        other => match &other {
+            Filter::TimeRange { .. } => taken.contains(&sdm_contract::data::FilterKind::Compare),
+            Filter::KeyIn { .. } => taken.contains(&sdm_contract::data::FilterKind::In),
+            _ => other.taken_by(taken),
+        }
+        .then_some(other),
+    }
+}
+
+/// A window of rows of a table reached from the entity's that an example
 /// needs at least `at_least` of to qualify: a choosing `COUNT` condition's
 /// floor, or the one row with a value an `AVG`, `MIN` or `MAX` needs to
 /// have an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WindowCheck {
-    pub table: String,
-    pub start: Offset,
+    /// The path the checked table's rows follow to the entity's, as the
+    /// query's plan holds it.
+    pub path: JoinPath,
+    /// None for a window open to the past.
+    pub start: Option<Offset>,
     pub end: Offset,
     /// Not-null and value filters on the table's rows.
     pub filters: Vec<Filter>,
@@ -131,6 +242,16 @@ pub(super) fn window_checks(asked: &Asked, graph: &Graph) -> Vec<WindowCheck> {
     }
     checks.dedup();
     checks
+}
+
+/// Whether `check` is the target's own ([`window_checks`]): an
+/// aggregation with no answer over a window of no rows.
+pub(super) fn is_target_check(check: &WindowCheck, asked: &Asked, graph: &Graph) -> bool {
+    let target = match &asked.target {
+        Shape::Condition { target, .. } => target.as_ref(),
+        other => other,
+    };
+    matches!(target, Shape::Aggregated(windowed) if answered(windowed, graph).as_ref() == Some(check))
 }
 
 fn choosing_checks(shape: &Shape, graph: &Graph, into: &mut Vec<WindowCheck>) {
@@ -201,6 +322,9 @@ fn answered(windowed: &Windowed, graph: &Graph) -> Option<WindowCheck> {
 /// `at_least` rows of `windowed`'s window: its column holding a value, and
 /// its filter's parts written for the aggregated table.
 fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<WindowCheck> {
+    if windowed.path.is_empty() {
+        return None;
+    }
     let table = graph.table(&windowed.table)?;
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {
@@ -209,12 +333,12 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
         });
     }
     if let Some(filter) = &windowed.filter
-        && let Some(written) = written(filter, table, false)
+        && let Some(written) = written(filter, table, None, false)
     {
         filters.push(written);
     }
     Some(WindowCheck {
-        table: windowed.table.clone(),
+        path: windowed.path.clone(),
         start: windowed.start,
         end: windowed.end,
         filters,
@@ -226,35 +350,48 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
 /// out, past any zone a source compares a time in.
 const DAY: i64 = 86_400_000_000_000;
 
-/// `check` at `anchor`, as a filter on the entity table keyed by `key`:
-/// none where the referring table's time is not a time the sources
-/// compare with a literal (text a source may store a time as), the link is
-/// not one foreign key, or a bound is past what nanoseconds hold. The
-/// window, rows after `anchor + start` and not after `anchor + end` in the
-/// labels, is widened by a day each way.
+/// `check` at `anchor`, as a filter on the entity table: the entity's
+/// rows reached along the check's path, one [`Filter::HasRows`] for each
+/// table on it ([`sdm_plan::hops`]), the innermost of the checked table's
+/// rows in the window meeting its filters. None where the checked table's
+/// time is not a time the sources compare with a literal (text a source
+/// may store a time as), a table on the way is a table of values
+/// (`values`), a link joins a key of several columns (folded into a
+/// column only the core holds), a link is not one column, or a bound is past what
+/// nanoseconds hold. The window, rows after `anchor + start` and not after
+/// `anchor + end` in the labels, is widened by a day each way.
+///
+/// The check's floor is asked of the checked table's rows only where each
+/// table before it holds at most one row for the entity (each hop climbs
+/// to a parent), so the rows counted there are the entity's every row.
+/// Otherwise the rows may be spread over several rows on the way, and
+/// each table is asked for one row: a check that holds for more entities
+/// than the query keeps, never for fewer.
 pub(super) fn has_rows(
     check: &WindowCheck,
     graph: &Graph,
     entity: &Table,
-    key: &str,
+    values: &BTreeSet<String>,
     anchor: i64,
 ) -> Option<Filter> {
-    let table = graph.table(&check.table)?;
+    if check.path.goal != entity.name {
+        return None;
+    }
+    let hops = sdm_plan::hops(&check.path, sdm_plan::End::Goal)?;
+    let (last, before) = hops.split_last()?;
+    let table = graph.table(&last.table)?;
     let time = table.time_column.as_ref()?;
+    // A time the run derives is computed on the rows read, never the
+    // source's column (`sdm_schema::derive`).
+    if sdm_contract::names::is_reserved(time) {
+        return None;
+    }
     if !matches!(
         table.column(time)?.received,
         ColumnType::Timestamp { .. } | ColumnType::Date32
     ) {
         return None;
     }
-    let edges: Vec<_> = graph
-        .edges
-        .iter()
-        .filter(|e| e.src == table.name && e.dst == entity.name)
-        .collect();
-    let [edge] = edges.as_slice() else {
-        return None;
-    };
     let bound = |at: i64| Bound {
         value: Scalar::Timestamp {
             unit: Unit::Ns,
@@ -263,11 +400,10 @@ pub(super) fn has_rows(
         },
         inclusive: true,
     };
-    let lower = check
-        .start
-        .add_to(anchor, "anchor_time")
-        .ok()?
-        .checked_sub(DAY)?;
+    let lower = match check.start {
+        Some(start) => Some(start.add_to(anchor, "anchor_time").ok()?.checked_sub(DAY)?),
+        None => None,
+    };
     let upper = check
         .end
         .add_to(anchor, "anchor_time")
@@ -275,17 +411,60 @@ pub(super) fn has_rows(
         .checked_add(DAY)?;
     let mut filters = vec![Filter::TimeRange {
         column: time.clone(),
-        lower: Some(bound(lower)),
+        lower: lower.map(bound),
         upper: Some(bound(upper)),
     }];
     filters.extend(check.filters.iter().cloned());
-    Some(Filter::HasRows {
-        column: key.to_owned(),
-        table: table.source.clone(),
-        key: edge.fkey.clone(),
+    let exact = before.iter().all(|hop| !hop.many);
+    let at_least = if exact { check.at_least } else { 1 };
+    chain(&hops, graph, values, filters, at_least)
+}
+
+/// The rows reached along `hops` from the table they start from, as a
+/// filter on its rows: one [`Filter::HasRows`] for each hop, each nested
+/// in the one before, the innermost asking `at_least` rows of the last
+/// table meeting `filters`, each other one row. None where a table on the
+/// way is a table of values (`values`) or a link column is a key of
+/// several columns folded into one: both are the core's own, and a source
+/// holds neither. None too where a table on the way has a time the run
+/// derives (`sdm_schema::derive`): no source holds that time, so the
+/// check is not sent.
+fn chain(
+    hops: &[sdm_plan::Hop],
+    graph: &Graph,
+    values: &BTreeSet<String>,
+    filters: Vec<Filter>,
+    at_least: u64,
+) -> Option<Filter> {
+    if hops.iter().any(|hop| {
+        values.contains(&hop.table)
+            || sdm_contract::names::is_reserved(&hop.column)
+            || sdm_contract::names::is_reserved(&hop.key)
+            || graph
+                .table(&hop.table)
+                .and_then(|table| table.time_column.as_deref())
+                .is_some_and(sdm_contract::names::is_reserved)
+    }) {
+        return None;
+    }
+    let (last, before) = hops.split_last()?;
+    let mut filter = Filter::HasRows {
+        column: last.column.clone(),
+        table: graph.table(&last.table)?.source.clone(),
+        key: last.key.clone(),
         filters,
-        at_least: check.at_least,
-    })
+        at_least,
+    };
+    for hop in before.iter().rev() {
+        filter = Filter::HasRows {
+            column: hop.column.clone(),
+            table: graph.table(&hop.table)?.source.clone(),
+            key: hop.key.clone(),
+            filters: vec![filter],
+            at_least: 1,
+        };
+    }
+    Some(filter)
 }
 
 /// What a column's values compare as, by the type the source hands over.
@@ -483,13 +662,20 @@ mod tests {
     use super::*;
 
     fn table(columns: &[(&str, ColumnType)]) -> Table {
+        named("users", columns)
+    }
+
+    fn named(name: &str, columns: &[(&str, ColumnType)]) -> Table {
         Table {
-            name: "users".into(),
+            name: name.into(),
             source: sdm_contract::data::Relation {
                 columns: vec![],
                 filter: None,
                 found: false,
-                source: vec!["users".into()],
+                group: None,
+                mask: None,
+                derived_time: None,
+                source: vec![name.into()],
             },
             columns: columns
                 .iter()
@@ -498,6 +684,7 @@ mod tests {
                     received: received.clone(),
                     dtype: Dtype::Unsupported,
                     stype: Stype::Numerical,
+                    timestamp_format: None,
                     stype_before_key: None,
                     nullable: true,
                     unique: false,
@@ -542,7 +729,7 @@ mod tests {
     fn an_integer_comparison_is_written_exactly() {
         let shape = condition("age", labels::RelOp::Gt, labels::Constant::Int(76));
         assert_eq!(
-            written(&shape, &users(), false),
+            written(&shape, &users(), None, false),
             Some(compare("age", CompareOp::Gt, Scalar::Int64(76)))
         );
     }
@@ -555,7 +742,7 @@ mod tests {
             labels::Constant::Int(76),
         )));
         assert_eq!(
-            written(&shape, &users(), false),
+            written(&shape, &users(), None, false),
             Some(Filter::AnyOf {
                 filters: vec![
                     compare("age", CompareOp::Le, Scalar::Int64(76)),
@@ -574,7 +761,7 @@ mod tests {
             op: CompareOp::Ge,
             value: Scalar::Float64(bound),
             ..
-        }) = written(&shape, &users(), false)
+        }) = written(&shape, &users(), None, false)
         else {
             panic!()
         };
@@ -582,7 +769,10 @@ mod tests {
         let under = f64::from(2.0f32) - 1e-9;
         assert!(under as f32 == 2.0f32 && under >= bound);
         // A negated float comparison is not written.
-        assert_eq!(written(&Shape::Not(Box::new(shape)), &users(), false), None);
+        assert_eq!(
+            written(&Shape::Not(Box::new(shape)), &users(), None, false),
+            None
+        );
     }
 
     #[test]
@@ -592,13 +782,14 @@ mod tests {
             written(
                 &condition("name", labels::RelOp::Eq, text()),
                 &users(),
+                None,
                 false
             )
             .is_some()
         );
         for op in [labels::RelOp::Ne, labels::RelOp::Lt, labels::RelOp::Ge] {
             assert_eq!(
-                written(&condition("name", op, text()), &users(), false),
+                written(&condition("name", op, text()), &users(), None, false),
                 None
             );
         }
@@ -607,14 +798,14 @@ mod tests {
             test: Test::In(vec![text()]),
         };
         assert_eq!(
-            written(&member, &users(), false),
+            written(&member, &users(), None, false),
             Some(Filter::In {
                 column: "name".into(),
                 values: vec![Scalar::Utf8("ann".into())]
             })
         );
         assert_eq!(
-            written(&Shape::Not(Box::new(member)), &users(), false),
+            written(&Shape::Not(Box::new(member)), &users(), None, false),
             None
         );
     }
@@ -629,15 +820,19 @@ mod tests {
             right: Box::new(seen()),
         };
         assert_eq!(
-            written(&both(labels::BoolOp::And), &users(), false),
+            written(&both(labels::BoolOp::And), &users(), None, false),
             Some(compare("age", CompareOp::Gt, Scalar::Int64(76)))
         );
-        assert_eq!(written(&both(labels::BoolOp::Or), &users(), false), None);
+        assert_eq!(
+            written(&both(labels::BoolOp::Or), &users(), None, false),
+            None
+        );
         // `NOT (a OR b)` is `NOT a AND NOT b`: the part written stays.
         assert_eq!(
             written(
                 &Shape::Not(Box::new(both(labels::BoolOp::Or))),
                 &users(),
+                None,
                 false
             ),
             Some(Filter::AnyOf {
@@ -654,12 +849,229 @@ mod tests {
     #[test]
     fn a_condition_of_an_unknown_column_or_a_null_is_not_written() {
         let missing = condition("nope", labels::RelOp::Gt, labels::Constant::Int(1));
-        assert_eq!(written(&missing, &users(), false), None);
+        assert_eq!(written(&missing, &users(), None, false), None);
         let null = Shape::Condition {
             target: Box::new(Shape::Column("age".into())),
             test: Test::Compare(labels::RelOp::Eq, None),
         };
-        assert_eq!(written(&null, &users(), false), None);
+        assert_eq!(written(&null, &users(), None, false), None);
+    }
+
+    /// A graph of `tables`, each keyed by `id`, `facts` and `orders` timed
+    /// by `at`.
+    fn graph(tables: &[(&str, &[&str])]) -> Graph {
+        Graph {
+            tables: tables
+                .iter()
+                .map(|(name, columns)| {
+                    let mut all = vec![("id", ColumnType::Int64)];
+                    all.extend(columns.iter().map(|c| (*c, ColumnType::Int64)));
+                    let timed = matches!(*name, "facts" | "orders");
+                    if timed {
+                        all.push((
+                            "at",
+                            ColumnType::Timestamp {
+                                unit: Unit::Ns,
+                                zone: None,
+                            },
+                        ));
+                    }
+                    Table {
+                        time_column: timed.then(|| "at".to_owned()),
+                        ..named(name, &all)
+                    }
+                })
+                .collect(),
+            edges: vec![],
+        }
+    }
+
+    /// The check of at least `at_least` rows of `path`'s first table in
+    /// the 30 days to the anchor.
+    fn check(path: JoinPath, at_least: u64) -> WindowCheck {
+        WindowCheck {
+            path,
+            start: Some(Offset::of(-30, sdm_contract::pql::TimeUnit::Days)),
+            end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
+            filters: vec![],
+            at_least,
+        }
+    }
+
+    /// The tables a nested window check reads, outermost first, each with
+    /// the column it is reached by, its own column holding that value and
+    /// its floor.
+    fn reads(filter: &Filter) -> Vec<(String, String, String, u64)> {
+        let mut out = Vec::new();
+        let mut at = Some(filter);
+        while let Some(Filter::HasRows {
+            column,
+            table,
+            key,
+            filters,
+            at_least,
+        }) = at
+        {
+            out.push((
+                column.clone(),
+                table.source[0].clone(),
+                key.clone(),
+                *at_least,
+            ));
+            at = filters.iter().find(|f| matches!(f, Filter::HasRows { .. }));
+        }
+        out
+    }
+
+    fn read(column: &str, table: &str, key: &str, at_least: u64) -> (String, String, String, u64) {
+        (column.into(), table.into(), key.into(), at_least)
+    }
+
+    #[test]
+    fn a_shared_parent_is_checked_by_the_column_both_hold_with_the_whole_floor() {
+        let graph = graph(&[
+            ("accounts", &[]),
+            ("cards", &["account_id"]),
+            ("facts", &["account_id"]),
+        ]);
+        let path = JoinPath::new(
+            "facts",
+            "cards",
+            vec![
+                GraphLink::one("facts", "account_id", "accounts", "id"),
+                GraphLink::one("cards", "account_id", "accounts", "id"),
+            ],
+            vec![true, false],
+            &|_| false,
+        );
+        let cards = graph.table("cards").unwrap();
+        let filter = has_rows(&check(path, 3), &graph, cards, &BTreeSet::new(), 0).unwrap();
+        // Every fact of the card's account is the card's: counted whole.
+        assert_eq!(
+            reads(&filter),
+            [read("account_id", "facts", "account_id", 3)]
+        );
+        let Filter::HasRows { filters, .. } = &filter else {
+            panic!()
+        };
+        assert!(matches!(filters[0], Filter::TimeRange { .. }));
+    }
+
+    #[test]
+    fn a_bridge_asks_one_row_of_each_table_on_the_way() {
+        let graph = graph(&[
+            ("orders", &[]),
+            ("order_promotions", &["order_id", "promotion_id"]),
+            ("promotions", &[]),
+        ]);
+        let path = JoinPath::new(
+            "orders",
+            "promotions",
+            vec![
+                GraphLink::one("order_promotions", "order_id", "orders", "id"),
+                GraphLink::one("order_promotions", "promotion_id", "promotions", "id"),
+            ],
+            vec![false, true],
+            &|_| false,
+        );
+        let promotions = graph.table("promotions").unwrap();
+        let filter = has_rows(&check(path, 3), &graph, promotions, &BTreeSet::new(), 0).unwrap();
+        // A promotion's orders may be spread over its links: the floor of
+        // three is not asked of any one of them.
+        assert_eq!(
+            reads(&filter),
+            [
+                read("id", "order_promotions", "promotion_id", 1),
+                read("order_id", "orders", "id", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chain_of_parents_keeps_the_floor_on_a_climb_only() {
+        // facts -> orders -> users, read from the user: down twice.
+        let graph = graph(&[
+            ("users", &[]),
+            ("orders", &["user_id"]),
+            ("facts", &["order_id"]),
+        ]);
+        let down = JoinPath::new(
+            "facts",
+            "users",
+            vec![
+                GraphLink::one("facts", "order_id", "orders", "id"),
+                GraphLink::one("orders", "user_id", "users", "id"),
+            ],
+            vec![true, true],
+            &|_| false,
+        );
+        let users = graph.table("users").unwrap();
+        let filter = has_rows(&check(down, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
+        assert_eq!(
+            reads(&filter),
+            [
+                read("id", "orders", "user_id", 1),
+                read("id", "facts", "order_id", 1),
+            ]
+        );
+        // A table one link below the entity is counted whole.
+        let one = JoinPath::new(
+            "orders",
+            "users",
+            vec![GraphLink::one("orders", "user_id", "users", "id")],
+            vec![true],
+            &|_| false,
+        );
+        let filter = has_rows(&check(one, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
+        assert_eq!(reads(&filter), [read("id", "orders", "user_id", 2)]);
+    }
+
+    #[test]
+    fn a_path_through_a_table_of_values_left_on_the_way_is_not_checked() {
+        let graph = graph(&[("users", &["city"]), ("orders", &["city"]), ("cities", &[])]);
+        let path = JoinPath::new(
+            "orders",
+            "users",
+            vec![
+                GraphLink::one("orders", "city", "cities", "id"),
+                GraphLink::one("users", "city", "cities", "id"),
+            ],
+            vec![true, false],
+            &|t| t == "cities",
+        );
+        let users = graph.table("users").unwrap();
+        // Passed through by its value, the table of values is never read.
+        let filter = has_rows(&check(path.clone(), 1), &graph, users, &BTreeSet::new(), 0);
+        assert_eq!(reads(&filter.unwrap()), [read("city", "orders", "city", 1)]);
+        // A table of values the check would read is not checked.
+        let orders = graph.table("orders").unwrap();
+        let other = JoinPath::new(
+            "cities",
+            "orders",
+            vec![GraphLink::one("orders", "city", "cities", "id")],
+            vec![false],
+            &|t| t == "cities",
+        );
+        let values = BTreeSet::from(["cities".to_owned()]);
+        assert_eq!(has_rows(&check(other, 1), &graph, orders, &values, 0), None);
+    }
+
+    #[test]
+    fn a_link_of_a_key_of_several_columns_is_not_checked() {
+        let folded = sdm_contract::names::folded_key(&["id".into(), "part".into()]);
+        let graph = graph(&[("users", &[]), ("orders", &["user_id"])]);
+        let path = JoinPath::new(
+            "orders",
+            "users",
+            vec![GraphLink::one("orders", &folded, "users", &folded)],
+            vec![true],
+            &|_| false,
+        );
+        let users = graph.table("users").unwrap();
+        assert_eq!(
+            has_rows(&check(path, 1), &graph, users, &BTreeSet::new(), 0),
+            None
+        );
     }
 
     #[test]

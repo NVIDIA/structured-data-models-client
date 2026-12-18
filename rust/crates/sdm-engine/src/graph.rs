@@ -10,8 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sdm_contract::ops::{ColumnRef, DescribedColumn, SourceDescription, Stype};
-use sdm_contract::{CoreError, Detail, Scalar, Sentence};
+use sdm_contract::graph::{GraphLink, SchemaGraph};
+use sdm_contract::names::folded_key;
+use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 /// One table of the graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,86 +52,13 @@ impl Table {
     }
 }
 
-/// An edge: `src.fkey` refers to the primary key of `dst`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Edge {
-    pub src: String,
-    pub fkey: String,
-    pub dst: String,
-}
-
-/// The tables and edges, in the order the description gives them.
+/// The tables and edges, in the order the description gives them: each
+/// edge a link of the schema's graph ([`SchemaGraph`]) whose child column
+/// refers to the primary key of its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub tables: Vec<Table>,
-    pub edges: Vec<Edge>,
-}
-
-/// The prefix the SQL samplers' own columns carry (`__kumo_`), which no
-/// source column may start with.
-pub const RESERVED_PREFIX: &str = "__kumo_";
-
-/// The prefix a key of several columns is folded under (`DERIVED_PREFIX`).
-pub const FOLDED_PREFIX: &str = "__kumo_key_";
-
-/// Maximum complete encoded native/warehouse identity column name.
-pub const FOLDED_NAME_MOST: usize = 200;
-
-/// The column a key of several columns is folded into: the prefix, then
-/// each column's name as the hexadecimal of its UTF-8, joined by `_`
-/// (`composite_key.encode_identity`).
-pub fn folded_name(key: &[String]) -> String {
-    format!(
-        "{FOLDED_PREFIX}{}",
-        key.iter()
-            .map(|c| c.bytes().map(|b| format!("{b:02x}")).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("_")
-    )
-}
-
-/// `error`, naming every column of `description` the SQL samplers' check of
-/// the schema's names refuses (`_reject_reserved_columns`), as
-/// `table.column`, sorted: each column named with [`RESERVED_PREFIX`], and
-/// each key of several columns as the column it is folded into; with the
-/// prefix and the reason, `reserved_name` or `reserved_names` by their
-/// count, for the host's words.
-pub fn with_reserved(error: CoreError, description: &SourceDescription) -> CoreError {
-    let mut reserved: Vec<String> = Vec::new();
-    for table in &description.tables {
-        if table.primary_key.len() > 1 {
-            reserved.push(format!(
-                "{}.{}",
-                table.name,
-                folded_name(&table.primary_key)
-            ));
-        }
-        for column in &table.columns {
-            if column.name.starts_with(RESERVED_PREFIX) {
-                reserved.push(format!("{}.{}", table.name, column.name));
-            }
-        }
-    }
-    reserved.sort_unstable();
-    reserved.dedup();
-    let reason = if reserved.len() > 1 {
-        "reserved_names"
-    } else {
-        "reserved_name"
-    };
-    let sentence = if reserved.len() > 1 {
-        Sentence::ReservedNames
-    } else {
-        Sentence::ReservedName
-    };
-    error
-        .saying(sentence)
-        .with_field("reason", Detail::text(reason))
-        .with_field("prefix", Detail::text(RESERVED_PREFIX))
-        .with_field(
-            "reserved",
-            Detail::List(reserved.into_iter().map(Scalar::Utf8).collect()),
-        )
+    pub edges: Vec<GraphLink>,
 }
 
 fn invalid(message: &str, field: &str) -> CoreError {
@@ -140,44 +69,19 @@ impl Graph {
     /// The graph of `description`. A link names a foreign key and the
     /// primary key it refers to, `[foreign, referenced]`; one repeated is
     /// kept once, and one whose referenced column is not its table's key is
-    /// refused, as the reference's materializer refuses it; a column named
-    /// with the samplers' reserved prefix is refused, as their sampler
-    /// refuses it. So is a table keyed by several columns, as the
-    /// reference's SQL samplers refuse every such table: its engine folds
-    /// the key into one column named with that prefix
-    /// (`__kumo_key_<columns>`), which their check of the schema's names
-    /// then refuses (`_reject_reserved_columns`), whatever the query.
+    /// left to the table of that column's values a request adds. A name the
+    /// core reserves was refused before the description was folded
+    /// (`sdm_schema::fold::operational`). A table keyed by several columns is keyed by the column
+    /// its key is folded into ([`folded_key`]), as a run's description
+    /// holds it (`sdm_schema::fold::operational`).
     pub fn new(description: &SourceDescription) -> Result<Graph, CoreError> {
         let mut tables = Vec::with_capacity(description.tables.len());
         for table in &description.tables {
             let primary_key = match table.primary_key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                several => {
-                    return Err(with_reserved(invalid(
-                        "a table keyed by several columns cannot be sampled: the SQL samplers fold its key into a column of the name they reserve",
-                        "schema",
-                    )
-                    .with_field("table", Detail::text(&table.name))
-                    .with_field(
-                        "columns",
-                        Detail::List(several.iter().map(|c| Scalar::Utf8(c.clone())).collect()),
-                    ), description));
-                }
+                several => Some(folded_key(several)),
             };
-            if table
-                .columns
-                .iter()
-                .any(|c| c.name.starts_with(RESERVED_PREFIX))
-            {
-                return Err(with_reserved(
-                    invalid(
-                        "a column's name starts with the prefix the SQL samplers reserve",
-                        "schema",
-                    ),
-                    description,
-                ));
-            }
             tables.push(Table {
                 name: table.name.clone(),
                 source: table.source.clone(),
@@ -192,37 +96,34 @@ impl Graph {
             tables,
             edges: Vec::new(),
         };
-        graph.add_links(description)?;
+        graph.add_links(&sdm_schema::graph::from_description(description)?)?;
         Ok(graph)
     }
 
-    fn add_links(&mut self, description: &SourceDescription) -> Result<(), CoreError> {
-        for link in &description.links {
-            let [foreign, referenced]: &[ColumnRef; 2] = link
-                .as_slice()
-                .try_into()
-                .map_err(|_| invalid("a link is not a foreign key and its key", "schema"))?;
-            let (Some(src), Some(dst)) =
-                (self.table(&foreign.table), self.table(&referenced.table))
-            else {
+    fn add_links(&mut self, schema: &SchemaGraph) -> Result<(), CoreError> {
+        for link in &schema.links {
+            let Some((foreign, referenced)) = link.single() else {
+                return Err(invalid("a link is not a foreign key and its key", "schema"));
+            };
+            let (Some(src), Some(dst)) = (self.table(&link.child), self.table(&link.parent)) else {
                 return Err(invalid("a link names a table the schema lacks", "schema"));
             };
-            if src.column(&foreign.column).is_none() {
+            if src.column(foreign).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
-            if dst.primary_key.as_deref() != Some(referenced.column.as_str()) {
-                return Err(invalid(
-                    "a link refers to a column that is not its table's primary key",
-                    "schema",
-                ));
+            // A link to a column that is not its table's key goes through
+            // a table of that column's values, which a request whose query
+            // was resolved with it adds with its own links
+            // (`per-value-entities.md`, Decision 7); it is no edge of the
+            // schema's own graph.
+            if dst.primary_key.as_deref() != Some(referenced) {
+                if dst.column(referenced).is_none() {
+                    return Err(invalid("a link names a column its table lacks", "schema"));
+                }
+                continue;
             }
-            let edge = Edge {
-                src: foreign.table.clone(),
-                fkey: foreign.column.clone(),
-                dst: referenced.table.clone(),
-            };
-            if !self.edges.contains(&edge) {
-                self.edges.push(edge);
+            if !self.edges.contains(link) {
+                self.edges.push(link.clone());
             }
         }
         Ok(())
@@ -233,12 +134,13 @@ impl Graph {
         self.tables.iter().find(|t| t.name == name)
     }
 
-    /// `table`'s foreign keys, each with the table it refers to.
+    /// `table`'s foreign keys, each with the table it refers to. Every edge
+    /// is a link of one column: [`Graph::new`] refuses any other.
     pub fn foreign_keys(&self, table: &str) -> Vec<(&str, &str)> {
         self.edges
             .iter()
-            .filter(|e| e.src == table)
-            .map(|e| (e.fkey.as_str(), e.dst.as_str()))
+            .filter(|e| e.child == table)
+            .filter_map(|e| Some((e.single()?.0, e.parent.as_str())))
             .collect()
     }
 
@@ -246,8 +148,8 @@ impl Graph {
     pub fn referring(&self, table: &str) -> Vec<(&str, &str)> {
         self.edges
             .iter()
-            .filter(|e| e.dst == table)
-            .map(|e| (e.src.as_str(), e.fkey.as_str()))
+            .filter(|e| e.parent == table)
+            .filter_map(|e| Some((e.child.as_str(), e.single()?.0)))
             .collect()
     }
 
@@ -300,7 +202,7 @@ impl NativeGraph {
             let primary_key = match table.primary_key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                many => Some(folded_name(many)),
+                many => Some(folded_key(many)),
             };
             tables.push(Table {
                 name: table.name.clone(),
@@ -316,7 +218,7 @@ impl NativeGraph {
             tables,
             edges: Vec::new(),
         };
-        topology.add_links(description)?;
+        topology.add_links(&sdm_schema::graph::from_description(description)?)?;
         let native = Self {
             topology,
             primary_keys,
@@ -352,7 +254,7 @@ impl NativeGraph {
             let operational = match key.as_slice() {
                 [] => None,
                 [one] => Some(one.clone()),
-                many => Some(folded_name(many)),
+                many => Some(folded_key(many)),
             };
             if table.primary_key != operational {
                 return Err(invalid_product());
@@ -360,11 +262,17 @@ impl NativeGraph {
         }
         let mut edges = BTreeSet::new();
         for edge in &self.topology.edges {
-            let source = self.topology.table(&edge.src).ok_or_else(invalid_product)?;
-            let target = self.topology.table(&edge.dst).ok_or_else(invalid_product)?;
+            let source = self
+                .topology
+                .table(&edge.child)
+                .ok_or_else(invalid_product)?;
+            let target = self
+                .topology
+                .table(&edge.parent)
+                .ok_or_else(invalid_product)?;
             if !edges.insert(edge)
-                || source.column(&edge.fkey).is_none()
-                || self.primary_keys[&target.name].len() != 1
+                || source.column(edge.column()?).is_none()
+                || target.primary_key.is_none()
             {
                 return Err(invalid_product());
             }

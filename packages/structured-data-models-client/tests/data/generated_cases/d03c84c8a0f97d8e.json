@@ -1,0 +1,178 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": [
+  {
+   "type": "str",
+   "value": "d01"
+  },
+  {
+   "type": "str",
+   "value": "d02"
+  },
+  {
+   "type": "str",
+   "value": "d03"
+  },
+  {
+   "type": "str",
+   "value": "d04"
+  },
+  {
+   "type": "str",
+   "value": "d05"
+  },
+  {
+   "type": "str",
+   "value": "d06"
+  },
+  {
+   "type": "str",
+   "value": "d07"
+  }
+ ],
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "meaning",
+  "says": [
+   "which cannot mean"
+  ]
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "facts_promos": [
+   "link_id"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ],
+  "promos": [
+   "promos_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "ship_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ],
+  [
+   "facts_promos",
+   "fid",
+   "facts",
+   "fid"
+  ],
+  [
+   "facts_promos",
+   "promos_id",
+   "promos",
+   "promos_id"
+  ]
+ ],
+ "name": "d2_bridge_role_text_entity-value_time-text_star1-rank-bool-numerical-nulls-0..30-where-entity-postgres-s0",
+ "query": "PREDICT LIST_DISTINCT(facts.d0_id, 0, 30, days) RANK TOP 2 FOR EACH promos.city WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "settings": {
+  "depth": "2",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "value",
+  "filter": "entity",
+  "first": "role",
+  "hub": "False",
+  "key": "text",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "bridge",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "postgres",
+  "star": "1",
+  "stype": "numerical",
+  "target": "rank",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "d0": [
+   0,
+   1280
+  ],
+  "facts": [
+   1280,
+   7200
+  ],
+  "facts_promos": [
+   8480,
+   2920
+  ],
+  "p1": [
+   11400,
+   1640
+  ],
+  "p2": [
+   13040,
+   1280
+  ],
+  "promos": [
+   14320,
+   1288
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "d0",
+  "facts",
+  "facts_promos",
+  "p1",
+  "p2",
+  "promos"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

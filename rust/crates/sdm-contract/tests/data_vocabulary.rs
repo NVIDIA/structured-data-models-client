@@ -79,6 +79,10 @@ const IDENTIFIERS: &[&str] = &[
     "source",
     // The name a derived relation gives a column (contract v28).
     "name",
+    // A derived time's link column up to the next table, and the column it
+    // reads there (`Relation::derived_time`, contract 88).
+    "link",
+    "read",
 ];
 
 /// The reviewed exceptions of contract v28: a

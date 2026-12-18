@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The host layer every binding shares, plain Rust: the control codecs and
-//! the 64 KB control cap ([`codec`]), Arrow admission ([`admission`]), run
+//! the 64 KB control cap ([`codec`]), Arrow admission ([`admission`]), the
+//! checks of an Arrow C stream's batches ([`arrow_import`]), run
 //! ownership with panic containment and busy handling ([`runs`]), and zone
 //! resolution through the host's lookup roots ([`zones`]). It schedules no
 //! domain work; that is the core's.
@@ -11,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+pub mod arrow_import;
 #[allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,

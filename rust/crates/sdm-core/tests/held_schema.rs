@@ -59,6 +59,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn held_column(name: &str, dtype: Dtype, stype: Stype, facts: Option<SourceFacts
         name: name.into(),
         dtype: Some(dtype.wire_name().into()),
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         source: facts,
     }
@@ -186,6 +188,9 @@ fn host() -> ProviderChoice {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            derived_times: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -234,6 +239,8 @@ fn run_of(operation: Operation, attachments: Attachments) -> Result<Run, CoreErr
 
 fn materialize(held: &HeldSchema) -> Run {
     let operation = Operation::Materialize(Materialize {
+        candidate_prediction: None,
+        context_indices: None,
         provider: host(),
         schema: AttachmentId(1),
         query: AttachmentId(2),

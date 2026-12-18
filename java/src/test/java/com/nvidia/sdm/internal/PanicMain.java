@@ -32,18 +32,19 @@ public final class PanicMain {
         System.out.println(at + ": " + raised.code() + " panic=" + raised.details().get("panic"));
       }
     }
-    QuerySchema schema =
-        new QuerySchema(
+    Map<String, Object> schema =
+        Map.of(
+            "tables",
             List.of(
-                new QuerySchema.Table(
-                    "users",
+                Map.of(
+                    "name", "users",
+                    "source", Map.of("source", List.of("users")),
+                    "columns",
                     List.of(
-                        new QuerySchema.Column("id", "int", "ID"),
-                        new QuerySchema.Column("age", "float", "numerical")),
-                    "id",
-                    null,
-                    null)),
-            List.of());
+                        Map.of("name", "id", "dtype", "int", "stype", "ID"),
+                        Map.of("name", "age", "dtype", "float", "stype", "numerical")),
+                    "primary_key", List.of("id"))),
+            "links", List.of());
     boolean accepted =
         QueryValidation.validate("PREDICT users.age FOR EACH users.id", schema, Profile.RELATIONAL)
             .accepted();

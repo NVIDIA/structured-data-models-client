@@ -15,13 +15,18 @@
 
 pub mod assemble;
 pub mod catalog;
+pub mod derive;
 pub mod direct;
 pub mod edit;
+pub mod fold;
+pub mod frame_advice;
+pub mod graph;
 pub mod held;
 pub mod infer;
 pub mod keys;
 mod names;
 mod values;
+pub use values::scalar as diagnostic_scalar;
 pub mod view;
 
 use sdm_contract::{CoreError, Detail, Sentence};

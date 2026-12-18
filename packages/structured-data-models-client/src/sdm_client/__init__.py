@@ -69,12 +69,14 @@ from sdm_client.sources import (
     SnowflakeSource,
     SQLiteSource,
 )
+from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
 
 __all__ = [
     'InferenceConfig',
     'ExplanationSummarizer',
     'RelationalTask',
+    'StaticRangeTarget',
     'ForecastInput',
     'build_timeseries',
     'ColumnMetadata',

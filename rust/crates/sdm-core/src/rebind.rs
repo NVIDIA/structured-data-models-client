@@ -26,7 +26,9 @@ pub(crate) fn start(
             .with_field("reason", Detail::text(reason)));
     }
     let held: HeldSchema = crate::attached::take_json(&mut attachments, request.schema)?;
-    let data = root.data_access(&request.provider)?;
+    let data = root
+        .data_access(&request.provider)?
+        .reading_text_by(crate::describe::text_reader(&facts)?);
     Ok(Run::with_data(data, move |asker| async move {
         let mut description = crate::describe::initialize(&asker, Some(&held), &facts)
             .await?

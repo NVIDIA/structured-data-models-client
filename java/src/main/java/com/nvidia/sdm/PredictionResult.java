@@ -202,6 +202,7 @@ public final class PredictionResult {
     if (raw == null) return null;
     return switch (encoding) {
       case "native" -> com.nvidia.sdm.internal.ItemValues.nativeValue(field, raw);
+      case "entity" -> com.nvidia.sdm.internal.ItemValues.entity(raw.toString());
       case "value" -> com.nvidia.sdm.internal.ItemValues.primitive(raw.toString());
       case "mapping" -> com.nvidia.sdm.internal.ItemValues.mapping(com.nvidia.sdm.internal.ItemValues.primitive(raw.toString()));
       case "mappings" -> ((List<?>) com.nvidia.sdm.internal.ItemValues.primitive(raw.toString())).stream()

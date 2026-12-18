@@ -5,7 +5,7 @@
 //! In-memory graph ownership and reads. The shared materialization policy
 //! composes these local operations without a provider or host callbacks.
 use super::*;
-use sdm_engine::frames::{Snapshot, TemporalWindow};
+use sdm_engine::frames::{FrameHop, FrameNeighbor, Snapshot, TemporalWindow};
 use sdm_engine::random::Mt19937;
 use sdm_request::payload::{SampledColumn, SampledLink, SampledTable};
 use std::fmt;
@@ -16,7 +16,15 @@ struct Owner {
     snapshot: Snapshot,
     graph: Graph,
     types: sdm_schema::assemble::HostTypes,
-    neighbors: Mutex<Mt19937>,
+    // Physical input types survive normalization, including DATE and zoned time.
+    received_types: BTreeMap<(String, String), DataType>,
+    // Normalized timestamps cannot retain each text value's calendar/offset
+    // meaning. Keep shared input buffers for operations that need that meaning.
+    original_time_text: BTreeMap<(String, String), ArrayRef>,
+    folds: Vec<sdm_contract::graph::FoldedKey>,
+    /// The continuing neighbor stream, shared with the graphs a request
+    /// adds tables of values to ([`FrameGraph::with_tables`]).
+    neighbors: Arc<Mutex<Mt19937>>,
     busy: AtomicBool,
 }
 
@@ -45,6 +53,28 @@ impl Drop for Lease {
     }
 }
 impl FrameGraph {
+    #[cfg(test)]
+    pub(super) fn for_test(
+        graph: &Graph,
+        input: BTreeMap<String, RecordBatch>,
+    ) -> Result<Self, CoreError> {
+        Ok(Self(Arc::new(Owner {
+            description: SourceDescription {
+                inference: None,
+                tables: vec![],
+                links: vec![],
+            },
+            snapshot: Snapshot::new(graph, input)?,
+            graph: graph.clone(),
+            types: Default::default(),
+            received_types: BTreeMap::new(),
+            original_time_text: BTreeMap::new(),
+            folds: vec![],
+            neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
+            busy: AtomicBool::new(false),
+        })))
+    }
+
     pub(super) fn lease(&self) -> Result<Lease, CoreError> {
         if self
             .0
@@ -59,11 +89,94 @@ impl FrameGraph {
         }
         Ok(Lease(self.clone()))
     }
+    /// Every admitted row of `table`, every column.
+    pub(super) fn admitted(&self, table: &str) -> Result<RecordBatch, CoreError> {
+        self.0.snapshot.admitted(table)
+    }
+
+    pub(super) fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
+        self.0.snapshot.column(table, column)
+    }
+
+    pub(super) fn original_time_text(&self, table: &str, column: &str) -> Option<ArrayRef> {
+        self.0
+            .original_time_text
+            .get(&(table.to_owned(), column.to_owned()))
+            .cloned()
+    }
+
+    /// This graph as `graph` holds it, for one request: the tables
+    /// `replaced` names read from their rows there, every other from its
+    /// rows here, sharing this graph's neighbor stream. How a request adds
+    /// its tables of a column's values (`per-value-entities.md`).
+    pub(super) fn with_tables(
+        &self,
+        graph: &Graph,
+        replaced: BTreeMap<String, RecordBatch>,
+    ) -> Result<FrameGraph, CoreError> {
+        self.with_tables_described(graph, replaced, self.0.description.clone())
+    }
+
+    /// [`FrameGraph::with_tables`], the graph described by `description`.
+    pub(super) fn with_tables_described(
+        &self,
+        graph: &Graph,
+        mut replaced: BTreeMap<String, RecordBatch>,
+        description: SourceDescription,
+    ) -> Result<FrameGraph, CoreError> {
+        let original_time_text = self
+            .0
+            .original_time_text
+            .iter()
+            .filter(|((table, _), _)| !replaced.contains_key(table))
+            .map(|(column, values)| (column.clone(), Arc::clone(values)))
+            .collect();
+        let mut input = BTreeMap::new();
+        let mut primary_keys = BTreeMap::new();
+        for table in &graph.tables {
+            let rows = match replaced.remove(&table.name) {
+                Some(rows) => rows,
+                None => self.0.snapshot.admitted(&table.name)?,
+            };
+            input.insert(table.name.clone(), rows);
+            primary_keys.insert(
+                table.name.clone(),
+                table.primary_key.iter().cloned().collect::<Vec<_>>(),
+            );
+        }
+        let native = sdm_engine::graph::NativeGraph {
+            topology: graph.clone(),
+            primary_keys,
+        };
+        let snapshot = Snapshot::new_frame(&native, input, None, BTreeMap::new())?;
+        Ok(FrameGraph(Arc::new(Owner {
+            description,
+            snapshot,
+            graph: graph.clone(),
+            types: self.0.types.clone(),
+            received_types: self.0.received_types.clone(),
+            original_time_text,
+            folds: self.0.folds.clone(),
+            neighbors: Arc::clone(&self.0.neighbors),
+            busy: AtomicBool::new(false),
+        })))
+    }
     pub(super) fn column_type(&self, table: &str, column: &str) -> Result<DataType, CoreError> {
         self.0.snapshot.column_type(table, column)
     }
+    pub(super) fn identity_type(&self, table: &str, column: &str) -> Option<&DataType> {
+        self.received_type(table, column)
+    }
+    pub(super) fn received_type(&self, table: &str, column: &str) -> Option<&DataType> {
+        self.0
+            .received_types
+            .get(&(table.to_owned(), column.to_owned()))
+    }
     pub(super) fn description(&self) -> SourceDescription {
         self.0.description.clone()
+    }
+    pub(super) fn folds(&self) -> &[sdm_contract::graph::FoldedKey] {
+        &self.0.folds
     }
     pub(super) fn graph(&self) -> Graph {
         self.0.graph.clone()
@@ -97,37 +210,112 @@ impl FrameGraph {
     ) -> Result<RecordBatch, CoreError> {
         self.0.snapshot.lookup(&table.name, keys, columns)
     }
+    pub(super) fn lookup_requested(
+        &self,
+        table: &Table,
+        keys: &ArrayRef,
+        columns: &[String],
+        absent: impl FnMut(usize, bool) -> Result<(), CoreError>,
+    ) -> Result<Option<RecordBatch>, CoreError> {
+        self.0
+            .snapshot
+            .lookup_requested(&table.name, keys, columns, absent)
+    }
+    /// On a failed lag fetch the original scoring array still identifies
+    /// callers' keys. Recheck only those in this immutable table's index.
+    pub(super) fn lag_error(
+        &self,
+        error: CoreError,
+        table: &str,
+        typed: &ArrayRef,
+        original: &ArrayRef,
+    ) -> CoreError {
+        if !matches!(
+            error.sentence,
+            Sentence::NotInTable | Sentence::FrameTaskReferences
+        ) || error.fields.get("table") != Some(&Detail::text(table))
+        {
+            return error;
+        }
+        let mut missing = sdm_engine::keys::MissingEntities::default();
+        if let Err(error) = self.0.snapshot.requested_rows(table, typed, |at, time| {
+            missing.record(original, at, time);
+            Ok(())
+        }) {
+            return error;
+        }
+        missing
+            .error(table, "indices", || self.dropped_summary())
+            .unwrap_or(error)
+    }
+
+    pub(super) fn dropped_summary(&self) -> Option<String> {
+        self.0.snapshot.dropped_summary()
+    }
     pub(super) fn fetch(
         &self,
         fetch: &Fetch<'_>,
         keys: &ArrayRef,
-        starts: &[i64],
+        starts: Option<&[i64]>,
         ends: &[i64],
-    ) -> Result<Fetched, CoreError> {
-        let windows = starts
+    ) -> Result<Read, CoreError> {
+        // This coarse scan must include the lower bound's second; labels
+        // apply the exact exclusive nanosecond bound afterward.
+        let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
+        let windows = ends
             .iter()
-            .zip(ends)
-            .map(|(&lo, &hi)| TemporalWindow {
-                lower: Some(i128::from(lo.div_euclid(1_000_000_000))),
-                upper: i128::from(hi.div_euclid(1_000_000_000)),
+            .enumerate()
+            .map(|(seed, &hi)| TemporalWindow {
+                lower: starts.map(|starts| seconds(starts[seed]) - 1),
+                upper: seconds(hi),
             })
             .collect::<Vec<_>>();
-        let selected = self.0.snapshot.temporal_rows(
-            &fetch.edge,
-            keys,
-            &windows,
-            &fetch.table.ordered(&fetch.columns),
-        )?;
+        let columns = fetch.table.ordered(&fetch.columns);
+        // The route leaves the aggregated table up its link, or down a
+        // link pointing at it, where the table is read by its own key.
+        let first = &fetch.path.steps[0];
+        let selected = if first.up {
+            self.0
+                .snapshot
+                .temporal_rows(&first.link, keys, &windows, &columns)?
+        } else {
+            self.0
+                .snapshot
+                .temporal_keyed_rows(&fetch.table.name, keys, &windows, &columns)?
+        };
         let time = fetch
             .table
             .time_column
             .as_deref()
             .ok_or_else(|| internal("temporal frame has no time column"))?;
-        Ok(Fetched {
+        Ok(Read {
             times: times_ns(named(&selected.rows, time)?, time)?,
             rows: selected.rows,
-            batch: selected.batch,
+            seed: selected.batch,
         })
+    }
+    /// One unwindowed step along a chain of links: the rows of `edge.child`
+    /// each of `keys` reaches, `columns` of them, each with its key's
+    /// position.
+    /// The rows of `table` keyed by each of `keys`, `columns` of them,
+    /// each with its key's position; a key naming no row reaches nothing.
+    pub(super) fn keyed(
+        &self,
+        table: &Table,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let selected = self.0.snapshot.keyed_rows(&table.name, keys, columns)?;
+        Ok((selected.rows, selected.batch))
+    }
+    pub(super) fn linked(
+        &self,
+        edge: &GraphLink,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let selected = self.0.snapshot.linked_rows(edge, keys, columns)?;
+        Ok((selected.rows, selected.batch))
     }
     pub(super) fn walk(
         &self,
@@ -167,12 +355,23 @@ impl FrameGraph {
                 u32::try_from(seed).map_err(|_| internal("frame neighbor seed exceeds u32"))?,
             );
         }
-        let walked = self.0.snapshot.walk_resolved(
-            graph,
+        let rules: Vec<_> = graph
+            .edges
+            .iter()
+            .flat_map(|edge| {
+                [false, true].map(|reversed| FrameHop {
+                    edge: edge.clone(),
+                    reversed,
+                    steps: counts.iter().copied().map(FrameNeighbor::Count).collect(),
+                })
+            })
+            .collect();
+        let walked = self.0.snapshot.walk_configured(
+            &self.0.graph,
             &entity.name,
             &rows,
             anchors,
-            &counts,
+            &rules,
             &mut rng,
         )?;
         drop(rng);
@@ -182,6 +381,13 @@ impl FrameGraph {
                 .table(&table.name)
                 .ok_or_else(|| internal("sampled frame lost its schema"))?;
             let mut names = crate::subgraph::sample_columns(graph, meaning, excluded);
+            // The snapshot already read operational clocks. This projection
+            // builds model features, so excluded clocks must not reappear.
+            names.retain(|name| {
+                !excluded
+                    .iter()
+                    .any(|(table, column)| table == &meaning.name && column == name)
+            });
             if let Some(key) = &meaning.primary_key
                 && !names.contains(key)
             {
@@ -215,15 +421,50 @@ impl FrameGraph {
         let links = walked
             .links
             .into_iter()
-            .map(|link| SampledLink {
-                src: link.edge.src,
-                fkey: link.edge.fkey,
-                dst: link.edge.dst,
-                pairs: link.pairs,
+            .map(|link| {
+                Ok(SampledLink {
+                    fkey: link.edge.column()?.to_owned(),
+                    src: link.edge.child,
+                    dst: link.edge.parent,
+                    pairs: link.pairs,
+                })
             })
-            .collect();
+            .collect::<Result<_, CoreError>>()?;
         Ok(crate::subgraph::Walked { tables, links })
     }
+}
+
+/// `data`, the rows of frame `table`, with each hidden column `folds`
+/// gives the table appended, folded from its parts.
+fn with_folds(
+    data: ArrowData,
+    table: &str,
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Result<ArrowData, CoreError> {
+    let mine: Vec<&sdm_contract::graph::FoldedKey> =
+        folds.iter().filter(|f| f.table == table).collect();
+    if mine.is_empty() {
+        return Ok(data);
+    }
+    let rows = one_batch(&data)?;
+    let mut fields = rows.schema().fields().to_vec();
+    let mut columns = rows.columns().to_vec();
+    for fold in mine {
+        if fields.iter().any(|f| f.name() == &fold.column) {
+            continue;
+        }
+        let values = sdm_engine::fold::encode(&rows, &fold.parts, &[])?;
+        fields.push(Arc::new(arrow_schema::Field::new(
+            &fold.column,
+            arrow_schema::DataType::Utf8,
+            true,
+        )));
+        columns.push(Arc::new(values));
+    }
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)
+        .map_err(|_| internal("a folded key does not align with its frame"))?;
+    Ok(ArrowData::new(schema, vec![batch]))
 }
 
 pub(crate) fn prepare(
@@ -238,60 +479,87 @@ pub(crate) fn prepare(
         return Err(internal("frame table names and attachments differ"));
     }
     let read = sdm_schema::held::read(held, &BTreeMap::new(), true)?;
-    let description = read.description;
+    // Each key of several columns, and each foreign key of several, folded
+    // into one hidden column of its table, by the codec every route folds
+    // with (`composite-keys.md`): the graph keys and links by it alone.
+    let folded = sdm_schema::fold::operational(&read.description);
+    // Each table whose time is derived given its hidden time column, from
+    // the frames' rows below (`sdm_schema::derive`).
+    let (description, derived) = sdm_schema::derive::operational(&folded.description);
     let native = sdm_engine::graph::NativeGraph::new(&description)?;
     let graph = native.topology.clone();
     let times = Times::for_frames(crate::describe::text_reader(facts)?);
     let mut tables = BTreeMap::new();
+    let mut received_types = BTreeMap::new();
+    let mut original_time_text = BTreeMap::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attachments.remove(&id) else {
             return Err(internal("frame table is not Arrow"));
         };
+        let identity_schema = Arc::clone(&data.schema);
         let data = crate::arrow_logical::logical(data)?;
+        let original = read
+            .description
+            .tables
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| internal("frame table is absent from schema"))?;
+        super::date_keys::validate_frame(original, &data)?;
+        for field in identity_schema.fields() {
+            let mut dtype = field.data_type();
+            while let DataType::Dictionary(_, value) = dtype {
+                dtype = value.as_ref();
+            }
+            received_types.insert((name.clone(), field.name().clone()), dtype.clone());
+        }
+        let data = with_folds(data, &name, &folded.folds)?;
         let table = graph
             .table(&name)
             .ok_or_else(|| internal("frame table is absent from schema"))?;
         let data = crate::frame_schema::graph_columns(data, table)?;
-        let rows = times.read(asker, table, one_batch(&data)?)?;
+        let rows = one_batch(&data)?;
+        for (field, values) in rows.schema().fields().iter().zip(rows.columns()) {
+            if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                && table
+                    .column(field.name())
+                    .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp)
+            {
+                original_time_text.insert((name.clone(), field.name().clone()), Arc::clone(values));
+            }
+        }
+        let rows = times.read(asker, table, rows)?;
         if tables.insert(name, rows).is_some() {
             return Err(internal("duplicate frame table name"));
         }
     }
-    let identities = native
-        .primary_keys
-        .iter()
-        .filter(|(_, keys)| keys.len() > 1)
-        .map(|(name, keys)| {
-            let rows = tables
-                .get(name)
-                .ok_or_else(|| internal("compound identity table is absent"))?;
-            Ok((
-                name.clone(),
-                sdm_engine::frame_identity::encode(rows, keys, &BTreeMap::new())?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, CoreError>>()?;
-    // Compound identities are real payload reference columns, not features.
-    // Keep the original components and append the generated identity once.
-    for (name, identity) in &identities {
+    for one in &derived {
+        let table = graph
+            .table(&one.table)
+            .ok_or_else(|| internal("frame table is absent from schema"))?;
         let rows = tables
-            .get_mut(name)
-            .ok_or_else(|| internal("compound table disappeared"))?;
-        let key = graph
-            .table(name)
-            .and_then(|table| table.primary_key.as_ref())
-            .ok_or_else(|| internal("compound key disappeared"))?;
-        let mut fields = rows.schema().fields().to_vec();
-        fields.push(Arc::new(arrow_schema::Field::new(
-            key,
-            identity.values.data_type().clone(),
-            false,
-        )));
-        let mut columns = rows.columns().to_vec();
-        columns.push(identity.values.clone());
-        *rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-            .map_err(|_| internal("compound identity does not align with frame"))?;
+            .get(&one.table)
+            .ok_or_else(|| internal("a derived time's frame is absent"))?;
+        let raw = super::derived::with_raw_time(one, rows, &|name| {
+            tables
+                .get(name)
+                .cloned()
+                .ok_or_else(|| internal("a time path's frame is absent"))
+        })?;
+        let read = times.read(asker, table, raw)?;
+        if !one.steps.is_empty() {
+            let path = sdm_contract::names::derived_time_written(&one.column)
+                .ok_or_else(|| internal("a linked time has no original path"))?;
+            super::derived::warn_missing(
+                asker,
+                &one.table,
+                &path,
+                super::named(&read, &one.column)?.null_count() as u64,
+                read.num_rows() as u64,
+            );
+        }
+        tables.insert(one.table.clone(), read);
     }
+    let identities = BTreeMap::new();
     let snapshot = Snapshot::new_frame(&native, tables, None, identities)?;
     if let Some(summary) = snapshot.dropped_summary() {
         asker.warn(
@@ -316,7 +584,10 @@ pub(crate) fn prepare(
         snapshot,
         graph,
         types: read.types,
-        neighbors: Mutex::new(Mt19937::seeded(123)),
+        received_types,
+        original_time_text,
+        folds: folded.folds,
+        neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),
     }));
     let graph = asker.attach(Attachment::FrameGraph(owner))?;
@@ -344,6 +615,13 @@ pub(crate) async fn materialize(
     let Some(Attachment::Arrow(indices)) = attachments.remove(&request.indices) else {
         return Err(internal("frame indices are absent"));
     };
+    let context_indices = match request.context_indices {
+        Some(id) => match attachments.remove(&id) {
+            Some(Attachment::Arrow(data)) => Some(data),
+            _ => return Err(internal("frame context indices are absent")),
+        },
+        None => None,
+    };
     let values = match request.values {
         Some(id) => {
             let Some(Attachment::Bytes(bytes)) = attachments.remove(&id) else {
@@ -357,9 +635,11 @@ pub(crate) async fn materialize(
         None => None,
     };
     let inputs = Inputs {
+        candidate_prediction: call.candidate_prediction,
         description: owner.0.description.clone(),
         query: call.query,
         indices: Some(indices),
+        context_indices,
         candidates: call.candidates,
         anchor_time: call.anchor_time,
         seed: call.seed,

@@ -27,6 +27,7 @@ _RANK = re.compile(
 _FORECAST = re.compile(r' FORECAST (\d+) TIMEFRAMES ')
 _COUNT_ORDERS = re.compile(r'^COUNT\(orders\.\*, (-?\d+), (-?\d+), days\) > 0$')
 _STATIC = re.compile(r"^users\.(\w+) (>|<|=) ('?[\w ]+'?)$")
+_SOME_ORDER = re.compile(r"^orders\.(\w+) (>|<|=) ('?[\w ]+'?)$")
 #: The rows sent for a call, at most.
 _ROWS_PER_CALL = 10_000
 
@@ -92,7 +93,9 @@ class Shop:
 
     def admitted(self, condition: str | None, at: datetime) -> set[int]:
         r"""The users ``condition`` admits at ``at``: a column of the user
-        compared with a literal, or a count of orders in a window of it."""
+        compared with a literal, a count of orders in a window of it, or
+        a column of orders compared with a literal, read as some order up
+        to ``at`` meeting it (owner decision D5)."""
         if condition is None:
             return set(self.users)
         window = _COUNT_ORDERS.match(condition)
@@ -102,6 +105,17 @@ class Shop:
                 user
                 for user, _, ts in self.orders
                 if at + timedelta(days=start) < ts <= at + timedelta(days=end)
+            }
+        some = _SOME_ORDER.match(condition)
+        if some:
+            column, operator, literal = some.groups()
+            return {
+                row[0]
+                for row in self._static.execute(
+                    'SELECT DISTINCT user_id FROM orders'
+                    f' WHERE {column} {operator} {literal} AND ts <= ?',
+                    [at],
+                ).fetchall()
             }
         static = _STATIC.match(condition)
         assert static, f'no rule derives the users {condition!r} admits'

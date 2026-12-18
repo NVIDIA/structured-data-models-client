@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
 from typing import Any
 
 from sdm_client._rust import codec, results
@@ -20,7 +21,17 @@ def primitive(value: Any) -> Any:
         raise codec.CodecError('invalid projected primitive')
     tag, body = next(iter(value.items()))
     if tag == 'value':
-        return codec.decode_scalar(body)
+        decoded = codec.decode_scalar(body)
+        if isinstance(decoded, codec.Temporal):
+            if decoded.tag == 'date32':
+                return date(1970, 1, 1) + timedelta(days=decoded.value)
+            if decoded.tag == 'ts':
+                import pandas as pd
+
+                return pd.Timestamp(
+                    decoded.value, unit=decoded.unit, tz=decoded.zone
+                )
+        return decoded
     if tag == 'integer' and isinstance(body, str):
         return int(body)
     if tag == 'array' and isinstance(body, list):
@@ -87,7 +98,18 @@ def read(
                 value = row[name]
                 if value is None:
                     continue
-                if encoding in ('value', 'mapping', 'mappings'):
+                if encoding == 'entity':
+                    tagged = json.loads(value)
+                    if (
+                        not isinstance(tagged, dict)
+                        or len(tagged) != 1
+                        or not tagged.keys() <= {'id', 'tuple'}
+                    ):
+                        raise codec.CodecError('invalid projected entity')
+                    tag, raw = next(iter(tagged.items()))
+                    decoded = primitive(raw)
+                    value = tuple(decoded) if tag == 'tuple' else decoded
+                elif encoding in ('value', 'mapping', 'mappings'):
                     value = primitive(json.loads(value))
                     if encoding == 'mapping' and value is not None:
                         value = dict(value)

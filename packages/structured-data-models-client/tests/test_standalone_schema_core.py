@@ -22,10 +22,6 @@ def forbid_legacy(monkeypatch):
 
     for method in ('_check_stype', '_check_supports_dtype'):
         monkeypatch.setattr(Column, method, fail)
-    for method in ('_check_key', '_adopt_key', '_check_time_column'):
-        monkeypatch.setattr(Table, method, fail)
-        monkeypatch.setattr(SourceTable, method, fail)
-    monkeypatch.setattr(Schema, '_check_relationships', fail)
 
 
 def frame_table():
@@ -99,9 +95,10 @@ def test_standalone_source_table_edits_do_not_read_source():
     assert table['id'].stype == 'ID'
     assert table.time_column == 'when'
     assert getattr(table, '_schema', None) is None
-    with pytest.raises(StructuredDataError):
-        table.primary_key = 'when'
-    assert table.primary_key == 'id'
+    # The time column may be the key too (step 8): it stays the time.
+    table.primary_key = 'when'
+    assert table.primary_key == 'when'
+    assert table.time_column == 'when'
 
 
 def test_schema_check_preserves_declarations_and_does_not_adopt_time():
@@ -172,7 +169,6 @@ def test_source_schema_declarations_and_missing_dtype(
     def fail(*args, **kwargs):
         raise AssertionError('declared source schema reached legacy policy')
 
-    monkeypatch.setattr(Schema, '_settle', fail)
     monkeypatch.setattr(Schema, '_mark_key_columns', fail)
     with duckdb.connect() as connection:
         source = DuckDBSource(connection)

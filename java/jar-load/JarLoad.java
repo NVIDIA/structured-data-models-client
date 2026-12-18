@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import com.nvidia.sdm.internal.Profile;
-import com.nvidia.sdm.internal.QuerySchema;
 import com.nvidia.sdm.internal.QueryValidation;
 import com.nvidia.sdm.internal.NativeCore;
 import com.nvidia.sdm.Schema;
@@ -33,18 +32,19 @@ public final class JarLoad {
     if (!Boolean.FALSE.equals(info.get("test_ops"))) {
       throw new IllegalStateException("the JAR holds a native built with the test-only operations");
     }
-    QuerySchema schema =
-        new QuerySchema(
+    Map<String, Object> schema =
+        Map.of(
+            "tables",
             List.of(
-                new QuerySchema.Table(
-                    "users",
+                Map.of(
+                    "name", "users",
+                    "source", Map.of("source", List.of("users")),
+                    "columns",
                     List.of(
-                        new QuerySchema.Column("id", "int", "ID"),
-                        new QuerySchema.Column("age", "float", "numerical")),
-                    "id",
-                    null,
-                    null)),
-            List.of());
+                        Map.of("name", "id", "dtype", "int", "stype", "ID"),
+                        Map.of("name", "age", "dtype", "float", "stype", "numerical")),
+                    "primary_key", List.of("id"))),
+            "links", List.of());
     boolean accepted =
         QueryValidation.validate("PREDICT users.age FOR EACH users.id", schema, Profile.RELATIONAL)
             .accepted();

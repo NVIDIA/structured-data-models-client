@@ -265,6 +265,9 @@ pub fn answer(
             columns,
             filter,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
         }),
     }
 }

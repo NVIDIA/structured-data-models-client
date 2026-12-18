@@ -84,6 +84,17 @@ public final class Wording {
     spelled.put(
         "context_samples",
         given -> "MaterializeOptions.builder().numContextSamples(" + plainText(given.get(0)) + ")");
+    spelled.put(
+        "declare_relationship",
+        given ->
+            "schema.withRelationship(new Relationship(child, column, "
+                + quoted(given.get(0))
+                + ", "
+                + quoted(given.get(1))
+                + "))");
+    spelled.put(
+        "drop_duplicates",
+        given -> "keep one row per value of " + quoted(given.get(0)) + " in the Arrow table");
     spelled.put("empty_request", given -> "MaterializeOptions.builder().indices(List.of())");
     spelled.put(
         "give_a_hop",

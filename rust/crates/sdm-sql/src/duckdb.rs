@@ -291,6 +291,24 @@ fn unquoted(expression: &str) -> String {
 }
 
 impl SqlDialect for Duckdb {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} // {b})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
+    /// `make_date` of the number's parts, a day its month does not have
+    /// null by `try`, which also holds the casts: several times cheaper
+    /// than the portable reading.
+    fn named_date(&self, value: &str) -> Option<String> {
+        let number = format!("CAST({value} AS BIGINT)");
+        Some(format!(
+            "try(make_date({number} // 10000, {number} // 100 % 100, {number} % 100))"
+        ))
+    }
+
     fn derived(&self, _request: &DataRequest, relation: &Relation, source: &str) -> Option<String> {
         Some(self.projected(relation, source))
     }
@@ -306,6 +324,9 @@ impl SqlDialect for Duckdb {
             reads_nan_as_missing: false,
             samples_by_key_dtype: false,
             derived_relations: true,
+            grouped_relations: true,
+            derived_times: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -372,9 +393,33 @@ impl SqlDialect for Duckdb {
         }
     }
 
-    /// The source's own wall clock, `CAST(column AS TIMESTAMP)`.
+    /// The seeds' key cast as [`SqlDialect::key_equals`] casts it.
+    fn path_seed_key(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        let seed = format!("{alias}.{}", self.identifier(sdm_contract::data::SEED_KEY));
+        match seed_cast(read, sdm_contract::data::SEED_KEY) {
+            Some(Integer::Bignum) => format!("TRY_CAST(CAST({seed} AS HUGEINT) AS BIGNUM)"),
+            Some(Integer::Native(name)) => format!("TRY_CAST({seed} AS {name})"),
+            None => seed,
+        }
+    }
+
+    /// DuckDB's `/` divides as a double; `//` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) // {divisor}")
+    }
+
+    /// Zoned values compare at UTC; casting them directly uses the session zone.
     fn as_time(&self, value: &str) -> String {
-        format!("CAST({value} AS TIMESTAMP)")
+        format!(
+            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END"
+        )
+    }
+
+    /// Bounds keep the declared microsecond schema, including its range checks.
+    fn time_bounds_value(&self, value: &str) -> String {
+        format!(
+            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({value} AS TIMESTAMP) END"
+        )
     }
 
     /// A seed past the range the dialect declares never reaches here: the

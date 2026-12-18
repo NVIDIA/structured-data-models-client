@@ -38,6 +38,7 @@ from sdm_client.errors import (
     UnknownModelError,
 )
 from sdm_client.models import MODELS, Model, spec_for
+from sdm_client.query import PredictiveQuery
 from sdm_client.request import (
     Question,
     Request,
@@ -479,6 +480,57 @@ class SDMClient:
             return self._answer_in_parts(request, model, outputs)
         return _prediction_handler(request).predict(
             self, request, model, outputs
+        )
+
+    def predict_candidates(
+        self,
+        query: PredictiveQuery,
+        *,
+        indices: Sequence[Any],
+        candidates: Sequence[Any],
+        model: str | Model,
+        threshold: float | None = None,
+        max_candidates: int = 200,
+        time_limit: float = 300,
+        context_indices: Sequence[Any] | None = None,
+        num_context_samples: int | None = None,
+        **options: Any,
+    ) -> PredictionResult:
+        """Score explicit candidates while holding one request payload at a time.
+
+        Use ``RANK TOP k`` for a ranking. For an unranked temporal
+        ``LIST_DISTINCT``, supply ``threshold``: prediction contains candidates
+        whose independent probability is at least that value, in input order.
+        In threshold mode, ``rankings`` holds every scored candidate and its
+        probability. Ranking mode retains the best ``k`` values, as usual.
+        Unscorable candidates remain in ``unscored_candidates``, never negative.
+
+        Each scorable candidate costs one model call. The default limit is
+        200 distinct values, explicitly adjustable up to 5000. Runs are also
+        limited to one million entity-candidate scores. ``time_limit`` is in
+        seconds, checked before and after each candidate materialization and
+        model call, and after result assembly. Queue waits and initial schema
+        preparation are outside this budget. Materialization can finish several
+        reads before the next check. Blocking I/O retains the source/client
+        timeout. A failed or expired scoring run raises
+        instead of returning a partial answer. Choose the threshold using
+        historical validation for your task. No probabilities are normalized
+        across candidates and no sampling defaults are changed.
+        """
+        from sdm_client._rust.candidate_prediction import predict
+
+        return predict(
+            self,
+            query,
+            indices,
+            candidates,
+            model,
+            threshold,
+            max_candidates,
+            time_limit,
+            context_indices,
+            num_context_samples,
+            options,
         )
 
     def _answer_in_parts(

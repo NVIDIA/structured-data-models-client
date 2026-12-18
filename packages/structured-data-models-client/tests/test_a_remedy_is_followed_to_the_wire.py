@@ -7,7 +7,7 @@
 Four refusals named a remedy that did not work. One offered a call this
 package does not have; one offered two that disagreed about which link to
 keep, so following them in order kept the wrong one; one offered a semantic
-type the model's own class limit then refused; one suggested a timestamp that
+type a stale client class limit then refused; one suggested a timestamp that
 does not parse. A remedy has to be followed all the way to the wire before it
 is printed.
 
@@ -75,25 +75,35 @@ def two_ways_to_one_table() -> Schema:
     return schema
 
 
-def test_the_ambiguous_link_refusal_offers_one_remedy_and_it_runs(
+def test_an_ambiguous_link_is_refused_with_via_remedies_that_work(
     two_ways_to_one_table: Schema,
 ) -> None:
-    query = PredictiveQuery(
-        'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
-        two_ways_to_one_table,
-    )
-    with pytest.raises(StructuredDataError) as raised:
-        query.materialize(indices=[1], model=KumoRelational())
-
-    said = str(raised.value)
+    text = 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
+    schema = two_ways_to_one_table
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(text, schema).materialize(
+            indices=[1], model=KumoRelational()
+        )
+    said = str(caught.value)
     assert 'unlink(' not in said
-    assert said.count('schema.relationships = ') == 1
-
-    remedy = said[said.index('schema.relationships = ') :].rstrip('. ')
-    exec(remedy, {'schema': two_ways_to_one_table})
-    assert [
-        link.source_column for link in two_ways_to_one_table.relationships
-    ] == ['ship_user_id']
+    anchor = pd.Timestamp('2024-03-01')
+    orders = schema['orders'].data
+    window = orders[
+        (orders.ts > anchor) & (orders.ts <= anchor + pd.Timedelta(days=30))
+    ]
+    for column in ('user_id', 'ship_user_id'):
+        assert f"via=['orders.{column}']" in said
+        query = PredictiveQuery(text, schema, via=[f'orders.{column}'])
+        labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
+        expected = (
+            window.groupby(column).price.sum().reindex(range(60), fill_value=0)
+        )
+        assert labels.to_dict() == pytest.approx(expected.to_dict())
+        assert (
+            query.materialize(indices=[1], model=KumoRelational()).predict_rows
+            == 1
+        )
+    assert len(schema.relationships) == 2
 
 
 def test_a_refusal_written_any_other_way_keeps_its_words() -> None:
@@ -103,7 +113,7 @@ def test_a_refusal_written_any_other_way_keeps_its_words() -> None:
     assert _without_a_remedy_this_caller_cannot_run(said) == said
 
 
-def test_a_text_target_past_the_class_limit_is_not_sent_to_categorical() -> (
+def test_a_text_label_can_be_declared_categorical_without_an_invented_limit() -> (
     None
 ):
     rng = np.random.default_rng(1)
@@ -128,8 +138,8 @@ def test_a_text_target_past_the_class_limit_is_not_sent_to_categorical() -> (
         )
 
     said = str(raised.value)
-    assert 'classifies at most 10 classes' in said
-    assert "stype = 'categorical'" not in said
+    assert "stype = 'categorical'" in said
+    assert 'classifies at most' not in said
 
 
 def test_a_text_target_within_the_class_limit_still_gets_the_remedy() -> None:

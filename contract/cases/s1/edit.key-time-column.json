@@ -15,9 +15,9 @@
     "base": "shop",
     "edits": [
       {
-        "op": "set_primary_key",
+        "op": "set_time_column",
         "table": "orders",
-        "column": "ts"
+        "column": "order_id"
       }
     ],
     "pql": "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id",
@@ -45,11 +45,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "from_source",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "from_source"
   },
-  "why": "A key named for the table's time column, which cannot identify a row, is refused at the assignment",
+  "why": "The table's key named as its time column is taken: it stays the key, and a copy of it is read as the time (step 8)",
   "source": "Correctness case edit.key-time-column using the shop fixture."
 }

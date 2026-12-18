@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from sdm_client.errors import StructuredDataError
 from sdm_client.request import Request
+from sdm_client.sanitization import SanitizationReport
 from sdm_client.schema import Schema
 
 if TYPE_CHECKING:
     from sdm_client._rust.results import CoreQuery
-    from sdm_client.sanitization import SanitizationReport
 
 
 class RelationalMaterializer:
@@ -41,6 +41,7 @@ class RelationalMaterializer:
             'prediction_statistic',
             'rows_per_call',
             'context_time_limit',
+            'data_coverage',
         }
     )
 
@@ -48,6 +49,7 @@ class RelationalMaterializer:
         self.schema = schema
         self._core_sampler_state: dict[str, Any] = {}
         self._core_frame_graph: Any = None
+        self._core_frame_formats: tuple[tuple[str, str, str], ...] = ()
         self._core_frame_lock = threading.Lock()
 
     def materialize(
@@ -58,6 +60,7 @@ class RelationalMaterializer:
         num_context_samples: int | None,
         options: dict[str, Any],
         candidates: Sequence[Any] | None = None,
+        context_indices: Sequence[Any] | None = None,
     ) -> Request:
         from sdm_client.inference import InferenceConfig
 
@@ -78,7 +81,13 @@ class RelationalMaterializer:
         else:
             from sdm_client._rust.materialize import gather
         payloads, facts, retained, context_report = gather(
-            self, query, indices, num_context_samples, options, candidates
+            self,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
         )
         request = Request.materialized(
             payloads=payloads,
@@ -95,6 +104,11 @@ class RelationalMaterializer:
         )
         request._core = retained
         request._context_report = context_report
-        if self.schema.source is None:
-            request._sanitization_report = self._sanitization_report
+        request._sanitization_report = (
+            self._sanitization_report
+            if self.schema.source is None
+            else SanitizationReport(
+                'unavailable', unavailable_tables=tuple(self.schema.tables)
+            )
+        )
         return request

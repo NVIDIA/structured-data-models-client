@@ -563,7 +563,10 @@ def test_a_window_the_parser_refuses_keeps_its_own_words():
             'PREDICT COUNT(child.*, -5, 30, days) FOR EACH parent.ID',
             windowed_schema(),
         ).materialize(indices=[1], model=KumoRelational())
-    assert 'aggregation in the past' in str(raised.value)
+    message = str(raised.value)
+    assert 'looks back from the prediction time' in message, message
+    assert 'such as 0, 30, days' in message, message
+    assert 'WHERE COUNT(child.*, -30, 0, days) > 0' in message, message
 
 
 # --- a request no path can send --------------------------------------------

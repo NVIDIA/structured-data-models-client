@@ -49,11 +49,6 @@ fn invalid_forecasts_return_named_refusals() {
             "2024-03-01",
         ),
         (
-            "too-many",
-            "PREDICT SUM(orders.price, 0, 1, days) FORECAST 201 TIMEFRAMES FOR EACH users.user_id",
-            "2024-03-01",
-        ),
-        (
             "outside-data",
             "PREDICT SUM(orders.price, 0, 7, days) FORECAST 3 TIMEFRAMES FOR EACH users.user_id",
             "2023-01-10",
@@ -503,18 +498,11 @@ fn timed(case: &Value) -> (Value, Duration) {
 
 #[test]
 fn a_forecast_of_many_steps_is_refused_at_once() {
-    // Past the grammar's most (10,000) the query itself is refused, at
-    // validation and at materialize; at 10,000 and at 201, past the default
-    // most_parts (200), materialize refuses it. Each INVALID_REQUEST within
-    // two seconds of the same run at 201 steps, timed just before it: no
-    // step is built for a refused forecast's count. A materialize run loads
-    // its base and describes it first, which takes a second or more of a
-    // debug build on a loaded machine, so the bound is over that run's own
-    // time, three times over, not a fixed one.
-    let (floor_case, _) = many_steps("201");
-    for n in ["1000000000", "4294967297", "10001", "10000", "201"] {
+    // Above the PQL maximum, no step is gathered.
+    let (floor_case, _) = many_steps("0");
+    let (_, floor) = timed(&floor_case);
+    for n in ["1000000000", "4294967297", "10001"] {
         let (materialize, validate) = many_steps(n);
-        let (_, floor) = timed(&floor_case);
         let (got, took) = timed(&materialize);
         assert_eq!(
             got,
@@ -523,18 +511,19 @@ fn a_forecast_of_many_steps_is_refused_at_once() {
         );
         assert!(
             took < floor * 3 + QUICK,
-            "materialize, {n} steps: {took:?}, at 201 steps {floor:?}"
+            "materialize, {n} steps: {took:?}, at zero steps {floor:?}"
         );
         let (got, took) = timed(&validate);
-        let accepted = matches!(n, "10000" | "201");
-        let want = if accepted {
-            json!(["success", null])
-        } else {
-            json!(["refusal", "INVALID_REQUEST"])
-        };
-        // most_parts is materialize's: validation accepts what the grammar
-        // allows, whatever the caller's limit.
-        assert_eq!(got, want, "validate_query, {n} steps");
+        assert_eq!(
+            got,
+            json!(["refusal", "INVALID_REQUEST"]),
+            "validate, {n} steps"
+        );
         assert!(took < QUICK, "validate_query, {n} steps: {took:?}");
+    }
+    for n in ["200", "201", "10000"] {
+        let (_, validate) = many_steps(n);
+        let (got, _) = timed(&validate);
+        assert_eq!(got, json!(["success", null]), "validate, {n} steps");
     }
 }

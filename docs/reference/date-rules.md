@@ -21,6 +21,106 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
 
+## Explicit column formats
+
+Supply `timestamp_formats` to `Schema.from_data` or `Schema.from_source` to
+specify the representation of a clock. For example,
+`timestamp_formats={'orders': {'placed': '%d/%m/%Y'}}` reads
+`03/04/2024` as April 3. The pattern `%m/%d/%Y` reads the same value as
+March 4. For a linked clock, configure the parent column that holds the value.
+To update a format, assign `schema['orders']['placed'].timestamp_format`.
+Assign `None` to restore the default reader.
+
+Calendar formats use strftime-style fields. Use `%f` for fractional seconds,
+`%z` for offsets such as `+0130`, and `%:z` for `+01:30`.
+An offset selects the UTC instant. For numeric values, specify a Unix epoch
+unit of `s`, `ms`, `us`, or `ns`. Negative counts precede the epoch.
+A fractional count must resolve to a whole number of nanoseconds.
+Missing cells retain their missing value. An invalid value reports its
+column, format and an example when the query reads it.
+
+PQL date predicates use the parsed timestamps, including predicates on a
+related parent column and on its minimum or maximum. For example,
+`Sales.PurchasedAt > 2024-03-01` compares instants even when the source stores
+Unix seconds. A primary key that also supplies a clock keeps its original
+identity for key lookups and comparisons.
+
+In Java, use `FromSourceOptions.builder().timestampFormat(table, column, format)`
+or `schema.withTimestampFormat(table, column, format)`. The latter returns an
+edited schema. Retrieve its setting with `Column.timestampFormat()`.
+
+## Time columns read through relationships
+
+`time_columns={'Sales': 'OrderDateKey.Date'}` reads each sale's time from
+the `Date` column of the parent reached by `OrderDateKey`. A longer path,
+such as `OrderDateKey.DateKey.Date`, follows each declared relationship in order.
+The Sales table does not need an inline timestamp.
+
+Every parent key on the path must be unique in the current source data,
+including when `check_keys=False` was used at schema creation. Repeated
+parent keys are refused with the path and parent key named; no parent row
+is chosen by ordering or by the earliest date.
+
+Missing links, unmatched keys, missing parent dates and invalid numeric
+`YYYYMMDD` dates leave a fact without a time. `TIME_VALUES_UNREAD` reports
+the affected source fact rows and total source rows for each path.
+Malformed linked date text is refused as `INVALID_REQUEST`, naming the
+fact's dotted time path and asking for explicitly parsed timestamps.
+
+Target windows exclude their lower endpoint and include their upper endpoint.
+Linked clocks use the same precision and UTC instants as inline clocks;
+history supplied to the model includes only rows at or before its anchor.
+SQL transports that store microsecond timestamps cannot recover nanoseconds
+discarded before the client reads them.
+
+## Complete historical examples
+
+For a time-window prediction, past examples need recorded data for the whole
+answer window. The last sale does not establish when recording stopped. A day
+with no sales can be complete, and an unrecorded day cannot be counted as zero.
+
+Pass confirmed recording periods through `data_coverage`:
+
+```python
+request = query.materialize(
+    indices=[1, 2],
+    anchor_time=pd.Timestamp('2024-07-11'),
+    data_coverage={'Sales': [['2024-01-01', '2024-07-01']]},
+)
+```
+
+In Java, use the same values with the existing option builder:
+
+```java
+.option("data_coverage", Map.of(
+    "Sales", List.of(List.of("2024-01-01", "2024-07-01"))))
+```
+
+Each interval includes its start and excludes its end. A date means midnight
+UTC. Timestamp strings include `Z` or a UTC offset. The example confirms
+recording through all of June 30. Supply separate intervals for known gaps.
+Adjacent intervals are combined, and an empty list confirms no available
+period. Declare coverage for every table whose rows supply a windowed answer
+or condition. This is a statement from the caller, not a check that the client
+can infer from individual sales.
+
+Finite recording periods cannot establish a complete unbounded (`-INF`)
+history. With confirmed coverage, use a bounded historical condition instead.
+
+For a 30-day answer, the client moves default past examples back to June 1–30
+and moves their input cutoffs back with them. The requested forecast still
+starts on July 11. Since query windows exclude their start and include their
+end, the historical cutoff is one nanosecond before June 1. Future rows are
+excluded from that example's model inputs.
+
+An explicit `context_anchor_time` is preserved if its window is complete and
+refused otherwise. If no complete period exists, materialization stops. If
+coverage for a needed table is unknown, the client warns and keeps the existing
+selection. It does not infer missing records from days without sales. For
+confirmed coverage, calendar month steps use the actual month lengths,
+including leap years. Unknown coverage keeps the previous sampling schedule.
+Neither mode changes the windows specified by the query.
+
 ## The core's text formats
 
 ### Accepted shapes
@@ -93,7 +193,7 @@ Historical packed-date and natural-language behavior is intentionally unsupporte
 ## Timezone and range ownership
 
 The core resolves named zones through host-specified directories, then its bundled database; typed zoned timestamps already identify instants.
-Named-zone handling is separate from the text-format list, which admits only UTC/GMT and explicit offsets.
+Default text parsing admits only UTC/GMT and explicit offsets. An explicit format can use `%Q` for an IANA zone such as `America/New_York`. A local time that repeats or does not exist at a daylight-saving transition is rejected unless a matching explicit offset identifies the instant. Conflicting zone and offset values are rejected.
 Arrow conversion checks the range of the requested unit; the text reader's calendar range does not promise that every year fits signed nanoseconds.
 PQL additionally honors `HostFacts.date_literal_range` where a host representation is narrower.
 

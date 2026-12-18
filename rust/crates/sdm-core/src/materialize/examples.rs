@@ -19,7 +19,9 @@ pub(crate) fn start(
 ) -> Result<Run, CoreError> {
     match &request.source {
         ExampleSource::Sql { provider, .. } => {
-            let data = root.data_access(provider)?;
+            let data = root
+                .data_access(provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             Ok(Run::with_data(data, move |asker| async move {
                 run(asker, request, attachments, facts).await
             }))
@@ -205,6 +207,18 @@ async fn run(
                 .ok_or_else(|| internal("example source not initialized"))?
         }
     };
+    super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
+    super::composite::warn_unlinked(&asker, &description, frames.as_ref()).await?;
+    super::relationships::validate(&asker, &description, frames.as_ref()).await?;
+
+    // Each table whose time the run derives given its hidden time column,
+    // held once times are read (below); a frame graph's has it already.
+    let (description, derived_times) = if frames.is_none() {
+        super::derived::validate_paths(&asker, &description).await?;
+        super::derived::operational(&asker, &description)?
+    } else {
+        (description, Vec::new())
+    };
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
@@ -252,6 +266,8 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    super::derived::register(&asker, &graph, &times, &derived_times)?;
+    super::derived::warn_unread(&asker, &graph, frames.is_none()).await?;
     let bounded = graph
         .tables
         .iter()
@@ -411,6 +427,8 @@ async fn run(
                 link_entity: call.task.link_target_table.as_deref(),
                 asker: &asker,
                 graph: &graph,
+                // The graph of the caller's own tables: no table of values.
+                values: &std::collections::BTreeSet::new(),
                 times: &times,
                 anchors: &anchors,
                 nulls,
@@ -461,7 +479,10 @@ async fn run(
                 forecast,
             },
         )?;
-        calls.push((built.bytes, count as u64));
+        calls.push((
+            super::identity::retain(built.bytes, entity, frames.as_ref(), &[])?,
+            count as u64,
+        ));
     }
     warn_of_unread_columns(&asker, &sent, &unread);
     let mut calls = calls.into_iter();

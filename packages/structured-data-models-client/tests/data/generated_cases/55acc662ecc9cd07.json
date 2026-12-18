@@ -1,0 +1,149 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "code": "INVALID_REQUEST",
+  "one_of": [],
+  "refusal": "meaning",
+  "says": [
+   "which cannot mean"
+  ]
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "countries": [
+   "countries_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "p2": [
+   "p2_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "p2_id",
+   "p2",
+   "p2_id"
+  ],
+  [
+   "p2",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d2_up_value_int_entity-link_time-yyyymmdd_star1_hub-count-bool-numerical-nulls-0..30-where-linked-number-frames-s0",
+ "query": "PREDICT COUNT(facts.* WHERE d0.rank > 3, 0, 30, days) FOR EACH p1.p2_id",
+ "settings": {
+  "depth": "2",
+  "diamond": "False",
+  "dtype": "bool",
+  "entity": "link",
+  "filter": "linked-number",
+  "first": "value",
+  "hub": "True",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "1",
+  "stype": "numerical",
+  "target": "COUNT",
+  "time": "yyyymmdd",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "countries": [
+   0,
+   1144
+  ],
+  "d0": [
+   1144,
+   1240
+  ],
+  "facts": [
+   2384,
+   5608
+  ],
+  "p1": [
+   7992,
+   1544
+  ],
+  "p2": [
+   9536,
+   1528
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "countries",
+  "d0",
+  "facts",
+  "p1",
+  "p2"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

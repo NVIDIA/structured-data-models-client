@@ -109,9 +109,35 @@ pub struct ArrowScore {
 #[serde(deny_unknown_fields)]
 pub struct ArrowMaterialize {
     pub schema: HeldSchema,
-    pub query: String,
+    pub query: crate::question::Question,
     pub indices: Vec<crate::session::SessionKeyPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_indices: Option<Vec<crate::session::SessionKeyPart>>,
     pub num_context_samples: Option<usize>,
     #[serde(default)]
     pub task: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ArrowMaterialize;
+    use serde_json::json;
+
+    #[test]
+    fn arrow_materialization_retains_query_selectors_and_accepts_plain_text() {
+        for query in [
+            json!("PREDICT data.y FOR EACH data.id"),
+            json!({"text": "PREDICT data.y FOR EACH data.id", "via": ["data.id"]}),
+            json!({"text": "PREDICT data.y FOR EACH data.id", "window_on": "typo"}),
+        ] {
+            let input = json!({
+                "schema": {"tables": [], "links": []},
+                "query": query,
+                "indices": [],
+                "num_context_samples": null,
+            });
+            let read: ArrowMaterialize = serde_json::from_value(input).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap()["query"], query);
+        }
+    }
 }

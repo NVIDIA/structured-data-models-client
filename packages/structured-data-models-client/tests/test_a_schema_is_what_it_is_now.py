@@ -553,7 +553,10 @@ def test_a_released_key_that_means_a_timestamp_orders_its_table_again() -> None:
     schema['t'].primary_key = 'when'
     schema['t']['when'].dtype = 'timestamp[us]'
     schema['t']['when'].stype = 'timestamp'
-    assert schema['t']['when'].stype == 'ID'
+    # A timestamp key keeps meaning a timestamp, and orders the table
+    # (`date-keys.md`).
+    assert schema['t']['when'].stype == 'timestamp'
+    assert schema['t'].time_column == 'when'
 
     schema['t'].primary_key = None
 

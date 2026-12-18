@@ -25,6 +25,7 @@ use sdm_contract::ops::{
 };
 use sdm_contract::{ColumnType, CoreError, CoreWarning, Detail, Scalar, Sentence};
 
+use crate::fold;
 use crate::infer::{InferredTable, PassedOver, Taken, TimeChoice};
 
 /// A link, `[foreign key, referenced key]`, as the contract holds it.
@@ -58,6 +59,27 @@ pub(crate) fn can_identify(dtype: Dtype) -> bool {
             | Dtype::Float64
             | Dtype::String
     )
+}
+
+/// Whether `column` can be one part of a key of `parts` columns: as
+/// [`can_identify`], or a date or a timestamp, which folds exactly
+/// (`date-keys.md`); for a key of several, a boolean or a decimal as
+/// well, by its data type or by the type it was received as
+/// (`composite-key-fixes.md`, rule 2).
+pub(crate) fn can_identify_part(column: &DescribedColumn, parts: usize) -> bool {
+    // A time of day alone repeats every day, so it names no row; it can
+    // still be one part of a key of several.
+    let time_of_day = matches!(column.received, ColumnType::Time64 { .. });
+    can_identify(column.dtype)
+        || (matches!(column.dtype, Dtype::Date | Dtype::Time) && !time_of_day)
+        || (parts > 1
+            && (matches!(column.dtype, Dtype::Date | Dtype::Time | Dtype::Bool)
+                || matches!(
+                    column.received,
+                    ColumnType::Date32
+                        | ColumnType::Timestamp { .. }
+                        | ColumnType::Decimal128 { scale: 0.., .. }
+                )))
 }
 
 /// The characters a table's name in the schema may not hold, as the
@@ -132,7 +154,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
         if !table.primary_key.is_empty() {
             continue;
         }
-        let time = table.time_column.clone();
         let Some(keyed) = table.columns.iter_mut().find(|c| c.name == column) else {
             continue;
         };
@@ -143,9 +164,6 @@ pub fn key_by_reference(tables: &mut [InferredTable], declared: &[Link]) -> Resu
                 keyed.dtype.wire_name(),
                 "primary_key",
             ));
-        }
-        if time.as_deref() == Some(column.as_str()) {
-            return Err(key_is_time_column(&name, &column, "primary_key"));
         }
         if keyed.stype != Stype::Id {
             keyed.stype_before_key = Some(keyed.stype);
@@ -185,11 +203,25 @@ pub fn assemble(
     duplicates: Option<Scalar>,
 ) -> Result<Assembled, CoreError> {
     let choices = tables.iter().map(|t| t.time.clone()).collect();
+    let left_out: Vec<ops::LeftOutColumn> = tables
+        .iter()
+        .flat_map(|table| {
+            table.left_out.iter().map(|column| ops::LeftOutColumn {
+                table: table.name.clone(),
+                column: column.name.clone(),
+                dtype: dtype_name(column.dtype).to_owned(),
+            })
+        })
+        .collect();
     let described = tables
         .into_iter()
         .map(|t| described_table(t, duplicates.clone()))
         .collect();
-    assemble_described(described, choices, declared, given, true)
+    let mut assembled = assemble_described(described, choices, declared, given, true)?;
+    if let Some(state) = &mut assembled.description.inference {
+        state.left_out = left_out;
+    }
+    Ok(assembled)
 }
 
 /// Assemble logical source facts already converted by a semantic model.
@@ -265,20 +297,142 @@ fn assemble_described(
     infer_by_name: bool,
 ) -> Result<Assembled, CoreError> {
     let mut warnings = Vec::new();
+    // The composite links kept (`composite-keys.md`), and those read from a
+    // link given to one column of a key of several, which their own
+    // warning names.
+    let mut composite: Vec<Link> = Vec::new();
+    let mut whole: Vec<Link> = Vec::new();
+    fn keep(
+        described: &[DescribedTable],
+        link: &[ColumnRef],
+        composite: &mut Vec<Link>,
+        warnings: &mut Vec<CoreWarning>,
+    ) {
+        match fold::settled(described, link) {
+            Ok(kept) => {
+                if !composite.contains(&kept) {
+                    composite.push(kept);
+                }
+            }
+            Err(Some(said)) => warnings.push(said),
+            Err(None) => {}
+        }
+    }
     let links = if let Some(given) = given.relationships {
         // The caller's, each held to the columns and the join as given,
         // each column of exact numbers read as the links given read it.
         read_exact_numbers(&mut described, given);
+        let mut kept = Vec::new();
+        // One relationship per part of a key of several columns does not
+        // link that key (`composite-key-fixes.md`, rule 5): refused with
+        // the way to link it, never read as links to each part's values.
         for link in given {
-            checked(&described, link, &HostTypes::default())?;
+            let [foreign, referenced] = link.as_slice() else {
+                continue;
+            };
+            let parts = given.iter().filter(|other| {
+                matches!(other.as_slice(), [f, r]
+                    if f.table == foreign.table
+                        && r.table == referenced.table
+                        && r.column != referenced.column)
+            });
+            if to_one_part(&described, link)
+                && parts
+                    .into_iter()
+                    .any(|other| to_one_part(&described, other))
+            {
+                return Err(invalid(
+                    Sentence::LinkCompositeKey,
+                    "relationships name the parts of a key of several columns one by one",
+                    "relationships",
+                )
+                .with_field("source_table", Detail::text(&foreign.table))
+                .with_field("source_column", Detail::text(&foreign.column))
+                .with_field("target_table", Detail::text(&referenced.table))
+                .with_field("target_column", Detail::text(&referenced.column))
+                .with_field("reason", Detail::text("composite_key"))
+                .with_field(
+                    "key",
+                    Detail::List(
+                        described
+                            .iter()
+                            .find(|t| t.name == referenced.table)
+                            .map_or_else(Vec::new, |t| t.primary_key.clone())
+                            .into_iter()
+                            .map(Scalar::Utf8)
+                            .collect(),
+                    ),
+                ));
+            }
         }
-        given.to_vec()
+        for link in given {
+            if fold::is_composite(link) {
+                keep(&described, link, &mut composite, &mut warnings);
+                continue;
+            }
+            if let Some((link, said)) = fold::whole_key(&described, link) {
+                let before = composite.len();
+                keep(&described, &link, &mut composite, &mut warnings);
+                if composite.len() > before {
+                    warnings.push(said);
+                    whole.extend(composite.last().cloned());
+                }
+                continue;
+            }
+            checked(&described, link, &HostTypes::default())?;
+            kept.push(link.clone());
+        }
+        // A link of several columns the source declares is kept too: a
+        // caller's relationships name one column a side, so they cannot
+        // state it, and giving them is no word on it (`composite-keys.md`).
+        for link in declared.iter().filter(|link| fold::is_composite(link)) {
+            keep(&described, link, &mut composite, &mut warnings);
+        }
+        // A nonempty scalar relationship list retains the existing compound
+        // name-inference behavior. An explicit empty list requests no inferred
+        // links; authoritative catalog declarations above remain intact.
+        if infer_by_name && !given.is_empty() {
+            for link in fold::links_by_name(&described) {
+                let (foreign, referenced) = fold::ends(&link);
+                let held_already = composite.iter().any(|kept| {
+                    let (f, r) = fold::ends(kept);
+                    f[0].table == foreign[0].table && r[0].table == referenced[0].table
+                });
+                if !held_already {
+                    keep(&described, &link, &mut composite, &mut warnings);
+                }
+            }
+        }
+        kept
     } else {
+        let (several, declared): (Vec<Link>, Vec<Link>) = declared
+            .iter()
+            .cloned()
+            .partition(|link| fold::is_composite(link));
+        for link in &several {
+            keep(&described, link, &mut composite, &mut warnings);
+        }
+        if infer_by_name {
+            for link in fold::links_by_name(&described) {
+                let (foreign, referenced) = fold::ends(&link);
+                let declared_already = composite.iter().any(|kept| {
+                    let (f, r) = fold::ends(kept);
+                    f[0].table == foreign[0].table && r[0].table == referenced[0].table
+                });
+                if !declared_already {
+                    keep(&described, &link, &mut composite, &mut warnings);
+                }
+            }
+        }
         // The declared, then those inferred by name whose foreign key no
-        // declared one covers, each kept only where it can join.
+        // declared one covers, each kept only where it can join. A column
+        // of a link of several columns kept is covered too, declared or
+        // found by its names: what it refers to is settled, so no name
+        // guesses another.
         let covered: BTreeSet<(&str, &str)> = declared
             .iter()
-            .filter_map(|link| link.first())
+            .chain(&composite)
+            .flat_map(|link| fold::ends(link).0)
             .map(|f| (f.table.as_str(), f.column.as_str()))
             .collect();
         let by_name: Vec<Link> = if infer_by_name {
@@ -295,13 +449,29 @@ fn assemble_described(
                 Ok(()) => links.push(link),
                 // A link inferred or declared names columns the tables hold.
                 Err(Unjoinable::Missing) => {}
+                // A declared link to one part of a key of several columns
+                // reads that part's values, as one the caller gives does
+                // (`composite-key-fixes.md`, rule 4).
+                Err(Unjoinable::NotTheKey)
+                    if to_one_part(&described, &link)
+                        && joins_by_types(&described, &link, &HostTypes::default()) =>
+                {
+                    links.push(link);
+                }
                 Err(why) => warnings.push(cannot_join(&described, &link, why)),
             }
         }
         links
     };
+    let unsaid: Vec<Link> = composite
+        .iter()
+        .filter(|link| !whole.contains(link))
+        .cloned()
+        .collect();
+    warnings.extend(fold::read(&unsaid));
 
     let inference = ops::SchemaInference {
+        folded_key_parts: Vec::new(),
         unknown_tables: BTreeSet::new(),
         key_declared: BTreeSet::new(),
         time_declared: given.time_columns.cloned().unwrap_or_default(),
@@ -329,6 +499,9 @@ fn assemble_described(
                 },
             })
             .collect(),
+        composite_links: composite,
+        left_out: Vec::new(),
+        unique_links: Vec::new(),
     };
     // A lone edit stamp, settled by the links, unless the caller named the
     // table's time column.
@@ -356,6 +529,7 @@ fn assemble_described(
         tables: described,
         links: once(links),
     };
+    warnings.extend(time_paths(&mut description)?);
     mark_keys(&mut description);
     warnings.extend(guessed_time_columns(&description, &choices, given));
     warnings.extend(name_each_other(&description.links));
@@ -380,6 +554,7 @@ fn described_table(table: InferredTable, duplicates: Option<Scalar>) -> Describe
                 received: c.received,
                 dtype: c.dtype,
                 stype: c.stype,
+                timestamp_format: c.timestamp_format.clone(),
                 stype_before_key: c.stype_before_key,
                 nullable: c.nullable,
                 unique: c.unique,
@@ -406,12 +581,26 @@ pub(crate) fn checked(
     types: &HostTypes,
 ) -> Result<(), CoreError> {
     let field = "relationships";
-    let refused = match joins(tables, link, types) {
+    let why = match joins(tables, link, types) {
         Ok(()) => return Ok(()),
+        // A link the caller gives to a column that is not its table's key
+        // goes through a table of the values the two hold, which each
+        // request adds to its graph (`per-value-entities.md`, issue 5):
+        // held to the columns' types like any other, never to a key of
+        // several columns.
+        Err(Unjoinable::NotTheKey) if links_to_a_value(tables, link) => {
+            if joins_by_types(tables, link, types) {
+                return Ok(());
+            }
+            Unjoinable::Types
+        }
+        Err(why) => why,
+    };
+    let refused = match why {
         // The first end the schema does not hold, in the reference's order
         // (`_require_column` of the source, then of the target), named as
         // `_require_column` names it.
-        Err(Unjoinable::Missing) => link
+        Unjoinable::Missing => link
             .iter()
             .find_map(|end| {
                 let Some(table) = tables.iter().find(|t| t.name == end.table) else {
@@ -436,7 +625,7 @@ pub(crate) fn checked(
             }),
         // What the target's key is (`_require_joinable`): several columns,
         // or one or none other than the column named.
-        Err(Unjoinable::NotTheKey) => {
+        Unjoinable::NotTheKey => {
             let key: &[String] = link
                 .get(1)
                 .and_then(|end| tables.iter().find(|t| t.name == end.table))
@@ -457,7 +646,7 @@ pub(crate) fn checked(
                 Detail::List(key.iter().cloned().map(Scalar::Utf8).collect()),
             )
         }
-        Err(Unjoinable::Types) => {
+        Unjoinable::Types => {
             let dtype = |at: Option<&ColumnRef>| {
                 at.and_then(|at| column(tables, at).map(|c| named(types, at, c)))
                     .unwrap_or("unsupported")
@@ -583,7 +772,7 @@ fn apply_described_keys_and_times(
                 .iter()
                 .find(|c| c.name == *column)
                 .expect("the column was found");
-            if !can_identify(keyed.dtype) {
+            if !can_identify_part(keyed, key.len()) {
                 return Err(key_cannot_identify(
                     name,
                     column,
@@ -591,11 +780,20 @@ fn apply_described_keys_and_times(
                     "primary_keys",
                 ));
             }
-            if time.as_deref() == Some(column.as_str()) {
-                return Err(key_is_time_column(name, column, "primary_keys"));
-            }
         }
-        for keyed in table.columns.iter_mut().filter(|c| key.contains(&c.name)) {
+        for keyed in table
+            .columns
+            .iter_mut()
+            // A part of a key of several that cannot identify a row alone
+            // (a date, a timestamp) keeps its meaning (`composite-keys.md`).
+            .filter(|c| {
+                key.contains(&c.name)
+                    && (key.len() == 1 || time.as_deref() != Some(c.name.as_str()))
+            })
+            // A date or timestamp, alone or as a part, keeps its meaning: it
+            // travels folded (`date-keys.md`) and can be the time column.
+            .filter(|c| can_identify(c.dtype))
+        {
             if keyed.stype != Stype::Id {
                 keyed.stype_before_key = Some(keyed.stype);
                 keyed.stype = Stype::Id;
@@ -637,18 +835,33 @@ fn apply_described_keys_and_times(
             }
             ops::Given::Value(Some(column)) => column,
         };
+        // A time read through a link names no column of the table: its path
+        // is resolved once the links are (`sdm_schema::derive`,
+        // [`time_paths`]).
         if !table.columns.iter().any(|c| c.name == *column) {
-            return Err(no_column(name, column, "time_columns", &columns_of(table)));
+            table.time_column = Some(column.clone());
+            continue;
         }
-        if table.primary_key.contains(column) {
-            return Err(time_is_key(name, column, "time_columns"));
+        // The key may be the time column: the run reads a copy of it as the
+        // time (`sdm_schema::derive`), and it stays the key.
+        if table.primary_key == [column.clone()] {
+            table.time_column = Some(column.clone());
+            continue;
         }
         let timed = table
             .columns
             .iter_mut()
             .find(|c| &c.name == column)
             .expect("the column was found");
-        if !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String) {
+        // Whole numbers written `YYYYMMDD` keep what they mean (a key, a
+        // number); the run reads them as dates (`sdm_schema::derive`).
+        if crate::derive::whole_numbers(timed.dtype) {
+            table.time_column = Some(column.clone());
+            continue;
+        }
+        if timed.timestamp_format.is_none()
+            && !matches!(timed.dtype, Dtype::Date | Dtype::Time | Dtype::String)
+        {
             return Err(meaning_not_carried(
                 name,
                 column,
@@ -661,6 +874,62 @@ fn apply_described_keys_and_times(
         table.time_column = Some(column.clone());
     }
     Ok(())
+}
+
+/// Each time column naming no column of its table resolved to the path
+/// up its links it names ([`crate::derive::resolve`]), written out in
+/// full, and said; refused naming the paths where it names several, and
+/// as no column where it names none.
+fn time_paths(description: &mut SourceDescription) -> Result<Vec<CoreWarning>, CoreError> {
+    let mut warnings = Vec::new();
+    for at in 0..description.tables.len() {
+        let table = &description.tables[at];
+        let Some(written) = table.time_column.clone() else {
+            continue;
+        };
+        if table.columns.iter().any(|c| c.name == written) {
+            continue;
+        }
+        let name = table.name.clone();
+        let path = match crate::derive::resolve(description, &name, &written) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+                return Err(no_column(&name, &written, "time_columns", &columns));
+            }
+            Err(paths) => {
+                return Err(invalid(
+                    Sentence::TimePathsSeveral,
+                    "a time column names the time of several rows a table's links lead up to",
+                    "time_columns",
+                )
+                .with_field("table", Detail::text(&name))
+                .with_field("written", Detail::text(&written))
+                .with_field("paths", texts(&paths)));
+            }
+        };
+        description.tables[at].time_column = Some(path.clone());
+        let derived =
+            crate::derive::derived(description, &description.tables[at]).ok_or_else(|| {
+                CoreError::new(Sentence::Internal, "a resolved time path is not derived")
+            })?;
+        let parent = derived
+            .steps
+            .last()
+            .map_or(name.clone(), |s| s.parent.clone());
+        warnings.push(warning(
+            Sentence::TimeThroughLink,
+            "a table's time is read through a link",
+            vec![
+                ("table", Detail::text(&name)),
+                ("written", Detail::text(&written)),
+                ("path", Detail::text(&path)),
+                ("column", Detail::text(&derived.read)),
+                ("parent", Detail::text(&parent)),
+            ],
+        ));
+    }
+    Ok(warnings)
 }
 
 /// The names given, in Python's sorted order (by code point, as Rust
@@ -788,31 +1057,6 @@ pub(crate) fn key_cannot_identify(
     .with_field("column", Detail::text(column))
     .with_field("reason", Detail::text("key_cannot_identify"))
     .with_field("dtype", Detail::text(dtype))
-}
-
-/// A column named as a key that is its table's time column (`_check_key`).
-pub(crate) fn key_is_time_column(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::KeyIsTimeColumn,
-        "a column named as a primary key is its table's time column",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("key_is_time_column"))
-}
-
-/// A column named as a time column that is part of its table's key
-/// (`_check_time_column`).
-pub(crate) fn time_is_key(table: &str, column: &str, field: &str) -> CoreError {
-    invalid(
-        Sentence::TimeIsKey,
-        "a column named as a time column is its table's primary key",
-        field,
-    )
-    .with_field("table", Detail::text(table))
-    .with_field("column", Detail::text(column))
-    .with_field("reason", Detail::text("time_is_key"))
 }
 
 /// A meaning a column's values cannot carry (`_check_supports_dtype`),
@@ -968,6 +1212,44 @@ pub fn joins(
     Ok(())
 }
 
+/// Whether `link`, which refers to no key, refers to a column of a table
+/// the schema holds: a link to that column's values, also where the table
+/// is keyed by several columns and the link names one of them
+/// (`composite-keys.md`, point 7).
+/// Whether `link` refers to one column of its target's primary key of
+/// several columns.
+fn to_one_part(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
+    let [_, referenced] = link else {
+        return false;
+    };
+    tables.iter().any(|t| {
+        t.name == referenced.table
+            && t.primary_key.len() > 1
+            && t.primary_key.contains(&referenced.column)
+    })
+}
+
+fn links_to_a_value(tables: &[DescribedTable], link: &[ColumnRef]) -> bool {
+    let [_, referenced] = link else {
+        return false;
+    };
+    tables.iter().any(|t| t.name == referenced.table)
+}
+
+/// Whether `link`'s two columns hold values of one family.
+fn joins_by_types(tables: &[DescribedTable], link: &[ColumnRef], types: &HostTypes) -> bool {
+    let [foreign, referenced] = link else {
+        return false;
+    };
+    match (column(tables, foreign), column(tables, referenced)) {
+        (Some(source), Some(target)) => {
+            join_family(named(types, foreign, source))
+                == join_family(named(types, referenced, target))
+        }
+        _ => false,
+    }
+}
+
 /// The links, each once, in their order (`_each_link_once`).
 pub(crate) fn once(links: Vec<Link>) -> Vec<Link> {
     let mut seen = BTreeSet::new();
@@ -1064,7 +1346,19 @@ pub fn read_exact_numbers(tables: &mut [DescribedTable], links: &[Link]) {
 /// (`Column._adopt_as_time_column`); first, each column of exact numbers
 /// in the type its role gives it ([`read_exact_numbers`]).
 pub fn mark_keys(description: &mut SourceDescription) {
-    read_exact_numbers(&mut description.tables, &description.links);
+    // A composite link's pairs are read as links of one column are, so its
+    // two ends read numbers alike.
+    let mut read_as = description.links.clone();
+    for link in fold::composite_links(description.inference.as_ref()) {
+        let (foreign, referenced) = fold::ends(link);
+        read_as.extend(
+            foreign
+                .iter()
+                .zip(referenced)
+                .map(|(f, r)| vec![f.clone(), r.clone()]),
+        );
+    }
+    read_exact_numbers(&mut description.tables, &read_as);
     let mut joined: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for table in &description.tables {
         joined.insert(
@@ -1073,6 +1367,18 @@ pub fn mark_keys(description: &mut SourceDescription) {
                 .primary_key
                 .iter()
                 .filter(|k| table.columns.iter().any(|c| &c.name == *k))
+                // A time column that is one part of a key of several stays
+                // the table's time, and a part that cannot identify a row
+                // alone keeps its meaning (`composite-keys.md`, point 9); a
+                // key of one column that is also the time stays the key.
+                .filter(|k| table.primary_key.len() == 1 || table.time_column.as_ref() != Some(*k))
+                .filter(|k| {
+                    table.primary_key.len() == 1
+                        || table
+                            .columns
+                            .iter()
+                            .any(|c| &c.name == *k && can_identify(c.dtype))
+                })
                 .cloned()
                 .collect(),
         );
@@ -1093,6 +1399,17 @@ pub fn mark_keys(description: &mut SourceDescription) {
         let keys = joined.remove(&table.name).unwrap_or_default();
         for column in &mut table.columns {
             if keys.contains(&column.name) {
+                // A date or timestamp key or foreign key keeps its meaning;
+                // it travels folded (`date-keys.md`).
+                if crate::fold::folds_alone(column.dtype) {
+                    let before = column.stype_before_key.take();
+                    if column.stype == Stype::Id
+                        && let Some(before) = before
+                    {
+                        column.stype = before;
+                    }
+                    continue;
+                }
                 if column.stype != Stype::Id {
                     column.stype_before_key = Some(column.stype);
                     column.stype = Stype::Id;
@@ -1142,21 +1459,9 @@ pub fn check_edges(description: &SourceDescription) -> Result<(), CoreError> {
         let [foreign, referenced] = link.as_slice() else {
             continue;
         };
-        let keyed = description
-            .tables
-            .iter()
-            .find(|t| t.name == foreign.table)
-            .is_some_and(|t| t.primary_key == [foreign.column.clone()]);
-        if keyed {
-            return Err(named_link(
-                invalid(
-                    Sentence::PrimaryKeyAsForeignKey,
-                    "a relationship's foreign key is its table's primary key",
-                    "relationships",
-                ),
-                link,
-            ));
-        }
+        // A link whose column is its own table's key (a one-to-one
+        // extension table) is followed like any other; the request writes it
+        // as a copy of the key (owner, 1 Dec).
         let (Some(source), Some(target)) = (
             column(&description.tables, foreign),
             column(&description.tables, referenced),
@@ -1189,7 +1494,7 @@ pub fn check_edges(description: &SourceDescription) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn texts<S: AsRef<str>>(names: &[S]) -> Detail {
+pub(crate) fn texts<S: AsRef<str>>(names: &[S]) -> Detail {
     Detail::List(
         names
             .iter()
@@ -1639,4 +1944,53 @@ pub(crate) fn two_ways(links: &[Link]) -> Vec<CoreWarning> {
         ));
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(dtype: Dtype, received: ColumnType) -> DescribedColumn {
+        DescribedColumn {
+            name: "part".into(),
+            received,
+            dtype,
+            stype: Stype::Categorical,
+            timestamp_format: None,
+            stype_before_key: None,
+            nullable: true,
+            unique: false,
+            declared_type: None,
+            catalog: None,
+            exact_number: None,
+        }
+    }
+
+    #[test]
+    fn a_time_or_date_is_a_key_alone_and_a_boolean_only_a_part() {
+        // A host names a timestamp `timestamp[us]`, read as `Dtype::Time`,
+        // with no received type to go by (`composite-key-fixes.md`); a
+        // date or a timestamp key travels folded (`date-keys.md`).
+        for dtype in [Dtype::Date, Dtype::Time] {
+            let part = column(dtype, ColumnType::Null);
+            assert!(can_identify_part(&part, 2), "{dtype:?}");
+            assert!(can_identify_part(&part, 1), "{dtype:?}");
+        }
+        // A time of day is a part of a key of several, never a key alone.
+        let clock = column(
+            Dtype::Time,
+            ColumnType::Time64 {
+                unit: sdm_contract::types::Unit::Us,
+            },
+        );
+        assert!(can_identify_part(&clock, 2));
+        assert!(!can_identify_part(&clock, 1));
+        let flag = column(Dtype::Bool, ColumnType::Null);
+        assert!(can_identify_part(&flag, 2));
+        assert!(!can_identify_part(&flag, 1));
+        assert!(!can_identify_part(
+            &column(Dtype::Timedelta, ColumnType::Null),
+            2
+        ));
+    }
 }

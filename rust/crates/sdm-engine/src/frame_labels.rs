@@ -4,7 +4,7 @@
 
 //! List-valued link labels from materialized in-memory or warehouse rows.
 
-use crate::labels::{Bounds, Column};
+use crate::labels::{Bounds, Column, Groups};
 use sdm_contract::{CoreError, Sentence};
 use std::collections::BTreeSet;
 
@@ -138,28 +138,44 @@ fn group_values(
 
 /// Link targets identify entities rather than numerical model labels.
 /// Preserve the source identifier width, especially Float64 precision.
+/// Each example's distinct values among the rows of `groups` its window
+/// holds and `kept` keeps, in row order.
 pub fn distinct_identifiers(
-    examples: usize,
-    batch: &[usize],
+    groups: &Groups,
     array: &arrow_array::ArrayRef,
-    times: &[Option<i64>],
     bounds: Bounds<'_>,
     kept: Option<&[bool]>,
 ) -> Result<LinkLabels, CoreError> {
-    if times.len() != batch.len()
+    let examples = groups.examples();
+    if array.len() != groups.rows()
         || bounds.ends.len() != examples
         || bounds.starts.is_some_and(|values| values.len() != examples)
-        || kept.is_some_and(|values| values.len() != batch.len())
+        || kept.is_some_and(|values| values.len() != groups.rows())
     {
         return Err(invalid());
     }
     let values = identifier_values(array)?;
-    group_values(examples, batch, values, |row, at| {
-        kept.is_none_or(|values| values[row])
-            && times[row].is_some_and(|time| {
-                time <= bounds.ends[at] && bounds.starts.is_none_or(|values| time > values[at])
-            })
-    })
+    let mut rows = Vec::new();
+    let mut mask = Vec::with_capacity(examples);
+    let mut labels = Vec::new();
+    for example in 0..examples {
+        groups.rows_of(example, bounds, &mut rows);
+        let mut seen = BTreeSet::new();
+        let mut group = Vec::new();
+        for &row in &rows {
+            if let Some(value) = &values[row]
+                && kept.is_none_or(|kept| kept[row])
+                && seen.insert(value.key())
+            {
+                group.push(value.clone());
+            }
+        }
+        mask.push(!group.is_empty());
+        if !group.is_empty() {
+            labels.push(group);
+        }
+    }
+    Ok(LinkLabels { mask, labels })
 }
 
 /// Read identifiers without grouping or deduplicating caller-supplied labels.
@@ -239,11 +255,10 @@ mod identity_tests {
             Some(f64::NAN),
             Some(99.0),
         ]));
+        let groups = Groups::new(&[1, 2, 3, 3, 3, 9], &[0; 6], &[vec![0]], &[Some(0)], 1).unwrap();
         let labels = distinct_identifiers(
-            1,
-            &[0; 6],
+            &groups,
             &array,
-            &[Some(1), Some(2), Some(3), Some(3), Some(3), Some(9)],
             Bounds {
                 starts: Some(&[0]),
                 ends: &[3],

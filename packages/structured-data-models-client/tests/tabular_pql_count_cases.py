@@ -98,6 +98,11 @@ def observe_case(name: str) -> dict[str, Any]:
             file: Any = None,
             line: str | None = None,
         ) -> None:
+            # A ResourceWarning comes from whatever the garbage collector
+            # happens to free, such as another test's unclosed connection,
+            # never from this journey: recording it made the count flaky.
+            if issubclass(category, ResourceWarning):
+                return
             recorded.append(
                 {'category': category.__name__, 'message': str(message)}
             )

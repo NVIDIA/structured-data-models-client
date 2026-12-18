@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sdm_contract::data::DataRequest;
-use sdm_contract::ops::{OperationResult, ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::ops::{OperationResult, ProfileName, ProfileSpec};
 use sdm_contract::test_ops::{PanicAt, TestFetch, TestOperation, TestResult};
 use sdm_contract::{CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit};
 use sdm_engine::time::Zones;
@@ -47,6 +47,7 @@ pub(crate) fn run(
                     None,
                     Some(
                         root.data_access(provider)?
+                            .reading_text_by(crate::describe::text_reader(&facts)?)
                             .declaring(&fetch.undeclared, fetch.fallback),
                     ),
                 ),
@@ -160,10 +161,7 @@ pub(crate) fn run(
                     model: None,
                     capabilities: Default::default(),
                 });
-                let schema = QuerySchema {
-                    tables: vec![],
-                    links: vec![],
-                };
+                let schema = sdm_contract::graph::SchemaGraph::default();
                 crate::pql::validate(
                     "PREDICT t.c FOR EACH t.id",
                     &schema,

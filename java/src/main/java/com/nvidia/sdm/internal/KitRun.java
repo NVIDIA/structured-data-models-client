@@ -9,6 +9,7 @@ import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.arrow.memory.BufferAllocator;
@@ -54,6 +55,36 @@ public final class KitRun implements Source {
   }
 
   /**
+   * What the kit declares that the public capabilities have no place for: that it reads the core's
+   * grouped and masked relations and its derived times, and answers its join path totals.
+   */
+  @SuppressWarnings("unchecked")
+  Map<String, Object> coresCapabilities() {
+    try {
+      Map<String, Object> declared = (Map<String, Object>) Json.read(kit.capabilities());
+      Map<String, Object> cores = new LinkedHashMap<>();
+      for (String name : List.of("grouped_relations", "derived_times", "join_paths")) {
+        if (Boolean.TRUE.equals(declared.get(name))) {
+          cores.put(name, true);
+        }
+      }
+      return cores;
+    } catch (Json.JsonException e) {
+      throw new IllegalStateException("the kit's capabilities could not be read", e);
+    }
+  }
+
+  /**
+   * The answer to a request as the core wrote it, {@code wire}, its key sets {@code keys} by
+   * attachment: a request naming the core's own relations, which no public request holds.
+   */
+  ArrowReader answerWire(
+      Map<String, Object> wire, Map<Integer, ArrowReader> keys, BufferAllocator allocator)
+      throws Exception {
+    return answered(Json.write(wire), new LinkedHashMap<>(keys), allocator);
+  }
+
+  /**
    * The answer to {@code request}, in the contract's shape, which the kit writes itself, so {@code
    * expected} is not read; its vectors allocated from {@code allocator}.
    *
@@ -65,6 +96,12 @@ public final class KitRun implements Source {
       DataRequest request, Optional<Schema> expected, BufferAllocator allocator) throws Exception {
     Map<Integer, ArrowReader> keys = new LinkedHashMap<>();
     byte[] asked = Json.write(HostProviders.Requests.write(request, keys));
+    return answered(asked, keys, allocator);
+  }
+
+  /** The kit's answer to the request {@code asked}, as JSON, its key sets {@code keys}. */
+  private ArrowReader answered(
+      byte[] asked, Map<Integer, ArrowReader> keys, BufferAllocator allocator) throws Exception {
     NativeArrow answer =
         kit.answer(
             asked,

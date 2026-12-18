@@ -26,7 +26,9 @@ use sdm_contract::ops::Stype;
 use sdm_contract::schema_check::check;
 use sdm_engine::labels::Labels;
 use sdm_request::options::{Kind, Options, RunMode};
-use sdm_request::payload::{Sampled, SampledColumn, SampledLink, SampledTable, build};
+use sdm_request::payload::{
+    Sampled, SampledColumn, SampledLink, SampledTable, build, build_excluding,
+};
 use sdm_request::predict::INFERENCE_OPTIONS;
 use serde_json::{Value, json};
 
@@ -195,6 +197,40 @@ fn classified(kind: Kind, labels: Labels) -> Sampled {
 }
 
 #[test]
+fn globally_excluded_context_keeps_instance_ids_and_only_remaining_classes() {
+    let sampled = Sampled {
+        kind: Kind::Multiclass,
+        labels: Labels::Float64(vec![16777217.0, 16777219.0, 16777221.0]),
+        ..shop()
+    };
+    let built = build_excluding(&sampled, &[1]).unwrap();
+    assert_eq!(built.answering, 1);
+    let payload: Value = serde_json::from_slice(&built.bytes).unwrap();
+    assert_eq!(check("StatePayload", &payload), Ok(()));
+    let rows = payload["context"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+        vec![json!(0), json!(2)]
+    );
+    assert_eq!(
+        payload["task"]["target"]["classes"],
+        json!(["16777217.0", "16777221.0"])
+    );
+    for related in payload["context"]["related_tables"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        for row in related["rows"].as_array().unwrap() {
+            assert_ne!(row[0], json!(1));
+        }
+    }
+    assert!(build_excluding(&sampled, &[0, 1, 2]).is_err());
+}
+
+#[test]
 fn the_payload_the_producer_builds_is_the_locked_definition_s() {
     for (name, sampled) in [
         ("shop", shop()),
@@ -250,6 +286,16 @@ fn the_payload_the_producer_builds_is_the_locked_definition_s() {
     assert_eq!(
         floats["task"]["target"]["classes"],
         json!(["-0.0", "0.10000000149011612"])
+    );
+    let precise = built(&classified(
+        Kind::Multiclass,
+        Labels::Float64(vec![16777217.0, 16777219.0, 16777221.0]),
+    ));
+    assert_eq!(check("StatePayload", &precise), Ok(()));
+    assert_eq!(precise["task"]["target"]["dtype"], json!("float64"));
+    assert_eq!(
+        precise["task"]["target"]["classes"],
+        json!(["16777217.0", "16777219.0", "16777221.0"])
     );
     // The two samples take the producer's optional branches both ways.
     let shop = built(&shop());

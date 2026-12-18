@@ -82,6 +82,7 @@ pub(crate) fn describe(
     }
     let mut tables = Vec::new();
     let mut choices = Vec::new();
+    let mut frames = Vec::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attached.remove(&id) else {
             return Err(internal("frame schema table is absent"));
@@ -97,6 +98,7 @@ pub(crate) fn describe(
         let read = sdm_schema::held::read_frame(held, false)?;
         tables.extend(read.description.tables);
         choices.push(time);
+        frames.push((name, data));
     }
     let description = sdm_contract::ops::SourceDescription {
         inference: None,
@@ -113,8 +115,60 @@ pub(crate) fn describe(
     for warning in built.warnings {
         asker.warn(warning);
     }
+    let observed = observed(&built.description, &frames)?;
+    for warning in sdm_schema::frame_advice::advice(&built.description, &observed, false) {
+        asker.warn(warning);
+    }
     crate::direct::value(
         asker,
         &sdm_schema::held::held(&built.description, &BTreeSet::new(), &BTreeMap::new()),
     )
+}
+
+/// Each frame's columns that another table also holds, counted as keys of
+/// one column, for the advice the schema's assembly gives. Dates held as
+/// text are not read here: that advice is worded for the host whose date
+/// parser reads them.
+fn observed(
+    description: &sdm_contract::ops::SourceDescription,
+    frames: &[(String, crate::ArrowData)],
+) -> Result<BTreeMap<String, sdm_contract::frames::FrameObservations>, CoreError> {
+    let mut holders: BTreeMap<&str, usize> = BTreeMap::new();
+    for table in &description.tables {
+        for column in &table.columns {
+            *holders.entry(column.name.as_str()).or_default() += 1;
+        }
+    }
+    let mut observed = BTreeMap::new();
+    for (name, data) in frames {
+        let rows: usize = data.batches.iter().map(|b| b.num_rows()).sum();
+        let Some(table) = description.tables.iter().find(|t| &t.name == name) else {
+            continue;
+        };
+        if rows == 0 {
+            continue;
+        }
+        let mut shared = BTreeMap::new();
+        for column in &table.columns {
+            if holders.get(column.name.as_str()).copied().unwrap_or(0) < 2
+                || data.schema.index_of(&column.name).is_err()
+            {
+                continue;
+            }
+            let count = sdm_schema::keys::count_frame(
+                &data.schema,
+                &data.batches,
+                std::slice::from_ref(&column.name),
+            )?;
+            shared.insert(column.name.clone(), count);
+        }
+        observed.insert(
+            name.clone(),
+            sdm_contract::frames::FrameObservations {
+                shared,
+                dates_as_text: Vec::new(),
+            },
+        );
+    }
+    Ok(observed)
 }

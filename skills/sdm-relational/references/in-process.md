@@ -4,6 +4,12 @@ Nothing deployed to point at, or tables that must not leave the machine: the
 same client runs the model here instead, with the same calls. This is how a
 notebook asks with no NIM at all.
 
+Inference stays in this Python process and sends no HTTP request to an
+inference endpoint. Other operations can still use the network: the first
+prediction downloads weights from Hugging Face, and warehouse or S3 reads
+contact the configured data source. For cached weights on an offline machine,
+see [the cache instructions below](#a-machine-that-cannot-reach-hugging-face).
+
 It is an extra:
 
 ```
@@ -159,7 +165,7 @@ explanations.
 The weights are read from the Hugging Face cache, and `HF_HOME` says where
 that is. Fetch them once where the Hub is reachable, copy that cache to the
 machine that cannot reach it, point `HF_HOME` at the copy and set
-`HF_HUB_OFFLINE=1`: the model loads from it with no network at all. With
+`HF_HUB_OFFLINE=1`: the model loads its weights from that local cache. With
 nothing there, an offline run refuses with `MODEL_NOT_READY` naming
 `LocalEntryNotFoundError`, rather than waiting on a request that cannot
 arrive.

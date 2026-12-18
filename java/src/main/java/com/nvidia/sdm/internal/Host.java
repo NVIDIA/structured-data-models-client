@@ -328,9 +328,9 @@ public final class Host {
     } finally {
       exported.forEach(ArrowArrayStream::close);
     }
-    try {
-      return steps(run, call);
-    } catch (RuntimeException e) {
+    try (Fetches fetches = new Fetches()) {
+      return steps(run, call, fetches);
+    } catch (RuntimeException | Error e) {
       run.close();
       throw e;
     }
@@ -378,7 +378,7 @@ public final class Host {
 
   /** The run's steps, each answered, to its result. */
   @SuppressWarnings("unchecked")
-  private static Finished steps(Run run, Call call) {
+  private static Finished steps(Run run, Call call, Fetches fetches) {
     List<Map<String, Object>> warnings = new ArrayList<>();
     String driverClass = null;
     Refused refused = null;
@@ -452,7 +452,7 @@ public final class Host {
       driverClass = null;
       for (Object item : (List<Object>) read.get("requests")) {
         Map<String, Object> request = (Map<String, Object>) item;
-        String failedClass = fetch(run, request, call.provider());
+        String failedClass = fetch(run, request, call.provider(), fetches);
         if (failedClass != null) {
           driverClass = failedClass;
         }
@@ -462,23 +462,19 @@ public final class Host {
 
   /** Answers one fetch request; the class of the driver's exception when it failed, else null. */
   @SuppressWarnings("unchecked")
-  private static String fetch(Run run, Map<String, Object> request, Provider provider) {
+  private static String fetch(
+      Run run, Map<String, Object> request, Provider provider, Fetches fetches) {
     Map<String, Object> outcome = new LinkedHashMap<>();
     Map<Integer, Object> attached = new LinkedHashMap<>();
     String driverClass = null;
     BufferAllocator allocator = ArrowData.allocator();
-    Map<Integer, ArrowReader> keys = new LinkedHashMap<>();
     ArrowArrayStream stream = null;
     try {
-      // A later page's step names the key sets the first took.
-      if (request.get("continuation") == null) {
-        Map<String, Object> plan = (Map<String, Object>) request.get("plan");
-        keys = keySets(run, plan, allocator);
-      }
-      ArrowReader answer = provider.answer(request, keys, allocator);
-      stream = ArrowExchange.export(allocator, answer);
+      Fetches.Page page = fetches.page(run, request, provider, allocator);
+      stream = ArrowExchange.export(allocator, page.reader());
       outcome.put("outcome", "data");
       outcome.put("data", 1);
+      if (page.continuation() != null) outcome.put("continuation", page.continuation());
       attached.put(1, stream);
     } catch (HostProviders.Refused refused) {
       // The source refused the request by name, with an error the core gives.
@@ -493,14 +489,6 @@ public final class Host {
       outcome.put("outcome", "error");
       outcome.put("error", provided);
       driverClass = failure.getClass().getName();
-    } finally {
-      for (ArrowReader reader : keys.values()) {
-        try {
-          reader.close();
-        } catch (Exception ignored) {
-          // Released either way.
-        }
-      }
     }
     Map<String, Object> reply = new LinkedHashMap<>();
     reply.put("message", "fetch_reply");
@@ -517,6 +505,86 @@ public final class Host {
       }
     }
     return driverClass;
+  }
+
+  /** One live source reader per fetch, owned until EOF or until the run stops reading it. */
+  private static final class Fetches implements AutoCloseable {
+    private final Map<String, Cursor> cursors = new LinkedHashMap<>();
+    private long next;
+
+    private record Page(ArrowReader reader, String continuation) {}
+
+    @SuppressWarnings("unchecked")
+    Page page(Run run, Map<String, Object> request, Provider provider, BufferAllocator allocator)
+        throws Exception {
+      String continuation = (String) request.get("continuation");
+      Cursor cursor;
+      if (continuation == null) {
+        Map<Integer, ArrowReader> keys =
+            keySets(run, (Map<String, Object>) request.get("plan"), allocator);
+        try {
+          cursor = new Cursor(provider.answer(request, keys, allocator), keys);
+        } catch (Exception | Error failure) {
+          closeKeys(keys);
+          throw failure;
+        }
+        continuation = "source-stream-" + ++next;
+        cursors.put(continuation, cursor);
+      } else {
+        cursor = cursors.get(continuation);
+        if (cursor == null) throw internal("the core requested an absent source continuation");
+      }
+      try {
+        // No lookahead: Rust alone decides whether another batch is needed. EOF is a final
+        // empty stream with the same schema, as in the Python host.
+        boolean more = cursor.reader.loadNextBatch();
+        ArrowReader page = ArrowPage.snapshot(cursor.reader, more, allocator);
+        if (!more) {
+          cursors.remove(continuation);
+          try {
+            cursor.close();
+          } catch (Exception | Error failure) {
+            try { page.close(); } catch (Exception close) { failure.addSuppressed(close); }
+            throw failure;
+          }
+        }
+        return new Page(page, more ? continuation : null);
+      } catch (Exception | Error failure) {
+        cursors.remove(continuation);
+        try { cursor.close(); } catch (Exception close) { failure.addSuppressed(close); }
+        throw failure;
+      }
+    }
+
+    @Override public void close() {
+      for (Cursor cursor : cursors.values()) {
+        try { cursor.close(); } catch (Exception ignored) { /* Preserve the run's result. */ }
+      }
+      cursors.clear();
+    }
+
+    private static void closeKeys(Map<Integer, ArrowReader> keys) {
+      for (ArrowReader reader : keys.values()) {
+        try { reader.close(); } catch (Exception ignored) { /* Release every key set. */ }
+      }
+    }
+
+    private static final class Cursor implements AutoCloseable {
+      final ArrowReader reader;
+      final Map<Integer, ArrowReader> keys;
+      private boolean closed;
+
+      Cursor(ArrowReader reader, Map<Integer, ArrowReader> keys) {
+        this.reader = reader;
+        this.keys = keys;
+      }
+
+      @Override public void close() throws java.io.IOException {
+        if (closed) return;
+        closed = true;
+        try { reader.close(); } finally { closeKeys(keys); }
+      }
+    }
   }
 
   /**
@@ -570,8 +638,9 @@ public final class Host {
       Object value = run.takeAttachment(id);
       if (value instanceof NativeArrow arrow) {
         try (arrow) {
+          // Held whole, so a source reads each key set as often as it needs.
           byte[] ipc = ArrowData.ipc(arrow.reader(allocator));
-          taken.put(id, ArrowData.reader(ipc, allocator));
+          taken.put(id, ArrowData.rereadable(ipc, allocator));
         }
       }
     }

@@ -22,6 +22,7 @@
 //! core does not take, and a seed's range is the provider's (RS-7, a
 //! capability `sdm-core` reads).
 
+pub mod hash;
 mod legacy;
 mod mt19937;
 pub use mt19937::{Mt19937, Mt19937State};

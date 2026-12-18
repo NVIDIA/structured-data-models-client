@@ -204,6 +204,7 @@ class ProviderPath:
         self.fetched: list[str] = []
 
     def __call__(self, step: dict[str, Any], keys: Any) -> Any:
+        import pyarrow as pa
         from sdm_client._rust.run import Page
 
         name = step['request']['request']
@@ -212,7 +213,18 @@ class ProviderPath:
             raise InjectedFailure(self._inject['retryable'] is True)
         continuation = step.get('continuation')
         if continuation is None:
-            table = _table(self._provider(step, keys))
+            answer = self._provider(step, keys)
+            parts = []
+            # The source adapter has its own batch continuations. Consume
+            # that one logical answer before applying the kit's fixed page
+            # boundaries and faults; only the initial call supplies keys.
+            while isinstance(answer, Page):
+                parts.append(_table(answer.data))
+                answer = self._provider(
+                    {**step, 'continuation': answer.continuation}, {}
+                )
+            parts.append(_table(answer))
+            table = pa.concat_tables(parts)
             if self._fault == 'silent_capability' and name == 'neighbors':
                 table = table.slice(0, 0)
             rows = table.num_rows

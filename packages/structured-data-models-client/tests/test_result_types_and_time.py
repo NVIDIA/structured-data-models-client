@@ -172,10 +172,10 @@ def composite_schema() -> Schema:
         )
 
 
-def test_a_dropped_composite_key_says_so():
-    """`TableDefinition.pkey` is one column name, so the language has no form
-    for a composite key. It was dropped in silence, and the schema went on
-    reporting it."""
+def test_a_composite_key_is_kept_for_the_query():
+    """A key of several columns is no longer dropped for the query: the core
+    folds it into one column (``composite-keys.md``), so nothing is said of
+    dropping it."""
     schema = composite_schema()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
@@ -183,10 +183,8 @@ def test_a_dropped_composite_key_says_so():
             'PREDICT users.age FOR EACH users.user_id', schema
         ).materialize(indices=[1, 2], model=KumoRelational())
     said = [str(w.message) for w in caught]
-    complaint = [s for s in said if 'composite primary key' in s]
-    assert complaint, said
-    assert "['user_id', 'eid']" in complaint[0]
-    assert 'as though it had no key' in complaint[0]
+    assert not [s for s in said if 'composite primary key' in s], said
+    assert schema['events'].primary_key == ('user_id', 'eid')
 
 
 def test_the_composite_key_still_reaches_the_request():

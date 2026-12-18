@@ -47,6 +47,32 @@ class KitRun(p.Source):
             json.loads(self._kit.capabilities())
         )
 
+    def _cores_capabilities(self) -> dict[str, bool]:
+        r"""The kit's capability selection for grouped and masked
+        relations, derived times, and join path totals, retained for its
+        direct wire path."""
+        declared = json.loads(self._kit.capabilities())
+        return {
+            name: True
+            for name in ('grouped_relations', 'derived_times', 'join_paths')
+            if declared.get(name) is True
+        }
+
+    def _answer_wire(
+        self, wire: Mapping[str, Any], keys: Mapping[int, Any]
+    ) -> p.ArrowStream:
+        r"""The answer to a request as the core wrote it, ``wire``, its key
+        sets ``keys`` by attachment, without converting through the public
+        request types."""
+        core = native()
+        try:
+            answer: p.ArrowStream = self._kit.answer(
+                json.dumps(wire).encode(), dict(keys), self._run
+            )
+        except core.CoreError as refused:
+            raise errors.refusal(refused.control, refused.attachments) from None
+        return answer
+
     def answer(
         self, request: p.DataRequest, expected: pa.Schema | None
     ) -> p.ArrowStream:

@@ -171,6 +171,7 @@ pub fn held(described: &SourceDescription) -> HeldSchema {
                         name: column.name.clone(),
                         dtype: Some(column.dtype.wire_name().to_owned()),
                         stype: column.stype,
+                        timestamp_format: column.timestamp_format.clone(),
                         stype_before_key: column.stype_before_key,
                         source: Some(SourceFacts {
                             relation: table.source.clone(),
@@ -208,6 +209,7 @@ pub fn described(held: &HeldSchema) -> Option<SourceDescription> {
                 received: facts.received,
                 dtype: facts.dtype,
                 stype: column.stype,
+                timestamp_format: column.timestamp_format.clone(),
                 stype_before_key: column.stype_before_key,
                 nullable: facts.nullable,
                 unique: facts.unique,

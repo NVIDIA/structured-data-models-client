@@ -108,33 +108,83 @@ fn columns_preserve_declarations_order_nullability_and_type_meaning() {
 }
 
 #[test]
-fn informational_single_column_keys_are_unenforced_and_composites_are_omitted() {
+fn informational_keys_are_unenforced_and_composites_kept_whole() {
     let names = ["constraint_type", "constraint_name", "column_name"];
     let CatalogAnswer::Keys(empty) = read(DescribePart::Keys, batch(&names, &[])).unwrap() else {
         panic!("keys")
     };
     assert!(empty.is_empty());
+    // Rows arrive ordered by constraint and ordinal position.
     let input = rows(&[
-        &["PRIMARY KEY", "pk", "id"],
-        &["UNIQUE", "uq", "email"],
-        &["UNIQUE", "composite", "country"],
         &["UNIQUE", "composite", "external_id"],
+        &["UNIQUE", "composite", "country"],
+        &["PRIMARY KEY", "pk", "offer_id"],
+        &["PRIMARY KEY", "pk", "product_id"],
+        &["UNIQUE", "uq", "email"],
     ]);
     let CatalogAnswer::Keys(keys) = read(DescribePart::Keys, batch(&names, &input)).unwrap() else {
         panic!("keys")
     };
-    assert_eq!(keys.len(), 2);
+    assert_eq!(keys.len(), 3);
     assert!(keys.iter().all(|key| !key.enforced));
+    // A key of several columns is kept whole, in its declared order
+    // (`composite-keys.md`).
     assert!(
         keys.iter()
-            .any(|key| key.kind == KeyKind::Primary && key.columns == ["id"])
+            .any(|key| key.kind == KeyKind::Primary && key.columns == ["offer_id", "product_id"])
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.kind == KeyKind::Unique && key.columns == ["external_id", "country"])
     );
     assert!(
         keys.iter()
             .any(|key| key.kind == KeyKind::Unique && key.columns == ["email"])
     );
-    // Composite constraints do not prove that either column alone is unique.
-    assert!(keys.iter().all(|key| key.columns.len() == 1));
+}
+
+#[test]
+fn a_foreign_key_of_several_columns_keeps_its_pairs_in_order() {
+    let names = [
+        "constraint_name",
+        "source_column",
+        "table_catalog",
+        "table_schema",
+        "table_name",
+        "referenced_column",
+    ];
+    // Each foreign key column paired with the referenced key's column at
+    // its place, ordered by the foreign key's ordinal position.
+    let input = rows(&[
+        &["line_offer", "offer", "main", "shop", "offers", "offer_id"],
+        &[
+            "line_offer",
+            "product",
+            "main",
+            "shop",
+            "offers",
+            "product_id",
+        ],
+        &[
+            "line_seller",
+            "seller",
+            "main",
+            "shop",
+            "sellers",
+            "seller_id",
+        ],
+    ]);
+    let CatalogAnswer::ForeignKeys(keys) =
+        read(DescribePart::ForeignKeys, batch(&names, &input)).unwrap()
+    else {
+        panic!("foreign keys")
+    };
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].columns, ["offer", "product"]);
+    assert_eq!(keys[0].referenced_columns, ["offer_id", "product_id"]);
+    assert_eq!(keys[0].referenced_table, "main.shop.offers");
+    assert_eq!(keys[1].columns, ["seller"]);
+    assert_ne!(keys[0].key, keys[1].key);
 }
 
 #[test]

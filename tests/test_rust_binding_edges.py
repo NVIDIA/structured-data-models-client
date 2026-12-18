@@ -46,9 +46,9 @@ def test_binding_dependencies_are_only_arrow_and_python_adapters() -> None:
     dependencies = manifest['dependencies']
     assert isinstance(dependencies, dict)
     third_party = {name for name in dependencies if not name.startswith('sdm-')}
+    # Arrow's buffers are aligned and checked by `sdm_host::arrow_import`.
     assert third_party == {
         'arrow-array',
-        'arrow-data',
         'arrow-schema',
         'pyo3',
         'pyo3-log',

@@ -1,0 +1,378 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": [
+  {
+   "type": "str",
+   "value": "d01"
+  },
+  {
+   "type": "str",
+   "value": "d02"
+  },
+  {
+   "type": "str",
+   "value": "d03"
+  },
+  {
+   "type": "str",
+   "value": "d04"
+  },
+  {
+   "type": "str",
+   "value": "d05"
+  },
+  {
+   "type": "str",
+   "value": "d06"
+  },
+  {
+   "type": "str",
+   "value": "d07"
+  }
+ ],
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": true}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": true}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": true}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ]
+   },
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "p11"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p12"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p13"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p14"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p15"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "p16"}, {"type": "bool", "value": false}]
+    ]
+   }
+  ],
+  "task": "ranking"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "p11"
+  },
+  {
+   "type": "str",
+   "value": "p12"
+  },
+  {
+   "type": "str",
+   "value": "p13"
+  },
+  {
+   "type": "str",
+   "value": "p14"
+  },
+  {
+   "type": "str",
+   "value": "p15"
+  },
+  {
+   "type": "str",
+   "value": "p16"
+  },
+  {
+   "type": "str",
+   "value": "p17"
+  }
+ ],
+ "keys": {
+  "countries": [
+   "countries_id"
+  ],
+  "d0": [
+   "d0_id"
+  ],
+  "facts": [
+   "fid"
+  ],
+  "notes": [
+   "notes_id"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "p1",
+   "countries_id",
+   "countries",
+   "countries_id"
+  ],
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "ship_p1_id",
+   "p1",
+   "p1_id"
+  ],
+  [
+   "facts",
+   "d0_id",
+   "d0",
+   "d0_id"
+  ]
+ ],
+ "name": "d1_up_role_text_entity-link_time-timestamp_star1_hub_orphan-rank-float-numerical-nulls-10..40-where-entity-frames-s0",
+ "query": "PREDICT LIST_DISTINCT(facts.d0_id, 10, 40, days) RANK TOP 2 FOR EACH facts.ship_p1_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "link",
+  "filter": "entity",
+  "first": "role",
+  "hub": "True",
+  "key": "text",
+  "nulls": "True",
+  "orphan": "True",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "1",
+  "stype": "numerical",
+  "target": "rank",
+  "time": "timestamp",
+  "window": "(10, 40)"
+ },
+ "spans": {
+  "countries": [
+   0,
+   1200
+  ],
+  "d0": [
+   1200,
+   1280
+  ],
+  "facts": [
+   2480,
+   7072
+  ],
+  "notes": [
+   9552,
+   1176
+  ],
+  "p1": [
+   10728,
+   1656
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "numerical"
+  ]
+ ],
+ "tables": [
+  "countries",
+  "d0",
+  "facts",
+  "notes",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

@@ -1,0 +1,482 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stored text clocks use the same complete-column reader as source scans."""
+
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+
+import pandas as pd
+import pyarrow as pa
+import pytest
+from customer_journeys import (
+    PREDICT_AT,
+    SUM,
+    PartialPartnerSource,
+    described,
+    purchases,
+)
+from generated_sources import arrow, opened
+from test_context_time_cut import ANCHOR, world
+
+from sdm_client import (
+    KumoRelational,
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    Source,
+    StructuredDataError,
+)
+from sdm_client.provider import Fallback, Neighbors, Scan, TextTimes
+
+
+class StoredTextSource(PartialPartnerSource):
+    """Partial capabilities, shuffled scan batches and filters returning extras."""
+
+    def capabilities(self):
+        return replace(
+            super().capabilities(),
+            compares_stored_times=True,
+            text_times=TextTimes.VALUE_BY_VALUE,
+        )
+
+
+@contextmanager
+def source_schema(source, tables, tmp_path):
+    if source == 'sqlite':
+        with described(source, tables, tmp_path) as schema:
+            yield schema
+    elif source == 'custom-neighbors':
+        with opened('sqlite', tables, tmp_path) as sqlite:
+
+            class NativeNeighbors(Source):
+                """A caller's Source with native reads and no database policy."""
+
+                asked = []
+
+                def capabilities(self):
+                    return replace(
+                        sqlite.capabilities(),
+                        engine=None,
+                        fallback=Fallback(max_rows=10_000_000, max_bytes=2**31),
+                    )
+
+                def answer(self, request, expected):
+                    self.asked.append(request.name)
+                    return sqlite.answer(request, expected)
+
+            with source_schema(NativeNeighbors(), tables, tmp_path) as schema:
+                yield schema
+    else:
+        db = (
+            source
+            if isinstance(source, Source)
+            else StoredTextSource(
+                {name: arrow(tables[name]) for name in ['Customers', 'Sales']}
+            )
+        )
+        yield Schema.from_source(
+            db,
+            primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+            time_columns={'Sales': 'PurchasedAt'},
+            relationships=[
+                Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
+            ],
+        )
+        assert 'scan' in db.asked
+
+
+@pytest.mark.parametrize('format', ['%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d'])
+@pytest.mark.parametrize('source', ['sqlite', 'partial'])
+def test_text_clock_labels_match_the_stored_instants(source, format, tmp_path):
+    tables = purchases()
+    sales = tables['Sales'].copy()
+    tables['Sales']['PurchasedAt'] = sales.PurchasedAt.dt.strftime(format)
+    with source_schema(source, tables, tmp_path) as schema:
+        labels = PredictiveQuery(SUM + 'Customers.CustomerKey', schema).labels(
+            96, anchor_time=PREDICT_AT
+        )
+    assert len(labels) == 24
+    assert labels.TARGET.gt(0).any()
+    for row in labels.itertuples():
+        anchor = pd.Timestamp(row.ANCHOR_TIMESTAMP).tz_localize(None)
+        selected = sales[
+            (sales.CustomerKey == row.ENTITY)
+            & (sales.PurchasedAt > anchor)
+            & (sales.PurchasedAt <= anchor + pd.Timedelta(days=30))
+        ]
+        assert row.TARGET == selected.Amount.sum(), (row.ENTITY, anchor)
+
+
+@pytest.mark.parametrize(
+    'bad', ['not a date', '2024-02-30', '2024-01-01suffix']
+)
+@pytest.mark.parametrize('source', ['sqlite', 'partial'])
+def test_an_invalid_time_reaches_the_reader(source, bad, tmp_path):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%Y-%m-%d'
+    )
+    tables['Sales'].loc[200, 'PurchasedAt'] = bad
+    with source_schema(source, tables, tmp_path) as schema:
+        with pytest.raises(StructuredDataError) as raised:
+            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).labels(
+                48, anchor_time=PREDICT_AT
+            )
+    assert raised.value.code == 'UNSUPPORTED_REQUEST'
+    assert 'text_time' in str(raised.value)
+
+
+@pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
+@pytest.mark.parametrize('kind', ['forecast', 'ranking'])
+def test_a_stored_clock_is_reused_by_every_query_part(kind, format, tmp_path):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        format
+    )
+    query = (
+        'PREDICT SUM(Sales.Amount, 0, 7, days) FORECAST 2 TIMEFRAMES '
+        'FOR EACH Customers.CustomerKey'
+        if kind == 'forecast'
+        else 'PREDICT LIST_DISTINCT(Sales.ProductKey, 0, 30, days) RANK TOP 2 '
+        'FOR EACH Customers.CustomerKey'
+    )
+    options = {} if kind == 'forecast' else {'candidates': [101, 202]}
+    with described('sqlite', tables, tmp_path) as schema:
+        request = PredictiveQuery(query, schema).materialize(
+            indices=[0, 1], anchor_time=PREDICT_AT, **options
+        )
+    assert len(request.parts) == 2
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'partial'])
+@pytest.mark.parametrize('exclude', [False, True])
+@pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
+def test_the_parsed_clock_preserves_model_features(
+    source, exclude, format, tmp_path
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        format
+    )
+    options = (
+        {'exclude_cols_dict': {'Sales': ['PurchasedAt']}} if exclude else {}
+    )
+    with source_schema(source, tables, tmp_path) as schema:
+        request = PredictiveQuery(
+            SUM + 'Customers.CustomerKey', schema
+        ).materialize(indices=[0, 1], anchor_time=PREDICT_AT, **options)
+    for payload in request.payloads:
+        for part in ['context', 'predict']:
+            table = payload[part]['related_tables']['Sales']
+            assert not any(
+                name.startswith('__kumo_time_') for name in table['columns']
+            )
+            assert ('PurchasedAt' in table['columns']) is not exclude
+            if not exclude:
+                at = table['columns'].index('PurchasedAt')
+                assert all(
+                    pd.Timestamp(row[at]).isoformat().startswith(row[at][:19])
+                    for row in table['rows']
+                )
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'partial'])
+@pytest.mark.parametrize('exclude', [False, True])
+def test_future_parents_are_cut_even_when_the_clock_is_excluded(
+    source, exclude, tmp_path
+):
+    tables = world()
+    orders = tables['orders']
+    orders['order_epoch'] = orders.order_date.map(lambda at: at.timestamp())
+    orders['order_date'] = orders.order_date.dt.strftime('%m/%d/%Y')
+    context = (
+        opened('sqlite', tables, tmp_path)
+        if source == 'sqlite'
+        else nullcontext(
+            StoredTextSource(
+                {name: arrow(frame) for name, frame in tables.items()}
+            )
+        )
+    )
+    with context as db:
+        schema = Schema.from_source(
+            db,
+            primary_keys={
+                'customers': 'customer_id',
+                'products': 'product_id',
+                'orders': 'order_id',
+                'order_items': 'item_id',
+            },
+            time_columns={'orders': 'order_date'},
+        )
+        request = PredictiveQuery(
+            'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH products.product_id',
+            schema,
+        ).materialize(
+            indices=[0, 1],
+            model=KumoRelational(),
+            anchor_time=ANCHOR,
+            num_context_samples=40,
+            random_seed=3,
+            exclude_cols_dict={'orders': ['order_date']} if exclude else {},
+        )
+    for half in ('context', 'predict'):
+        part = request.payloads[0][half]
+        instances = pd.DataFrame(
+            part['instance_table']['rows'],
+            columns=part['instance_table']['columns'],
+        )
+        anchors = dict(
+            zip(
+                instances.instance_id,
+                pd.to_datetime(instances.__kumo_anchor_time).map(
+                    lambda at: at.timestamp()
+                ),
+                strict=True,
+            )
+        )
+        related = part['related_tables']['orders']
+        parents = pd.DataFrame(related['rows'], columns=related['columns'])
+        assert len(parents) > 0
+        assert (parents.order_epoch <= parents.instance_id.map(anchors)).all()
+        assert ('order_date' in parents.columns) is not exclude
+        assert not any(
+            name.startswith('__kumo_time_') for name in parents.columns
+        )
+
+
+@pytest.mark.parametrize('composite', [False, True])
+@pytest.mark.parametrize('limit', ['rows', 'bytes'])
+def test_stored_clock_scan_is_bounded_before_parsing(composite, limit):
+    class Limited(StoredTextSource):
+        armed = False
+        scans = []
+
+        def capabilities(self):
+            result = super().capabilities()
+            return (
+                replace(
+                    result,
+                    fallback=Fallback(
+                        max_rows=32 if limit == 'rows' else 10_000,
+                        max_bytes=2**20 if limit == 'rows' else 128,
+                    ),
+                )
+                if self.armed
+                else result
+            )
+
+        def answer(self, request, expected):
+            if (
+                self.armed
+                and isinstance(request, Scan)
+                and request.table.table == 'Sales'
+            ):
+                self.scans.append(request)
+                # An over-returning source must be refused before its invalid
+                # text is parsed or its answer concatenated by the clock reader.
+                return self.tables['Sales'].select(request.columns)
+            return super().answer(request, expected)
+
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    db = Limited({name: arrow(tables[name]) for name in ['Customers', 'Sales']})
+    schema = Schema.from_source(
+        db,
+        primary_keys={
+            'Customers': 'CustomerKey',
+            'Sales': ['SaleKey', 'ProductKey'] if composite else 'SaleKey',
+        },
+        time_columns={'Sales': 'PurchasedAt'},
+        relationships=[
+            Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
+        ],
+    )
+    tables['Sales'].loc[200, 'PurchasedAt'] = 'not a date'
+    db.tables['Sales'] = arrow(tables['Sales'])
+    db.armed = True
+    with pytest.raises(StructuredDataError) as raised:
+        PredictiveQuery(SUM + 'Customers.CustomerKey', schema).labels(
+            48, anchor_time=PREDICT_AT
+        )
+    assert raised.value.code == 'UNSUPPORTED_REQUEST'
+    assert raised.value.details['rule'] == 'fallback_limit'
+    assert 'max_' + limit in str(raised.value)
+    assert db.scans
+    if limit == 'rows':
+        assert all(scan.limit == 33 for scan in db.scans)
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'partial', 'custom-neighbors'])
+@pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
+@pytest.mark.parametrize('limit', [-1, -2, -1.0, -100.0, 0, 3])
+def test_parsing_the_clock_keeps_the_sources_neighbor_limit(
+    source, format, limit, tmp_path
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        format
+    )
+    with source_schema(source, tables, tmp_path) as schema:
+        query = PredictiveQuery(SUM + 'Customers.CustomerKey', schema)
+        options = {
+            'indices': [0, 1],
+            'anchor_time': PREDICT_AT,
+            'random_seed': 7,
+        }
+        request = query.materialize(num_neighbors=[limit], **options)
+        all_rows = query.materialize(num_neighbors=[10_000], **options)
+    for half in ('context', 'predict'):
+        related = request.payloads[0][half]['related_tables']
+        if limit == 0 or (limit < 0 and source != 'sqlite'):
+            assert 'Sales' not in related
+        elif limit < 0:
+            # SQLite accepts integral negative LIMIT values as unlimited;
+            # the scan-only Source retains its existing zero-row fallback.
+            assert (
+                related['Sales']
+                == all_rows.payloads[0][half]['related_tables']['Sales']
+            )
+        else:
+            table = related['Sales']
+            at = table['columns'].index('instance_id')
+            counts = Counter(row[at] for row in table['rows'])
+            assert counts and max(counts.values()) == limit
+
+
+@pytest.mark.parametrize('limit', [-0.5, -1e100])
+def test_a_parsed_clock_keeps_native_invalid_limit_failures(limit, tmp_path):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with source_schema('sqlite', tables, tmp_path) as schema:
+        with pytest.raises(StructuredDataError) as raised:
+            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[limit]
+            )
+    assert raised.value.code == 'PROVIDER_ERROR'
+
+
+@pytest.mark.parametrize('limit', ['rows', 'bytes'])
+def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
+    limit, tmp_path
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with opened('sqlite', tables, tmp_path) as sqlite:
+
+        class OverReturning(Source):
+            neighbors = 0
+
+            def capabilities(self):
+                return replace(
+                    sqlite.capabilities(),
+                    fallback=Fallback(
+                        max_rows=1024 if limit == 'rows' else 10_000_000,
+                        max_bytes=2**25 if limit == 'rows' else 150_000,
+                    ),
+                )
+
+            def answer(self, request, expected):
+                answer = pa.table(sqlite.answer(request, expected))
+                if (
+                    isinstance(request, Neighbors)
+                    and request.table.table == 'Sales'
+                ):
+                    self.neighbors += 1
+                    # One oversized page must be refused before parsing.
+                    # Later pages cannot retroactively change a parse error
+                    # in an earlier page that was within the allowance.
+                    answer = pa.concat_tables([answer] * 4).combine_chunks()
+                    at = answer.column_names.index('PurchasedAt')
+                    answer = answer.set_column(
+                        at,
+                        answer.schema.field(at),
+                        pa.array(['not a date'] * len(answer)),
+                    )
+                return answer
+
+        db = OverReturning()
+        schema = Schema.from_source(
+            db,
+            primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+            time_columns={'Sales': 'PurchasedAt'},
+            relationships=[
+                Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
+            ],
+        )
+        with pytest.raises(StructuredDataError) as raised:
+            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[-1]
+            )
+        assert db.neighbors > 0
+        assert raised.value.code == 'UNSUPPORTED_REQUEST'
+        assert raised.value.details['rule'] == 'fallback_limit'
+        assert raised.value.details['limit'] == 'max_' + limit
+
+
+def test_native_neighbor_text_order_uses_later_pages_of_the_same_fetch(
+    tmp_path,
+):
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+    with opened('sqlite', tables, tmp_path) as sqlite:
+
+        class PagedNeighbors(Source):
+            def __init__(self, paged):
+                self.paged = paged
+                self.neighbors = 0
+
+            def capabilities(self):
+                return replace(
+                    sqlite.capabilities(),
+                    fallback=Fallback(max_rows=1024, max_bytes=2**25),
+                )
+
+            def answer(self, request, expected):
+                answer = pa.table(sqlite.answer(request, expected))
+                if isinstance(request, Neighbors):
+                    self.neighbors += 1
+                    if self.paged:
+                        # Early ambiguous dates need evidence from later
+                        # rows of this same native neighbor answer.
+                        return pa.RecordBatchReader.from_batches(
+                            answer.schema, answer.to_batches(max_chunksize=1)
+                        )
+                return answer
+
+        results = []
+        for paged in [False, True]:
+            source = PagedNeighbors(paged)
+            schema = Schema.from_source(
+                source,
+                primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
+                time_columns={'Sales': 'PurchasedAt'},
+                relationships=[
+                    Relationship(
+                        'Sales', 'CustomerKey', 'Customers', 'CustomerKey'
+                    )
+                ],
+            )
+            request = PredictiveQuery(
+                SUM + 'Customers.CustomerKey', schema
+            ).materialize(
+                indices=[0, 1],
+                anchor_time=PREDICT_AT,
+                num_context_samples=1,
+                num_neighbors=[2],
+                random_seed=7,
+            )
+            assert source.neighbors > 0
+            results.append(request.payloads)
+        assert results[0] == results[1]

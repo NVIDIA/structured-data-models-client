@@ -18,12 +18,30 @@ pub(crate) fn expand(input: ExpandTabularKeys) -> ExpandedTabularKeys {
 }
 
 pub(crate) fn filter(input: FilterTabularRows) -> Result<FilteredTabularRows, CoreError> {
-    let positions = tabular::candidates(&input.known, &input.excluded).ok_or_else(|| {
+    let mut positions = tabular::candidates(&input.known, &input.excluded).ok_or_else(|| {
         CoreError::protocol(
             Sentence::InvalidMessage,
             "tabular excluded position exceeds its population",
         )
     })?;
+    if let Some(allowed) = input.allowed {
+        if allowed.iter().any(|&row| row >= input.known.len()) {
+            return Err(CoreError::protocol(
+                Sentence::InvalidMessage,
+                "tabular allowed position exceeds its population",
+            ));
+        }
+        let allowed: std::collections::BTreeSet<_> = allowed.into_iter().collect();
+        positions.retain(|row| allowed.contains(row));
+        if positions.is_empty() {
+            return Err(
+                CoreError::new(Sentence::NoContextRows, "no context rows are left").with_field(
+                    "context_rows",
+                    sdm_contract::Detail::Scalar(sdm_contract::Scalar::UInt64(0)),
+                ),
+            );
+        }
+    }
     Ok(FilteredTabularRows { positions })
 }
 
@@ -105,6 +123,7 @@ pub(crate) fn select(input: SelectTabularRows) -> Result<SelectedTabularRows, Co
     let candidates = filter(FilterTabularRows {
         known: input.known,
         excluded,
+        allowed: None,
     })?
     .positions;
     let context = decide(DecideTabularContext {

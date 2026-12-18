@@ -15,9 +15,10 @@
 use std::path::{Path, PathBuf};
 
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{
-    LogicalOp, MAX_JSON_DEPTH, NodeKind, PqlNode, ReadError, ValidatedQuery, read_validated_query,
+    CheckedQuery, LogicalOp, MAX_JSON_DEPTH, NodeKind, PqlNode, ReadError, read_validated_query,
 };
 use sdm_contract::{HostFacts, Scalar, Unit};
 use sdm_core::pql::{on_adapter_stack, resolve};
@@ -47,25 +48,27 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "price", "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 /// The source files of a crate of this workspace.
@@ -107,7 +110,7 @@ fn the_adapter_grows_one_stack_per_call_and_the_parser_none() {
             }
         }
     }
-    // One: `on_adapter_stack`, which `validate`, `resolve` and `normalized`
+    // One: `on_adapter_stack`, which `validate`, `resolve`, `normalized` and `candidate_query`
     // (the query as the PQL library writes it back) each enter once,
     // and nothing below them enters again.
     assert_eq!(sites.len(), 1, "{sites:#?}");
@@ -118,7 +121,7 @@ fn the_adapter_grows_one_stack_per_call_and_the_parser_none() {
     );
     let core =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pql.rs")).unwrap();
-    assert_eq!(core.matches("on_adapter_stack(||").count(), 3);
+    assert_eq!(core.matches("on_adapter_stack(||").count(), 4);
     // And the stack it gives is the grown one, whatever the caller's.
     let remaining = std::thread::Builder::new()
         .stack_size(256 << 10)
@@ -167,7 +170,7 @@ fn deepest_queries() -> Vec<String> {
     ]
 }
 
-fn validated(query: &str) -> ValidatedQuery {
+fn validated(query: &str) -> CheckedQuery {
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
@@ -216,7 +219,7 @@ fn the_deepest_validated_query_round_trips_and_one_level_deeper_is_refused() {
         // serde_json's own recursion limit.
         assert_eq!(deepest, MAX_JSON_DEPTH);
         let text = serde_json::to_string(deepest_query.as_ref().unwrap()).unwrap();
-        assert!(serde_json::from_str::<ValidatedQuery>(&text).is_err());
+        assert!(serde_json::from_str::<CheckedQuery>(&text).is_err());
 
         // One tree level deeper (a NOT around the deepest target): refused
         // before anything is built.

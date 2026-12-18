@@ -6,11 +6,13 @@
 //! (`predictive_query.validator`), and what they share.
 
 pub mod join;
+pub mod links;
 pub mod model;
 pub mod predictive_query;
 pub mod problem_type;
 pub mod time_range;
 pub mod type_validator;
+pub mod values;
 
 use crate::ast;
 use crate::query::ValidatedQuery;
@@ -32,7 +34,7 @@ pub fn get_rhs_lp_table(
         .get_final_target_aggregation()
         .ok_or("the target is not an aggregation")?;
     let key = ast::get_target_column_name(&aggr).unwrap_or_else(|| ColumnKey::new("", ""));
-    for group in &schema.col_groups {
+    for group in &schema.col_groups() {
         if !group.columns.contains(&key) {
             continue;
         }

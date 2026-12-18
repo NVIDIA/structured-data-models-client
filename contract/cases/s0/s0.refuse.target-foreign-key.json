@@ -33,6 +33,11 @@
         "tables": [
           {
             "name": "orders",
+            "source": {
+              "source": [
+                "orders"
+              ]
+            },
             "columns": [
               {
                 "name": "order_id",
@@ -55,12 +60,18 @@
                 "stype": "timestamp"
               }
             ],
-            "primary_key": "order_id",
-            "time_column": "ts",
-            "end_time_column": null
+            "primary_key": [
+              "order_id"
+            ],
+            "time_column": "ts"
           },
           {
             "name": "users",
+            "source": {
+              "source": [
+                "users"
+              ]
+            },
             "columns": [
               {
                 "name": "user_id",
@@ -78,9 +89,10 @@
                 "stype": "categorical"
               }
             ],
-            "primary_key": "user_id",
-            "time_column": null,
-            "end_time_column": null
+            "primary_key": [
+              "user_id"
+            ],
+            "time_column": null
           }
         ],
         "links": [
@@ -99,11 +111,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "The target family: FIRST over a foreign key (PQL_TARGET_AGGREGATION_ON_FOREIGN_KEY)",
+  "why": "The target family: FIRST over a foreign key, answered as a class of its keys (step 8)",
   "source": "Correctness case s0.refuse.target-foreign-key using the shop fixture."
 }

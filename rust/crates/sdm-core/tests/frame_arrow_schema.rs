@@ -37,6 +37,7 @@ fn run(operation: Operation, attached: Attachments) -> Run {
                 local_zone: None,
                 zone_roots: vec![],
                 date_literal_range: None,
+                memory: None,
                 platform: PlatformFacts {
                     os: "linux".into(),
                     strftime_pads_year: false,
@@ -266,6 +267,7 @@ fn frame_float32_survives_description_assembly_and_edits_without_changing_source
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
         relationships: Some(vec![]),
+        observed: BTreeMap::new(),
     };
     let mut assembled = run(
         Operation::AssembleFrameSchema(DirectInput {

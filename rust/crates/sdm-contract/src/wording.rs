@@ -198,6 +198,8 @@ advice! {
     ChooseStatistic = "choose_statistic", [];
     ClearTimeColumn = "clear_time_column", ["table"];
     ContextSamples = "context_samples", ["context_rows_fast"];
+    DeclareRelationship = "declare_relationship", ["table", "key"];
+    DropDuplicates = "drop_duplicates", ["column"];
     EmptyRequest = "empty_request", [];
     GiveAHop = "give_a_hop", [];
     KeepOneLink = "keep_one_link", ["source_table", "target_table", "others"];
@@ -540,12 +542,6 @@ pub fn template(sentence: Sentence) -> Template {
         S::KeyCannotIdentify => said(
             r#"column {column!r} holds {dtype!r}, which cannot identify a row, so it cannot be a primary key"#,
         ),
-        S::KeyIsTimeColumn => said(
-            r#"column {column!r} is already the time column of table {table!r}, so it cannot also be its primary key"#,
-        ),
-        S::TimeIsKey => said(
-            r#"column {column!r} is already the primary key of table {table!r}, so it cannot also be its time column"#,
-        ),
         S::MeaningNotCarried => {
             said(r#"column {column!r} holds {dtype!r}, which cannot mean {stype!r}"#)
         }
@@ -580,7 +576,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has no primary key. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
         ),
         S::LinkCompositeKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source"#,
         ),
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
@@ -624,7 +620,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{table}.{column} identifies a row, but {missing:,} row(s) have no value for it. Those rows cannot be scored and the model will not see them; fill or drop them, or name a different primary key."#,
         ),
         S::KeyNoValueColumns => said(
-            r#"{table}.{columns!d} identifies a row, but {missing:,} row(s) have no value for it. Those rows cannot be scored and the model will not see them; fill or drop them, or name a different primary key."#,
+            r#"the primary key of {table!r}, {columns!l}, has {missing:,} row(s) with no value in part of it. Those rows are no key: they cannot be scored, the model will not see them, and a row pointing at them links to nothing; fill or drop them, or name a different primary key."#,
         ),
         S::KeyRepeatsColumn => said(
             r#"{table}.{column} identifies a row {repeats:,} time(s) it has already been used, e.g. {example!p}. Those rows are indistinguishable to the model. Name a different primary key if this column is a foreign key rather than an identifier."#,
@@ -635,9 +631,33 @@ pub fn template(sentence: Sentence) -> Template {
         S::KeyDeclined => said(
             r#"{table}.{column} is named like a key and another table names it too, but {repeats:,} of {rows:,} rows repeat a value already used, e.g. {example!p}, so it does not identify a row and {table!r} gets no primary key. Nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. Keep one row per {column!r} in the source, or name a column that does identify a row with {advice:name_primary_key(table)}."#,
         ),
+        S::KeyDeclinedFrame => said(
+            r#"{table}.{column} is named like a key and another table names it too, but {repeats:,} of {rows:,} rows repeat a value already used, e.g. {host.frame_key_example!r}, so it does not identify a row and {table!r} gets no primary key. Nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. Keep one row per {column!r}: {advice:drop_duplicates(column)}, and infer again, or name a column that does identify a row with {advice:name_primary_key(table)}."#,
+        ),
+        S::TableUnlinkable => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {column!r} identifies every row of {table!r} and is named by another table too, which makes it either a key or a foreign key that happens not to repeat in the rows read. If it identifies {table!r}, say so with {advice:set_primary_key(table, column)}; if it instead names the rows of the table it is shared with, that table is the one that needs the key."#,
+        ),
+        S::TableUnlinkableColumns => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {columns!l} identify every row of {table!r} and are named by another table too, which makes each of them either a key or a foreign key that happens not to repeat in the rows read. If one of them identifies {table!r}, say so with {advice:name_primary_key(table)}; if they instead name the rows of the table they are shared with, that table is the one that needs the key."#,
+        ),
+        S::TableUnlinkableShared => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {column!r} identifies every row of {table!r} and is named by other tables too, which makes it either a key or a foreign key that happens not to repeat in the rows read. If it identifies {table!r}, say so with {advice:set_primary_key(table, column)}; if it instead names the rows of the tables it is shared with, those tables are the ones that need the key."#,
+        ),
+        S::TableUnlinkableColumnsShared => said(
+            r#"{table!r} has no primary key, and nothing can link to a table without one: every relationship pointing at {table!r} is dropped, so nothing is gathered through it, and a question about another table reaches it only where {table!r} names that table itself. {columns!l} identify every row of {table!r} and are named by other tables too, which makes each of them either a key or a foreign key that happens not to repeat in the rows read. If one of them identifies {table!r}, say so with {advice:name_primary_key(table)}; if they instead name the rows of the tables they are shared with, those tables are the ones that need the key."#,
+        ),
+        S::KeyNameShared => said(
+            r#"{key!r} is the primary key of {tables!l}, so a column named {key!r} identifies a row in each of them and names a parent in none. No relationship is inferred through an ambiguous name, so nothing can point at any of those tables: none of them is gathered as another table's related rows, and a question about one of them is answered from that table alone. Say what the graph is: {advice:declare_relationship(table, key)}, or give each table a key of its own name, so that the column naming it can be matched to it."#,
+        ),
         S::TimeColumnsTakenEarliest => grouped(
             r#"{table}.{column} was taken as the time column because its values start earliest of {among!l}. If another says when a row became true, name it: {advice:name_time_column(table, other)}. If none does, clear it: {advice:clear_time_column(table)}."#,
             Group::TimeColumnsGuessed,
+        ),
+        S::TimeThroughLink => said(
+            r#"table {table!r} has no column {written!r}, so its time is read through a link, as {path}: the column {column!r} of the {parent!r} row each of its rows leads up to. A row whose link is empty or names no row has no time."#,
+        ),
+        S::TimePathsSeveral => said(
+            r#"table {table!r} has no column {written!r}, and that names the time of more than one row its links lead up to: {paths!a}. Name one of them in time_columns."#,
         ),
         S::TimeColumnsTakenInsteadOf => grouped(
             r#"{table}.{column} was taken as the time column rather than {instead_of!l}, which truncates or casts it, since it says when a row happened more precisely. If a question should count by it, name it: {advice:name_time_column(table, other)}."#,
@@ -699,6 +719,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TimeValuesUnread => said(
             r#"Could not parse {unread:,} of {rows:,} value(s) of time column '{column}' (for example {examples!T}); they were dropped as {advice:missing_time()}"#,
         ),
+        S::LinkedTimeValuesMissing => said(
+            r#"Linked time '{table}.{column}' is missing or invalid for {unread:,} of {rows:,} source row(s); those rows were dropped as {advice:missing_time()}"#,
+        ),
         S::DatesReadDayFirst => owned(
             r#"text in {table}.{column} was read as dates in {format} format, which puts the day first"#,
             Owner::HostDates,
@@ -719,7 +742,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table!r} and {target_table!r} name each other, and a relationship is crossed in both directions, so this is two ways over one pair and an aggregation between them is refused for not having a single one. Declare whichever of the two a question is about and leave the other out."#,
         ),
         S::TwoWaysToATable => said(
-            r#"{source_table!r} reaches {target_table!r} through {columns!l}, and an aggregation across the two tables has to be resolved to one of them, so a query that crosses this pair is refused until it is. They are all kept because they are all real, and which one a question means is not something this can decide. To keep {kept!r}, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
+            r#"{source_table!r} reaches {target_table!r} through {columns!l}. They are all kept because they are all real. A query crossing this pair must choose a relationship with via or name its link in FOR EACH. To keep only {kept!r} in the schema, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
         ),
         S::NoTables => said(r#"{host.source!r} holds no table to describe"#),
         S::SourceNoPart => said(r#"table {table!r} is read from a source named by no part"#),
@@ -732,6 +755,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ProviderSchemaMismatch => {
             said(r#"the data source answered with columns other than the ones asked for"#)
         }
+        S::ProviderTotalInteger => said(
+            "the data source returned an aggregate component that is not an exact signed 64-bit integer. Return whole, in-range components or disable optimized path totals",
+        ),
         S::ValueNotANumber => said(r#"column {column!r} holds a value that is not a number"#),
         S::Undeclared => said(
             r#"the data source does not take a {request} request, which this call needs: a data provider answers it by declaring it among its capabilities' optional requests, or lets the client answer it in memory by declaring a fallback"#,
@@ -755,6 +781,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::TestOperationRefused => {
             said(r#"a test-only operation was given an input it does not take"#)
         }
+        S::StepTooLarge => said(
+            r#"The rows of {table} that one {entity} reaches through {column} need more memory than this process has: {available:,} bytes, as {read_from} reads it. Name a narrower link with FOR EACH, filter the entities with WHERE, shorten the window, or run with more memory."#,
+        ),
+        S::RouteKeyLimit => said(
+            r#"The route step through {table}.{column} needs {keys:,} keys or key associations, exceeding its limit of {limit:,} from the source's row budget and the run's memory allowance. Filter the entities, narrow the relationship, or increase the source's fallback budget."#,
+        ),
         S::FallbackLimit => said(
             r#"the {request} request is past the {limit} the in-memory fallback of this data source declares, {most:,}"#,
         ),
@@ -765,16 +797,19 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the in-memory fallback of this data source cannot read a time in {field} of a {request} request: it is past what microseconds hold"#,
         ),
         S::FallbackTimeType => said(
-            r#"the in-memory fallback of this data source reads a time in {field} of a {request} request only from a timestamp with no zone or a date"#,
+            r#"the in-memory fallback of this data source reads a time in {field} of a {request} request only from a timestamp, a date, or text whose reading the source declares (text_times)"#,
         ),
         S::FallbackNoColumn => said(
             r#"the in-memory fallback of this data source cannot count the rows of a table with no column"#,
         ),
         S::FallbackSeedTypes => said(
-            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or integers to integers"#,
+            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or numbers to numbers"#,
         ),
         S::FallbackExpression => said(
             r#"the in-memory fallback does not execute caller-authored SQL expressions in {field} of a {request} request"#,
+        ),
+        S::FallbackTextOrder => said(
+            r#"the in-memory fallback of this data source compares the text of a {request} request by its bytes, and the source, which compares text itself in a request it answers, does not declare that it compares text the same way: declare fallback_text_order binary_utf8, or answer the {request} request too"#,
         ),
         S::HostClockNotUtc => said(r#"the host's clock must be a timestamp in UTC"#),
         S::StateVersion => said(
@@ -794,21 +829,40 @@ pub fn template(sentence: Sentence) -> Template {
             r#"candidates are the rows a ranking is over, and {host.query!r} does not rank anything. Ask it without candidates, or rank with "RANK TOP k", which is the question they are for"#,
         ),
         S::RankingStatistic => said(
-            r#"prediction_statistic applies only to a regression, and this question is a ranking, ordered by how likely each candidate is; ask it without prediction_statistic"#,
+            r#"{field} doesn't apply to ranking queries: a ranking is ordered by how likely each candidate is; ask it without {field}"#,
         ),
         S::RankingColumn => said(
             r#"a ranking is asked one candidate at a time, about what an entity reaches in a window, and this one ranks a column instead. Rank a LIST_DISTINCT over a foreign key."#,
-        ),
-        S::RankingFilter => said(
-            r#"the rows to rank are chosen by a filter, and each candidate is asked about with a filter of its own, so the two would have to be combined into one question this cannot write. Rank without the filter, or narrow the rows before building the schema."#,
         ),
         S::CandidatesMissing => said(
             r#"a ranking is over a set of candidates, and this model has no ranking task to choose them with, so they have to be named: {advice:name_candidates(column)}. One call is made per candidate."#,
         ),
         S::CandidatesEmpty => said(r#"candidates is empty, so there is nothing to rank"#),
-        S::TooManyCandidates => said(
-            r#"{candidates} candidates means {candidates} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
+        S::StaticRangeIncomplete => said(
+            r#"Excluded {count} incomplete periods from {table}: confirmed event coverage does not contain their whole requested range. Their outcomes remain unknown."#,
         ),
+        S::StaticRangeMissingAmounts => said(
+            r#"Excluded {count} periods from {table} because matching events have missing amounts. Their outcomes remain unknown rather than being reported as zero."#,
+        ),
+        S::CandidatePredictionInvalid => said("{reason}"),
+        S::CandidatePredictionTimeout => said(
+            "Candidate prediction exceeded its time budget after {calls} model calls. No complete prediction was returned.",
+        ),
+        S::CandidateScoresInvalid => said(
+            "Candidate prediction received incomplete, inconsistent or invalid probability scores. No complete prediction was returned.",
+        ),
+        S::CandidatesLimit => said(
+            r#"This ranking has {count} distinct candidates, exceeding the limit of {limit}. Supply at most {limit} distinct candidates. No candidate requests were built or model calls made."#,
+        ),
+        S::ForecastCalls => {
+            said(r#"This forecast needs {steps:,} model calls, one for each step."#)
+        }
+        S::CandidatePredictionCalls => said(
+            "Candidate prediction may make up to {calls:,} model calls, one per scorable candidate.",
+        ),
+        S::RankingCalls => {
+            said(r#"This ranking needs {calls:,} model calls, one for each scored candidate."#)
+        }
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),
@@ -881,7 +935,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{model} does not produce {unsupported_outputs!r}; it produces {supported_outputs!r}"#,
         ),
         S::NoContextRows => said(
-            r#"no context rows are left: every row that could be context is also being scored, and a row carrying the answer being asked for is not sent as context. Score fewer rows, so that the rest are there to learn from"#,
+            r#"no usable context rows are left. Select context entities with known target values that are not being scored, or score fewer rows"#,
         ),
         S::TooManyClasses => said(
             r#"{model} classifies at most {limit} classes, and the gathered context carries {classes} distinct values of the target; predict a coarser target, or narrow the context to the classes you care about"#,
@@ -965,6 +1019,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TopKNotWhole => said(r#"top_k must be a whole number of candidates, got {given!N}"#),
         S::TopKOutOfRange => {
             said(r#"top_k is {given!S}, and this model ranks between 1 and {limit} candidates"#)
+        }
+        S::RankedTopKOutOfRange => {
+            said(r#"top_k is {given!S}. Use a whole number from 1 to 4,294,967,295."#)
         }
         S::RowsPerCall => said(
             r#"rows_per_call is not a whole number of at least one, and a call scores a whole number of rows, at least one"#,
@@ -1057,6 +1114,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the query compares with a time past what a timestamp of nanoseconds holds, the years 1677 to 2262"#,
         ),
         S::FrameRowsDropped => said(r#"The graph was built without some of the rows: {summary}"#),
+        S::TimestampFormatUnread => {
+            said(r#"{column} cannot read {example!r} using timestamp format {format!r}."#)
+        }
         S::FrameTimeUnread => said(
             r#"{column} contains values that do not read as a date. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
         ),
@@ -1088,6 +1148,18 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{reserved!c} use names reserved by the SQL backends: a column may not start with {prefix!r}, because the generated joins already select columns of that name and the reference would be ambiguous. Rename the column, or project it under another name."#,
         ),
         S::SchemaRefinement => said("{reason}"),
+        S::RelationshipTargetRepeated => said(
+            "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
+        ),
+        S::RelationshipUnlinked => said(
+            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
+        ),
+        S::TargetPathIncomplete => said(
+            "The selected path from {table} to {entity} has {missing:,} missing or unmatched required links from {source} to {target} in the requested target windows. These links do not reach the entity. Repair missing parents or bridge entries before calculating complete totals.",
+        ),
+        S::RelationshipUnlinkedAllowed => said(
+            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
+        ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
         ),
@@ -1106,9 +1178,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::IndicesEmpty => said(
             r#"indices names no entity, and gathering a relational request means sampling a neighbourhood around each one, so there is nothing here to gather. An empty batch is still answered: build it as {advice:empty_request()} and {advice:predict_call()} returns the empty result without sending"#,
         ),
-        S::IndexMissing => {
-            said(r#"indices holds a missing value, which names no entity to predict for"#)
-        }
+        S::IndexMissing => said(
+            r#"indices holds a missing value, which names no entity to predict for in table '{table}'. Replace or remove missing IDs in indices (zero-based positions include {shown!r})."#,
+        ),
         S::AnchorEntityNotStatic => {
             said(r#"Anchor time 'entity' is only valid for static predictive queries"#)
         }
@@ -1141,12 +1213,17 @@ pub fn template(sentence: Sentence) -> Template {
             "Cannot use column '{column}' of table '{table}' as row identity: {native_key_reason}{detail}",
         ),
         S::FrameTaskReferences => said(
-            "Task references {rows} unresolved row(s) in table '{table}' after graph sanitization{detail}",
+            "Task references {rows} unresolved row(s) {shown!r}{more} in table '{table}' after graph sanitization. Rows for {time_shown!r}{time_more} had no usable time. Correct their time values, or remove unresolved keys from {field}. Any remaining unresolved keys do not exist in the table.{detail}",
         ),
-        S::FrameNoValidRows => {
-            said("Found no valid rows in table '{table}'; supply valid non-missing {requirements}.")
-        }
-        S::NotInTable => said(r#""The primary keys {keys!r} do not exist in the '{table}' table""#),
+        S::FrameNoValidRows => said(
+            "Found no valid rows in table '{table}'; supply valid non-missing {requirements}. Of {input_rows} rows, {null_primary_key_rows} lacked a key, {duplicate_primary_key_rows} repeated a key and {null_time_rows} had no usable time.",
+        ),
+        S::SampledContextChanged => said(
+            "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
+        ),
+        S::NotInTable => said(
+            r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,
+        ),
         S::Unresolved => {
             said(r#"{query!r} is not a query a relational model can answer: {reasons!R}"#)
         }
@@ -1169,6 +1246,93 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoUniqueForeignKey => said(
             r#"no single foreign key leads from a table the query aggregates to the entity table, so the query cannot be gathered"#,
         ),
+        S::RouteChosen => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
+        ),
+        S::RouteChosenMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
+        ),
+        S::RouteSharedParent => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}."#,
+        ),
+        S::RouteSharedParentChosen => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}. To follow another, give the query via: {picks!R}."#,
+        ),
+        S::RouteBothWays => said(
+            r#"Table '{aggregated}' reaches table '{entity}' only by following links both ways, so the expression follows {chosen}, since {decided_by}: each '{entity}' row counts every '{aggregated}' row this route joins to it, once, so one '{aggregated}' row may count toward several '{entity}' rows. To keep this route however the schema grows, name its last link as the entity: FOR EACH {last_link}. Routes found: {routes!R}."#,
+        ),
+        S::RouteSharedParentMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}; and {more:,} more."#,
+        ),
+        S::RouteChosenSameLastLink => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
+        ),
+        S::RouteChosenSameLastLinkMany => said(
+            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
+        ),
+        S::RouteLinkNotUsed => said(
+            r#"The entity names the link {link}, which points to table '{entity}', and the query reads nothing through it, so the link does not apply: the query is answered as FOR EACH {entity}.{key}."#,
+        ),
+        S::RouteLinkNotFollowed => said(
+            r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
+        ),
+        S::ReferenceRouteChosen => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}. To read it along another, give the query via: {picks!R}."#,
+        ),
+        S::ReferenceRouteChosenMany => said(
+            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To read it along another, give the query via: {picks!R}."#,
+        ),
+        S::ReferenceReadAsNow => said(
+            r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
+        ),
+        S::CompositeLinksRead => said(
+            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
+        ),
+        S::CompositeLinkWhole => said(
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} names one column of the primary key of {target_table!r}, which is {key!l}. {source_table!r} holds every column of that key by name, so the link is read as the whole key: {link}."#,
+        ),
+        S::CompositeLinkTypes => said(
+            r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier."#,
+        ),
+        S::CompositeLinkNotTheKey => said(
+            r#"{link} is left out: it refers to {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns joins to the whole primary key; make those columns the primary key of {target_table!r} to keep it."#,
+        ),
+        S::ValuesReadAsNow => said(
+            r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date."#,
+        ),
+        S::ValuesReadAsNowChild => said(
+            r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date; use a column of {child!r} to keep each of its rows' own value."#,
+        ),
+        S::ValuesNullsLeftOut => said(
+            r#"{rows:,} rows of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
+        ),
+        S::ValuesNearDuplicates => said(
+            r#"Values of {column} that differ only by case or surrounding spaces are kept apart, each an entity of its own: {values!l}."#,
+        ),
+        S::ValuesNearUnique => said(
+            r#"Most values of {column} are held by one row of {table!r} each, so a prediction per value is nearly one per row; FOR EACH {table}.{key} predicts for each row."#,
+        ),
+        S::ValuesMixedCondition => said(
+            r#"The entity filter tests {columns!a} with the value of {column} in one OR or NOT, so it is read at the value's level: a value is kept where some member row holds each condition on {columns!a} by the anchor time, and every member of a kept value counts. Join the conditions with AND to count only the members that hold them."#,
+        ),
+        S::ValuesListElements => {
+            said(r#"{column} holds lists, so each row counts toward each of its elements."#)
+        }
+        S::ValuesLinkToAValue => said(
+            r#"The link from {source} to {target} refers to a column that is not the key of {target_table!r}, so it goes through a table of the values the two hold: each {source_table!r} row reaches every {target_table!r} row holding its value, and one whose value no {target_table!r} row holds reaches none."#,
+        ),
+        S::ValuesHopTaken => said(
+            r#"The hop from each value of {column} to its rows is one of the {hops} hops the model is shown, so the neighborhood of {table!r} is one hop shallower than for a prediction per row."#,
+        ),
+        S::ValuesNeighborDropped => said(
+            r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the hop from each value of {column} to its rows, and its last dropped to keep {hops} hops."#,
+        ),
+        S::ValuesAbsent => said(
+            r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}."#,
+        ),
+        S::ValuesAbsentNear => said(
+            r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}. Present values that differ from them only by case or surrounding spaces: {near_shown!a}{near_more}."#,
+        ),
         S::ContextTooRestrictive => said(
             r#"Failed to collect any context examples. Is your predictive query too restrictive?"#,
         ),
@@ -1186,6 +1350,18 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::NoEntityPassedSeveral => said(
             r#"Failed to collect any context examples. The anchor time is not the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}, which leaves room after it for the query's whole window. No entity passed {condition!r}, so there was nothing to sample: check that the values it compares against occur in the data, including their case."#,
+        ),
+        S::NoLabel => said(
+            r#"Failed to collect any context examples: no entity drawn at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
+        S::NoLabelFiltered => said(
+            r#"Failed to collect any context examples: no entity passing {condition!r} at the anchors had a label. The target has no value for an entity where an average, a minimum, a maximum, FIRST or LAST has none over a window that holds no row, or where the column it reads is null. Check that the rows the target reads, and its filter, occur in the data, or widen the window."#,
+        ),
+        S::IndicesNoneListed => said(
+            r#"none of the {given:,} entities in indices is named in {clause}, so there is no entity to score: the list and indices both choose the entities to score. Pass indices the list names, or leave the list out."#,
+        ),
+        S::IndicesOutsideList => said(
+            r#"only {kept:,} of the {given:,} entities in indices are named in {clause}, so only those are scored; the other {dropped:,} are left out, among them {examples!a}."#,
         ),
         S::AnchorTooLateSeveral => said(
             r#"Failed to collect any context examples. The anchor time is most likely the reason: it is {anchor!t}, and {tables!j} hold data from {min_time!t} to {max_time!t}. Context examples come from before the anchor and each needs the query's full window of data after it, so an anchor at or near the end of the range leaves none to draw from. Pass an earlier anchor_time, or shorten the window the query asks about."#,
@@ -1227,6 +1403,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextAfterAnchor => said(
             r#"Context anchor timestamp (got '{context_anchor!t}') is set to a later date than the prediction anchor timestamp (got '{anchor!t}'). Please make sure this is intended."#,
         ),
+        S::TargetColumnAsNow => said(
+            r#"the target reads {columns!a} of table {table!r} beside a windowed aggregation, as each is now, at every example's anchor: a value that changed after an anchor is seen in that example's label. To read it as it was, keep it on the aggregated table's rows and filter on it inside the aggregation."#,
+        ),
         S::ContextLeaks => said(
             r#"Aggregation for context examples at timestamp '{context_anchor!t}' will leak information from the prediction anchor timestamp '{anchor!t}'. Please make sure this is intended."#,
         ),
@@ -1235,6 +1414,21 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::ContextCoverage => said(
             r#"Failed to collect {examples:,} context examples within {candidates:,} candidates. To improve coverage, consider increasing the number of PQ iterations using the 'max_pq_iterations' option. This warning will not be shown again in this run."#,
+        ),
+        S::ContextShortExhausted => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. The source holds no more rows to draw. Ask for fewer examples with num_context_samples, or loosen the conditions."#,
+        ),
+        S::ContextShortRowBudget => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. Another draw would read more than the {limit:,} rows one request's context may read. A condition the source can apply as it draws, such as one on the entity's own columns, keeps those rows from being read at all."#,
+        ),
+        S::ContextShortTimeLimit => said(
+            r#"{kept:,} of the {examples:,} context examples asked for were collected. The last draw read {rows:,} rows and made {candidates:,} candidate examples of them: {unreached:,} reach no row along the target's path (a link on the way is empty or names no row), {unanswered:,} have no answer in their window, and {filtered:,} do not meet the query's conditions. The draws took the time context_time_limit allows; raise it to let a larger draw follow."#,
+        ),
+        S::CandidatesWithoutPositivesOne => said(
+            r#"candidate {candidates!a} has no positive example in its context: no entity drawn reaches it in the window, so a model has nothing to learn it from, and predict leaves it out of the ranking, unscored. Gather a wider context with num_context_samples if entities in the data do reach it."#,
+        ),
+        S::CandidatesWithoutPositivesSeveral => said(
+            r#"candidates {candidates!a} have no positive example in their contexts: no entity drawn reaches them in the window, so a model has nothing to learn them from, and predict leaves them out of the ranking, unscored. Gather a wider context with num_context_samples if entities in the data do reach them."#,
         ),
         S::ContextCapped => said(
             r#"{cap:,} context examples were gathered, which is all this route takes by default; pass num_context_samples to ask for up to {most:,}."#,
@@ -1257,8 +1451,22 @@ pub fn template(sentence: Sentence) -> Template {
         S::ColumnsUnreadSeveral => said(
             r#"{columns!c} are typed text, which this model does not read, so they are left out of the request and they contribute nothing to the prediction. Type a column categorical if its values are labels rather than prose, or leave it out to say so."#,
         ),
+        S::DataCoverageInvalid => said("Invalid data_coverage: {reason}."),
+        S::DataCoverageUnknown => said(
+            "Confirmed data coverage is unknown for {tables}; context sampling keeps its existing behavior and may include incomplete answer periods.",
+        ),
+        S::ContextCoverageAdjusted => said(
+            "Moved the context anchor from {previous_anchor!t} to {context_anchor!t} so past examples have complete answer periods. Prediction dates are unchanged.",
+        ),
+        S::ContextCoverageShortage => {
+            said("Skipped {skipped} incomplete context windows outside confirmed data coverage.")
+        }
+        S::ContextCoverageIncomplete => said("Cannot collect complete context windows: {reason}."),
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
+        ),
+        S::FilterReadAsCount => said(
+            r#"Table '{table}' can hold many rows for each '{home}'. Within the entity filter, {condition} is evaluated as {counted}, counting matching rows up to the anchor time."#,
         ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
@@ -1485,6 +1693,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"Failed to add relationship '{relationship}' since {reason}"#,
             Group::ViewReadInPart,
         ),
+        S::QueryCorrection => said("{correction}"),
         S::ViewMeasureNote => said(
             r#"'{measure}' is {function}({table}.{column}, 0, 30, days) over the next 30 days"#,
         ),

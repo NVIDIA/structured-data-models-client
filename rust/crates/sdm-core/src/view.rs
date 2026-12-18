@@ -583,6 +583,7 @@ pub(crate) fn describe(
                 received,
                 dtype: column.dtype,
                 stype: column.stype,
+                timestamp_format: None,
                 stype_before_key: (column.stype == Stype::Id && before != Stype::Id)
                     .then_some(before),
                 nullable,
@@ -768,6 +769,11 @@ pub(crate) async fn describe_source(
                 .expect("the logical source was found")
                 .clone();
             table.name.clone_from(&named.name);
+            if let Some(formats) = spec.timestamp_formats.get(&named.name) {
+                for column in &mut table.columns {
+                    column.timestamp_format = formats.get(&column.name).cloned();
+                }
+            }
             table
         })
         .collect();

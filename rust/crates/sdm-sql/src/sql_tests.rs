@@ -31,6 +31,9 @@ fn relation(parts: &[&str]) -> Relation {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
+        derived_time: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -145,16 +148,6 @@ fn each_dialect_names_its_seeds_past_a_table_of_that_name() {
 }
 
 #[test]
-fn each_dialect_casts_a_time_as_it_compares_one() {
-    assert_eq!(
-        dialect("duckdb").as_time("t.\"at\""),
-        "CAST(t.\"at\" AS TIMESTAMP)"
-    );
-    assert_eq!(dialect("sqlite").as_time("t.\"at\""), "t.\"at\"");
-    assert_eq!(dialect("postgres").as_time("t.\"at\""), "t.\"at\"");
-}
-
-#[test]
 fn each_dialect_declares_its_quirks() {
     let quirks = |name: &str| {
         // In its capabilities since contract v28 (P2-MID2-2).
@@ -192,6 +185,9 @@ impl SqlDialect for Plain {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            derived_times: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -518,7 +514,9 @@ fn the_shared_builder_refuses_for_every_dialect_alike() {
         field_of(deep, "most"),
         Some(Detail::Scalar(Scalar::UInt64(1)))
     );
-    // A filter the renderings do not take, and a read of no columns.
+    // A time range of no bounds writes none, and a key filter, which the
+    // in-memory fallback re-checks, binds no key set; a read of no
+    // columns is refused.
     let filtered = plain(&DataRequest::Scan {
         table: relation(&["t"]),
         columns: names(&["a"]),
@@ -529,8 +527,8 @@ fn the_shared_builder_refuses_for_every_dialect_alike() {
         }],
         limit: None,
     })
-    .unwrap_err();
-    assert_eq!(field_of(filtered, "field"), Some(Detail::text("filters")));
+    .unwrap();
+    assert_eq!(filtered, ["SELECT `a` FROM `t`"]);
     let empty = plain(&DataRequest::Preview {
         table: relation(&["t"]),
         columns: vec![],
@@ -594,4 +592,187 @@ fn only_postgres_normalizes_keyless_string_tie_terms() {
         dialect("postgres").order_term(&term, "t.", None),
         "t.\"body\"\"quoted\" ASC NULLS LAST"
     );
+}
+
+/// A table of a city's values over `customers`, its member filter a mask.
+fn grouped_city(parts: &[&str], cutoff: Option<i64>) -> Relation {
+    use sdm_contract::data::{CompareOp, Grouped, GroupedSide, Masked, MemberFilter};
+    let mut customers = relation(parts);
+    customers.mask = Some(Box::new(Masked {
+        column: "city".into(),
+        columns: names(&["cid", "city", "segment", "joined"]),
+        filter: MemberFilter(Filter::Compare {
+            column: "segment".into(),
+            op: CompareOp::Eq,
+            value: Scalar::Utf8("retail".into()),
+        }),
+    }));
+    Relation {
+        group: Some(Box::new(Grouped {
+            columns: names(&["city", "__kumo_rows", "__kumo_first"]),
+            sides: vec![GroupedSide {
+                table: customers,
+                columns: names(&["city", "joined"]),
+                members: true,
+            }],
+            cutoff,
+            stored: None,
+            binary_order: true,
+            floats: false,
+        })),
+        ..relation(&["__kumo_values_city"])
+    }
+}
+
+#[test]
+fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
+    for name in ["duckdb", "sqlite", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        let parts: &[&str] = match name {
+            "postgres" => &["public", "customers"],
+            "snowflake" | "databricks" => &["db", "public", "customers"],
+            _ => &["customers"],
+        };
+        assert!(d.capabilities().grouped_relations, "{name}");
+        let sample = DataRequest::SampleEntities {
+            table: grouped_city(parts, None),
+            key: names(&["city"]),
+            n: 4,
+            seed: Scalar::Int64(11),
+            columns: names(&["city", "__kumo_first"]),
+            filters: vec![],
+            key_dtype: None,
+            rows: None,
+        };
+        let statements = sql::plan(d, &sample, &[], 0).unwrap().statements;
+        let [drawn] = statements.as_slice() else {
+            panic!("{name}: {statements:?}")
+        };
+        let text = &drawn.text;
+        for part in [
+            "GROUP BY",
+            "ROW_NUMBER() OVER (ORDER BY",
+            "CASE WHEN",
+            "IS NOT NULL",
+            "% 2147483647",
+            "LIMIT 4",
+        ] {
+            assert!(text.contains(part), "{name} lacks {part}: {text}");
+        }
+        assert_eq!(text.contains("COLLATE \"C\""), name == "postgres", "{name}");
+        // The rank is hashed at 64 bits on every dialect: Databricks'
+        // ROW_NUMBER() is 32 bits and refuses the hash's first overflow.
+        let rank = d.identifier("__kumo_rank");
+        assert!(
+            text.contains(&format!("CAST({rank} AS BIGINT)")),
+            "{name} hashes the rank at its own width: {text}"
+        );
+        let scan = DataRequest::Scan {
+            table: grouped_city(parts, Some(1_709_251_200_000_000_000)),
+            columns: names(&["city", "__kumo_rows"]),
+            filters: vec![],
+            limit: None,
+        };
+        let text = &sql::plan(d, &scan, &[], 0).unwrap().statements[0].text;
+        assert!(
+            text.contains("2024-03-01"),
+            "{name} counts no cutoff: {text}"
+        );
+        assert!(text.contains("MIN("), "{name}: {text}");
+    }
+    // A dialect that reads no grouped relation refuses one by name.
+    let scan = DataRequest::Scan {
+        table: grouped_city(&["customers"], None),
+        columns: names(&["city"]),
+        filters: vec![],
+        limit: None,
+    };
+    assert!(plain(&scan).is_err());
+}
+
+/// `orders` timed by `YYYYMMDD` numbers of its own, and `items` timed
+/// through `orders` up to `days`.
+fn timed(parts: &[&str]) -> [Relation; 2] {
+    use sdm_contract::data::{DerivedTimeColumn, DerivedTimeStep, TimeReading};
+    let mut orders = relation(parts);
+    orders.derived_time = Some(Box::new(DerivedTimeColumn {
+        column: "__kumo_time".into(),
+        steps: Vec::new(),
+        read: "date_id".into(),
+        reading: TimeReading::Yyyymmdd,
+    }));
+    let mut items = relation(parts);
+    items.derived_time = Some(Box::new(DerivedTimeColumn {
+        column: "__kumo_time".into(),
+        steps: vec![
+            DerivedTimeStep {
+                link: "order_id".into(),
+                table: relation(parts),
+                key: "order_id".into(),
+            },
+            DerivedTimeStep {
+                link: "date_id".into(),
+                table: relation(parts),
+                key: "date_id".into(),
+            },
+        ],
+        read: "date".into(),
+        reading: TimeReading::Time,
+    }));
+    [orders, items]
+}
+
+#[test]
+fn every_dialect_reading_derived_times_reads_one_as_a_column_of_the_table() {
+    for name in ["duckdb", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        assert!(d.capabilities().derived_times, "{name}");
+        let parts: &[&str] = match name {
+            "postgres" => &["public", "t"],
+            "snowflake" | "databricks" => &["db", "public", "t"],
+            _ => &["t"],
+        };
+        let [orders, items] = timed(parts);
+        for (table, parts) in [
+            (orders, &["BETWEEN 10101 AND 99991231", "CASE WHEN"][..]),
+            (items, &["LEFT JOIN", "GROUP BY", "MIN("][..]),
+        ] {
+            for request in [
+                DataRequest::Scan {
+                    table: table.clone(),
+                    columns: names(&["id", "__kumo_time"]),
+                    filters: vec![],
+                    limit: None,
+                },
+                DataRequest::TimeBounds {
+                    columns: vec![TableColumn {
+                        table: table.clone(),
+                        column: "__kumo_time".into(),
+                    }],
+                },
+            ] {
+                let text = &sql::plan(d, &request, &[], 0).unwrap().statements[0].text;
+                let alias = d.identifier("__kumo_d0");
+                let column = d.identifier("__kumo_time");
+                for part in parts
+                    .iter()
+                    .copied()
+                    .chain([&*format!("{alias}.*"), &*format!("AS {column}")])
+                {
+                    assert!(text.contains(part), "{name} lacks {part}: {text}");
+                }
+            }
+        }
+    }
+    // A dialect that reads no derived time refuses one by name.
+    let [orders, _] = timed(&["t"]);
+    assert!(!dialect("sqlite").capabilities().derived_times);
+    let scan = DataRequest::Scan {
+        table: orders,
+        columns: names(&["id"]),
+        filters: vec![],
+        limit: None,
+    };
+    assert!(sql::plan(dialect("sqlite"), &scan, &[], 0).is_err());
+    assert!(plain(&scan).is_err());
 }

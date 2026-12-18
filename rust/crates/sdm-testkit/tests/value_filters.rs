@@ -42,6 +42,9 @@ fn scan(filters: Vec<Filter>) -> DataRequest {
             columns: vec![],
             filter: None,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
             source: vec!["users".into()],
         },
         columns: vec!["id".into()],
@@ -204,6 +207,9 @@ fn a_sample_draws_only_from_the_rows_its_value_filters_keep() {
             columns: vec![],
             filter: None,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
             source: vec!["users".into()],
         },
         key: vec!["id".into()],
@@ -302,6 +308,9 @@ fn has_rows(at_least: u64, filters: Vec<Filter>) -> Filter {
             columns: vec![],
             filter: None,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
             source: vec!["orders".into()],
         },
         key: "uid".into(),
@@ -362,10 +371,10 @@ fn has_rows_keeps_the_rows_referred_to_within_the_window_on_duckdb() {
 }
 
 #[test]
-fn the_timestamp_literal_is_the_wall_clock_and_sqlite_writes_none() {
+fn timestamp_filters_normalize_utc_and_sqlite_leaves_the_window_out() {
     let text = sql("duckdb", &scan(vec![has_rows(1, vec![])]));
     assert!(
-        text.contains("CAST(\"placed\" AS TIMESTAMP) >= TIMESTAMP '2025-01-01 00:00:00.000000'"),
+        text.contains("CASE WHEN typeof(\"placed\") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(\"placed\" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(\"placed\" AS TIMESTAMP_NS) END >= TIMESTAMP '2025-01-01 00:00:00.000000'"),
         "{text}"
     );
     // SQLite writes no time literal: the window is left out, and the

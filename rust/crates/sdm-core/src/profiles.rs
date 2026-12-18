@@ -12,6 +12,9 @@
 
 use std::collections::BTreeSet;
 
+pub mod unsupported;
+pub use unsupported::{Answer, Code, Rule, Stage, UNSUPPORTED, Unsupported};
+
 use sdm_contract::ops::{Capability, PqlDiagnostic, ProfileName, ProfileSpec, Severity, Span};
 
 /// Whether a query defines a task or asks one.
@@ -22,6 +25,12 @@ pub enum Mode {
 }
 
 /// What a model can answer. Every capability defaults to permitting.
+///
+/// The fields after `timestamp_columns_in_filters` are the query
+/// validator's rules for a pretrained model, each `true` permitting what
+/// its rule refuses. They are not on the wire: every named inference
+/// profile refuses them all ([`Capabilities::pretrained`]), and a host
+/// cannot set them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     /// How diagnostics name the model.
@@ -37,6 +46,15 @@ pub struct Capabilities {
     pub forecasting: bool,
     pub key_columns_in_filters: bool,
     pub timestamp_columns_in_filters: bool,
+    pub static_multilabel: bool,
+    pub multilabel: bool,
+    pub static_link_prediction: bool,
+    pub text_order: bool,
+    pub any_column_in_filters: bool,
+    pub non_numeric_aggregation: bool,
+    pub list_distinct_anywhere: bool,
+    pub nested_aggregation: bool,
+    pub key_references: bool,
 }
 
 impl Capabilities {
@@ -54,6 +72,32 @@ impl Capabilities {
             forecasting: true,
             key_columns_in_filters: true,
             timestamp_columns_in_filters: true,
+            static_multilabel: true,
+            multilabel: true,
+            static_link_prediction: true,
+            text_order: true,
+            any_column_in_filters: true,
+            non_numeric_aggregation: true,
+            list_distinct_anywhere: true,
+            nested_aggregation: true,
+            key_references: true,
+        }
+    }
+
+    /// A pretrained model's: every capability permitting, and every rule
+    /// of the query validator refusing.
+    fn pretrained(model: &str) -> Self {
+        Self {
+            static_multilabel: false,
+            multilabel: false,
+            static_link_prediction: false,
+            text_order: false,
+            any_column_in_filters: false,
+            non_numeric_aggregation: false,
+            list_distinct_anywhere: false,
+            nested_aggregation: false,
+            key_references: false,
+            ..Self::permitting(model)
         }
     }
 
@@ -93,7 +137,7 @@ impl Profile {
                 mode: Mode::Training,
                 capabilities: Capabilities::permitting("fine-tuning"),
             },
-            ProfileName::Relational => inference(Capabilities::permitting("a relational model")),
+            ProfileName::Relational => inference(Capabilities::pretrained("a relational model")),
             ProfileName::Tabular => inference(Capabilities {
                 relationships: false,
                 multiple_tables: false,
@@ -103,14 +147,14 @@ impl Profile {
                 derived_targets: false,
                 link_prediction: false,
                 forecasting: false,
-                ..Capabilities::permitting("a tabular model")
+                ..Capabilities::pretrained("a tabular model")
             }),
             ProfileName::Timeseries => inference(Capabilities {
                 relationships: false,
                 multiple_tables: false,
                 static_: false,
                 link_prediction: false,
-                ..Capabilities::permitting("a time-series model")
+                ..Capabilities::pretrained("a time-series model")
             }),
             ProfileName::Anomaly => inference(Capabilities {
                 relationships: false,
@@ -118,7 +162,7 @@ impl Profile {
                 temporal: false,
                 link_prediction: false,
                 forecasting: false,
-                ..Capabilities::permitting("an anomaly-detection model")
+                ..Capabilities::pretrained("an anomaly-detection model")
             }),
         }
     }
@@ -202,6 +246,7 @@ pub fn check_parsed_capabilities(temporal_target: bool, profile: &Profile) -> Ve
             ),
             severity: Severity::Error,
             span: None,
+            remedy: None,
         }];
     }
     Vec::new()
@@ -222,6 +267,7 @@ pub fn check_capabilities(query: &QueryFeatures, profile: &Profile) -> Vec<PqlDi
             message,
             severity: Severity::Error,
             span: query.target_span,
+            remedy: None,
         });
     };
     if !can.multiple_tables && query.tables.len() > 1 {

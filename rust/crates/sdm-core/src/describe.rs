@@ -170,6 +170,39 @@ pub(crate) async fn run(
             infer::first_values_past_the_years(&previewed, &clocks)?;
             infer::finish(previewed, None)?
         } else {
+            // A fallback range scan can also check the key already chosen
+            // from this preview. Keep only its exact counts and one duplicate
+            // example for the later schema checks, avoiding a second scan.
+            if check_keys
+                && !asker
+                    .capabilities()?
+                    .optional
+                    .contains(&sdm_contract::data::OptionalRequest::KeyCounts)
+                && !asker
+                    .capabilities()?
+                    .optional
+                    .contains(&sdm_contract::data::OptionalRequest::ColumnRanges)
+            {
+                let key = match spec.primary_keys.get(&table.name) {
+                    Some(given) => given
+                        .value()
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .unwrap_or_default(),
+                    None => previewed.table().primary_key.clone(),
+                };
+                if !key.is_empty()
+                    && key.iter().all(|name| {
+                        previewed
+                            .table()
+                            .columns
+                            .iter()
+                            .any(|column| &column.name == name)
+                    })
+                {
+                    asker.schema_key(table.source.clone(), key);
+                }
+            }
             let asking = DataRequest::ColumnRanges {
                 table: table.source.clone(),
                 columns: asked.clone(),
@@ -262,6 +295,13 @@ pub(crate) async fn run(
         assemble::key_by_reference(&mut tables, &declared)?;
     }
     // The keys and time columns named, between the reading and the count.
+    for table in &mut tables {
+        if let Some(formats) = spec.timestamp_formats.get(&table.name) {
+            for column in &mut table.columns {
+                column.timestamp_format = formats.get(&column.name).cloned();
+            }
+        }
+    }
     assemble::apply_keys_and_times(&mut tables, &spec.primary_keys, &spec.time_columns)?;
 
     // The keys counted and held to the reference's rules, before the links
@@ -485,19 +525,24 @@ fn declared_links(
             None => keys.push((column, part)),
         }
     }
-    let mut links = Vec::new();
-    for (column, part) in keys {
-        let exact = by_source
-            .iter()
-            .find(|(source, _)| *source == part.referenced_table);
+    // The table a foreign key refers to, by the source name its catalog
+    // gives: exactly, or the one equal to it in any case.
+    let resolve = |name: &str| -> Option<&InferredTable> {
+        let exact = by_source.iter().find(|(source, _)| *source == name);
         let folded: Vec<&(&str, &InferredTable)> = by_source
             .iter()
-            .filter(|(source, _)| source.to_lowercase() == part.referenced_table.to_lowercase())
+            .filter(|(source, _)| source.to_lowercase() == name.to_lowercase())
             .collect();
-        let target = match (exact, folded.as_slice()) {
-            (Some((_, target)), _) => *target,
-            (None, [(_, target)]) => *target,
-            _ => continue,
+        match (exact, folded.as_slice()) {
+            (Some((_, target)), _) => Some(*target),
+            (None, [(_, target)]) => Some(*target),
+            _ => None,
+        }
+    };
+    let mut links = Vec::new();
+    for (column, part) in keys {
+        let Some(target) = resolve(&part.referenced_table) else {
+            continue;
         };
         let referenced = &part.referenced_columns[0];
         if table.column(column).is_none() || target.column(referenced).is_none() {
@@ -513,6 +558,44 @@ fn declared_links(
                 column: referenced.clone(),
             },
         ]);
+    }
+    // A foreign key of several column pairs, read whole in the catalog's
+    // order (`composite-keys.md`): a composite link, the foreign key's
+    // columns then the referenced key's, which assembling the schema
+    // orders as the referenced key and keeps apart from the links of one
+    // column.
+    let mut seen = std::collections::BTreeSet::new();
+    for part in parts {
+        if !seen.insert(part.key) {
+            continue;
+        }
+        let rows: Vec<&CatalogForeignKey> = parts.iter().filter(|p| p.key == part.key).collect();
+        let columns: Vec<&String> = rows.iter().flat_map(|p| &p.columns).collect();
+        let referenced: Vec<&String> = rows.iter().flat_map(|p| &p.referenced_columns).collect();
+        if columns.len() < 2 || columns.len() != referenced.len() {
+            continue;
+        }
+        let Some(target) = resolve(&part.referenced_table) else {
+            continue;
+        };
+        if columns.iter().any(|c| table.column(c).is_none())
+            || referenced.iter().any(|c| target.column(c).is_none())
+        {
+            continue;
+        }
+        links.push(
+            columns
+                .iter()
+                .map(|c| ColumnRef {
+                    table: table.name.clone(),
+                    column: (*c).clone(),
+                })
+                .chain(referenced.iter().map(|c| ColumnRef {
+                    table: target.name.clone(),
+                    column: (*c).clone(),
+                }))
+                .collect(),
+        );
     }
     links
 }

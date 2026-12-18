@@ -4,23 +4,36 @@
 
 package com.nvidia.sdm.internal;
 
+import com.nvidia.sdm.StructuredDataException;
 import com.nvidia.sdm.internal.jdbc.ArrowColumns;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 
 /**
  * The entities a call names, as one Arrow column {@code indices}, of the type their Java values
  * are, as the Python host builds it of the type pyarrow infers from the values ({@code
  * _rust/materialize.py}'s {@code _indices}): whole numbers an {@code int64}, with a {@code Double}
- * among them a {@code double}, text {@code utf8}, booleans {@code bool}, decimals a {@code
+ * among them a {@code double}, text {@code utf8}, booleans {@code bool}, dates {@code date32},
+ * local and zoned timestamps preserving their precision and zone, decimals a {@code
  * decimal128} as wide as the widest needs, nulls alone the null type; values of more than one
  * kind, or a whole number past 64 bits, each as its text ({@link #text}), a null null. The core
  * casts the column to the key's type by its own rule table and refuses an entity that does not
@@ -31,6 +44,36 @@ public final class Indices {
 
   /** {@code values} as the one-column table the core reads. */
   public static ArrowReader column(List<Object> values, BufferAllocator allocator) {
+    if (values.stream().anyMatch(List.class::isInstance)) {
+      if (!(values.get(0) instanceof List<?> first) || first.size() < 2
+          || values.stream().anyMatch(value ->
+              !(value instanceof List<?> row) || row.size() != first.size())) {
+        throw new StructuredDataException(
+            "tuple indices must have a fixed width of at least two",
+            "INVALID_REQUEST", Map.of(), null);
+      }
+      List<Field> fields = new ArrayList<>();
+      List<Map<String, Object>> rows = new ArrayList<>();
+      for (int row = 0; row < values.size(); row++) {
+        rows.add(new LinkedHashMap<>());
+      }
+      for (int column = 0; column < first.size(); column++) {
+        int at = column;
+        String name = Integer.toString(column);
+        List<Object> parts = values.stream()
+            .map(value -> (Object) ((List<?>) value).get(at)).toList();
+        ArrowType type = type(parts);
+        fields.add(ArrowColumns.field(name, type, null));
+        for (int row = 0; row < parts.size(); row++) {
+          Object part = parts.get(row);
+          rows.get(row).put(name, part == null ? null : cell(part, type));
+        }
+      }
+      Field field = new Field("indices", FieldType.nullable(ArrowType.Struct.INSTANCE), fields);
+      Schema schema = new Schema(List.of(field));
+      VectorSchemaRoot batch = ArrowColumns.batch(schema, List.of(new ArrayList<>(rows)), allocator);
+      return ArrowData.reader(schema, List.of(batch), allocator);
+    }
     ArrowType type = type(values);
     List<Object> written = new ArrayList<>();
     for (Object value : values) {
@@ -55,6 +98,12 @@ public final class Indices {
     boolean real = false;
     boolean texts = true;
     boolean flags = true;
+    boolean times = true;
+    boolean dates = true;
+    boolean instants = true;
+    boolean nanos = false;
+    String zone = null;
+    boolean mixedZones = false;
     boolean decimals = true;
     int integers = 0;
     int scale = 0;
@@ -68,6 +117,19 @@ public final class Indices {
       real |= value instanceof Double || value instanceof Float;
       texts &= value instanceof String;
       flags &= value instanceof Boolean;
+      times &= value instanceof LocalDateTime;
+      dates &= value instanceof LocalDate;
+      boolean instant = value instanceof Instant || value instanceof OffsetDateTime
+          || value instanceof ZonedDateTime;
+      instants &= instant;
+      if (value instanceof LocalDateTime local) nanos |= local.getNano() % 1000 != 0;
+      if (instant) {
+        nanos |= instant(value).getNano() % 1000 != 0;
+        String next = value instanceof ZonedDateTime zoned ? zoned.getZone().getId()
+            : value instanceof OffsetDateTime offset ? offset.getOffset().getId() : "UTC";
+        if (zone != null && !zone.equals(next)) mixedZones = true;
+        if (zone == null) zone = next;
+      }
       decimals &= value instanceof BigDecimal;
       if (value instanceof BigDecimal decimal) {
         integers = Math.max(integers, decimal.precision() - decimal.scale());
@@ -85,6 +147,13 @@ public final class Indices {
     }
     if (flags) {
       return ArrowColumns.BOOL;
+    }
+    if (dates) {
+      return ArrowColumns.DATE32;
+    }
+    if (times || instants) {
+      return new ArrowType.Timestamp(nanos ? TimeUnit.NANOSECOND : TimeUnit.MICROSECOND,
+          instants ? (mixedZones ? "UTC" : zone) : null);
     }
     if (decimals) {
       int precision = Math.max(1, integers + scale);
@@ -105,7 +174,21 @@ public final class Indices {
     if (type == ArrowColumns.UTF8) {
       return text(value);
     }
+    if (type instanceof ArrowType.Date) {
+      return Math.toIntExact(((LocalDate) value).toEpochDay());
+    }
+    if (type instanceof ArrowType.Timestamp timestamp) {
+      ChronoUnit unit = timestamp.getUnit() == TimeUnit.NANOSECOND ? ChronoUnit.NANOS : ChronoUnit.MICROS;
+      return unit.between(Instant.EPOCH, instant(value));
+    }
     return value;
+  }
+
+  private static Instant instant(Object value) {
+    if (value instanceof Instant instant) return instant;
+    if (value instanceof OffsetDateTime offset) return offset.toInstant();
+    if (value instanceof ZonedDateTime zoned) return zoned.toInstant();
+    return ((LocalDateTime) value).toInstant(ZoneOffset.UTC);
   }
 
   /**

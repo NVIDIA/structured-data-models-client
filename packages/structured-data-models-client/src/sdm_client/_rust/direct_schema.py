@@ -208,7 +208,7 @@ def repeated_key(
     quality = _key_quality(frame, (key,))
     if quality.duplicates:
         # Complete the composite duplicate reads before any null reads,
-        # matching the two native passes in Table._adopt_key.
+        # matching the two native passes of a key the schema adopts.
         distinguishing = [
             column['name']
             for column in columns

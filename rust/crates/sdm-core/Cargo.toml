@@ -27,6 +27,7 @@ jiff.workspace = true
 sdm-contract = { path = "../sdm-contract" }
 sdm-data = { path = "../sdm-data" }
 sdm-engine = { path = "../sdm-engine" }
+sdm-plan = { path = "../sdm-plan" }
 sdm-pql = { path = "../sdm-pql" }
 sdm-request = { path = "../sdm-request" }
 sdm-schema = { path = "../sdm-schema" }

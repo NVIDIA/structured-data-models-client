@@ -21,6 +21,7 @@ fn column(name: &str, unique: bool) -> InferredColumn {
         name: name.into(),
         dtype: Dtype::Int,
         stype: Stype::Id,
+        timestamp_format: None,
         stype_before_key: None,
         received: ColumnType::Int64,
         nullable: true,
@@ -165,9 +166,17 @@ fn a_named_key_of_several_columns_is_held_as_a_named_key_of_one() {
     let err = keys::hold(&mut lines(), &[(0, two)], &stated, true).unwrap_err();
     assert_eq!(err.fields["columns"], parts);
     assert_eq!(err.fields["repeats"], Detail::Scalar(Scalar::UInt64(20)));
-    let err = keys::hold(&mut lines(), &[(0, counted(60, 57, 3))], &stated, true).unwrap_err();
-    assert_eq!(err.fields["missing"], Detail::Scalar(Scalar::UInt64(3)));
-    assert_eq!(err.fields["columns"], parts);
+    // A missing part in a row keeps the key: that row is no key, counted
+    // in a warning (`composite-key-fixes.md`, rule 1).
+    let mut tables = lines();
+    let held = keys::hold(&mut tables, &[(0, counted(60, 57, 3))], &stated, true).unwrap();
+    assert_eq!(tables[0].primary_key, ["order_id", "line"]);
+    assert_eq!(codes(&held), ["KEY_NO_VALUE"]);
+    assert_eq!(
+        held.warnings[0].fields["missing"],
+        Detail::Scalar(Scalar::UInt64(3))
+    );
+    assert_eq!(held.warnings[0].fields["columns"], parts);
 }
 
 #[test]

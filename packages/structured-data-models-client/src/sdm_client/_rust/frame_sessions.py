@@ -44,6 +44,7 @@ def _run(
                     'inference',
                     'metadata',
                     'client_generated_keys',
+                    'client_entity_key',
                 )
             )
             attachments[number] = prediction._payload(

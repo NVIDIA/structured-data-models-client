@@ -153,7 +153,7 @@
           "required": ["profile", "schema"],
           "properties": {
             "profile": {"description": "The contract's ProfileSpec.", "type": "object"},
-            "schema": {"description": "The contract's QuerySchema; the query text is input.pql.", "type": "object"}
+            "schema": {"description": "The contract's HeldSchema, the schema as the host holds it; the query text is input.pql.", "type": "object"}
           }
         },
         "describe_source": {

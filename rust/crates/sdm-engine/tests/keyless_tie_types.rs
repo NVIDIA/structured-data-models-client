@@ -14,6 +14,7 @@ fn keyless_ties_preserve_types_without_reinterpreting_keyed_tables() {
         dtype,
         received: ColumnType::Utf8,
         stype: Stype::Categorical,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -28,6 +29,9 @@ fn keyless_ties_preserve_types_without_reinterpreting_keyed_tables() {
             columns: vec![],
             filter: None,
             found: false,
+            group: None,
+            mask: None,
+            derived_time: None,
         },
         columns: vec![
             column("text", Dtype::String),

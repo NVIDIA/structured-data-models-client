@@ -124,6 +124,14 @@ class LinkMetadata:
     target_column: str
 
 
+def _end(table: str, column: str) -> str:
+    r"""One end of a link: ``table.column``, or ``table (a, b)`` for a key
+    of several columns."""
+    if column.startswith('('):
+        return f'{table} {column}'
+    return f'{table}.{column}'
+
+
 @dataclass(frozen=True)
 class LinkReport(_Printable):
     """Relationships in their existing order."""
@@ -135,8 +143,8 @@ class LinkReport(_Printable):
 
     def to_text(self) -> str:
         return '\n'.join(
-            f'{v.source_table}.{v.source_column} -> '
-            f'{v.target_table}.{v.target_column}'
+            f'{_end(v.source_table, v.source_column)} -> '
+            f'{_end(v.target_table, v.target_column)}'
             for v in self.links
         )
 

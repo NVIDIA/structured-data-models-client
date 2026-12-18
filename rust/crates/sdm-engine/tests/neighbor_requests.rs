@@ -23,6 +23,7 @@ fn column(name: &str, received: ColumnType, dtype: Dtype, stype: Stype) -> Descr
         received,
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,

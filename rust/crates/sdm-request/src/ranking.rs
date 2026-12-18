@@ -44,32 +44,33 @@ pub struct Window {
 }
 
 /// What every candidate's question is written from: the final
-/// aggregation's target, as the query writes it, filter and all, and the
-/// table and column it names; its window; and the entity clause, filter and
-/// all (`_for_each`).
+/// aggregation's column, as the query writes it, and the table and column
+/// it names; the condition of its filter, if it has one; its window; and
+/// the entity clause, filter and all (`_for_each`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ranked {
     pub target: String,
     /// The table and the column ranked, each unquoted.
     pub table: String,
     pub column: String,
+    /// The condition choosing the rows ranked (`LIST_DISTINCT(t.c WHERE
+    /// <condition>, ...)`), as the query writes it.
+    pub condition: Option<String>,
     pub window: Option<Window>,
     pub entity: String,
 }
 
 impl Ranked {
-    /// Whether the rows ranked are chosen by a filter (`' WHERE ' in
-    /// ranked`), which the client cannot combine with each candidate's own.
-    pub fn filtered(&self) -> bool {
-        self.target.contains(" WHERE ")
-    }
-
     /// The question asked of one candidate, written as `literal`: whether
     /// the entity reaches a row of the ranked table holding it in the
-    /// window, `PREDICT COUNT(<table>.* WHERE <target>=<literal>, <start>,
-    /// <end>, <unit>) > 0 FOR EACH...`; `quote` spells the table as the
-    /// query language names it. None where the window has no start, which
-    /// the client cannot write (a `TypeError` there).
+    /// window, among the rows the filter keeps, `PREDICT COUNT(<table>.*
+    /// WHERE (<condition>) AND <target>=<literal>, <start>, <end>, <unit>) > 0
+    /// FOR EACH...`; `quote` spells the table as the query language
+    /// names it. None where the window has no start, which the client
+    /// cannot write (a `TypeError` there).
+    ///
+    /// The ranked column holds scalar cells; `LIST_DISTINCT` collects values
+    /// across rows and does not make this equality a list-membership test.
     pub fn question(&self, literal: &str, quote: fn(&str) -> String) -> Option<String> {
         let Window {
             start: Some(start),
@@ -79,8 +80,13 @@ impl Ranked {
         else {
             return None;
         };
+        let kept = self
+            .condition
+            .as_ref()
+            .map(|condition| format!("({condition}) AND "))
+            .unwrap_or_default();
         Some(format!(
-            "PREDICT COUNT({}.* WHERE {}={literal}, {start}, {end}, {unit}) > 0 {}",
+            "PREDICT COUNT({}.* WHERE {kept}{}={literal}, {start}, {end}, {unit}) > 0 {}",
             quote(&self.table),
             self.target,
             self.entity,
@@ -593,7 +599,13 @@ pub fn rank(answers: &[(u32, String, Part)], top_k: Option<u32>) -> Result<Vec<R
             rows[row].ranked.push((*candidate, named.clone(), score));
         }
     }
-    for row in &mut rows {
+    sort(&mut rows, top_k);
+    Ok(rows)
+}
+
+/// Sort independent scores stably and optionally retain only the best candidates.
+pub fn sort(rows: &mut [Row], top_k: Option<u32>) {
+    for row in rows {
         // Stable, best first, as Python's sort with `reverse=True` keeps
         // equal scores in the order asked; a NaN last (PD-1).
         row.ranked
@@ -607,7 +619,6 @@ pub fn rank(answers: &[(u32, String, Part)], top_k: Option<u32>) -> Result<Vec<R
             row.ranked.truncate(k as usize);
         }
     }
-    Ok(rows)
 }
 
 /// A ranking's result: one row per entity asked about, ordered by
@@ -626,7 +637,7 @@ pub fn table(rows: &[Row], text_ids: bool) -> Result<RecordBatch, CoreError> {
         order.iter().map(|&i| rows[i].row_index),
     ))];
     let ids: Vec<&Entity> = order.iter().map(|&i| &rows[i].id).collect();
-    let (id_fields, id_columns) = id_columns(&ids, text_ids);
+    let (id_fields, id_columns) = id_columns(&ids, text_ids)?;
     fields.extend(id_fields);
     columns.extend(id_columns);
     let mut rankings = ListBuilder::new(StringBuilder::new());
@@ -667,6 +678,51 @@ pub fn table(rows: &[Row], text_ids: bool) -> Result<RecordBatch, CoreError> {
         columns,
     )
     .map_err(|_| internal())
+}
+
+/// Keep all scores while selecting labels by an explicit independent threshold.
+pub fn selected_table(
+    rows: &[Row],
+    text_ids: bool,
+    threshold: Option<f64>,
+) -> Result<RecordBatch, CoreError> {
+    let table = table(rows, text_ids)?;
+    let Some(threshold) = threshold else {
+        return Ok(table);
+    };
+    let mut order: Vec<_> = rows.iter().collect();
+    order.sort_by_key(|row| row.row_index);
+    let selected = arrow_array::StringArray::from(
+        order
+            .iter()
+            .map(|row| {
+                let mut positions: Vec<_> = row
+                    .ranked
+                    .iter()
+                    .filter(|(_, _, score)| *score >= threshold)
+                    .map(|(position, _, _)| *position)
+                    .collect();
+                positions.sort_unstable();
+                serde_json::to_string(&positions).map_err(|_| {
+                    CoreError::new(Sentence::Internal, "label selection cannot serialize")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let mut fields = table
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect::<Vec<_>>();
+    fields.push(Field::new("prediction_as_answered", DataType::Utf8, false));
+    let mut columns = table.columns().to_vec();
+    columns.push(Arc::new(selected));
+    RecordBatch::try_new(
+        Arc::new(Schema::new(fields).with_metadata(table.schema().metadata().clone())),
+        columns,
+    )
+    .map_err(|_| CoreError::new(Sentence::Internal, "label selection does not lay out"))
 }
 
 #[cfg(test)]
@@ -941,5 +997,33 @@ mod tests {
         assert_eq!(positional("1.5e-07"), "0.00000015");
         assert_eq!(positional("1.25e+01"), "12.5");
         assert_eq!(positional("0.1"), "0.1");
+    }
+
+    #[test]
+    fn a_ranking_filter_is_kept_in_each_candidate_question() {
+        let mut ranked = Ranked {
+            target: "orders.product_id".into(),
+            table: "orders".into(),
+            column: "product_id".into(),
+            condition: None,
+            window: Some(Window {
+                start: Some(0),
+                end: 30,
+                unit: "days".into(),
+            }),
+            entity: "FOR EACH users.user_id".into(),
+        };
+        let quote = |t: &str| t.to_owned();
+        assert_eq!(
+            ranked.question("7", quote).unwrap(),
+            "PREDICT COUNT(orders.* WHERE orders.product_id=7, 0, 30, days) > 0 FOR EACH \
+             users.user_id"
+        );
+        ranked.condition = Some("orders.price > 3 OR orders.price < 1".into());
+        assert_eq!(
+            ranked.question("7", quote).unwrap(),
+            "PREDICT COUNT(orders.* WHERE (orders.price > 3 OR orders.price < 1) AND \
+             orders.product_id=7, 0, 30, days) > 0 FOR EACH users.user_id"
+        );
     }
 }

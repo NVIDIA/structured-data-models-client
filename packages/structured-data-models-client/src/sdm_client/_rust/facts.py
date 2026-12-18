@@ -18,7 +18,9 @@ in (contract ``HostFacts``):
   year below 1000 to four digits (``date-rules.md``);
 - ``date_literal_range``: the instants this host's pandas can hold a PQL
   date literal as, when it cannot hold every year (pandas 2's nanosecond
-  ``Timestamp``); left out when it can (pandas 3).
+  ``Timestamp``); left out when it can (pandas 3);
+- ``memory``: the bytes the process may still take, and where that was
+  read (:func:`memory`); left out where this host cannot read it.
 """
 
 from __future__ import annotations
@@ -120,6 +122,54 @@ def platform() -> dict[str, Any]:
     return {'os': name, 'strftime_pads_year': pads}
 
 
+def _cgroup_headroom(root: Path = Path('/sys/fs/cgroup')) -> int | None:
+    r"""The bytes the process's control group (version 2) may still take:
+    its ``memory.max`` less its ``memory.current``; none without a limit
+    or where it cannot be read."""
+    try:
+        lines = (
+            Path('/proc/self/cgroup').read_text(encoding='ascii').splitlines()
+        )
+        path = next(line[3:] for line in lines if line.startswith('0::'))
+        group = root / path.lstrip('/')
+        limit = (group / 'memory.max').read_text(encoding='ascii').strip()
+        if limit == 'max':
+            return None
+        used = int((group / 'memory.current').read_text(encoding='ascii'))
+        return max(int(limit) - used, 0)
+    except (OSError, StopIteration, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _meminfo_available() -> int | None:
+    r"""The machine's available memory, ``MemAvailable`` of
+    ``/proc/meminfo``, in bytes; none where it cannot be read."""
+    try:
+        for line in (
+            Path('/proc/meminfo').read_text(encoding='ascii').splitlines()
+        ):
+            fields = line.split()
+            if fields and fields[0] == 'MemAvailable' + chr(58):
+                return int(fields[1]) * 1024
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def memory() -> dict[str, Any] | None:
+    r"""The bytes the process may still take: the less of its control
+    group's headroom and the machine's available memory, each where it
+    can be read, and which of them it is; none where neither can be read
+    (a platform with no ``/proc``)."""
+    cgroup = _cgroup_headroom()
+    machine = _meminfo_available()
+    if cgroup is not None and (machine is None or cgroup < machine):
+        return {'available': cgroup, 'read_from': 'cgroup'}
+    if machine is not None:
+        return {'available': machine, 'read_from': 'meminfo'}
+    return None
+
+
 def date_literal_range() -> dict[str, int] | None:
     r"""The instants pandas can hold a PQL date literal as, if not every year.
 
@@ -158,4 +208,7 @@ def host_facts(native: ModuleType) -> dict[str, Any]:
     held = date_literal_range()
     if held is not None:
         facts['date_literal_range'] = held
+    available = memory()
+    if available is not None:
+        facts['memory'] = available
     return facts

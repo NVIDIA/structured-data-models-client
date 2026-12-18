@@ -1,0 +1,117 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2024-03-01": [
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 38.5}],
+     [{"type": "str", "value": "Rome"}, {"type": "float", "value": 14.0}],
+     [{"type": "str", "value": "paris"}, {"type": "float", "value": 32.0}]
+    ]
+   }
+  ],
+  "task": "multiclass_classification"
+ },
+ "indices": [
+  {
+   "type": "str",
+   "value": "Lyon"
+  },
+  {
+   "type": "str",
+   "value": "Nice"
+  },
+  {
+   "type": "str",
+   "value": "Paris"
+  },
+  {
+   "type": "str",
+   "value": "Rome"
+  },
+  {
+   "type": "str",
+   "value": "paris"
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ],
+  "returns": [
+   "returns_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "city",
+   "p1",
+   "city"
+  ],
+  [
+   "returns",
+   "fid",
+   "facts",
+   "fid"
+  ]
+ ],
+ "name": "d1_down_value_int_entity-value_time-text-last-float-ID-nulls-0..30-where-time-sqlite-s0",
+ "query": "PREDICT LAST(facts.value WHERE facts.at > 2024-02-01, 0, 30, days) FOR EACH returns.city",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "float",
+  "entity": "value",
+  "filter": "time",
+  "first": "value",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "down",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "sqlite",
+  "star": "0",
+  "stype": "ID",
+  "target": "LAST",
+  "time": "text",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5992
+  ],
+  "p1": [
+   5992,
+   1240
+  ],
+  "returns": [
+   7232,
+   1696
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "p1",
+  "returns"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}
