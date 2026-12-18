@@ -4,6 +4,7 @@
 
 """Lookup failures and whole-table preparation facts on public requests."""
 
+import warnings
 from datetime import date
 from decimal import Decimal
 
@@ -210,6 +211,60 @@ def test_frame_counts_when_most_or_all_dates_are_unusable(missing_count):
             report.output_rows,
             report.null_time_rows,
         ) == (20, 8, 12)
+
+
+@pytest.mark.parametrize(
+    'day, unread', [(None, 0), ('9999-01-01', 1)], ids=['none', 'far']
+)
+@pytest.mark.parametrize('source', ['duckdb', 'sqlite', 'custom', 'partial'])
+def test_a_source_refuses_customers_with_no_usable_date_as_frames_do(
+    source, day, unread, tmp_path
+):
+    """Customers none of whom has a usable date are refused on a source as
+    on frames: no valid row in their table, in the same words and with the
+    same counts. Dates too far to hold are said once to be left out.
+
+    Assumptions:
+    - `CreatedAt` is the customers' time column. Each of the 20 rows holds
+      no date, or 9999-01-01, past the years 1677 to 2262 the engine holds.
+    - Counted by hand: 20 rows read, none kept, 20 with no usable time.
+    """
+    data = customers()
+    data['CreatedAt'] = pd.Series([day] * 20, dtype='datetime64[us]')
+    options = dict(
+        primary_keys={'Customers': 'CustomerKey'},
+        time_columns={'Customers': 'CreatedAt'},
+        relationships=[],
+    )
+    refused = {}
+    for route in ('frames', source):
+        with described(route, {'Customers': data}, options, tmp_path) as schema:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                with pytest.raises(StructuredDataError) as raised:
+                    score(PredictiveQuery(QUERY, schema), [20])
+        details = raised.value.details
+        refused[route] = (
+            str(raised.value),
+            [
+                details[k]
+                for k in ('input_rows', 'output_rows', 'null_time_rows')
+            ],
+            [
+                str(w.message)
+                for w in caught
+                if str(w.message).startswith('[TIME_VALUES_UNREAD]')
+            ],
+        )
+
+    words, counts, said = refused[source]
+    assert refused[source] == refused['frames']
+    assert words.startswith(
+        "[INVALID_REQUEST] Found no valid rows in table 'Customers'"
+    ), words
+    assert counts == [20, 0, 20]
+    assert len(said) == unread, said
+    assert all('Customers.CreatedAt' in t and '20 row(s)' in t for t in said)
 
 
 @pytest.mark.parametrize('source', ['duckdb', 'partial'])

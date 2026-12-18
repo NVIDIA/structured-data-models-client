@@ -241,8 +241,12 @@ def test_a_linked_date_naming_no_date_stops_the_run(source, hops, tmp_path):
     Assumptions:
     - `Dates.Date` holds `YYYYMMDD` numbers; the row of the first sale's
       date holds 20240230.
-    - Frames and DuckDB meet the number reading `Dates.Date` itself; the
-      other sources meet it through the link, and name the path.
+    - The core names the first reading that meets the number. Frames, and
+      the sources that derive a linked date themselves (declaring
+      `derived_times`: DuckDB and Postgres), meet it reading
+      `Dates.Date`, the dates' own time column. On the sources whose
+      linked date the core derives (SQLite, custom, partner, partial), it
+      is met reading the linked date, and the path is named.
     """
     data, options = linked_data(hops)
     key = int(data['Sales'].OrderDateKey.iloc[0])
@@ -254,7 +258,11 @@ def test_a_linked_date_naming_no_date_stops_the_run(source, hops, tmp_path):
         with described(source, data, options, tmp_path) as schema:
             PredictiveQuery(query(hops), schema).labels(24, anchor_time=ANCHOR)
 
-    named = 'Dates.Date' if source in ('frames', 'duckdb') else LINKED[hops]
+    named = (
+        'Dates.Date'
+        if source in ('frames', 'duckdb', 'postgres')
+        else LINKED[hops]
+    )
     assert caught.value.code == 'INVALID_REQUEST'
     assert caught.value.message == render(
         'time_number_no_date',

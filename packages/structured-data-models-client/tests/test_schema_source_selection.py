@@ -197,6 +197,8 @@ def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
 
     Assumptions:
     - Users are keyed by a NUMERIC that orders reference; ids pass 2**53.
+    - The key is cleared and set again while no link points at it: a key
+      a link points at cannot be cleared.
     - Postgres runs where `SDM_POSTGRES_TEST_DSN` is set; it skips here
       otherwise.
     """
@@ -226,11 +228,11 @@ def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
     ) as refused:
         materialize(schema, NUMERIC_IDS)
     assert refused.value.code == 'INVALID_REQUEST'
-    schema.relationships = [
-        Relationship('orders', 'user_id', 'users', 'user_id')
-    ]
-    assert_key_types()
     schema['users'].primary_key = None
     assert_key_types()
     schema['users'].primary_key = 'user_id'
+    assert_key_types()
+    schema.relationships = [
+        Relationship('orders', 'user_id', 'users', 'user_id')
+    ]
     check()

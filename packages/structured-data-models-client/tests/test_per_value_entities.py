@@ -14,7 +14,8 @@ and a link from each member to its value.
 
 The column's semantic type must be an ID, a category or a time. A column
 read as another, such as numerical, is refused until declared one of these.
-A date column's groups are its dates' midnights, on DuckDB as on frames.
+A date column's groups are its dates' midnights, on DuckDB, SQLite and the
+sources read by the in-memory fallback as on frames.
 
 A `WHERE` on another customer column is refused; written inside the
 aggregation, it picks which members count. One on the value or on an
@@ -964,13 +965,21 @@ def test_a_date_column_gives_the_same_groups_and_labels_on_duckdb_as_on_frames()
     assert found[0] == found[1]
 
 
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite'])
+#: Sources the core reads by its in-memory fallback.
+FALLBACK_SOURCES = ['custom', 'partner', 'partial']
+
+
+@pytest.mark.parametrize(
+    'source', ['frames', 'duckdb', 'sqlite', *FALLBACK_SOURCES]
+)
 def test_a_date_group_s_labels_name_each_date_by_its_midnight(source, tmp_path):
     """`labels` names each group of a DATE column by the timestamp of its
-    midnight, on DuckDB and SQLite as on frames, each with the hand count.
+    midnight, on DuckDB, SQLite and the sources read by the in-memory
+    fallback as on frames, each with the hand count.
 
     Assumptions:
-    - DuckDB holds `cohort` as DATE, SQLite as text, frames as dates.
+    - DuckDB holds `cohort` as DATE, SQLite as text, frames as dates, and
+      the custom, partner and partial sources as Arrow dates.
     - The labels are counted by hand (`COHORT_LABELS`).
     """
     from test_linked_dates import described
@@ -989,6 +998,41 @@ def test_a_date_group_s_labels_name_each_date_by_its_midnight(source, tmp_path):
     assert sorted(zip(labels.ENTITY, labels.TARGET, strict=True)) == (
         COHORT_LABELS
     )
+
+
+@pytest.mark.parametrize('source', FALLBACK_SOURCES)
+def test_a_date_group_is_materialized_on_a_fallback_source_as_on_frames(
+    source, tmp_path
+):
+    """A materialized request names each group of a DATE column by its
+    midnight on a source read by the in-memory fallback: its context holds
+    the groups and labels frames give, each with the hand count.
+
+    Assumptions:
+    - The custom, partner and partial sources hold `cohort` as Arrow dates.
+    - The 2024-03-01 cohort's customers all join after the anchor, so it
+      is no example at it.
+    - The labels are counted by hand (`COHORT_LABELS`).
+    """
+    from test_linked_dates import described
+
+    data = {'customers': with_cohorts(), 'transactions': transactions()}
+    options = {
+        'relationships': [LINK],
+        'primary_keys': KEYS,
+        'time_columns': TIMES,
+    }
+    query = f'{SUM_PER_CITY}customers.cohort'
+    asked = [pd.Timestamp('2024-01-01')]
+    with described(source, data, options, tmp_path) as held:
+        labels = labels_of(materialize(query, held, asked)[0])
+    groups = pd.to_datetime(labels.entity, utc=True).dt.tz_localize(None)
+
+    assert sorted(zip(groups, labels.anchor, labels.label, strict=True)) == [
+        (day, ANCHOR, label) for day, label in COHORT_LABELS
+    ]
+    on_frames, _ = materialize(query, schema(customers=with_cohorts()), asked)
+    assert sorted_rows(labels) == sorted_rows(labels_of(on_frames))
 
 
 def test_a_list_column_is_refused_saying_why_and_what_to_do():

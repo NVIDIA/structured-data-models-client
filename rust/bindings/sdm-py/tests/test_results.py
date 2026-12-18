@@ -47,6 +47,14 @@ def test_a_validation_decodes_typed() -> None:
         windowed=True,
         num_forecasts=1,
         text='PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
+        result_query={
+            'text': 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
+            'entity': 'users.user_id',
+            'filters': [],
+            'window': [{'start': 0, 'end': 30, 'unit': 'days'}],
+            'on': ['orders.ts'],
+            'anchor_time': None,
+        },
     )
     [diagnostic] = validated.diagnostics
     assert (diagnostic.code, diagnostic.severity) == ('W1', 'warning')

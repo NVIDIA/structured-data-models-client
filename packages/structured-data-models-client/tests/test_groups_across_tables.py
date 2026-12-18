@@ -12,8 +12,9 @@ part alone is its plain value. A sale missing a value on a path is in no
 group. A combination no sale reaches is refused with the reason
 `unknown_value`. `max_groups` counts combinations.
 
-The shop is the core's (`sdm-testkit/tests/support/sales.rs`). Each label
-is counted by hand.
+The shop is the core's (`sdm-testkit/tests/support/sales.rs`). Its dated
+form adds the day each sale was paid, the day each promotion started and
+the returns. Each label is counted by hand.
 """
 
 from __future__ import annotations
@@ -75,6 +76,16 @@ SALE_PROMOTIONS = [
     (6, 3, 1),
     (7, 5, 1),
 ]
+#: Where the shop is dated: the day each sale was paid, in the order of
+#: `SALES`, as days from ANCHOR. Each is two days after the sale, but sale
+#: 2, sold on 2024-02-10 and paid on 2024-03-06, after ANCHOR.
+PAID = [-98, 5, -8, -3, 12]
+#: Where the shop is dated: the day each promotion started, with the first
+#: sale, before every anchor.
+STARTS = [-100, -100]
+#: Where the shop is dated: returns, as `(return_id, sale_id, days from
+#: ANCHOR)`. Sale 3 is returned on 2024-03-26, sale 5 on 2024-03-21.
+RETURNS = [(1, 3, 25), (2, 5, 20)]
 
 SPEND = 'PREDICT SUM(sales.amount, 0, 30, days) FOR EACH '
 GROUP = '(customers.gender, promotions.promotion_id)'
@@ -132,8 +143,15 @@ def sales() -> pd.DataFrame:
     return frame
 
 
-def tables(bridge: bool) -> dict[str, pd.DataFrame]:
-    """The shop's tables, the bridge among them where asked."""
+def days(offsets: Any) -> pd.DatetimeIndex:
+    """`offsets`, days from ANCHOR, as timestamps."""
+    return ANCHOR + pd.to_timedelta(list(offsets), unit='D')
+
+
+def tables(bridge: bool, dated: bool = False) -> dict[str, pd.DataFrame]:
+    """The shop's tables, the bridge among them where asked. Where dated,
+    sales hold the day each was paid (`PAID`), promotions the day each
+    started (`STARTS`), and the returns (`RETURNS`) are a table."""
     data = {
         'customers': customers(),
         'promotions': pd.DataFrame(
@@ -145,11 +163,18 @@ def tables(bridge: bool) -> dict[str, pd.DataFrame]:
         data['sale_promotions'] = pd.DataFrame(
             SALE_PROMOTIONS, columns=['link_id', 'sale_id', 'promotion_id']
         )
+    if dated:
+        data['sales']['paid_at'] = days(PAID)
+        data['promotions']['starts'] = days(STARTS)
+        returns = pd.DataFrame(RETURNS, columns=['return_id', 'sale_id', 'day'])
+        returns['returned_at'] = days(returns.pop('day'))
+        data['returns'] = returns
     return data
 
 
-def options(bridge: bool) -> dict[str, Any]:
-    """The shop's keys, links and date, the bridge's where asked."""
+def options(bridge: bool, dated: bool = False) -> dict[str, Any]:
+    """The shop's keys, links and dates, the bridge's where asked. Where
+    dated, a sale's dates are the day sold, then the day paid."""
     keys = {
         'customers': 'customer_id',
         'promotions': 'promotion_id',
@@ -159,6 +184,7 @@ def options(bridge: bool) -> dict[str, Any]:
         Relationship('sales', 'customer_id', 'customers', 'customer_id'),
         Relationship('sales', 'promotion_id', 'promotions', 'promotion_id'),
     ]
+    times: dict[str, str | list[str]] = {'sales': 'sold_at'}
     if bridge:
         keys['sale_promotions'] = 'link_id'
         links += [
@@ -167,10 +193,18 @@ def options(bridge: bool) -> dict[str, Any]:
                 'sale_promotions', 'promotion_id', 'promotions', 'promotion_id'
             ),
         ]
+    if dated:
+        keys['returns'] = 'return_id'
+        links.append(Relationship('returns', 'sale_id', 'sales', 'sale_id'))
+        times = {
+            'sales': ['sold_at', 'paid_at'],
+            'promotions': 'starts',
+            'returns': 'returned_at',
+        }
     return {
         'relationships': links,
         'primary_keys': keys,
-        'time_columns': {'sales': 'sold_at'},
+        'time_columns': times,
     }
 
 
@@ -183,15 +217,19 @@ class Shop:
         self._held = held
 
     def schema(
-        self, *, bridge: bool = False, people: pd.DataFrame | None = None
+        self,
+        *,
+        bridge: bool = False,
+        people: pd.DataFrame | None = None,
+        dated: bool = False,
     ) -> Schema:
-        """The schema over the shop: with the bridge where asked, and with
-        `people` as its customers where given."""
-        data = tables(bridge)
+        """The schema over the shop: with the bridge where asked, with
+        `people` as its customers where given, and dated where asked."""
+        data = tables(bridge, dated)
         if people is not None:
             data['customers'] = people
         return self._held.enter_context(
-            described(self.source, data, options(bridge), self._scratch)
+            described(self.source, data, options(bridge, dated), self._scratch)
         )
 
 
@@ -667,6 +705,121 @@ def test_an_aggregation_of_another_table_is_refused_with_the_code(
     assert str(error) == '[INVALID_REQUEST] ' + render(
         'unresolved', {'query': query, 'reasons': [said]}
     )
+
+
+# --- a forecast, and a window on a later date ----------------------------------
+
+#: A month after ANCHOR: asked then, the context holds the labels at ANCHOR.
+A_MONTH_LATER = pd.Timestamp('2024-03-31')
+#: Both groups some sale reaches.
+BOTH = [('F', 1), ('M', 2)]
+#: The customer's question as a forecast of three steps.
+FORECAST = (
+    'PREDICT SUM(sales.amount, 0, 30, days) FORECAST 3 TIMEFRAMES FOR EACH '
+    + GROUP
+)
+#: The customer's question on the dated shop, its window counting a sale
+#: by the day it was paid, or by the day it was sold.
+ON_PAID = (
+    'PREDICT SUM(sales.amount, 0, 30, days ON sales.paid_at) FOR EACH ' + GROUP
+)
+ON_SOLD = (
+    'PREDICT SUM(sales.amount, 0, 30, days ON sales.sold_at) FOR EACH ' + GROUP
+)
+
+
+def asked_a_month_later(query: str, held: Schema) -> Request:
+    """`query` materialized for both groups at A_MONTH_LATER."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return PredictiveQuery(query, held).materialize(
+            indices=BOTH, anchor_time=A_MONTH_LATER
+        )
+
+
+def test_each_step_of_a_forecast_labels_each_group_by_its_own_window(
+    shop: Shop,
+) -> None:
+    """A forecast of three steps labels each group at each step by its
+    sales in that step's window. Each step's query moves the window by 30
+    days.
+
+    Assumptions:
+    - Asked at 2024-03-31. A step's past dates step back by 30 days from
+      2024-03-31 less the step's window end, down to the first sale on
+      2023-11-22: step 1 (days 0 to 30) at ANCHOR, 2024-01-31, 2024-01-01
+      and 2023-12-02; step 2 (30 to 60) at the last three; step 3 (60 to
+      90) at the last two.
+    - A group is a past example only from its first sale: (M, 2) from
+      2024-02-10, so in step 1 at ANCHOR only.
+    - Mirrors the core's
+      `each_step_of_a_forecast_labels_each_group_by_its_own_window`.
+      Counted by hand from (F, 1)'s sales 3 (40, 2024-02-20) and 5 (160,
+      2024-03-11). Step 1 is `CONTEXT`.
+    """
+    request = asked_a_month_later(FORECAST, shop.schema())
+
+    steps = [
+        (part.payloads[0]['metadata']['source_query'], context_labels(part))
+        for part in request.parts
+    ]
+
+    def step(window: str) -> str:
+        return (
+            f'PREDICT SUM(sales.amount, {window}, days) FOR EACH '
+            'customers.gender, promotions.promotion_id'
+        )
+
+    assert steps == [
+        (step('0, 30'), CONTEXT),
+        (
+            step('30, 60'),
+            [
+                (('F', 1), pd.Timestamp('2023-12-02'), 0.0),
+                (('F', 1), pd.Timestamp('2024-01-01'), 40.0),
+                (('F', 1), JANUARY_31, 160.0),
+            ],
+        ),
+        (
+            step('60, 90'),
+            [
+                (('F', 1), pd.Timestamp('2023-12-02'), 40.0),
+                (('F', 1), pd.Timestamp('2024-01-01'), 160.0),
+            ],
+        ),
+    ]
+
+
+def test_on_a_later_date_of_the_summed_table_counts_the_labels_by_it(
+    shop: Shop,
+) -> None:
+    """`ON` naming the sales' later date counts each label by the day paid.
+    The examples stay the same groups at the same dates as `ON` the day
+    sold gives. (M, 2)'s sale 2, sold on 2024-02-10 and paid on 2024-03-06,
+    labels its example at ANCHOR.
+
+    Assumptions:
+    - The dated shop, asked at 2024-03-31. Each sale is paid two days after
+      it was sold, but sale 2. A sale has two dates, so the window writes
+      the one it counts by.
+    - Mirrors the core's
+      `on_a_later_date_of_the_summed_table_counts_the_labels_by_it`.
+      Counted by hand by the day paid: (F, 1) 0, 0, 40 (sale 3, paid
+      2024-02-22) and 160 (sale 5, paid 2024-03-13); (M, 2) 20 at ANCHOR.
+    """
+    held = shop.schema(dated=True)
+
+    by_paid = context_labels(asked_a_month_later(ON_PAID, held))
+    by_sold = context_labels(asked_a_month_later(ON_SOLD, held))
+
+    assert by_paid == [
+        (('F', 1), pd.Timestamp('2023-12-02'), 0.0),
+        (('F', 1), pd.Timestamp('2024-01-01'), 0.0),
+        (('F', 1), JANUARY_31, 40.0),
+        (('F', 1), ANCHOR, 160.0),
+        (('M', 2), ANCHOR, 20.0),
+    ]
+    assert [row[:2] for row in by_paid] == [row[:2] for row in by_sold]
 
 
 # --- a source that builds the membership rows itself --------------------------
