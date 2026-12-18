@@ -29,9 +29,9 @@ use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
-    Filter, Grouped, KeySet, Masked, OptionalRequest, ProviderCapabilities, ProviderError,
-    Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading,
-    Window, refuse_derived, refuse_relation, refused, seed_key_columns,
+    Filter, Grouped, KeySet, Masked, Membership, OptionalRequest, ProviderCapabilities,
+    ProviderError, Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm,
+    TimeReading, Window, refuse_derived, refuse_relation, refused, seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -678,6 +678,18 @@ pub(crate) fn from(
             &masked(dialect, request, relation, mask)?,
         );
     }
+    if let Some(membership) = &relation.membership {
+        if !dialect.capabilities().group_memberships {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "a membership relation reached a dialect that reads none",
+            )
+            .with_field("request", Detail::text(request.name()))
+            .with_field("field", Detail::text(field)));
+        }
+        let text = members(dialect, request, membership)?;
+        return Ok(dialect.subquery(request, text));
+    }
     if let Some(refusal) = refuse_relation(request, field, relation, dialect.most_parts()) {
         return Err(refusal);
     }
@@ -948,6 +960,63 @@ pub(crate) fn grouped(
         selects.join(", "),
         sides.join("\nUNION ALL\n"),
         d.identifier("__kumo_u")
+    ))
+}
+
+/// The rows of a group's membership relation as one `SELECT DISTINCT`
+/// subquery: each row of the summed table joined along each part's steps,
+/// one row for each row and the part values it reaches; none where its key
+/// or a part's value is null or a step's link names no row.
+pub(crate) fn members(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    membership: &Membership,
+) -> Result<String, CoreError> {
+    let timed = usize::from(membership.time.is_some());
+    if membership.columns.len() != 1 + membership.parts.len() + timed {
+        return Err(unwritten(
+            request,
+            "a membership relation names other than its columns",
+        ));
+    }
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
+    let summed = d.identifier("__kumo_m");
+    let mut joined = format!(
+        "FROM {}",
+        aliased(&from(d, request, "summed", &membership.summed)?, &summed)
+    );
+    let named = |at: usize| d.identifier(&membership.columns[at]);
+    let key = format!("{summed}.{}", d.identifier(&membership.key));
+    let mut selects = vec![format!("{key} AS {}", named(0))];
+    let mut held = vec![format!("{key} IS NOT NULL")];
+    for (part, read) in membership.parts.iter().enumerate() {
+        let mut rows = summed.clone();
+        for (step, link) in read.steps.iter().enumerate() {
+            let alias = d.identifier(&format!("__kumo_m{part}_{step}"));
+            joined.push_str(&format!(
+                "\nJOIN {} ON {alias}.{} = {rows}.{}",
+                aliased(&from(d, request, "table", &link.table)?, &alias),
+                d.identifier(&link.to),
+                d.identifier(&link.from),
+            ));
+            rows = alias;
+        }
+        let value = format!("{rows}.{}", d.identifier(&read.column));
+        selects.push(format!("{value} AS {}", named(part + 1)));
+        held.push(format!("{value} IS NOT NULL"));
+    }
+    if let Some(time) = &membership.time {
+        selects.push(format!(
+            "{summed}.{} AS {}",
+            d.identifier(time),
+            named(membership.columns.len() - 1)
+        ));
+    }
+    Ok(format!(
+        "(SELECT DISTINCT {}\n{joined}\nWHERE {})",
+        selects.join(", "),
+        held.join(" AND ")
     ))
 }
 

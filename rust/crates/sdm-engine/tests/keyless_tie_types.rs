@@ -32,6 +32,7 @@ fn keyless_ties_preserve_types_without_reinterpreting_keyed_tables() {
             group: None,
             mask: None,
             derived_time: None,
+            membership: None,
         },
         columns: vec![
             column("text", Dtype::String),

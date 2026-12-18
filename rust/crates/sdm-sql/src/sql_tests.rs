@@ -34,6 +34,7 @@ fn relation(parts: &[&str]) -> Relation {
         group: None,
         mask: None,
         derived_time: None,
+        membership: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -186,6 +187,7 @@ impl SqlDialect for Plain {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            group_memberships: false,
             derived_times: false,
             join_paths: false,
             neighbor_lookback: false,
@@ -774,5 +776,142 @@ fn every_dialect_reading_derived_times_reads_one_as_a_column_of_the_table() {
         limit: None,
     };
     assert!(sql::plan(dialect("sqlite"), &scan, &[], 0).is_err());
+    assert!(plain(&scan).is_err());
+}
+
+/// The name parts of `table` as the dialect `name` reads a table.
+fn table_of(name: &str, table: &str) -> Relation {
+    match name {
+        "postgres" => relation(&["public", table]),
+        "snowflake" | "databricks" => relation(&["db", "public", table]),
+        _ => relation(&[table]),
+    }
+}
+
+/// The membership relation of sales grouped by their customer's gender and
+/// by a promotion: the sale's own link to it where `bridge` is false, else
+/// each promotion the bridge `sale_promotions` gives the sale.
+fn sales_members(name: &str, bridge: bool) -> Relation {
+    use sdm_contract::data::{Membership, MembershipPart, MembershipStep};
+    let step = |from: &str, table: &str, to: &str| MembershipStep {
+        from: from.into(),
+        table: table_of(name, table),
+        to: to.into(),
+    };
+    let promotion = if bridge {
+        MembershipPart {
+            steps: vec![step("sale_id", "sale_promotions", "sale_id")],
+            column: "promotion_id".into(),
+        }
+    } else {
+        MembershipPart {
+            steps: vec![step("promotion_id", "promotions", "promotion_id")],
+            column: "promotion_id".into(),
+        }
+    };
+    Relation {
+        membership: Some(Box::new(Membership {
+            summed: table_of(name, "sales"),
+            key: "sale_id".into(),
+            time: Some("sold_at".into()),
+            parts: vec![
+                MembershipPart {
+                    steps: vec![step("customer_id", "customers", "customer_id")],
+                    column: "gender".into(),
+                },
+                promotion,
+            ],
+            columns: names(&["__kumo_member_row", "gender", "promotion_id", "sold_at"]),
+        })),
+        ..relation(&["__kumo_members"])
+    }
+}
+
+/// Every dialect reads a group's membership relation as one `SELECT
+/// DISTINCT` over the sales joined along each part's steps, a missing key
+/// or value read as no row; a step down a bridge joins its rows of each
+/// sale alike.
+///
+/// Assumptions:
+/// - Sales link to customers and to promotions, or reach promotions down
+///   the bridge `sale_promotions`.
+#[test]
+fn every_dialect_reads_a_membership_relation_as_the_sales_joined_along_each_path() {
+    for name in ["duckdb", "sqlite", "postgres", "snowflake", "databricks"] {
+        let d = dialect(name);
+        assert!(d.capabilities().group_memberships, "{name}");
+        for bridge in [false, true] {
+            let scan = DataRequest::Scan {
+                table: sales_members(name, bridge),
+                columns: names(&["__kumo_member_row", "gender", "promotion_id", "sold_at"]),
+                filters: vec![],
+                limit: None,
+            };
+            let text = &sql::plan(d, &scan, &[], 0).unwrap().statements[0].text;
+            let id = |n: &str| d.identifier(n);
+            let (sales, first, second) = (id("__kumo_m"), id("__kumo_m0_0"), id("__kumo_m1_0"));
+            let table = |t: &str| {
+                table_of(name, t)
+                    .source
+                    .iter()
+                    .map(|p| id(p))
+                    .collect::<Vec<_>>()
+                    .join(".")
+            };
+            let promotions = if bridge {
+                format!(
+                    "JOIN {} AS {second} ON {second}.{} = {sales}.{}",
+                    table("sale_promotions"),
+                    id("sale_id"),
+                    id("sale_id")
+                )
+            } else {
+                format!(
+                    "JOIN {} AS {second} ON {second}.{} = {sales}.{}",
+                    table("promotions"),
+                    id("promotion_id"),
+                    id("promotion_id")
+                )
+            };
+            for part in [
+                format!(
+                    "SELECT DISTINCT {sales}.{} AS {}, {first}.{} AS {}, {second}.{} AS {}, \
+                     {sales}.{} AS {}",
+                    id("sale_id"),
+                    id("__kumo_member_row"),
+                    id("gender"),
+                    id("gender"),
+                    id("promotion_id"),
+                    id("promotion_id"),
+                    id("sold_at"),
+                    id("sold_at")
+                ),
+                format!("FROM {} AS {sales}", table("sales")),
+                format!(
+                    "JOIN {} AS {first} ON {first}.{} = {sales}.{}",
+                    table("customers"),
+                    id("customer_id"),
+                    id("customer_id")
+                ),
+                promotions,
+                format!(
+                    "WHERE {sales}.{} IS NOT NULL AND {first}.{} IS NOT NULL AND {second}.{} \
+                     IS NOT NULL",
+                    id("sale_id"),
+                    id("gender"),
+                    id("promotion_id")
+                ),
+            ] {
+                assert!(text.contains(&part), "{name} lacks {part}: {text}");
+            }
+        }
+    }
+    // A dialect that reads no membership relation refuses one.
+    let scan = DataRequest::Scan {
+        table: sales_members("duckdb", false),
+        columns: names(&["__kumo_member_row"]),
+        filters: vec![],
+        limit: None,
+    };
     assert!(plain(&scan).is_err());
 }

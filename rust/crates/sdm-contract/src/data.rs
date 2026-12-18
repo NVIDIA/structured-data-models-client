@@ -284,6 +284,60 @@ pub struct Relation {
     /// declaring [`ProviderCapabilities::derived_times`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_time: Option<Box<DerivedTimeColumn>>,
+    /// The relation is the core's membership rows of a group across tables
+    /// (`FOR EACH (customers.gender, promotions.promotion_id)`): one row
+    /// for each row of the summed table and combination of its parts'
+    /// values it reaches along their paths. Asked only of a provider
+    /// declaring [`ProviderCapabilities::group_memberships`]; its `source`
+    /// names the core's membership table, never a table of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<Box<Membership>>,
+}
+
+/// The membership rows of a group across tables ([`Relation::membership`]),
+/// each once: every row of `summed` followed along each part's steps to the
+/// rows they reach, joined on equal values; a row with no `key`, a null or a
+/// link naming no row on a step, or a missing part value gives none. Its
+/// columns, named by `columns` in order: the summed row's `key`, each part's
+/// value, then, where `time` is given, the summed row's `time`, each as the
+/// source holds it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Membership {
+    pub summed: Relation,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    pub parts: Vec<MembershipPart>,
+    pub columns: Vec<String>,
+}
+
+/// One part of a group across tables ([`Membership::parts`]): the steps
+/// from the summed table, none for its own column, and the column read on
+/// the rows the last step reaches.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipPart {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<MembershipStep>,
+    pub column: String,
+}
+
+/// One step of a part's path ([`MembershipPart::steps`]): the rows of
+/// `table` whose `to` equals the column `from` of the rows so far, up a
+/// link or down it alike.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipStep {
+    pub from: String,
+    pub table: Relation,
+    pub to: String,
 }
 
 /// A relation's derived time column ([`Relation::derived_time`]): `column`,
@@ -484,6 +538,7 @@ impl Relation {
             group: None,
             mask: None,
             derived_time: None,
+            membership: None,
         }
     }
 
@@ -507,12 +562,14 @@ impl Relation {
             group: None,
             mask: None,
             derived_time: None,
+            membership: None,
             ..self.clone()
         }
     }
 
     /// The source's relations a relation reads besides its own: a grouped
-    /// relation's sides, and the tables a derived time is read through.
+    /// relation's sides, the tables a derived time is read through, and a
+    /// membership relation's summed table and the tables of its steps.
     pub fn nested_mut(&mut self) -> Vec<&mut Relation> {
         let mut nested: Vec<&mut Relation> = match &mut self.group {
             Some(group) => group.sides.iter_mut().map(|side| &mut side.table).collect(),
@@ -520,6 +577,12 @@ impl Relation {
         };
         if let Some(time) = &mut self.derived_time {
             nested.extend(time.steps.iter_mut().map(|step| &mut step.table));
+        }
+        if let Some(membership) = &mut self.membership {
+            nested.push(&mut membership.summed);
+            for part in &mut membership.parts {
+                nested.extend(part.steps.iter_mut().map(|step| &mut step.table));
+            }
         }
         nested
     }
@@ -1778,6 +1841,11 @@ pub struct ProviderCapabilities {
     /// tables from its own bounded reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grouped_relations: bool,
+    /// The provider reads the core's membership relations of a group
+    /// across tables ([`Relation::membership`]) exactly. Left out, `false`:
+    /// the core builds such tables from its own bounded reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_memberships: bool,
     /// The provider answers the core's own join path totals
     /// ([`DataRequest::PathTotals`]), applying every join and seed window
     /// exactly. Aggregate answers cannot be corrected locally. Left out,

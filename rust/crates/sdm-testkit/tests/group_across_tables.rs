@@ -35,7 +35,7 @@ mod groups;
 mod sales;
 
 use groups::{ANCHOR_NS, DAY_NS};
-use sales::{Asked, SPEND};
+use sales::{Asked, Run, SPEND};
 
 /// Every source a group is asked on.
 const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
@@ -610,5 +610,104 @@ fn the_labels_at_an_anchor_give_each_group_as_a_tuple_in_the_order_written() {
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(found, expected.map(|(g, l)| (g.to_owned(), l)), "{written}");
+    }
+}
+
+/// A source reading membership relations builds the group's rows itself:
+/// DuckDB and SQLite read one membership relation, by one scan, and never
+/// scan the sales' keys or a part's values, which a run building the rows
+/// in memory reads; the memory provider, which reads no membership
+/// relation, is sent none and scans them.
+///
+/// Assumptions:
+/// - DuckDB and SQLite declare `group_memberships`; the memory provider
+///   does not.
+/// - Only building the rows scans `sales.sale_id` beside other columns,
+///   `customers.gender` or `sale_promotions.promotion_id`; SQLite's other
+///   scans read dates, and one link column each, counted for unlinked rows.
+#[test]
+fn a_source_reading_membership_relations_builds_the_group_s_rows() {
+    let built_here = |requests: &[(String, String, bool, Vec<String>)]| {
+        requests.iter().any(|(kind, table, _, columns)| {
+            let reads = |column: &str| columns.iter().any(|c| c == column);
+            kind == "scan"
+                && match table.as_str() {
+                    "sales" => reads("sale_id") && columns.len() > 1,
+                    "customers" => reads("gender"),
+                    "sale_promotions" => reads("promotion_id"),
+                    _ => false,
+                }
+        })
+    };
+    let shops = [
+        Asked::genders_and_promotions(&BOTH),
+        Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]),
+    ];
+    for asked in &shops {
+        for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory"]) {
+            let requests = run.requests();
+            let members = requests
+                .iter()
+                .filter(|(kind, _, membership, _)| kind == "scan" && *membership)
+                .count();
+            let pushed = run.source != "memory";
+            assert_eq!(
+                (members, built_here(&requests)),
+                (usize::from(pushed), !pushed),
+                "{} {}: {requests:?}",
+                run.source,
+                asked.query
+            );
+        }
+    }
+}
+
+/// Both routes give the same rows: on the bridge shop, whose sale 4 has no
+/// promotion, the sources that build the group's rows (DuckDB, SQLite)
+/// send the same groups, membership rows, sales and labels as the runs
+/// that build them in memory (frames, the memory provider), row by row,
+/// and say the same of the parts.
+///
+/// Assumptions:
+/// - Asked at 2024-03-31, so sale 5 is in the inputs too.
+/// - Frames build the rows in memory, as the memory provider does.
+#[test]
+fn both_routes_give_the_same_rows_row_by_row() {
+    let asked = Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]);
+    type Rows = (
+        Vec<(String, String, f64)>,
+        Vec<Vec<(String, String)>>,
+        Vec<Vec<(String, String, String, String, String)>>,
+        Vec<Vec<(String, String, String)>>,
+        BTreeSet<String>,
+    );
+    let rows = |run: &Run| -> Rows {
+        let read = asked.read(&run.payload);
+        let halves = ["context", "predict"];
+        let said = run
+            .warnings
+            .iter()
+            .filter(|w| w["code"] == "VALUE_ENTITY" || w["code"] == "UNLINKED_ROWS")
+            .map(|w| w.to_string())
+            .collect();
+        (
+            read.labels(),
+            halves.iter().map(|h| read.groups(h)).collect(),
+            halves.iter().map(|h| read.members(h)).collect(),
+            halves.iter().map(|h| read.sales(h)).collect(),
+            said,
+        )
+    };
+    let runs = asked.runs(A_MONTH_LATER, &SOURCES);
+    let expected = rows(&runs[0]);
+    assert!(!expected.2[1].is_empty(), "no membership row sent");
+    for run in &runs[1..] {
+        assert_eq!(
+            rows(run),
+            expected,
+            "{} against {}",
+            run.source,
+            runs[0].source
+        );
     }
 }

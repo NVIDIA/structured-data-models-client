@@ -684,6 +684,7 @@ mod tests {
                 group: None,
                 mask: None,
                 derived_time: None,
+                membership: None,
                 source: vec![name.into()],
             },
             columns: columns

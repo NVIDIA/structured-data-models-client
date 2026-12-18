@@ -68,12 +68,53 @@ pub struct Asked {
     bridge: bool,
 }
 
-/// What a materialize on one source gave: its payload, and its warnings,
-/// each as `{"code", "fields"}`.
+/// What a materialize on one source gave: its payload, its warnings, each
+/// as `{"code", "fields"}`, and the requests it read the source with, none
+/// on frames.
 pub struct Run {
     pub source: &'static str,
     pub payload: Value,
     pub warnings: Vec<Value>,
+    pub fetches: Vec<Value>,
+}
+
+impl Run {
+    /// Each request read, as `(kind, table's name parts joined by dots,
+    /// whether the table is a membership relation, the columns read)`.
+    pub fn requests(&self) -> Vec<(String, String, bool, Vec<String>)> {
+        self.fetches
+            .iter()
+            .map(|fetch| {
+                let request = &fetch["request"];
+                let table = &request["table"];
+                let source = table["source"]
+                    .as_array()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|p| p.as_str().unwrap_or(""))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .unwrap_or_default();
+                let columns = request["columns"]
+                    .as_array()
+                    .map(|columns| {
+                        columns
+                            .iter()
+                            .filter_map(|c| c.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    request["request"].as_str().unwrap_or("").to_owned(),
+                    source,
+                    !table["membership"].is_null(),
+                    columns,
+                )
+            })
+            .collect()
+    }
 }
 
 impl Asked {
@@ -321,6 +362,7 @@ impl Asked {
                             source,
                             payload,
                             warnings,
+                            fetches: Vec::new(),
                         };
                     }
                     "duckdb" => host::run(&given, &bases),
@@ -336,6 +378,7 @@ impl Asked {
                     source,
                     payload: materialized["payload"].clone(),
                     warnings: observed.warnings,
+                    fetches: observed.fetches,
                 }
             })
             .collect()
@@ -586,6 +629,21 @@ impl Read<'_> {
                 )
             })
             .collect()
+    }
+
+    /// The group rows sent in the payload's `half`, as `(anchor day,
+    /// group)`, sorted.
+    pub fn groups(&self, half: &str) -> Vec<(String, String)> {
+        let mut groups: Vec<(String, String)> = self
+            .rows(half, &self.groups)
+            .into_iter()
+            .map(|(anchor, row)| {
+                let parts: Vec<String> = self.parts.iter().map(|p| text(&row[p])).collect();
+                (anchor, parts.join(" "))
+            })
+            .collect();
+        groups.sort();
+        groups
     }
 
     /// The context examples, as `(group, anchor day, label)`, sorted.

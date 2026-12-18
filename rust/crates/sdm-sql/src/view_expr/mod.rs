@@ -268,6 +268,7 @@ pub fn answer(
             group: None,
             mask: None,
             derived_time: None,
+            membership: None,
         }),
     }
 }

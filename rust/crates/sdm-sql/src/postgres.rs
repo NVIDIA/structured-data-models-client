@@ -179,6 +179,7 @@ impl SqlDialect for Postgres {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            group_memberships: true,
             derived_times: true,
             join_paths: true,
             neighbor_lookback: false,

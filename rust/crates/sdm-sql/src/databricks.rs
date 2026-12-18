@@ -165,6 +165,7 @@ impl SqlDialect for Databricks {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            group_memberships: true,
             derived_times: true,
             join_paths: true,
             sample_rows: true,
