@@ -191,6 +191,15 @@ def test_unsupported_column_added_after_describe_is_not_read():
 def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
     made, numeric_source
 ):
+    """Postgres NUMERIC keys stay exact text through each copy of the
+    schema and through edits to its links and key; with no link, the query
+    is refused as naming no foreign key from orders to users.
+
+    Assumptions:
+    - Users are keyed by a NUMERIC that orders reference; ids pass 2**53.
+    - Postgres runs where `SDM_POSTGRES_TEST_DSN` is set; it skips here
+      otherwise.
+    """
     schema = _copies()[made](_described(numeric_source))
     assert schema['users']['user_id'].dtype == 'string'
     assert schema['orders']['user_id'].dtype == 'string'
@@ -212,7 +221,8 @@ def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
     schema.relationships = []
     assert_key_types()
     with pytest.raises(
-        StructuredDataError, match='No configured relationship path connects'
+        StructuredDataError,
+        match=r'No foreign key of table orders points at users\.user_id',
     ) as refused:
         materialize(schema, NUMERIC_IDS)
     assert refused.value.code == 'INVALID_REQUEST'
