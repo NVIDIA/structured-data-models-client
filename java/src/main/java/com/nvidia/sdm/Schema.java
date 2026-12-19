@@ -395,7 +395,8 @@ public final class Schema {
     List<Table> changed = new ArrayList<>(tables);
     changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
         table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
-        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns(), table.laterTimeColumns()));
+        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns(), table.laterTimeColumns(),
+        table.nullTimeRowsOrNull()));
     Schema result = new Schema(changed, relationships, source, conversionNotes);
     result.data = data;
     result.inference = inference;
@@ -646,7 +647,8 @@ public final class Schema {
    * This schema as the contract's {@code HeldSchema} (the structure design's fix A): each table by
    * its name, its source's relation, its columns' data types, meanings and what each meant before
    * the schema joined on it, with what the source said of each, its key, time column and repeated
-   * keys, and the links. Nothing the core answered earlier is merged in.
+   * keys and rows with no date where counted, and the links. Nothing the core answered earlier is
+   * merged in.
    */
   Map<String, Object> toHeld() {
     List<Object> written = new ArrayList<>();
@@ -679,6 +681,12 @@ public final class Schema {
         count.put("t", "u64");
         count.put("v", Long.toUnsignedString(table.duplicateKeysOrNull()));
         held.put("duplicate_keys", count);
+      }
+      if (table.nullTimeRowsOrNull() != null) {
+        Map<String, Object> count = new LinkedHashMap<>();
+        count.put("t", "u64");
+        count.put("v", Long.toUnsignedString(table.nullTimeRowsOrNull()));
+        held.put("null_time_rows", count);
       }
       written.add(held);
     }
@@ -816,6 +824,11 @@ public final class Schema {
     if (table.get("duplicate_keys") instanceof Map<?, ?> count) {
       duplicates = Long.parseUnsignedLong(String.valueOf(count.get("v")));
     }
+    // Rows with no date, where the core counted them; it forgets the count when the time column moves.
+    Long undated = null;
+    if (table.get("null_time_rows") instanceof Map<?, ?> count) {
+      undated = Long.parseUnsignedLong(String.valueOf(count.get("v")));
+    }
     return new Table(
         (String) table.get("name"),
         sourceName,
@@ -826,7 +839,8 @@ public final class Schema {
         duplicates,
         (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()),
         (List<String>) table.getOrDefault("unique_columns", List.of()),
-        (List<String>) table.getOrDefault("later_time_columns", List.of()));
+        (List<String>) table.getOrDefault("later_time_columns", List.of()),
+        undated);
   }
 
   /**

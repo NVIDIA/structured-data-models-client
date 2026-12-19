@@ -28,6 +28,13 @@ public final class Table {
   private final List<String> uniqueColumns;
   private final List<String> laterTimeColumns;
 
+  /**
+   * How many rows hold no value of its time column, where its source was described with keys
+   * checked and counts such rows itself ({@code count_rows} with {@code is_null}); null where not
+   * counted. Held, as Python holds {@code _null_time_rows}, for the core.
+   */
+  private final Long nullTimeRows;
+
   /** Where its types and key came from, as the schema that handed it out recorded it; null for none. */
   private final Marks marks;
 
@@ -63,6 +70,13 @@ public final class Table {
   Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn,
       String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns,
       List<String> uniqueColumns, List<String> laterTimeColumns) {
+    this(name, sourceName, columns, primaryKey, timeColumn, endTimeColumn, duplicateKeys, calculatedColumns,
+        uniqueColumns, laterTimeColumns, null);
+  }
+
+  Table(String name, String sourceName, List<Column> columns, List<String> primaryKey, String timeColumn,
+      String endTimeColumn, Long duplicateKeys, List<java.util.Map<String, Object>> calculatedColumns,
+      List<String> uniqueColumns, List<String> laterTimeColumns, Long nullTimeRows) {
     this.calculatedColumns = calculatedColumns.stream().map(java.util.Map::copyOf).toList();
     this.uniqueColumns = List.copyOf(uniqueColumns);
     this.laterTimeColumns = List.copyOf(laterTimeColumns);
@@ -73,6 +87,7 @@ public final class Table {
     this.timeColumn = timeColumn;
     this.endTimeColumn = endTimeColumn;
     this.duplicateKeys = duplicateKeys;
+    this.nullTimeRows = nullTimeRows;
     this.marks = null;
   }
 
@@ -85,6 +100,7 @@ public final class Table {
     this.timeColumn = table.timeColumn;
     this.endTimeColumn = table.endTimeColumn;
     this.duplicateKeys = table.duplicateKeys;
+    this.nullTimeRows = table.nullTimeRows;
     this.calculatedColumns = table.calculatedColumns;
     this.uniqueColumns = table.uniqueColumns;
     this.laterTimeColumns = table.laterTimeColumns;
@@ -184,6 +200,11 @@ public final class Table {
     return duplicateKeys;
   }
 
+  /** How many rows hold no value of its time column, as counted; null where not counted. */
+  Long nullTimeRowsOrNull() {
+    return nullTimeRows;
+  }
+
   @Override
   public boolean equals(Object other) {
     return other instanceof Table table
@@ -196,13 +217,14 @@ public final class Table {
         && Objects.equals(timeColumn, table.timeColumn)
         && laterTimeColumns.equals(table.laterTimeColumns)
         && Objects.equals(endTimeColumn, table.endTimeColumn)
-        && Objects.equals(duplicateKeys, table.duplicateKeys);
+        && Objects.equals(duplicateKeys, table.duplicateKeys)
+        && Objects.equals(nullTimeRows, table.nullTimeRows);
   }
 
   @Override
   public int hashCode() {
     return Objects.hash(name, sourceName, columns, primaryKey, uniqueColumns, timeColumn, laterTimeColumns,
-        endTimeColumn, duplicateKeys, calculatedColumns);
+        endTimeColumn, duplicateKeys, calculatedColumns, nullTimeRows);
   }
 
   @Override
