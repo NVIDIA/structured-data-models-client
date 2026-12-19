@@ -310,6 +310,12 @@ def _schema(
                 if definition.get('duplicate_keys') is None
                 else int(codec.decode_scalar(definition['duplicate_keys'])),
             ),
+            (
+                '_null_time_rows',
+                None
+                if definition.get('null_time_rows') is None
+                else int(codec.decode_scalar(definition['null_time_rows'])),
+            ),
             ('_schema', made),
         ):
             object.__setattr__(table, name, value)

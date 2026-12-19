@@ -247,6 +247,14 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             if duplicates is None
             else int(codec.decode_scalar(duplicates)),
         )
+        # The rows with no date the core counted, where it counted them;
+        # held for the core, which leaves them out as frames do.
+        undated = table.get('null_time_rows')
+        object.__setattr__(
+            table_shape,
+            '_null_time_rows',
+            None if undated is None else int(codec.decode_scalar(undated)),
+        )
         built[name] = table_shape
     links = relationships_of(described)
     # The core gave the schema's warnings as it assembled it; building the

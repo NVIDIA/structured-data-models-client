@@ -203,6 +203,12 @@ def _store(
             'duplicate_keys',
             None if repeated is None else int(codec.decode_scalar(repeated)),
         )
+        undated = given.get('null_time_rows')
+        object.__setattr__(
+            table,
+            '_null_time_rows',
+            None if undated is None else int(codec.decode_scalar(undated)),
+        )
         columns = {column['name']: column for column in given['columns']}
         for gone in [name for name in table.columns if name not in columns]:
             del table.columns[gone]

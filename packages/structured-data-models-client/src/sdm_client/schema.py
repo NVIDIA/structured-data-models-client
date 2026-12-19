@@ -1789,6 +1789,7 @@ def _copy_table(table: _T) -> _T:
         'time_column',
         'end_time_column',
         'duplicate_keys',
+        '_null_time_rows',
     ):
         object.__setattr__(copied, carried, getattr(table, carried, None))
     for column in copied.columns.values():

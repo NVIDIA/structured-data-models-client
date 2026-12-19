@@ -75,6 +75,9 @@ def held_schema(schema: Schema) -> dict[str, Any]:
         repeated = getattr(table, 'duplicate_keys', None)
         if repeated is not None:
             held['duplicate_keys'] = codec.integer('u64', int(repeated))
+        undated = getattr(table, '_null_time_rows', None)
+        if undated is not None:
+            held['null_time_rows'] = codec.integer('u64', int(undated))
         tables.append(held)
     return {
         'tables': tables,
