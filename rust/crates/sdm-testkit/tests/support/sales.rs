@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
+    ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
     TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -96,6 +96,32 @@ pub type Row = (Option<i64>, i64, Option<i64>, f64, Option<i64>);
 /// after an anchor.
 pub const SPEND: &str = "PREDICT SUM(sales.amount, 0, 30, days)";
 
+/// The labels of the customer's two groups, (F, 1) and (M, 2), asked at
+/// 2024-03-31: (F, 1) by its sales 3 (40, 2024-02-20) and 5 (160,
+/// 2024-03-11); (M, 2), an example from its one sale on 2024-02-10, by
+/// none.
+pub fn base_labels() -> Vec<(String, String, f64)> {
+    crate::groups::labelled(&[
+        ("F 1", "2023-12-02", 0.0),
+        ("F 1", "2024-01-01", 0.0),
+        ("F 1", "2024-01-31", 40.0),
+        ("F 1", "2024-03-01", 160.0),
+        ("M 2", "2024-03-01", 0.0),
+    ])
+}
+
+/// Membership rows as [`Read::members`] gives them.
+pub fn members<const N: usize>(
+    rows: [[&str; 5]; N],
+) -> Vec<(String, String, String, String, String)> {
+    rows.iter()
+        .map(|[a, b, c, d, e]| {
+            let text = |s: &str| s.to_owned();
+            (text(a), text(b), text(c), text(d), text(e))
+        })
+        .collect()
+}
+
 /// A query asked for its groups: its text, the groups as a frame's index
 /// column holds them, and whether the shop holds the bridge.
 pub struct Asked {
@@ -120,6 +146,13 @@ pub struct Asked {
     /// The bridge's rows with their channels, where the shop holds them
     /// ([`Asked::promotions_and_channels`]).
     channels: Option<Vec<Link>>,
+    /// `num_neighbors` as JSON text, where given ([`Asked::with_neighbors`]).
+    neighbors: Option<&'static str>,
+    /// The SQL type the sales' day sold is stored as ([`Asked::sold_as`]).
+    sold: &'static str,
+    /// A column whose values name groups, `(table, column)`, declared
+    /// categorical: in the frames' schema, and on a source by an edit.
+    categorical: Option<(&'static str, &'static str)>,
 }
 
 /// The shop's sales as [`SALES`] holds them.
@@ -332,6 +365,9 @@ impl Asked {
             rows: sales(),
             starts: STARTS,
             channels: None,
+            neighbors: None,
+            sold: "TIMESTAMP",
+            categorical: None,
         }
     }
 
@@ -388,6 +424,9 @@ impl Asked {
             rows: sales(),
             starts: STARTS,
             channels: Some(CHANNELS.to_vec()),
+            neighbors: None,
+            sold: "TIMESTAMP",
+            categorical: None,
         }
     }
 
@@ -466,7 +505,74 @@ impl Asked {
             rows: sales(),
             starts: STARTS,
             channels: None,
+            neighbors: None,
+            sold: "TIMESTAMP",
+            categorical: None,
         }
+    }
+
+    /// Each customer gender and sale amount's sales, counted, asked for
+    /// `groups`: a part of floats on the summed table itself.
+    pub fn genders_and_amounts(groups: &[(&str, f64)]) -> Asked {
+        let gender: ArrayRef = Arc::new(StringArray::from(
+            groups.iter().map(|g| g.0).collect::<Vec<_>>(),
+        ));
+        let amount: ArrayRef = Arc::new(Float64Array::from(
+            groups.iter().map(|g| g.1).collect::<Vec<_>>(),
+        ));
+        let index = StructArray::from(vec![
+            (Arc::new(Field::new("gender", DataType::Utf8, true)), gender),
+            (
+                Arc::new(Field::new("amount", DataType::Float64, true)),
+                amount,
+            ),
+        ]);
+        Asked {
+            query: "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH (customers.gender, sales.amount)"
+                .into(),
+            parts: vec![
+                ("customers".into(), "gender".into()),
+                ("sales".into(), "amount".into()),
+            ],
+            index: Arc::new(index),
+            bridge: false,
+            dated: false,
+            paid: PAID,
+            rows: sales(),
+            starts: STARTS,
+            channels: None,
+            neighbors: None,
+            sold: "TIMESTAMP",
+            categorical: Some(("sales", "amount")),
+        }
+    }
+
+    /// This query asked of the shop whose sales store the day sold as
+    /// `sql_type`, `DATE` or `VARCHAR`, in place of a `TIMESTAMP`: a date,
+    /// or its text, on every source and, for a date, on frames.
+    pub fn sold_as(mut self, sql_type: &'static str) -> Asked {
+        self.sold = sql_type;
+        self
+    }
+
+    /// This query asked with `num_neighbors` given as `sizes`, JSON text,
+    /// on frames and on every source.
+    pub fn with_neighbors(mut self, sizes: &'static str) -> Asked {
+        self.neighbors = Some(sizes);
+        self
+    }
+
+    /// The option values a frames call is given: `num_neighbors` where
+    /// asked, and `max_groups` where given.
+    fn values(&self, max_groups: Option<&str>) -> Option<Value> {
+        let mut values = serde_json::Map::new();
+        if let Some(sizes) = self.neighbors {
+            values.insert("num_neighbors".into(), serde_json::from_str(sizes).unwrap());
+        }
+        if let Some(most) = max_groups {
+            values.insert("max_groups".into(), json!(most.parse::<u64>().unwrap()));
+        }
+        (!values.is_empty()).then_some(Value::Object(values))
     }
 
     /// A payload of this query, read back by its group's tables.
@@ -539,7 +645,8 @@ impl Asked {
             ),
             format!(
                 "CREATE TABLE sales (sale_id BIGINT, customer_id BIGINT, promotion_id BIGINT, \
-                 amount DOUBLE, sold_at TIMESTAMP{paid})"
+                 amount DOUBLE, sold_at {}{paid})",
+                self.sold
             ),
             format!(
                 "INSERT INTO sales VALUES {}",
@@ -550,11 +657,23 @@ impl Asked {
                         .map(|(at, (id, customer, promotion, amount, sold))| {
                             let null = |v: Option<String>| v.unwrap_or_else(|| "NULL".to_owned());
                             let paid = self.paid.get(at).copied().or(*sold).unwrap_or(0);
+                            // A literal `-0.0` is a decimal, which has no
+                            // negative zero: the text cast keeps the sign.
+                            let amount = match *amount == 0.0 && amount.is_sign_negative() {
+                                true => "CAST('-0.0' AS DOUBLE)".to_owned(),
+                                false => format!("{amount:?}"),
+                            };
                             format!(
-                                "({}, {customer}, {}, {amount:?}, {}{})",
+                                "({}, {customer}, {}, {amount}, {}{})",
                                 null(id.map(|i| i.to_string())),
                                 null(promotion.map(|p| p.to_string())),
-                                null(sold.map(day)),
+                                null(sold.map(|at| match self.sold {
+                                    "DATE" => format!("CAST({} AS DATE)", day(at)),
+                                    "VARCHAR" => {
+                                        format!("strftime({}, '%Y-%m-%d %H:%M:%S')", day(at))
+                                    }
+                                    _ => day(at),
+                                })),
                                 dated(paid)
                             )
                         })
@@ -632,6 +751,14 @@ impl Asked {
         given.input.setup = Some(setup);
         given.input.pql = self.query.clone();
         given.input.materialize.max_groups = max_groups.map(|m| case::Written(m.into()));
+        given.input.materialize.num_neighbors = self.neighbors.map(|n| case::AsWritten(n.into()));
+        if let Some((table, column)) = self.categorical {
+            given.input.edits = Some(vec![case::Edit::SetStype {
+                table: case::Name(table.into()),
+                column: case::Name(column.into()),
+                stype: case::Name("categorical".into()),
+            }]);
+        }
         let core = given.core.as_mut().unwrap();
         let primary_keys: serde_json::Map<String, Value> = keys
             .iter()
@@ -685,7 +812,11 @@ impl Asked {
 
     /// A materialize of this query at `anchor_ns` on each of `sources`
     /// (`frames`, `duckdb`, `sqlite`, `memory`, and `memory_full`, the
-    /// memory provider answering the group in full).
+    /// memory provider answering the group in full). Also, the run
+    /// building a group's membership rows itself: from one scan of the
+    /// membership relation, keys left uncounted (`duckdb_stage1`,
+    /// `sqlite_stage1`), or from its own reads of the tables, DuckDB
+    /// declaring no membership relation (`duckdb_own_reads`).
     pub fn runs(&self, anchor_ns: i64, sources: &[&'static str]) -> Vec<Run> {
         let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
         sources
@@ -694,7 +825,7 @@ impl Asked {
                 let given = self.case(anchor_ns, None);
                 let observed = match source {
                     "frames" => {
-                        let (mut steps, warnings) = frames::steps_warned(
+                        let (mut steps, warnings) = frames::steps_given(
                             graph(
                                 self.bridge,
                                 self.dated,
@@ -702,9 +833,12 @@ impl Asked {
                                 &self.rows,
                                 &self.starts,
                                 self.channels.as_deref(),
+                                self.sold,
+                                self.categorical,
                             ),
                             &self.call(anchor_ns),
                             &self.index(),
+                            self.values(None).as_ref(),
                         );
                         return Run {
                             source,
@@ -723,6 +857,11 @@ impl Asked {
                         &crate::groups::grouping_source(&given, &bases),
                         &layer::root(),
                     ),
+                    "duckdb_stage1" => host::run(&keys_unchecked(given), &bases),
+                    "sqlite_stage1" => {
+                        host::run_sqlite(&keys_unchecked(given), &bases, &repository())
+                    }
+                    "duckdb_own_reads" => host::run_declaring(&given, &bases, &no_memberships()),
                     other => panic!("no source {other}"),
                 }
                 .unwrap();
@@ -755,8 +894,7 @@ impl Asked {
                 let given = self.case(ANCHOR_NS, max_groups);
                 let observed = match source {
                     "frames" => {
-                        let values = max_groups
-                            .map(|most| json!({"max_groups": most.parse::<u64>().unwrap()}));
+                        let values = self.values(max_groups);
                         let refused = frames::refusal_given(
                             graph(
                                 self.bridge,
@@ -765,6 +903,8 @@ impl Asked {
                                 &self.rows,
                                 &self.starts,
                                 self.channels.as_deref(),
+                                self.sold,
+                                self.categorical,
                             ),
                             &self.call(ANCHOR_NS),
                             &self.index(),
@@ -809,6 +949,32 @@ impl Asked {
     }
 }
 
+/// `given` with its tables' keys left uncounted: a source then serves no
+/// group's membership rows, and the run holds them from one scan.
+fn keys_unchecked(mut given: Case) -> Case {
+    given
+        .core
+        .as_mut()
+        .unwrap()
+        .describe_source
+        .as_mut()
+        .unwrap()
+        .check_keys = false;
+    given
+}
+
+/// What the DuckDB provider declares, but no membership relation: the run
+/// builds a group's membership rows from its own reads of the tables.
+fn no_memberships() -> sdm_contract::data::ProviderCapabilities {
+    let mut declared = sdm_testkit::sql_source::SqlSource::of("duckdb")
+        .provider()
+        .unwrap()
+        .capabilities;
+    declared.group_memberships = false;
+    declared.group_member_reads = false;
+    declared
+}
+
 /// A refusal's field as a source's run records it: a text as it is, a
 /// number as its digits.
 fn shown(detail: &sdm_contract::Detail) -> String {
@@ -825,11 +991,28 @@ pub fn labels(query: &str, bridge: bool, anchor_ns: i64) -> RecordBatch {
     let call = json!({"query": query, "size": 10, "max_iterations": 1,
         "anchor_time": {"t": "ts", "v": anchor_ns.to_string(), "unit": "ns", "zone": null},
         "anchor_entity": false, "seed": null, "unseeded": false});
-    frames::labels(graph(bridge, false, &PAID, &sales(), &STARTS, None), &call)
+    frames::labels(
+        graph(
+            bridge,
+            false,
+            &PAID,
+            &sales(),
+            &STARTS,
+            None,
+            "TIMESTAMP",
+            None,
+        ),
+        &call,
+    )
 }
 
 /// The shop as a frame graph, the bridge where asked, dated where asked
-/// ([`Asked::dated`]), its sales paid on `paid`.
+/// ([`Asked::dated`]), its sales paid on `paid` and their day sold stored
+/// as `sold` ([`Asked::sold_as`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each a way the shop is held: its rows, dates, links and types"
+)]
 fn graph(
     bridge: bool,
     dated: bool,
@@ -837,9 +1020,20 @@ fn graph(
     rows: &[Row],
     starts: &[i64],
     channels: Option<&[Link]>,
+    sold: &str,
+    categorical: Option<(&str, &str)>,
 ) -> sdm_host::Attachment {
-    shop(bridge, dated, paid, rows, starts, channels).graph(|schema| {
+    shop(bridge, dated, paid, rows, starts, channels, sold).graph(|schema| {
         for table in schema["tables"].as_array_mut().unwrap() {
+            if let Some((name, column)) = categorical
+                && table["name"] == name
+            {
+                for held in table["columns"].as_array_mut().unwrap() {
+                    if held["name"] == column {
+                        held["stype"] = json!("categorical");
+                    }
+                }
+            }
             let (key, time) = match table["name"].as_str().unwrap() {
                 "customers" => ("customer_id", None),
                 "promotions" => ("promotion_id", dated.then_some("starts")),
@@ -883,7 +1077,8 @@ fn link(child: (&str, &str), parent: (&str, &str)) -> Value {
 }
 
 /// The shop's rows as frames, the bridge where asked, dated where asked,
-/// its sales paid on `paid`.
+/// its sales paid on `paid`, a sale past them paid on its day sold, as a
+/// source's are; the day sold a date where `sold` is `DATE`.
 fn shop(
     bridge: bool,
     dated: bool,
@@ -891,6 +1086,7 @@ fn shop(
     rows: &[Row],
     starts: &[i64],
     channels: Option<&[Link]>,
+    sold: &str,
 ) -> Frames {
     let ints = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
     let texts = |values: Vec<&str>| Arc::new(StringArray::from(values)) as ArrayRef;
@@ -938,13 +1134,38 @@ fn shop(
         "starts",
         starts,
     );
+    let (sold_field, sold_days): (Field, ArrayRef) = match sold {
+        "DATE" => (
+            Field::new("sold_at", DataType::Date32, true),
+            Arc::new(Date32Array::from(
+                rows.iter()
+                    .map(|s| {
+                        s.4.map(|d| i32::try_from((ANCHOR_NS + d * DAY_NS) / DAY_NS).unwrap())
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        ),
+        _ => (
+            time("sold_at"),
+            Arc::new(TimestampNanosecondArray::from(
+                rows.iter()
+                    .map(|s| s.4.map(|d| ANCHOR_NS + d * DAY_NS))
+                    .collect::<Vec<_>>(),
+            )),
+        ),
+    };
+    let paid: Vec<i64> = rows
+        .iter()
+        .enumerate()
+        .map(|(at, s)| paid.get(at).copied().or(s.4).unwrap_or(0))
+        .collect();
     let sales = dated_batch(
         vec![
             int("sale_id"),
             int("customer_id"),
             int("promotion_id"),
             Field::new("amount", DataType::Float64, true),
-            time("sold_at"),
+            sold_field,
         ],
         vec![
             Arc::new(Int64Array::from(
@@ -957,14 +1178,10 @@ fn shop(
             Arc::new(Float64Array::from(
                 rows.iter().map(|s| s.3).collect::<Vec<_>>(),
             )),
-            Arc::new(TimestampNanosecondArray::from(
-                rows.iter()
-                    .map(|s| s.4.map(|d| ANCHOR_NS + d * DAY_NS))
-                    .collect::<Vec<_>>(),
-            )),
+            sold_days,
         ],
         "paid_at",
-        &paid[..rows.len().min(paid.len())],
+        &paid,
     );
     let mut tables = vec![
         ("customers", customers),
@@ -1164,7 +1381,8 @@ impl Read<'_> {
     /// The membership rows sent in the payload's `half`, as `(anchor day,
     /// the example's group, the row's group, amount of the sale it links,
     /// day it is dated)`, sorted: each link read as the payload writes it,
-    /// the key of the row it names in the same example.
+    /// the key of the row it names in the same example; the row's group
+    /// `-` where its link is blank, its group not sent with the example.
     pub fn members(&self, half: &str) -> Vec<(String, String, String, String, String)> {
         let groups = self.shown_groups(half);
         let examples: BTreeMap<String, String> = cells(&self.payload[half]["instance_table"])
@@ -1193,10 +1411,14 @@ impl Read<'_> {
                 let example = text(&row["instance_id"]);
                 let group = &row[names::MEMBER_GROUP];
                 let sale = &row[names::MEMBER_ROW];
+                let group = match group.is_null() {
+                    true => "-".to_owned(),
+                    false => groups[&(example.clone(), text(group))].clone(),
+                };
                 (
                     anchor,
                     examples[&example].clone(),
-                    groups[&(example.clone(), text(group))].clone(),
+                    group,
                     sales[&(example, text(sale))].clone(),
                     day(&row[&self.date()]),
                 )
@@ -1204,6 +1426,164 @@ impl Read<'_> {
             .collect();
         members.sort();
         members
+    }
+
+    /// The payload as frames and every source send it alike: the request
+    /// but its halves and the keys a source numbers itself
+    /// (`client_generated_keys`); each related table's columns but its own
+    /// key, which frames send as held and a source as a row number; the
+    /// links between tables; and each half's examples ([`Read::examples`]).
+    pub fn alike(&self) -> Value {
+        let schema = &self.payload["schema"];
+        let tables: serde_json::Map<String, Value> = schema["related_tables"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, table)| {
+                let mut columns = table["columns"].as_object().unwrap().clone();
+                columns.retain(|column, _| table["primary_key"][1] != column.as_str());
+                (name.clone(), Value::Object(columns))
+            })
+            .collect();
+        let mut links: Vec<(String, String, String)> = schema["relationships"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| {
+                let named = |field: &Value| field.as_str().unwrap_or("").to_owned();
+                (
+                    named(&link["source_table"]),
+                    named(&link["source_columns"][0]),
+                    named(&link["target_table"]),
+                )
+            })
+            .collect();
+        links.sort();
+        let mut request = self.payload.as_object().unwrap().clone();
+        for part in ["schema", "context", "predict", "client_generated_keys"] {
+            request.remove(part);
+        }
+        json!({
+            "request": request,
+            "examples": schema["instance_table"],
+            "tables": tables,
+            "links": links,
+            "context": self.examples("context"),
+            "predict": self.examples("predict"),
+        })
+    }
+
+    /// Each example of the payload's `half`, in order: its row but its id,
+    /// and each table's rows sent with it ([`Read::seen`]), sorted.
+    pub fn examples(&self, half: &str) -> Vec<(Value, BTreeMap<String, Vec<String>>)> {
+        let sent = &self.payload[half];
+        let tables: BTreeMap<String, Vec<BTreeMap<String, Value>>> = sent["related_tables"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, table)| (name.clone(), cells(table)))
+            .collect();
+        cells(&sent["instance_table"])
+            .into_iter()
+            .map(|mut example| {
+                let id = example.remove("instance_id").unwrap();
+                let rows = tables
+                    .iter()
+                    .map(|(name, rows)| {
+                        let mut seen: Vec<String> = rows
+                            .iter()
+                            .filter(|row| row["instance_id"] == id)
+                            .map(|row| self.seen(&tables, name, row))
+                            .collect();
+                        seen.sort();
+                        (name.clone(), seen)
+                    })
+                    .filter(|(_, seen)| !seen.is_empty())
+                    .collect();
+                (json!(example), rows)
+            })
+            .collect()
+    }
+
+    /// `row` of `table` as JSON text, as frames and sources send it alike:
+    /// its own key left out but a group's, and each link in place of the
+    /// row it names among the same example's rows of `tables`, read so in
+    /// turn, null where it names none.
+    fn seen(
+        &self,
+        tables: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+        table: &str,
+        row: &BTreeMap<String, Value>,
+    ) -> String {
+        let schema = &self.payload["schema"];
+        let key = |table: &str| schema["related_tables"][table]["primary_key"][1].clone();
+        let mut seen = serde_json::Map::new();
+        for (column, cell) in row {
+            if column == "instance_id" || (key(table) == column.as_str() && table != self.groups) {
+                continue;
+            }
+            let target = schema["relationships"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|link| link["source_table"] == table && link["source_columns"][0] == *column)
+                .and_then(|link| link["target_table"].as_str());
+            let value = match target {
+                Some(target) => tables
+                    .get(target)
+                    .and_then(|rows| {
+                        rows.iter().find(|named| {
+                            named["instance_id"] == row["instance_id"]
+                                && named.get(key(target).as_str().unwrap()) == Some(cell)
+                        })
+                    })
+                    .map_or(Value::Null, |named| {
+                        Value::String(self.seen(tables, target, named))
+                    }),
+                None => cell.clone(),
+            };
+            seen.insert(column.clone(), value);
+        }
+        Value::Object(seen).to_string()
+    }
+
+    /// Each value of a time column sent in the payload's `half` that is
+    /// after its example's date, as `(anchor day, table, column, day)`:
+    /// none where the example sees nothing from after its date.
+    pub fn after_their_example(&self, half: &str) -> Vec<(String, String, String, String)> {
+        let schema = &self.payload["schema"]["related_tables"];
+        let examples: BTreeMap<String, String> = cells(&self.payload[half]["instance_table"])
+            .into_iter()
+            .map(|row| {
+                let anchor = row["__kumo_anchor_time"].as_str().unwrap().to_owned();
+                (text(&row["instance_id"]), anchor)
+            })
+            .collect();
+        let mut after = Vec::new();
+        for (table, sent) in self.payload[half]["related_tables"].as_object().unwrap() {
+            for row in cells(sent) {
+                let anchor = &examples[&text(&row["instance_id"])];
+                for (column, cell) in &row {
+                    let dated = schema[table]["columns"][column]["stype"] == "timestamp";
+                    if let (true, Some(at)) = (dated, cell.as_str())
+                        && at > anchor.as_str()
+                    {
+                        after.push((
+                            anchor[..10].to_owned(),
+                            table.clone(),
+                            column.clone(),
+                            at.to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        after
+    }
+
+    /// How many membership rows the payload's `half` sends.
+    pub fn member_count(&self, half: &str) -> usize {
+        self.rows(half, &self.members).len()
     }
 
     /// The membership rows sent in the payload's `half`, as `(anchor day,

@@ -316,6 +316,9 @@ pub(crate) async fn extract(
         asker.fold(read);
     }
     let asked = asked(&target_query, &plan)?;
+    if let Some(entity) = graph.table(&asked.entity_table) {
+        asker.scores_entities_of(&entity.source);
+    }
     for warning in super::routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
     }
@@ -323,6 +326,7 @@ pub(crate) async fn extract(
         asker,
         inputs.frames.as_ref(),
         &graph,
+        &inputs.description,
         &plan.references,
         &super::routed_links(&plan),
         &super::climbed(&asked.target),
@@ -576,7 +580,11 @@ pub(crate) async fn extract(
     } else if let Some(keys) = explicit {
         let seeds = key_set(asker, sample::seeds(keys, vec![])?)?;
         let request = sample::by_pkey(entity, columns, seeds, false)?;
-        times.read(asker, entity, one_batch(&ask(asker, request).await?)?)?
+        times.read(
+            asker,
+            entity,
+            one_batch(&ask(&asker.entity_rows(), request).await?)?,
+        )?
     } else {
         let mut filters = vec![Filter::NotNull { column: key.into() }];
         if let Some(time) = &entity.time_column {
@@ -589,7 +597,7 @@ pub(crate) async fn extract(
             entity,
             one_batch(
                 &ask(
-                    asker,
+                    &asker.entity_rows(),
                     DataRequest::SampleEntities {
                         table: entity.source.clone(),
                         key: vec![key.into()],

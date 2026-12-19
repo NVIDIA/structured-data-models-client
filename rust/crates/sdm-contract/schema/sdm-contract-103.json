@@ -17540,6 +17540,7 @@
         "not_finite",
         "past_int64",
         "column_time_past_nanoseconds",
+        "payload_time_past_nanoseconds",
         "lag_negative",
         "lag_not_whole",
         "lag_not_a_number",

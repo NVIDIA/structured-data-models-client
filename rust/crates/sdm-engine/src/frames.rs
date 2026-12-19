@@ -6,6 +6,7 @@
 //! and DF-1 adjacency, with RS-3 draws owned by its caller's checkpoint.
 //! No provider, SQL renderer or host callback participates in this walk.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -107,8 +108,12 @@ struct Table {
     /// value names, as `index` holds the key's.
     unique: BTreeMap<String, BTreeMap<Key, usize>>,
     missing_time: BTreeSet<Key>,
-    /// Original instants in nanoseconds; cuts use their floor seconds.
+    /// Original instants in nanoseconds; windows compare their floor
+    /// seconds, a sampling cut the instants themselves.
     time: Option<Vec<Option<i64>>>,
+    /// Where the table has a time: each row's place in the order a sampling
+    /// cut keeps rows of one instant in ([`tie_ranks`]).
+    tie: Option<Vec<u32>>,
     /// Each later date's instants, by its column, which a window may count by.
     later: BTreeMap<String, Vec<Option<i64>>>,
     bounds: Option<(Option<i64>, Option<i64>)>,
@@ -208,8 +213,11 @@ impl DroppedRows {
 }
 
 /// Normalize the already typed input, not a native-language date parser.
-/// Graph sanitization reads every timestamp before applying row masks.
-fn timestamps(rows: RecordBatch) -> Result<RecordBatch, CoreError> {
+/// Graph sanitization reads every timestamp before applying row masks. A
+/// column that is none of the table's `times` and holds a time past what
+/// nanoseconds hold is kept as given, as a source's is: the payload refuses
+/// such a time where it sends one.
+fn timestamps(rows: RecordBatch, times: &[&str]) -> Result<RecordBatch, CoreError> {
     let mut fields = Vec::with_capacity(rows.num_columns());
     let mut columns = Vec::with_capacity(rows.num_columns());
     for (field, array) in rows.schema().fields().iter().zip(rows.columns()) {
@@ -245,16 +253,23 @@ fn timestamps(rows: RecordBatch) -> Result<RecordBatch, CoreError> {
                     .map(|value| {
                         Instant::from_count(value, *unit)
                             .to_count(TimeUnit::Nanosecond, field.name())
-                            // The frozen frame route refuses these as
-                            // INVALID_REQUEST with native date wording,
-                            // rather than the shared provider range code.
-                            // Its lossless wide constructor stays admitted;
-                            // that materializer family remains unfinished.
-                            .map_err(|_| crate::not_yet("frame_wide_timestamps"))
                     })
                     .transpose()
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>();
+        let nanos = match nanos {
+            Ok(nanos) => nanos,
+            Err(_) if !times.contains(&field.name().as_str()) => {
+                fields.push(field.as_ref().clone());
+                columns.push(Arc::clone(array));
+                continue;
+            }
+            // The frozen frame route refuses these as INVALID_REQUEST with
+            // native date wording, rather than the shared provider range
+            // code. Its lossless wide constructor stays admitted; that
+            // materializer family remains unfinished.
+            Err(_) => return Err(crate::not_yet("frame_wide_timestamps")),
+        };
         fields.push(
             field
                 .as_ref()
@@ -447,7 +462,14 @@ impl Snapshot {
                     })?;
                 }
             }
-            let rows = timestamps(rows)?;
+            let times: Vec<&str> = table
+                .time_column
+                .iter()
+                .chain(&table.later_time_columns)
+                .chain(&table.end_time_column)
+                .map(String::as_str)
+                .collect();
+            let rows = timestamps(rows, &times)?;
             let time = table
                 .time_column
                 .as_ref()
@@ -583,6 +605,24 @@ impl Snapshot {
                 let values = valid.iter().filter_map(|&row| time[row]);
                 (values.clone().min(), values.max())
             });
+            let tie = match &time {
+                Some(_) => {
+                    let keys = match (&table.primary_key, &identity) {
+                        (Some(_), Some(identity)) => Some(&identity.values),
+                        (Some(key), None) => Some(named(&rows, key)?),
+                        (None, _) => None,
+                    };
+                    Some(tie_ranks(
+                        table,
+                        &rows,
+                        &valid,
+                        keys,
+                        key_encoding,
+                        &encodings,
+                    ))
+                }
+                None => None,
+            };
             tables.insert(
                 table.name.clone(),
                 Table {
@@ -592,6 +632,7 @@ impl Snapshot {
                     unique: BTreeMap::new(),
                     missing_time,
                     time,
+                    tie,
                     later,
                     bounds,
                     key_encoding,
@@ -1504,15 +1545,29 @@ impl Snapshot {
                         FrameNeighbor::Count(count) => {
                             if let Some(times) = &self.tables[to].time {
                                 let anchor = anchors[batch];
+                                let tie = self.tables[to].tie.as_deref().unwrap_or_default();
+                                let rank = |row: usize| tie.get(row).copied().unwrap_or(u32::MAX);
                                 let end = group.partition_point(|&row| {
                                     times[row].is_some_and(|time| {
                                         time.div_euclid(NANOS_PER_SECOND)
                                             <= anchor.div_euclid(NANOS_PER_SECOND)
                                     })
                                 });
-                                latest_eligible(end, count, |position| {
-                                    times[group[position]].is_some_and(|time| time <= anchor)
-                                })
+                                let instant = |position: usize| times[group[position]];
+                                latest_eligible(
+                                    end,
+                                    count,
+                                    |position| instant(position).is_some_and(|time| time <= anchor),
+                                    |position| {
+                                        instant(position)
+                                            .map(|time| time.div_euclid(NANOS_PER_SECOND))
+                                    },
+                                    |a, b| {
+                                        instant(b)
+                                            .cmp(&instant(a))
+                                            .then(rank(group[a]).cmp(&rank(group[b])))
+                                    },
+                                )
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {
@@ -1577,19 +1632,130 @@ impl Snapshot {
     }
 }
 
-fn latest_eligible(end: usize, count: i64, mut eligible: impl FnMut(usize) -> bool) -> Vec<usize> {
+/// The positions below `end` of the newest `count` rows `eligible` keeps
+/// (every one for a negative count), in position order, as a source keeps
+/// them (`sample::tie_break`): the latest instant first, then by `newer`,
+/// which orders rows of one instant by key. Positions hold rows in the
+/// order of their whole `second`, so the scan ends at the first second
+/// before the one the last row kept is in.
+fn latest_eligible(
+    end: usize,
+    count: i64,
+    mut eligible: impl FnMut(usize) -> bool,
+    second: impl Fn(usize) -> Option<i64>,
+    newer: impl Fn(usize, usize) -> Ordering,
+) -> Vec<usize> {
     let limit = if count < 0 {
         usize::MAX
     } else {
         count as usize
     };
-    let mut selected: Vec<usize> = (0..end)
-        .rev()
-        .filter(|&position| eligible(position))
-        .take(limit)
-        .collect();
-    selected.reverse();
-    selected
+    let mut kept = Vec::new();
+    let mut cut = None;
+    for position in (0..end).rev() {
+        if cut.is_some_and(|cut| second(position) < cut) {
+            break;
+        }
+        if !eligible(position) {
+            continue;
+        }
+        kept.push(position);
+        if kept.len() == limit {
+            cut = Some(second(position));
+        }
+    }
+    kept.sort_by(|&a, &b| newer(a, b));
+    kept.truncate(limit);
+    kept.sort_unstable();
+    kept
+}
+
+/// Each row's place among the `valid` rows of `table` in the order a source
+/// keeps rows of one instant in at a sampling cut (`sample::tie_break`):
+/// by the key `keys`, the smaller first, a key of several columns part by
+/// part; a table with no key by each of its other columns in name order,
+/// but its time and lists, the smaller first. A missing value comes last;
+/// a column whose values are not read as keys is left out. Rows this
+/// cannot tell apart keep the table's order.
+fn tie_ranks(
+    table: &crate::graph::Table,
+    rows: &RecordBatch,
+    valid: &[usize],
+    keys: Option<&ArrayRef>,
+    key_encoding: Option<StringEncoding>,
+    strings: &BTreeMap<String, StringEncoding>,
+) -> Vec<u32> {
+    let columns: Vec<(Vec<Option<Key>>, bool)> = match (keys, &table.primary_key) {
+        (Some(keys), Some(key)) => encoded_keys(keys, key_encoding)
+            .map(|values| {
+                let folded = key.starts_with(sdm_contract::names::FOLDED_PREFIX);
+                vec![(values, folded)]
+            })
+            .unwrap_or_default(),
+        _ => {
+            let mut names: Vec<&str> = table
+                .columns
+                .iter()
+                .filter(|c| {
+                    Some(&c.name) != table.time_column.as_ref()
+                        && !matches!(
+                            c.dtype,
+                            sdm_contract::ops::Dtype::Floatlist
+                                | sdm_contract::ops::Dtype::Intlist
+                                | sdm_contract::ops::Dtype::Stringlist
+                        )
+                })
+                .map(|c| c.name.as_str())
+                .collect();
+            names.sort_unstable();
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    let array = rows.column_by_name(name)?;
+                    let values = encoded_keys(array, strings.get(name).copied()).ok()?;
+                    Some((values, false))
+                })
+                .collect()
+        }
+    };
+    let mut order = valid.to_vec();
+    order.sort_by(|&a, &b| {
+        columns
+            .iter()
+            .map(|(values, folded)| match (&values[a], &values[b]) {
+                (Some(a), Some(b)) => key_order(a, b, *folded),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    });
+    let mut ranks = vec![u32::MAX; rows.num_rows()];
+    for (place, row) in order.into_iter().enumerate() {
+        ranks[row] = u32::try_from(place).unwrap_or(u32::MAX);
+    }
+    ranks
+}
+
+/// Two keys of one column by value: numbers whatever their kind, text by
+/// its bytes, a folded key of several columns part by part
+/// ([`crate::fold::order`]).
+fn key_order(a: &Key, b: &Key, folded: bool) -> Ordering {
+    let number = |key: &Key| match key {
+        Key::Int(value) => *value as f64,
+        Key::Decimal { value, scale } => *value as f64 / 10f64.powi(i32::from(*scale)),
+        Key::Float(bits) => f64::from_bits(*bits),
+        Key::Text(_) => f64::NAN,
+    };
+    match (a, b) {
+        (Key::Text(a), Key::Text(b)) if folded => crate::fold::order(a, b),
+        (Key::Text(a), Key::Text(b)) => a.cmp(b),
+        (Key::Int(a), Key::Int(b)) => a.cmp(b),
+        (Key::Text(_), _) => Ordering::Greater,
+        (_, Key::Text(_)) => Ordering::Less,
+        _ => number(a).total_cmp(&number(b)),
+    }
 }
 
 #[cfg(test)]
@@ -1599,11 +1765,44 @@ mod performance_tests {
     #[test]
     fn bounded_neighbors_stop_after_the_requested_eligible_rows() {
         let mut inspected = 0;
-        let selected = latest_eligible(1_000_000, 2, |position| {
-            inspected += 1;
-            position % 2 == 0
-        });
+        let selected = latest_eligible(
+            1_000_000,
+            2,
+            |position| {
+                inspected += 1;
+                position % 2 == 0
+            },
+            |position| Some(position as i64),
+            |a, b| b.cmp(&a),
+        );
         assert_eq!(selected, [999_996, 999_998]);
         assert_eq!(inspected, 4);
+    }
+
+    /// Of rows of one second, the later instant is kept first, then of rows
+    /// of one instant the smaller key, whatever their positions.
+    ///
+    /// Assumptions:
+    /// - Positions 0 to 4 hold instants of 1.0 s, 2.25 s, 2.75 s, 2.5 s and
+    ///   2.5 s (written in milliseconds), keys 5, 4, 3, 2 and 1; all
+    ///   eligible.
+    /// - Counted by hand: kept two, 2.75 s (position 2) then the 2.5 s row
+    ///   of key 1 (position 4); kept three, also key 2's (position 3).
+    #[test]
+    fn a_tie_keeps_the_later_instant_then_the_smaller_key() {
+        let instants = [1_000, 2_250, 2_750, 2_500, 2_500];
+        let keys = [5, 4, 3, 2, 1];
+        let kept = |count| {
+            latest_eligible(
+                5,
+                count,
+                |_| true,
+                |at| Some(instants[at] / 1_000),
+                |a, b| instants[b].cmp(&instants[a]).then(keys[a].cmp(&keys[b])),
+            )
+        };
+
+        assert_eq!(kept(2), [2, 4]);
+        assert_eq!(kept(3), [2, 3, 4]);
     }
 }

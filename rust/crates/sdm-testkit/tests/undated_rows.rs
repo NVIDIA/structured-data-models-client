@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A row whose first time column holds no date, on a source: left out of
-//! every read, as frames leave it out of their graph, and said as frames
-//! say it, also where a window counts by a later date of its table.
+//! every read of it as a summed or linked row, as frames leave it out of
+//! their graph, and said as frames say it, also where a window counts by a
+//! later date of its table. An entity's own such row is still scored, as
+//! before such rows were left out.
 
 use std::path::Path;
 
@@ -391,4 +393,349 @@ fn a_table_whose_rows_all_hold_a_date_is_read_as_before() {
         "path_totals",
     ];
     assert_eq!(kinds(&observed), [&described[..], &run[..]].concat());
+}
+
+/// The contract cases of an entity whose own date is empty: the shop's
+/// users dated by `signup`, user 0's empty, asked for users 0 and 1 with
+/// each user anchored at its own date.
+const NO_SIGNUP: [&str; 2] = [
+    "sample.anchor-entity.null-time.json",
+    "sample.anchor-entity.null-time.prediction-time.json",
+];
+
+/// The contract case `name` of slice S1, run through `predict` on DuckDB
+/// or, where `sqlite`, SQLite: what the host saw.
+fn contract_run(name: &str, sqlite: bool) -> Observed {
+    let path = repository().join("contract/cases/s1").join(name);
+    let given = sdm_testkit::case::load(&[path]).unwrap().remove(0).case;
+    if sqlite {
+        host::run_sqlite(&given, &shop(), &repository()).unwrap()
+    } else {
+        host::run(&given, &shop()).unwrap()
+    }
+}
+
+/// The rows of a payload's table `rows`, each as its column values by
+/// name; none where the payload sends no such table.
+fn rows_in(rows: &Value) -> Vec<serde_json::Map<String, Value>> {
+    if rows.is_null() {
+        return Vec::new();
+    }
+    let columns: Vec<&str> = rows["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|c| (*c).to_owned())
+                .zip(row.as_array().unwrap().iter().cloned())
+                .collect()
+        })
+        .collect()
+}
+
+/// A cell's value as text, a number's by its digits, a null as `null`.
+fn text(cell: &Value) -> String {
+    match cell {
+        Value::String(text) => text.clone(),
+        Value::Object(number) if number.contains_key("number") => {
+            number["number"].as_str().unwrap().to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// An entity whose own date is empty is answered on a source, as before
+/// rows with no date were left out: anchored at no time, with none of its
+/// orders, beside an entity anchored at its own date and holding only the
+/// orders up to it; and the run says no user row was dropped.
+///
+/// Assumptions:
+/// - The two contract cases of [`NO_SIGNUP`], on DuckDB and SQLite; keys
+///   are checked, so the schema counts user 0's row as holding no date.
+/// - User 1 signed up on 2023-06-01 plus 20 days, 2023-06-21.
+#[test]
+fn an_entity_whose_own_date_is_empty_is_answered_on_a_source() {
+    for name in NO_SIGNUP {
+        for sqlite in [false, true] {
+            let on = format!("{name} on {}", if sqlite { "sqlite" } else { "duckdb" });
+            let observed = contract_run(name, sqlite);
+            assert!(
+                matches!(observed.answer, host::Answer::Predicted(_)),
+                "{on}: {:?}",
+                observed.answer
+            );
+            let predict = &observed.materialized.as_ref().unwrap()["payload"]["predict"];
+            let instances = rows_in(&predict["instance_table"]);
+            let anchored: Vec<(String, String)> = instances
+                .iter()
+                .map(|row| {
+                    let anchor = text(&row["__kumo_anchor_time"]);
+                    (
+                        text(&row["__kumo_entity_ref_0"]),
+                        anchor.chars().take(10).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                anchored,
+                [
+                    ("0".to_owned(), "null".to_owned()),
+                    ("1".to_owned(), "2023-06-21".to_owned())
+                ],
+                "{on}"
+            );
+            let instance_of = |entity: &str| {
+                instances
+                    .iter()
+                    .find(|row| text(&row["__kumo_entity_ref_0"]) == entity)
+                    .map(|row| text(&row["instance_id"]))
+                    .unwrap()
+            };
+            let orders = rows_in(&predict["related_tables"]["orders"]);
+            assert!(
+                orders
+                    .iter()
+                    .all(|row| text(&row["instance_id"]) != instance_of("0")),
+                "{on}"
+            );
+            assert!(
+                orders
+                    .iter()
+                    .filter(|row| text(&row["instance_id"]) == instance_of("1"))
+                    .all(|row| text(&row["ts"]).as_str() <= "2023-06-21T00:00:00"),
+                "{on}"
+            );
+            assert!(
+                dropped(&observed)
+                    .iter()
+                    .all(|summary| !summary.as_str().unwrap_or_default().contains("users")),
+                "{on}: {:?}",
+                dropped(&observed)
+            );
+        }
+    }
+}
+
+/// The shop of [`NO_SIGNUP`]'s cases, asked `pql` at `anchor` (an ISO
+/// day; nanoseconds since the epoch in `ns`), keys checked, users dated by
+/// `signup` and orders by `ts`, `more` run after the cases' setup and
+/// `links` added to the orders' link to their user.
+fn no_signup(
+    pql: &str,
+    anchor: (&str, &str),
+    more: &[&str],
+    links: &[Value],
+) -> sdm_testkit::case::Case {
+    let path = repository().join("contract/cases/s1").join(NO_SIGNUP[0]);
+    let mut given = sdm_testkit::case::load(&[path]).unwrap().remove(0).case;
+    given.input.pql = pql.into();
+    given.input.materialize.anchor_time = Some(anchor.0.into());
+    given
+        .input
+        .setup
+        .as_mut()
+        .unwrap()
+        .extend(more.iter().map(|statement| (*statement).to_owned()));
+    let core = given.core.as_mut().unwrap();
+    core.materialize.as_mut().unwrap().anchor_time =
+        json!({"t": "ts", "v": anchor.1, "unit": "ns", "zone": null});
+    let mut relationships = vec![json!([
+        {"table": "orders", "column": "user_id"},
+        {"table": "users", "column": "user_id"}
+    ])];
+    relationships.extend(links.iter().cloned());
+    core.describe_source.as_mut().unwrap().source = json!({
+        "tables": [],
+        "primary_keys": {"users": {"value": ["user_id"]}, "orders": {"value": ["order_id"]}},
+        "time_columns": {"users": {"value": "signup"}, "orders": {"value": "ts"}},
+        "relationships": relationships
+    });
+    given
+}
+
+/// A summed table's rows with no date are still left out of the labels and
+/// counted, beside an entity table whose own empty date is not said
+/// dropped: on DuckDB and SQLite.
+///
+/// Assumptions:
+/// - [`no_signup`]'s shop, order 54's `ts` emptied; labelled at
+///   2024-01-01, by which users 1 to 7 have signed up (user 7 on
+///   2023-10-19); user 0, with no signup, is not drawn, as before.
+/// - By hand, order `i` is user `i % 8`'s, on 2023-01-01 plus `7 * i`
+///   days: the 30 days after 2024-01-01 hold orders 53 (user 5, 01-07), 54
+///   (user 6, 01-14), 55 (user 7, 01-21) and 56 (user 0, 01-28). So users
+///   5 and 7 count 1; user 6 counts 0, its order holding no date, 1 if
+///   counted; users 1 to 4 count 0.
+#[test]
+fn a_summed_table_s_rows_with_no_date_are_still_left_out_and_counted() {
+    let pql = "PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id";
+    let given = no_signup(
+        pql,
+        ("2024-01-01T00:00:00", "1704067200000000000"),
+        &["UPDATE orders SET ts = NULL WHERE order_id = 54"],
+        &[],
+    );
+    let call = json!({"query": pql, "size": 100, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": "1704067200000000000", "unit": "ns", "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    for sqlite in [None, Some(repository())] {
+        let on = if sqlite.is_some() { "sqlite" } else { "duckdb" };
+        let (rows, observed) =
+            host::labels_observed_on(&given, &shop(), sqlite.as_deref(), &call).unwrap();
+        let rows = rows.unwrap_or_else(|answer| panic!("{on}: no labels: {answer:?}"));
+        let entities = rows.column(0).as_primitive::<Int64Type>();
+        let targets = rows.column(2);
+        let target = |row: usize| match targets.data_type() {
+            DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+            DataType::Float64 => targets.as_primitive::<Float64Type>().value(row),
+            other => panic!("a count as {other}"),
+        };
+        let mut labels: Vec<(i64, f64)> = (0..rows.num_rows())
+            .map(|row| (entities.value(row), target(row)))
+            .collect();
+        labels.sort_by_key(|label| label.0);
+        assert_eq!(
+            labels,
+            [
+                (1, 0.0),
+                (2, 0.0),
+                (3, 0.0),
+                (4, 0.0),
+                (5, 1.0),
+                (6, 0.0),
+                (7, 1.0)
+            ],
+            "{on}"
+        );
+        assert_eq!(
+            dropped(&observed),
+            [&json!("[orders: 1 of 80 rows dropped (1 with no time)]")],
+            "{on}"
+        );
+    }
+}
+
+/// Where the entity table is also summed, through a link of the users to
+/// the user who referred them, a user whose own date is empty is still
+/// scored as an entity, holds its own row, and is left out of its
+/// referrer's rows; the run says no user row dropped: on DuckDB and
+/// SQLite.
+///
+/// Assumptions:
+/// - [`no_signup`]'s shop, users 0, 2 and 3 referred by user 1, asked for
+///   users 0 and 1 at 2023-08-15; its context examples are at 2023-07-16,
+///   by which users 1 (06-21) and 2 (07-11) have signed up.
+/// - By hand: user 1's referred users signing up in the 30 days after
+///   2023-07-16 are user 3 (07-31), so 1; user 0, with no date, adds
+///   nothing; user 2 referred no one, so 0.
+/// - Up to 2023-08-15, user 1's referred users are 2 and 3. User 0's rows
+///   are its own, with no date, then its referrer, user 1, and user 1's
+///   referred users up to the anchor, 2 and 3.
+#[test]
+fn a_user_with_no_date_is_scored_and_left_out_of_its_referrer_s_rows() {
+    let given = no_signup(
+        "PREDICT COUNT(users.referrer -> users.*, 0, 30, days) FOR EACH users.user_id",
+        ("2023-08-15T00:00:00", "1692057600000000000"),
+        &[
+            "ALTER TABLE users ADD COLUMN referrer BIGINT",
+            "UPDATE users SET referrer = 1 WHERE user_id IN (0, 2, 3)",
+        ],
+        &[json!([
+            {"table": "users", "column": "referrer"},
+            {"table": "users", "column": "user_id"}
+        ])],
+    );
+    for sqlite in [false, true] {
+        let on = if sqlite { "sqlite" } else { "duckdb" };
+        let observed = if sqlite {
+            host::run_sqlite(&given, &shop(), &repository()).unwrap()
+        } else {
+            host::run(&given, &shop()).unwrap()
+        };
+        assert!(
+            matches!(observed.answer, host::Answer::Predicted(_)),
+            "{on}: {:?}",
+            observed.answer
+        );
+        let payload = &observed.materialized.as_ref().unwrap()["payload"];
+        let mut context: Vec<(String, String, String)> =
+            rows_in(&payload["context"]["instance_table"])
+                .iter()
+                .map(|row| {
+                    (
+                        text(&row["__kumo_entity_ref_0"]),
+                        text(&row["__kumo_anchor_time"]).chars().take(10).collect(),
+                        text(&row["TARGET"]),
+                    )
+                })
+                .collect();
+        context.sort();
+        assert_eq!(
+            context,
+            [
+                ("1".to_owned(), "2023-07-16".to_owned(), "1.0".to_owned()),
+                ("2".to_owned(), "2023-07-16".to_owned(), "0.0".to_owned())
+            ],
+            "{on}"
+        );
+        let instances = rows_in(&payload["predict"]["instance_table"]);
+        let instance_of = |entity: &str| {
+            instances
+                .iter()
+                .find(|row| text(&row["__kumo_entity_ref_0"]) == entity)
+                .map(|row| text(&row["instance_id"]))
+                .unwrap_or_else(|| panic!("{on}: user {entity} not scored"))
+        };
+        let users = rows_in(&payload["predict"]["related_tables"]["users"]);
+        let held = |entity: &str| {
+            let mut held: Vec<(String, String)> = users
+                .iter()
+                .filter(|row| text(&row["instance_id"]) == instance_of(entity))
+                .map(|row| {
+                    let signup = text(&row["signup"]);
+                    (text(&row["user_id"]), signup.chars().take(10).collect())
+                })
+                .collect();
+            held.sort();
+            held
+        };
+        let rows = |given: &[(&str, &str)]| -> Vec<(String, String)> {
+            given
+                .iter()
+                .map(|(user, signup)| ((*user).to_owned(), (*signup).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            held("0"),
+            rows(&[
+                ("0", "null"),
+                ("1", "2023-06-21"),
+                ("2", "2023-07-11"),
+                ("3", "2023-07-31")
+            ]),
+            "{on}"
+        );
+        assert_eq!(
+            held("1"),
+            rows(&[
+                ("1", "2023-06-21"),
+                ("2", "2023-07-11"),
+                ("3", "2023-07-31")
+            ]),
+            "{on}"
+        );
+        assert!(
+            dropped(&observed).is_empty(),
+            "{on}: {:?}",
+            dropped(&observed)
+        );
+    }
 }

@@ -20,14 +20,34 @@ pub(super) fn repeated(table: &Table, key: &str, duplicates: u64) -> CoreError {
     .with_field("duplicates", Detail::Scalar(Scalar::UInt64(duplicates)))
 }
 
+/// Whether the run keeps the first row of each key of `table`, a key whose
+/// repeats `description` counted: frames drop the later rows as they
+/// prepare their graph, a source's reads leave them out ([`crate::kept`]).
+fn keeps_first(
+    asker: &Asker,
+    frames: bool,
+    description: &SourceDescription,
+    table: &Table,
+) -> bool {
+    if !frames {
+        return asker.keeps_first(&table.source);
+    }
+    description.tables.iter().any(|t| {
+        t.name == table.name
+            && matches!(t.duplicate_keys, Some(Scalar::UInt64(repeats)) if repeats > 0)
+    })
+}
+
 /// Refuses a run whose reads would look up a repeated value: each table one
 /// of `references` reaches, by the column its step joins on there; each
 /// column declared unique that one of `links` points at; and the column
-/// each of `climbed` points at, its key included.
+/// each of `climbed` points at, its key included, but a key the run keeps
+/// one row of, as `description` counted its repeats ([`keeps_first`]).
 pub(super) async fn validate(
     asker: &Asker,
     frames: Option<&frames::FrameGraph>,
     graph: &Graph,
+    description: &SourceDescription,
     references: &[sdm_contract::plan::Reference],
     links: &[&GraphLink],
     climbed: &[GraphLink],
@@ -61,6 +81,11 @@ pub(super) async fn validate(
         let table = graph
             .table(&link.parent)
             .ok_or_else(|| internal("lookup table absent"))?;
+        if table.primary_key.as_deref() == Some(to)
+            && keeps_first(asker, frames.is_some(), description, table)
+        {
+            continue;
+        }
         parents.insert((link.parent.clone(), to.to_owned()), (table, to.to_owned()));
     }
     if parents.is_empty() {

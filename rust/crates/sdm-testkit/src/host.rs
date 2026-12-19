@@ -140,6 +140,9 @@ pub enum Answer {
         code: String,
         fields: BTreeMap<String, String>,
         refusal_reason: Option<String>,
+        /// The sentence a host words the refusal by; none for one this
+        /// host makes itself.
+        sentence: Option<String>,
     },
 }
 
@@ -218,7 +221,8 @@ fn spelled(value: impl serde::Serialize) -> Result<String> {
     }
 }
 
-fn answer_of(error: &CoreError) -> Result<Answer> {
+/// `error` as a host reads it: its kind, code, text fields and reason.
+pub fn answer_of(error: &CoreError) -> Result<Answer> {
     let fields = error
         .fields
         .iter()
@@ -232,6 +236,7 @@ fn answer_of(error: &CoreError) -> Result<Answer> {
         code: spelled(error.code)?,
         fields,
         refusal_reason: error.refusal_reason.map(spelled).transpose()?,
+        sentence: Some(spelled(error.sentence)?),
     })
 }
 
@@ -2063,6 +2068,7 @@ fn start_materialize(
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "rows_per_call".to_owned())]),
                 refusal_reason: None,
+                sentence: None,
             };
             return Ok(None);
         };
@@ -2077,6 +2083,7 @@ fn start_materialize(
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "max_groups".to_owned())]),
                 refusal_reason: None,
+                sentence: None,
             };
             return Ok(None);
         };
@@ -2111,6 +2118,7 @@ fn start_materialize(
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "lag_timesteps".to_owned())]),
                 refusal_reason: None,
+                sentence: None,
             };
             return Ok(None);
         };

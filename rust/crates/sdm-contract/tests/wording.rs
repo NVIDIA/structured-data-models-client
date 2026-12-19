@@ -275,6 +275,26 @@ fn the_primary_key_named_as_a_foreign_key_is_said_as_the_old_client_says_it() {
     );
 }
 
+/// A time past what nanoseconds hold is said by its table and its column,
+/// as the time outside the years a column's choice reads is; one in a
+/// column of the payload's own, of no table, by its column alone.
+///
+/// Assumptions:
+/// - The hosts fill `{table}` and `{column}` with the fields' text.
+#[test]
+fn a_time_past_nanoseconds_is_said_by_its_table_and_column() {
+    assert_eq!(
+        wording::template(Sentence::ColumnTimePastNanoseconds).text,
+        "column '{table}.{column}' holds a time past what nanoseconds since the epoch hold, the \
+         years 1677 to 2262"
+    );
+    assert_eq!(
+        wording::template(Sentence::PayloadTimePastNanoseconds).text,
+        "column {column!r} holds a time past what nanoseconds since the epoch hold, the years \
+         1677 to 2262"
+    );
+}
+
 /// The rows of a group's column that hold null are counted as the other
 /// sentences count rows, `row(s)`, so the count reads for one row and for
 /// several.

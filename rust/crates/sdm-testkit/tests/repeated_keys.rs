@@ -8,10 +8,13 @@
 //! model input read only kept rows, and predicting for such a key answers
 //! with the kept row.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type};
+use arrow_array::types::{Float32Type, Float64Type, Int64Type};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray};
 use arrow_schema::DataType;
 
 use sdm_contract::data::{DataRequest, FallbackLimits, OptionalRequest};
@@ -20,6 +23,15 @@ use sdm_testkit::host::{self, Observed};
 use sdm_testkit::memory::Memory;
 use sdm_testkit::{bases, layer};
 use serde_json::{Value, json};
+
+#[path = "support/frame_graph.rs"]
+#[allow(dead_code, reason = "the frame helper serves several test files")]
+mod frames;
+use frames::Frames;
+
+#[path = "support/context_examples.rs"]
+mod context_examples;
+use context_examples::context_examples;
 
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -74,7 +86,11 @@ fn asked(setup: Vec<String>, keys: Value, links: Value, query: &str, indices: &[
 /// values by name.
 fn rows_of(observed: &Observed, part: &str, table: &str) -> Vec<serde_json::Map<String, Value>> {
     let materialized = observed.materialized.as_ref().expect("materialized");
-    let rows = &materialized["payload"][part]["related_tables"][table];
+    rows_in(&materialized["payload"][part]["related_tables"][table])
+}
+
+/// The rows of a payload's table `rows`, each as its column values by name.
+fn rows_in(rows: &Value) -> Vec<serde_json::Map<String, Value>> {
     let columns: Vec<String> = rows["columns"]
         .as_array()
         .unwrap()
@@ -568,4 +584,487 @@ fn a_count_grouped_by_a_column_counts_each_key_s_first_row_only() {
         joined_labels(),
         [("F".to_owned(), 84.0), ("M".to_owned(), 84.0)]
     );
+}
+
+/// Each gender's spending on order lines in the 30 days after an anchor,
+/// along a route that climbs from the lines through their orders to the
+/// customers.
+const CLIMBED: &str = "PREDICT SUM(orders.customer_id -> orders.order_id -> order_lines.order_id \
+     -> order_lines.amount, 0, 30, days) FOR EACH customers.gender";
+
+/// 2024-03-01, the anchor [`CLIMBED`] is asked at.
+const MARCH: &str = "1709251200000000000";
+
+/// 2024-03-20, the anchor [`CLIMBED`] is materialized at.
+const LATE_MARCH: &str = "1710892800000000000";
+
+/// Each group and its label, and the summaries of the rows the run dropped.
+type Labelled = (Vec<(String, f64)>, Vec<String>);
+
+/// A refusal's code and the target it names.
+type Refused = (String, String);
+
+/// The shop [`CLIMBED`] climbs through: customers 0 to 199, the even ones
+/// `M` and the odd ones `F`, then, where `repeated`, a second row of
+/// customer 41, `M`; orders 0 to 2 of customer 41, 3 and 4 of customer 2,
+/// 5 and 6 of customer 3, 7 to 9 of customer 4; one line for each order
+/// `i`, of whole amount `i + 1`, made on 2024-03-02 plus `i` days; and line 10,
+/// of order 0 and amount 100, made on 2024-01-01, before any anchor's
+/// window.
+struct Climbing {
+    repeated: bool,
+}
+
+impl Climbing {
+    const OWNERS: [i64; 10] = [41, 41, 41, 2, 2, 3, 3, 4, 4, 4];
+
+    /// The shop as tables of a source.
+    fn sql(&self) -> Vec<String> {
+        let mut statements = vec![
+            "CREATE TABLE customers AS SELECT i::BIGINT AS cid, CASE WHEN i % 2 = 0 THEN 'M' \
+             ELSE 'F' END AS gender FROM range(0, 200) t(i)"
+                .to_owned(),
+        ];
+        if self.repeated {
+            statements.push("INSERT INTO customers VALUES (41, 'M')".to_owned());
+        }
+        let orders: Vec<String> = Self::OWNERS
+            .iter()
+            .enumerate()
+            .map(|(order, owner)| format!("({order}::BIGINT, {owner}::BIGINT)"))
+            .collect();
+        statements.push(format!(
+            "CREATE TABLE orders AS SELECT * FROM (VALUES {}) t(order_id, customer_id)",
+            orders.join(", ")
+        ));
+        statements.push(
+            "CREATE TABLE order_lines AS SELECT i::BIGINT AS line_id, i::BIGINT AS order_id, \
+             (i + 1)::BIGINT AS amount, TIMESTAMP '2024-03-02' + INTERVAL (i) DAY AS created_at \
+             FROM range(0, 10) t(i)"
+                .to_owned(),
+        );
+        statements
+            .push("INSERT INTO order_lines VALUES (10, 0, 100, TIMESTAMP '2024-01-01')".to_owned());
+        statements
+    }
+
+    /// The shop on a source, keys counted where `counted`.
+    fn case(&self, counted: bool) -> Case {
+        let mut given = asked(
+            self.sql(),
+            json!({"customers": {"value": ["cid"]}, "orders": {"value": ["order_id"]},
+                "order_lines": {"value": ["line_id"]}}),
+            json!([
+                [{"table": "orders", "column": "customer_id"}, {"table": "customers", "column": "cid"}],
+                [{"table": "order_lines", "column": "order_id"}, {"table": "orders", "column": "order_id"}]
+            ]),
+            CLIMBED,
+            &[],
+        );
+        let spec = given
+            .core
+            .as_mut()
+            .unwrap()
+            .describe_source
+            .as_mut()
+            .unwrap();
+        spec.check_keys = counted;
+        spec.source["time_columns"] = json!({"customers": {"value": null},
+            "orders": {"value": null}, "order_lines": {"value": "created_at"}});
+        given
+    }
+
+    /// The shop as frames, its repeats counted where `counted`, and the
+    /// warnings preparing them gave.
+    fn graph(&self, counted: bool) -> (sdm_host::Attachment, Vec<Value>) {
+        let mut cids: Vec<i64> = (0..200).collect();
+        let mut genders: Vec<&str> = cids
+            .iter()
+            .map(|i| if i % 2 == 0 { "M" } else { "F" })
+            .collect();
+        if self.repeated {
+            cids.push(41);
+            genders.push("M");
+        }
+        let customers = RecordBatch::try_from_iter([
+            ("cid", Arc::new(Int64Array::from(cids)) as ArrayRef),
+            ("gender", Arc::new(StringArray::from(genders)) as ArrayRef),
+        ])
+        .unwrap();
+        let orders = RecordBatch::try_from_iter([
+            (
+                "order_id",
+                Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef,
+            ),
+            (
+                "customer_id",
+                Arc::new(Int64Array::from(Self::OWNERS.to_vec())) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let day = 86_400_000_000_000_i64;
+        let made = (0..10)
+            .map(|i| 1_709_337_600_000_000_000 + i * day)
+            .chain([1_704_067_200_000_000_000]);
+        let lines = RecordBatch::try_from_iter([
+            (
+                "line_id",
+                Arc::new(Int64Array::from_iter_values(0..11)) as ArrayRef,
+            ),
+            (
+                "order_id",
+                Arc::new(Int64Array::from_iter_values((0..10).chain([0]))) as ArrayRef,
+            ),
+            (
+                "amount",
+                Arc::new(Int64Array::from_iter_values((1..=10).chain([100]))) as ArrayRef,
+            ),
+            (
+                "created_at",
+                Arc::new(TimestampNanosecondArray::from_iter_values(made)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let repeats = usize::from(self.repeated).to_string();
+        Frames::new(vec![("customers", customers), ("orders", orders), ("order_lines", lines)])
+            .graph_warned(|schema| {
+                for table in schema["tables"].as_array_mut().unwrap() {
+                    let (key, time) = match table["name"].as_str().unwrap() {
+                        "customers" => ("cid", None),
+                        "orders" => ("order_id", None),
+                        _ => ("line_id", Some("created_at")),
+                    };
+                    table["primary_key"] = json!([key]);
+                    table["time_column"] = time.map_or(Value::Null, Value::from);
+                    table["duplicate_keys"] = if !counted {
+                        Value::Null
+                    } else if key == "cid" {
+                        json!({"t": "u64", "v": repeats})
+                    } else {
+                        json!({"t": "u64", "v": "0"})
+                    };
+                }
+                schema["links"] = json!([
+                    [{"table": "orders", "column": "customer_id"}, {"table": "customers", "column": "cid"}],
+                    [{"table": "order_lines", "column": "order_id"}, {"table": "orders", "column": "order_id"}]
+                ]);
+                if let Some(inference) = schema.get_mut("inference") {
+                    inference["links"] = json!([]);
+                }
+            })
+    }
+
+    /// The model input of [`CLIMBED`] for `F` and `M` at [`LATE_MARCH`] in
+    /// memory (`frames`), on DuckDB or on SQLite, keys counted, as
+    /// `{"payload"}`; and the summaries of the rows the run dropped.
+    fn materialized(&self, on: &str) -> (Value, Vec<String>) {
+        if on == "frames" {
+            let call = json!({"candidate_prediction": null, "query": CLIMBED, "candidates": null,
+                "anchor_time": {"t": "ts", "v": LATE_MARCH, "unit": "ns", "zone": null},
+                "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+                "most_parts": null});
+            let genders = RecordBatch::try_from_iter([(
+                "gender",
+                Arc::new(StringArray::from(vec!["F", "M"])) as ArrayRef,
+            )])
+            .unwrap();
+            // Frames say the rows they drop as their graph is prepared.
+            let (graph, mut said) = self.graph(true);
+            let (payload, warnings) = frames::payload_warned(graph, &call, &genders);
+            said.extend(warnings);
+            return (json!({"payload": payload}), summaries(&said));
+        }
+        let mut given = self.case(true);
+        let materialize = given.core.as_mut().unwrap().materialize.as_mut().unwrap();
+        materialize.indices = vec![
+            json!({"t": "utf8", "v": "F"}),
+            json!({"t": "utf8", "v": "M"}),
+        ];
+        materialize.anchor_time = json!({"t": "ts", "v": LATE_MARCH, "unit": "ns", "zone": null});
+        let observed = match on {
+            "duckdb" => host::run(&given, &bases()),
+            _ => host::run_sqlite(&given, &bases(), &repository()),
+        }
+        .unwrap();
+        let materialized = observed
+            .materialized
+            .clone()
+            .unwrap_or_else(|| panic!("{on}: not materialized: {:?}", observed.answer));
+        (materialized, dropped(&observed))
+    }
+
+    /// The labels call of [`CLIMBED`] at [`MARCH`].
+    fn call() -> Value {
+        json!({"query": CLIMBED, "size": 100, "max_iterations": 1,
+            "anchor_time": {"t": "ts", "v": MARCH, "unit": "ns", "zone": null},
+            "anchor_entity": false, "seed": null, "unseeded": false})
+    }
+
+    /// The labels run of [`Self::call`] on DuckDB or, where `sqlite` names
+    /// the repository, SQLite, keys counted where `counted`; and what the
+    /// host saw.
+    fn observed(
+        &self,
+        counted: bool,
+        sqlite: Option<&std::path::Path>,
+    ) -> (Result<RecordBatch, host::Answer>, Observed) {
+        host::labels_observed_on(&self.case(counted), &bases(), sqlite, &Self::call()).unwrap()
+    }
+
+    /// The labels of [`CLIMBED`] at [`MARCH`] in memory (`frames`), on
+    /// DuckDB or on SQLite, keys counted where `counted`: each gender and its
+    /// sum, and the summaries of the rows the run dropped; or the refusal's
+    /// code and the target it names.
+    fn labels(&self, on: &str, counted: bool) -> Result<Labelled, Refused> {
+        let (rows, warnings) = match on {
+            "frames" => {
+                // Frames say the rows they drop as their graph is prepared.
+                let (graph, mut said) = self.graph(counted);
+                match frames::labels_warned(graph, &Self::call()) {
+                    Ok((rows, warnings)) => {
+                        said.extend(warnings);
+                        (rows, said)
+                    }
+                    Err(error) => {
+                        let error = serde_json::to_value(&error).unwrap();
+                        return Err((
+                            error["code"].as_str().unwrap().to_owned(),
+                            error["fields"]["target"]["v"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+            source => {
+                let sqlite = (source == "sqlite").then(repository);
+                let (rows, observed) = self.observed(counted, sqlite.as_deref());
+                match rows {
+                    Ok(rows) => (rows, observed.warnings),
+                    Err(host::Answer::Error { code, fields, .. }) => {
+                        return Err((code, fields.get("target").cloned().unwrap_or_default()));
+                    }
+                    Err(other) => panic!("{source}: {other:?}"),
+                }
+            }
+        };
+        let entities = rows.column(0).as_string::<i32>();
+        let targets = rows.column(2);
+        let target = |row: usize| match targets.data_type() {
+            DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+            DataType::Float64 => targets.as_primitive::<Float64Type>().value(row),
+            DataType::Int64 => targets.as_primitive::<Int64Type>().value(row) as f64,
+            other => panic!("a sum as {other}"),
+        };
+        let mut labels: Vec<(String, f64)> = (0..rows.num_rows())
+            .map(|row| (entities.value(row).to_owned(), target(row)))
+            .collect();
+        labels.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((labels, summaries(&warnings)))
+    }
+}
+
+/// The summaries of the rows `warnings` say were dropped.
+fn summaries(warnings: &[Value]) -> Vec<String> {
+    warnings
+        .iter()
+        .filter_map(|w| w["fields"].get("summary"))
+        .map(|summary| summary["v"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// For each line of customer 41's orders the payload's `part` sends (its
+/// amounts 1, 2, 3 and 100), the genders of the customer rows its order
+/// names. A link names a row by its node where the payload numbers rows,
+/// as a source's does, or by its key within its example, as frames' does.
+fn owners_of_41(materialized: &Value, part: &str) -> Vec<Vec<String>> {
+    let table = |name: &str| rows_in(&materialized["payload"][part]["related_tables"][name]);
+    let (lines, orders, customers) = (table("order_lines"), table("orders"), table("customers"));
+    let named = |rows: &[serde_json::Map<String, Value>],
+                 key: &str,
+                 of: &serde_json::Map<String, Value>,
+                 link: &str| {
+        rows.iter()
+            .filter(|row| match row.get("__node_id") {
+                Some(node) => text(node) == text(&of[link]),
+                None => {
+                    text(&row[key]) == text(&of[link])
+                        && text(&row["instance_id"]) == text(&of["instance_id"])
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    lines
+        .iter()
+        .filter(|line| ["1", "2", "3", "100"].contains(&text(&line["amount"]).as_str()))
+        .map(|line| {
+            named(&orders, "order_id", line, "order_id")
+                .iter()
+                .flat_map(|order| named(&customers, "cid", order, "customer_id"))
+                .map(|customer| text(&customer["gender"]))
+                .collect()
+        })
+        .collect()
+}
+
+/// The payload's rows of `table` in `part` dated after their example's
+/// anchor, by their `time` column.
+fn after_anchor(materialized: &Value, part: &str, table: &str, time: &str) -> usize {
+    let anchors: BTreeMap<String, String> =
+        rows_in(&materialized["payload"][part]["instance_table"])
+            .iter()
+            .map(|row| (text(&row["instance_id"]), text(&row["__kumo_anchor_time"])))
+            .collect();
+    rows_in(&materialized["payload"][part]["related_tables"][table])
+        .iter()
+        .filter(|row| text(&row[time]) > anchors[&text(&row["instance_id"])])
+        .count()
+}
+
+/// A route climbing through a table whose key repeats, with the repeats
+/// counted, keeps each key's first row, as a shorter route does, and says
+/// the row it drops: in memory, on DuckDB and on SQLite alike.
+///
+/// Assumptions:
+/// - [`Climbing`] with customer 41 repeated, keys counted.
+/// - By hand, the lines made in the 30 days after 2024-03-01 are lines 0
+///   to 9. Customer 41 keeps its first row, `F`. `F` sums orders 0 to 2
+///   (customer 41: 1 + 2 + 3) and 5 and 6 (customer 3: 6 + 7), so 19; `M`
+///   sums orders 3 and 4 (customer 2: 4 + 5) and 7 to 9 (customer 4:
+///   8 + 9 + 10), so 36. Counting 41's second row too would make `M` 42.
+#[test]
+fn a_route_climbing_through_a_repeated_key_keeps_each_key_s_first_row() {
+    let shop = Climbing { repeated: true };
+    for on in ["frames", "duckdb", "sqlite"] {
+        assert_eq!(
+            shop.labels(on, true),
+            Ok((
+                vec![("F".to_owned(), 19.0), ("M".to_owned(), 36.0)],
+                vec![
+                    "[customers: 1 of 201 rows dropped (1 with a repeated primary key)]".to_owned()
+                ]
+            )),
+            "{on}"
+        );
+    }
+}
+
+/// With its repeats not counted, a route climbing through a table whose key
+/// repeats is refused as before, naming the key: in memory, on DuckDB and
+/// on SQLite alike.
+///
+/// Assumptions:
+/// - [`Climbing`] with customer 41 repeated, keys not counted.
+#[test]
+fn with_no_count_of_repeats_a_route_climbing_through_a_repeated_key_is_refused() {
+    let shop = Climbing { repeated: true };
+    for on in ["frames", "duckdb", "sqlite"] {
+        assert_eq!(
+            shop.labels(on, false),
+            Err(("INVALID_REQUEST".to_owned(), "customers.cid".to_owned())),
+            "{on}"
+        );
+    }
+}
+
+/// Each fetch's kind, in order.
+fn kinds(observed: &Observed) -> Vec<&str> {
+    observed
+        .fetches
+        .iter()
+        .map(|f| f["request"]["request"].as_str().unwrap())
+        .collect()
+}
+
+/// On a source, a route climbing through a table whose key repeats nowhere
+/// is summed in one statement, as before.
+///
+/// Assumptions:
+/// - [`Climbing`] with no repeated customer, keys counted, on DuckDB, which
+///   sums whole numbers along a route itself.
+/// - By hand, as in
+///   [`a_route_climbing_through_a_repeated_key_keeps_each_key_s_first_row`]:
+///   customer 41's one row is `F`, so `F` 19 and `M` 36.
+#[test]
+fn a_route_climbing_through_a_key_that_repeats_nowhere_is_summed_in_one_statement() {
+    let shop = Climbing { repeated: false };
+    assert_eq!(
+        shop.labels("duckdb", true),
+        Ok((vec![("F".to_owned(), 19.0), ("M".to_owned(), 36.0)], vec![]))
+    );
+    let (_, observed) = shop.observed(true, None);
+    assert!(kinds(&observed).contains(&"path_totals"));
+    assert!(!kinds(&observed).contains(&"neighbors"));
+}
+
+/// On a source, a route climbing through a table whose counted key repeats
+/// is read a step at a time, its later rows left out of every read.
+///
+/// Assumptions:
+/// - [`Climbing`] with customer 41 repeated, keys counted, on DuckDB.
+#[test]
+fn a_route_climbing_through_a_repeated_key_is_read_a_step_at_a_time() {
+    let (_, observed) = Climbing { repeated: true }.observed(true, None);
+    assert!(!kinds(&observed).contains(&"path_totals"));
+    assert!(kinds(&observed).contains(&"neighbors"));
+}
+
+/// The model input of a route climbing through a table whose counted key
+/// repeats holds each key's first row, labels its examples by the same
+/// rows, says the row dropped, and holds no row dated after its example's
+/// anchor: in memory, on DuckDB and on SQLite alike.
+///
+/// Assumptions:
+/// - [`Climbing`] with customer 41 repeated, keys counted, materialized for
+///   `F` and `M` at 2024-03-20, whose context examples are at 2024-02-19
+///   and 2024-01-20.
+/// - By hand: the 30 days after 2024-02-19 hold lines 0 to 9, so `F` 19
+///   and `M` 36, as in
+///   [`a_route_climbing_through_a_repeated_key_keeps_each_key_s_first_row`];
+///   the 30 days after 2024-01-20 hold no line, so 0 each.
+/// - Customer 41's lines (amounts 1, 2, 3, and 100 on 2024-01-01) each
+///   reach, through their order, one customer row: its first, `F`.
+#[test]
+fn the_model_input_of_a_route_climbing_through_a_repeated_key_holds_its_first_row() {
+    let shop = Climbing { repeated: true };
+    for on in ["frames", "duckdb", "sqlite"] {
+        let (materialized, dropped) = shop.materialized(on);
+        let labels: Vec<(String, String, f64)> = context_examples(&materialized)
+            .into_iter()
+            .map(|(gender, anchor, label)| (text(&gender), anchor[..10].to_owned(), label))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("M".to_owned(), "2024-02-19".to_owned(), 36.0),
+                ("F".to_owned(), "2024-02-19".to_owned(), 19.0),
+                ("F".to_owned(), "2024-01-20".to_owned(), 0.0),
+                ("M".to_owned(), "2024-01-20".to_owned(), 0.0)
+            ],
+            "{on}"
+        );
+        let owners: Vec<Vec<String>> = ["context", "predict"]
+            .iter()
+            .flat_map(|part| owners_of_41(&materialized, part))
+            .collect();
+        assert!(!owners.is_empty(), "{on}");
+        assert!(
+            owners.iter().all(|genders| genders == &["F"]),
+            "{on}: {owners:?}"
+        );
+        assert_eq!(
+            dropped,
+            ["[customers: 1 of 201 rows dropped (1 with a repeated primary key)]"],
+            "{on}"
+        );
+        for part in ["context", "predict"] {
+            assert_eq!(
+                after_anchor(&materialized, part, "order_lines", "created_at"),
+                0,
+                "{on} {part}"
+            );
+        }
+    }
 }

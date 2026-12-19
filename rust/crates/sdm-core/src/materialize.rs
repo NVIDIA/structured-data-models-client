@@ -2061,7 +2061,8 @@ impl Times {
     /// when it is one already or of a type no reading takes. A time too far
     /// to hold in the table's time column, or in the column of its own that
     /// time is derived from, is given none and its row pushed to `far`; in
-    /// any other column it is refused.
+    /// any other column it is refused, in a column that is none of the
+    /// table's times as the payload refuses one it sends.
     fn column(
         &self,
         asker: &Asker,
@@ -2074,10 +2075,18 @@ impl Times {
         let timed = table.time_column.as_deref().is_some_and(|time| {
             time == name || names::derived_time_written(time).as_deref() == Some(name)
         });
+        let ordinary = !timed
+            && !table.later_time_columns.iter().any(|c| c == name)
+            && table.end_time_column.as_deref() != Some(name);
         let mut beyond = |row: usize, refused: CoreError| -> Result<Option<i64>, CoreError> {
             if timed {
                 far.push(row);
                 Ok(None)
+            } else if ordinary {
+                Err(sdm_request::payload::table_past_nanoseconds(
+                    &table.name,
+                    name,
+                ))
             } else {
                 Err(refused)
             }
@@ -2997,7 +3006,7 @@ async fn drawn(
         entity,
         one_batch(
             &ask(
-                asker,
+                &asker.entity_rows(),
                 DataRequest::SampleEntities {
                     table: entity.source.clone(),
                     key: vec![key.to_owned()],
@@ -4854,6 +4863,9 @@ pub(crate) async fn one(
         Err(err) => return Err(err),
     };
     let asked = asked(&validated, &plan)?;
+    if let Some(entity) = graph.table(&asked.entity_table) {
+        asker.scores_entities_of(&entity.source);
+    }
     // The group the query asks for, as it writes it, which a refused ID of
     // it is said against.
     let group_written = validated
@@ -4972,6 +4984,7 @@ pub(crate) async fn one(
         asker,
         lookup_frames.as_ref(),
         &graph,
+        &description,
         &plan.references,
         &routed_links(&plan),
         &climbed(&asked.target),
@@ -5436,7 +5449,7 @@ pub(crate) async fn one(
                         entity,
                         one_batch(
                             &ask(
-                                asker,
+                                &asker.entity_rows(),
                                 sample::by_pkey(
                                     entity,
                                     columns.clone(),
@@ -6210,7 +6223,16 @@ pub(crate) async fn one(
     // Each column declared unique that a link the walk may follow points
     // at holds each value once.
     let walked = walkable(&graph, &entity.name, walk_hops.len());
-    lookups::validate(asker, lookup_frames.as_ref(), &graph, &[], &walked, &[]).await?;
+    lookups::validate(
+        asker,
+        lookup_frames.as_ref(),
+        &graph,
+        &description,
+        &[],
+        &walked,
+        &[],
+    )
+    .await?;
     let lookback = if frames.is_none() {
         lookbacks(&mut memo, &read_times, &graph).await?
     } else {
@@ -6322,7 +6344,7 @@ pub(crate) async fn one(
                 entity,
                 one_batch(
                     &ask(
-                        asker,
+                        &asker.entity_rows(),
                         sample::by_pkey(
                             entity,
                             entity_read.clone(),

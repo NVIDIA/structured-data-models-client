@@ -233,6 +233,7 @@ async fn run(
     let entity = graph
         .table(&call.task.entity_table)
         .ok_or_else(|| refuse("entity_table is absent from the schema"))?;
+    asker.scores_entities_of(&entity.source);
     let key = entity
         .primary_key
         .as_ref()
@@ -349,7 +350,16 @@ async fn run(
     // Each column declared unique that a link the walk may follow points
     // at holds each value once, as `materialize` checks it.
     let walked = walkable(&graph, &entity.name, hops.len());
-    lookups::validate(&asker, frames.as_ref(), &graph, &[], &walked, &[]).await?;
+    lookups::validate(
+        &asker,
+        frames.as_ref(),
+        &graph,
+        &description,
+        &[],
+        &walked,
+        &[],
+    )
+    .await?;
     let lookback = if frames.is_some() {
         vec![]
     } else {
@@ -392,7 +402,7 @@ async fn run(
                 entity,
                 one_batch(
                     &ask(
-                        &asker,
+                        &asker.entity_rows(),
                         sample::by_pkey(
                             entity,
                             names.clone(),

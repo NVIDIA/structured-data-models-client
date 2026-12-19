@@ -1106,6 +1106,7 @@ sentences! {
     NotFinite = "not_finite", E::InvalidRequest;
     PastInt64 = "past_int64", E::InvalidRequest;
     ColumnTimePastNanoseconds = "column_time_past_nanoseconds", E::ValueOutOfRange;
+    PayloadTimePastNanoseconds = "payload_time_past_nanoseconds", E::ValueOutOfRange;
     LagNegative = "lag_negative", E::InvalidRequest;
     LagNotWhole = "lag_not_whole", E::InvalidRequest;
     LagNotANumber = "lag_not_a_number", E::InvalidRequest;

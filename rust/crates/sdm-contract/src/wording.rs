@@ -1024,6 +1024,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"Column '{table}.{column}' row {row}: a value is outside the range {dtype} represents (-9223372036854775808 to 9223372036854775807); send the column as strings"#,
         ),
         S::ColumnTimePastNanoseconds => said(
+            r#"column '{table}.{column}' holds a time past what nanoseconds since the epoch hold, the years 1677 to 2262"#,
+        ),
+        S::PayloadTimePastNanoseconds => said(
             r#"column {column!r} holds a time past what nanoseconds since the epoch hold, the years 1677 to 2262"#,
         ),
         S::LagNegative => said(

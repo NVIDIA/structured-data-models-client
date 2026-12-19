@@ -1058,7 +1058,8 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
 /// [`seed_cte`] for a membership relation (`Relation::membership`), a
 /// subquery with no row type: each key column and the window's column read
 /// in the type of the table column it comes from ([`member_column`]), each
-/// put in place of that column in one row of its table.
+/// put in place of that column in one row of its table; a date read through
+/// a link ([`linked_date`]) read as a time of no zone.
 fn member_seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     let (request, key, seeds, window) = (read.request, read.key, read.seeds, read.window);
     let unread = || {
@@ -1120,11 +1121,15 @@ fn member_seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
             batch_select(read.offset)
         } else {
             let path = Path::root().field(&fields[column.name.as_str()]);
+            // A date read through a link is no column of a table: its
+            // bounds are read as times of no zone below, as [`seed_cte`]
+            // reads a derived time's.
             let bound = window.filter(|w| {
-                [&w.lower, &w.upper]
-                    .into_iter()
-                    .flatten()
-                    .any(|bound| bound.seed_column == column.name)
+                !linked_date(read.relation, &w.column)
+                    && [&w.lower, &w.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| bound.seed_column == column.name)
             });
             match (bound, &column.column_type) {
                 (Some(window), _) => {
@@ -1166,6 +1171,21 @@ fn member_seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
         selects = selects.join(", "),
         typed = typed.concat(),
     ))
+}
+
+/// Whether `column` of the membership relation `relation` is its date read
+/// through a link (the summed table's `derived_time`), which no table holds.
+fn linked_date(relation: &Relation, column: &str) -> bool {
+    relation.membership.as_ref().is_some_and(|membership| {
+        membership.columns.last().is_some_and(|last| last == column)
+            && membership.time.as_ref().is_some_and(|time| {
+                membership
+                    .summed
+                    .derived_time
+                    .as_ref()
+                    .is_some_and(|derived| derived.column == *time)
+            })
+    })
 }
 
 /// The plain table, and its column, that a membership relation's column

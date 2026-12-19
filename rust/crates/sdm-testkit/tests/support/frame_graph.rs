@@ -28,6 +28,12 @@ impl Frames {
     /// The frame graph of the tables, the schema the host describes them
     /// with given its keys, times and links by `shape`.
     pub fn graph(&self, shape: impl FnOnce(&mut Value)) -> Attachment {
+        self.graph_warned(shape).0
+    }
+
+    /// [`Frames::graph`], and the warnings preparing it gave, each as
+    /// `{"code", "fields"}`.
+    pub fn graph_warned(&self, shape: impl FnOnce(&mut Value)) -> (Attachment, Vec<Value>) {
         let names: Vec<&str> = self.tables.iter().map(|(name, _)| *name).collect();
         let mut attached: Attachments = BTreeMap::from([(AttachmentId(1), bytes(&json!(names)))]);
         for (at, (_, rows)) in self.tables.iter().enumerate() {
@@ -59,8 +65,27 @@ impl Frames {
         let OperationResult::PreparedFrameGraph(prepared) = result else {
             panic!("the frame graph was not prepared")
         };
-        handle.take_attachment(prepared.graph).unwrap().unwrap()
+        let warnings = warnings_of(&handle);
+        (
+            handle.take_attachment(prepared.graph).unwrap().unwrap(),
+            warnings,
+        )
     }
+}
+
+/// The warnings `handle` gave, each as `{"code", "fields"}`.
+fn warnings_of(handle: &HostRun) -> Vec<Value> {
+    let mut warnings = Vec::new();
+    if let Ok(Some(out)) = handle.take_warnings()
+        && let Ok(ControlMessage::Warnings { warnings: given }) = read(&out)
+    {
+        warnings.extend(
+            given
+                .into_iter()
+                .map(|w| json!({"code": w.code, "fields": w.fields})),
+        );
+    }
+    warnings
 }
 
 /// The payload of a materialize of `call` for the entities `indices` over
@@ -103,7 +128,7 @@ pub fn steps_warned(
 
 /// [`steps_warned`], the call's option values `values` given where they
 /// are.
-fn steps_given(
+pub fn steps_given(
     graph: Attachment,
     call: &Value,
     indices: &RecordBatch,
@@ -159,6 +184,26 @@ pub fn refusal_given(
     indices: &RecordBatch,
     values: Option<&Value>,
 ) -> CoreError {
+    ended(graph, call, indices, values).expect_err("the run was not refused")
+}
+
+/// Whether a materialize of `call` for the entities `indices` over `graph`
+/// is done, or the error it ends with.
+pub fn materialized(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+) -> Result<(), CoreError> {
+    ended(graph, call, indices, None)
+}
+
+/// [`materialized`], the model options `values` given where they are.
+fn ended(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+    values: Option<&Value>,
+) -> Result<(), CoreError> {
     let mut operation = json!({"op": "materialize_frames", "graph": 1, "input": 2, "indices": 3});
     let mut attachments = BTreeMap::from([
         (AttachmentId(1), graph),
@@ -178,12 +223,62 @@ pub fn refusal_given(
     .unwrap();
     let failed = match HostRun::start(&default_root(), &message, attachments) {
         Err(refused) => refused,
-        Ok(handle) => handle.next().expect_err("the run was not refused"),
+        Ok(handle) => match handle.next() {
+            Ok(out) => {
+                let step = read(&out).unwrap();
+                let ControlMessage::Step(Step::Done { .. }) = step else {
+                    panic!("a frames run did not end: {step:?}")
+                };
+                return Ok(());
+            }
+            Err(failed) => failed,
+        },
     };
     let ControlMessage::Error { error } = read(&failed).unwrap() else {
         panic!("a refused run sent no error")
     };
-    error
+    Err(error)
+}
+
+/// The rows the labels operation gives for `call` over `graph`, and the
+/// warnings the run gave, each as `{"code", "fields"}`; or the error the
+/// run ended with.
+pub fn labels_warned(
+    graph: Attachment,
+    call: &Value,
+) -> Result<(RecordBatch, Vec<Value>), CoreError> {
+    let operation: Operation =
+        serde_json::from_value(json!({"op": "labels_frames", "graph": 1, "input": 2})).unwrap();
+    let message = encode(&ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: host::facts().unwrap(),
+        operation,
+    })))
+    .unwrap();
+    let attachments = BTreeMap::from([(AttachmentId(1), graph), (AttachmentId(2), bytes(call))]);
+    let ended = HostRun::start(&default_root(), &message, attachments)
+        .and_then(|handle| handle.next().map(|next| (handle, next)));
+    let (handle, next) = match ended {
+        Ok(done) => done,
+        Err(failed) => {
+            let ControlMessage::Error { error } = read(&failed).unwrap() else {
+                panic!("a refused run sent no error")
+            };
+            return Err(error);
+        }
+    };
+    let ControlMessage::Step(Step::Done {
+        result: OperationResult::Labels(rows),
+    }) = read(&next).unwrap()
+    else {
+        panic!("a frames labels run did not end with labels")
+    };
+    let warnings = warnings_of(&handle);
+    let Ok(Some(Attachment::Arrow(data))) = handle.take_attachment(rows.data) else {
+        panic!("the labels are not attached")
+    };
+    let rows = arrow_select::concat::concat_batches(&data.schema, &data.batches).unwrap();
+    Ok((rows, warnings))
 }
 
 /// The rows the labels operation gives for `call` over `graph`.

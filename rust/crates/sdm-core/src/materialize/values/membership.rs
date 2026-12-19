@@ -945,11 +945,13 @@ impl Membership<'_> {
     }
 
     /// The group's table's rows: each group's parts at `first_at`, its
-    /// first combination, under its key.
+    /// first combination, under its key; each value as the groups compare
+    /// it ([`fallback::compared`]), so a float's -0.0 is written 0.0, as a
+    /// source grouping the rows writes it.
     fn grouped(&self, parts: &[ArrayRef], first_at: &[usize]) -> Result<RecordBatch, CoreError> {
         let parts = parts
             .iter()
-            .map(|values| take(values, first_at))
+            .map(|values| take(&fallback::compared(values), first_at))
             .collect::<Result<Vec<_>, CoreError>>()?;
         let mut fields = Vec::new();
         let mut arrays = Vec::new();

@@ -12,7 +12,8 @@
 //! table is of its rows kept, and a seed read for its first rows is given
 //! as many rows kept as it asks. A table whose schema counts no repeat, or
 //! holds no count, is read as it was. Rows whose time column holds no date
-//! are left out too, as frames leave them out ([`Undated`]).
+//! are left out too, as frames leave them out ([`Undated`]), but where they
+//! are the run's entities' own rows ([`Asker::entity_rows`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

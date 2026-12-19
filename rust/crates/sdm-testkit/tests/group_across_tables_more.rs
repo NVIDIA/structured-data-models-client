@@ -28,7 +28,7 @@ mod sales;
 mod words;
 
 use groups::{ANCHOR_NS, DAY_NS, combination_labels, labelled};
-use sales::{Asked, Run};
+use sales::{Asked, Run, members};
 
 /// Every source a group is asked on here.
 const SOURCES: [&str; 3] = ["frames", "duckdb", "sqlite"];
@@ -67,16 +67,6 @@ fn step_labels(asked: &Asked, run: &Run) -> Vec<(String, Vec<Label>)> {
         .map(|payload| {
             let query = payload["metadata"]["source_query"].as_str().unwrap();
             (query.to_owned(), asked.read(payload).labels())
-        })
-        .collect()
-}
-
-/// Membership rows as [`sales::Read::members`] gives them.
-fn members<const N: usize>(rows: [[&str; 5]; N]) -> Vec<(String, String, String, String, String)> {
-    rows.iter()
-        .map(|[a, b, c, d, e]| {
-            let text = |s: &str| s.to_owned();
-            (text(a), text(b), text(c), text(d), text(e))
         })
         .collect()
 }

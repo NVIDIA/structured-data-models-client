@@ -38,7 +38,7 @@ mod groups;
 mod sales;
 
 use groups::{ANCHOR_NS, DAY_NS};
-use sales::{Asked, Run, SPEND};
+use sales::{Asked, Run, SPEND, base_labels};
 
 /// Every source a group is asked on.
 const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
@@ -823,18 +823,6 @@ fn base_members() -> Vec<(String, String, String, String, String)> {
     .collect()
 }
 
-/// The customer's two groups' labels at 2024-03-31
-/// ([`each_group_is_labelled_by_the_sales_it_reaches`]).
-fn base_labels() -> Vec<(String, String, f64)> {
-    labelled(&[
-        ("F 1", "2023-12-02", 0.0),
-        ("F 1", "2024-01-01", 0.0),
-        ("F 1", "2024-01-31", 40.0),
-        ("F 1", "2024-03-01", 160.0),
-        ("M 2", "2024-03-01", 0.0),
-    ])
-}
-
 /// A sale with no date makes no membership row on any route, as frames
 /// leave an undated row of a dated table out: (M, 2), whose one sale is
 /// undated, is refused as absent.
@@ -999,6 +987,98 @@ fn the_served_route_returns_membership_rows_bounded_by_its_seeds() {
     }
 }
 
+/// A warehouse a read is planned for, given its namespace, as a source
+/// given its schema is: its dialect, the namespace's parts and the quote its
+/// identifiers are written in.
+struct Warehouse {
+    dialect: &'static str,
+    namespace: &'static [&'static str],
+    quote: char,
+}
+
+impl Warehouse {
+    /// Postgres given the schema `shop`, Snowflake `DB.SHOP` and Databricks
+    /// `cat.shop`.
+    const ALL: [Warehouse; 3] = [
+        Warehouse {
+            dialect: "postgres",
+            namespace: &["shop"],
+            quote: '"',
+        },
+        Warehouse {
+            dialect: "snowflake",
+            namespace: &["DB", "SHOP"],
+            quote: '"',
+        },
+        Warehouse {
+            dialect: "databricks",
+            namespace: &["cat", "shop"],
+            quote: '`',
+        },
+    ];
+
+    /// `name` as the warehouse quotes it.
+    fn quoted(&self, name: &str) -> String {
+        format!("{q}{name}{q}", q = self.quote)
+    }
+
+    /// The namespace's parts, quoted, each followed by a dot.
+    fn under(&self) -> String {
+        self.namespace
+            .iter()
+            .map(|p| self.quoted(p) + ".")
+            .collect()
+    }
+
+    /// Each of `tables` that `text` names outside the namespace.
+    fn outside<'t>(&self, text: &str, tables: &[&'t str]) -> Vec<&'t str> {
+        let under = self.under();
+        tables
+            .iter()
+            .copied()
+            .filter(|table| {
+                let table = self.quoted(table);
+                text.matches(&table).count() != text.matches(&format!("{under}{table}")).count()
+            })
+            .collect()
+    }
+
+    /// The text of the statements `read` is planned as, or the refusal's
+    /// message.
+    fn planned(&self, read: &DataRequest) -> Result<String, String> {
+        let source = SqlSource::new(SqlChoice {
+            timestamp_encoding: None,
+            dialect: Dialect::new(self.dialect),
+            namespace: self
+                .namespace
+                .iter()
+                .map(|p| Some((*p).to_owned()))
+                .collect(),
+            view: None,
+        })
+        .unwrap();
+        source
+            .plan(read)
+            .map(|plan| plan.statements.iter().map(|s| s.text.clone()).collect())
+            .map_err(|error| error.message)
+    }
+}
+
+/// The reads of a group's membership relation DuckDB is sent for `asked`
+/// at `anchor_ns`: the grouping, the seeded reads and the join path, each
+/// naming the shop's tables by one part, as a schema read from a source
+/// names them. DuckDB declares every capability of the served route and of
+/// join paths, as the three warehouses do.
+fn membership_reads(asked: &Asked, anchor_ns: i64) -> Vec<DataRequest> {
+    asked
+        .runs(anchor_ns, &["duckdb"])
+        .iter()
+        .flat_map(|run| &run.fetches)
+        .filter(|fetch| fetch["request"].to_string().contains("\"membership\""))
+        .map(|fetch| serde_json::from_value(fetch["request"].clone()).unwrap())
+        .collect()
+}
+
 /// Every read of a group's membership relation that the served route sends
 /// plans for Postgres, Snowflake and Databricks given their namespace, and
 /// names each table of the shop only under it, inside the grouping and the
@@ -1006,29 +1086,17 @@ fn the_served_route_returns_membership_rows_bounded_by_its_seeds() {
 /// path's seeds, genders, are typed by a customer's row.
 ///
 /// Assumptions:
-/// - The reads are DuckDB's, for the two parts and for the exact count of
-///   one part. DuckDB declares every capability of the served route and of
-///   join paths, as the three warehouses do.
-/// - The tables are named by one part, as a schema read from a source names
-///   them; Postgres is given the schema `shop`, Snowflake `DB.SHOP` and
-///   Databricks `cat.shop`, as a source given its schema is.
+/// - The reads are DuckDB's ([`membership_reads`]), for the two parts and
+///   for the exact count of one part.
+/// - The warehouses are given their namespaces ([`Warehouse::ALL`]).
 #[test]
 fn every_read_of_the_served_route_names_the_shop_s_tables_under_the_namespace_given() {
     let mut counted = Asked::genders(&["F", "M"]);
     counted.query = "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH sales.customer_id -> \
                      customers.customer_id -> customers.gender"
         .into();
-    let mut reads: Vec<DataRequest> = Vec::new();
-    for asked in [Asked::genders_and_promotions(&BOTH), counted] {
-        for run in asked.runs(A_MONTH_LATER, &["duckdb"]) {
-            reads.extend(
-                run.fetches
-                    .iter()
-                    .filter(|fetch| fetch["request"].to_string().contains("\"membership\""))
-                    .map(|fetch| serde_json::from_value(fetch["request"].clone()).unwrap()),
-            );
-        }
-    }
+    let mut reads = membership_reads(&Asked::genders_and_promotions(&BOTH), A_MONTH_LATER);
+    reads.extend(membership_reads(&counted, A_MONTH_LATER));
     let kinds: BTreeSet<&str> = reads.iter().map(DataRequest::name).collect();
     assert_eq!(
         kinds,
@@ -1036,38 +1104,25 @@ fn every_read_of_the_served_route_names_the_shop_s_tables_under_the_namespace_gi
         "the grouping, the seeded reads and the join path"
     );
     let mut wrong: Vec<String> = Vec::new();
-    for (dialect, namespace, quote) in [
-        ("postgres", ["shop"].as_slice(), '"'),
-        ("snowflake", ["DB", "SHOP"].as_slice(), '"'),
-        ("databricks", ["cat", "shop"].as_slice(), '`'),
-    ] {
-        let source = SqlSource::new(SqlChoice {
-            timestamp_encoding: None,
-            dialect: Dialect::new(dialect),
-            namespace: namespace.iter().map(|p| Some((*p).to_owned())).collect(),
-            view: None,
-        })
-        .unwrap();
-        let quoted = |name: &str| format!("{quote}{name}{quote}");
-        let under: String = namespace.iter().map(|p| quoted(p) + ".").collect();
+    for warehouse in &Warehouse::ALL {
+        let (dialect, under) = (warehouse.dialect, warehouse.under());
         for read in &reads {
             let at = format!("{dialect} {}", read.name());
-            let text: String = match source.plan(read) {
-                Ok(plan) => plan.statements.iter().map(|s| s.text.clone()).collect(),
-                Err(error) => {
-                    wrong.push(format!("{at}: refused, {}", error.message));
+            let text = match warehouse.planned(read) {
+                Ok(text) => text,
+                Err(message) => {
+                    wrong.push(format!("{at}: refused, {message}"));
                     continue;
                 }
             };
-            if !text.contains(&format!("{under}{}", quoted("sales"))) {
+            if !text.contains(&format!("{under}{}", warehouse.quoted("sales"))) {
                 wrong.push(format!("{at}: reads no sale under {under}"));
             }
-            for table in ["sales", "customers", "promotions"] {
-                let table = quoted(table);
-                if text.matches(&table).count() != text.matches(&format!("{under}{table}")).count()
-                {
-                    wrong.push(format!("{at}: names {table} outside {under}"));
-                }
+            for table in warehouse.outside(&text, &["sales", "customers", "promotions"]) {
+                wrong.push(format!(
+                    "{at}: names {} outside {under}",
+                    warehouse.quoted(table)
+                ));
             }
             if dialect == "postgres" && text.contains("ROW(t.*)::(") {
                 wrong.push(format!("{at}: types a seed by a subquery"));
@@ -1083,4 +1138,190 @@ fn every_read_of_the_served_route_names_the_shop_s_tables_under_the_namespace_gi
     }
     let wrong: BTreeSet<String> = wrong.into_iter().collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A group whose summed table has no date of its own, counted `ON` a date
+/// read through its link, has its membership rows read by seeds on
+/// Postgres, Snowflake and Databricks, each table, the linked one too,
+/// named under the namespace; on Postgres each bound of such a read is read
+/// as a time, never put in the summed table's row, which holds no column of
+/// that date.
+///
+/// Assumptions:
+/// - The bridge shop's question of
+///   `on_a_linked_date_counts_a_summed_table_with_no_date_of_its_own`:
+///   `sale_promotions` counted `ON sales.sold_at`, asked at 2024-03-31.
+/// - The reads are DuckDB's ([`membership_reads`]); the warehouses are given
+///   their namespaces ([`Warehouse::ALL`]).
+#[test]
+fn a_linked_date_bounds_the_seeded_membership_reads_on_every_warehouse() {
+    let mut asked = Asked::genders_and_bridged_promotions(&[("F", 1), ("F", 2), ("M", 2)]);
+    asked.query = "PREDICT COUNT(sale_promotions.*, 0, 30, days ON sales.sold_at) FOR EACH \
+                   (sale_promotions.sale_id -> sales.sale_id -> sales.customer_id -> \
+                   customers.customer_id -> customers.gender, sale_promotions.promotion_id)"
+        .into();
+    let reads = membership_reads(&asked, A_MONTH_LATER);
+    let bounded: Vec<&DataRequest> = reads
+        .iter()
+        .filter(|read| {
+            matches!(
+                read,
+                DataRequest::Neighbors {
+                    window: Some(_),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(!bounded.is_empty(), "no seeded read is bounded by the date");
+    let mut wrong: BTreeSet<String> = BTreeSet::new();
+    for warehouse in &Warehouse::ALL {
+        for read in &reads {
+            let at = format!("{} {}", warehouse.dialect, read.name());
+            let text = match warehouse.planned(read) {
+                Ok(text) => text,
+                Err(message) => {
+                    wrong.insert(format!("{at}: refused, {message}"));
+                    continue;
+                }
+            };
+            for table in warehouse.outside(&text, &["sale_promotions", "sales", "customers"]) {
+                wrong.insert(format!("{at}: names {table} outside its namespace"));
+            }
+            // No table holds a column the core names.
+            if text.contains("jsonb_build_object('__kumo") {
+                wrong.insert(format!("{at}: puts the linked date in a table's row"));
+            }
+        }
+    }
+    for read in bounded {
+        let DataRequest::Neighbors {
+            window: Some(window),
+            ..
+        } = read
+        else {
+            continue;
+        };
+        let text = Warehouse::ALL[0].planned(read).unwrap_or_default();
+        for bound in window.lower.iter().chain(&window.upper) {
+            if !text.contains(&format!(")::timestamp AS \"{}\"", bound.seed_column)) {
+                wrong.insert(format!(
+                    "postgres neighbors: reads the bound {} as no time",
+                    bound.seed_column
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every route: frames and the memory provider build the membership rows;
+/// DuckDB, SQLite and the memory provider answering the group in full serve
+/// them.
+const ROUTES: [&str; 5] = ["frames", "duckdb", "sqlite", "memory", "memory_full"];
+
+/// A neighbor bound written as an expression, `num_neighbors=["1+1"]`, is
+/// refused on every route: a source serving the membership rows refuses
+/// it as the in-memory fallback refuses it where the run builds them, so
+/// the caller's text is never written into a statement reading them.
+///
+/// Assumptions:
+/// - The customer's question, asked at 2024-03-01 for (F, 1) and (M, 2);
+///   the walk's one hop reads the membership rows of each group.
+/// - Frames refuse an expression by their own rule.
+#[test]
+fn a_neighbor_bound_written_as_an_expression_is_refused_on_every_route() {
+    let asked = Asked::genders_and_promotions(&BOTH).with_neighbors(r#"["1+1"]"#);
+    for (source, reason, fields) in asked.refusals(&ROUTES, None) {
+        let expected = match source {
+            "frames" => json!({"operation": "materialize", "rule": "frame_neighbor_expression"}),
+            _ => json!({"field": "per_seed", "request": "neighbors", "rule": "fallback"}),
+        };
+        assert_eq!((reason, fields), (None, expected), "{source}");
+    }
+}
+
+/// A negative neighbor bound, `num_neighbors=[-1]`, keeps no membership
+/// row on any source, as the in-memory fallback keeps none where the run
+/// builds them; SQLite's `LIMIT -1`, which keeps every row, is not written
+/// for them.
+///
+/// Assumptions:
+/// - The customer's question, asked at 2024-03-01 for (F, 1) and (M, 2);
+///   the walk's one hop reads the membership rows of each group.
+/// - Frames read -1 as every neighbor, as their sampler does, and are left
+///   out.
+#[test]
+fn a_negative_neighbor_bound_keeps_no_membership_row_on_any_source() {
+    let asked = Asked::genders_and_promotions(&BOTH).with_neighbors("[-1]");
+    for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory", "memory_full"]) {
+        let read = asked.read(&run.payload);
+        assert_eq!(
+            (read.member_count("context"), read.member_count("predict")),
+            (0, 0),
+            "{}",
+            run.source
+        );
+    }
+}
+
+/// A part of floats holding -0.0 and 0.0 names one group, written 0.0, on
+/// every route: the same group rows, labels and membership rows.
+///
+/// Assumptions:
+/// - Sale 6 (customer 1, F, -0.0) sold 2023-12-17 and sale 7 (customer 3,
+///   F, 0.0) sold 2024-02-10 are added; `sales.amount` is declared
+///   categorical, so its values name groups.
+/// - Asked at 2024-03-01 for (F, 0.0), counting sales in the 30 days
+///   after each date; the context's dates are 2023-12-02, 2024-01-01 and
+///   2024-01-31.
+/// - Counted by hand: (F, 0.0) is an example from its first sale, sale 6,
+///   so at 2024-01-01 (no sale: 0) and 2024-01-31 (sale 7: 1); (F, 10.0),
+///   sale 1's, at each date (0). The prediction's rows hold sales 6
+///   and 7.
+/// - SQLite stores -0.0 as 0.0, and the case loader refuses the row, so
+///   SQLite is left out.
+#[test]
+fn a_float_part_holding_minus_zero_and_zero_is_one_group_on_every_route() {
+    let asked = Asked::genders_and_amounts(&[("F", 0.0)])
+        .with_row((Some(6), 1, Some(1), -0.0, Some(-75)))
+        .with_row((Some(7), 3, Some(1), 0.0, Some(-20)));
+    for run in asked.runs(ANCHOR_NS, &["frames", "duckdb", "memory", "memory_full"]) {
+        let read = asked.read(&run.payload);
+        assert_eq!(
+            read.labels(),
+            labelled(&[
+                ("F 0.0", "2024-01-01", 0.0),
+                ("F 0.0", "2024-01-31", 1.0),
+                ("F 10.0", "2023-12-02", 0.0),
+                ("F 10.0", "2024-01-01", 0.0),
+                ("F 10.0", "2024-01-31", 0.0),
+            ]),
+            "{}",
+            run.source
+        );
+        assert_eq!(
+            read.groups("predict"),
+            vec![("2024-03-01".to_owned(), "F 0.0".to_owned())],
+            "{}",
+            run.source
+        );
+        assert_eq!(
+            read.member_days("predict"),
+            vec![
+                (
+                    "2024-03-01".to_owned(),
+                    "F 0.0".to_owned(),
+                    "2023-12-17".to_owned()
+                ),
+                (
+                    "2024-03-01".to_owned(),
+                    "F 0.0".to_owned(),
+                    "2024-02-10".to_owned()
+                ),
+            ],
+            "{}",
+            run.source
+        );
+    }
 }

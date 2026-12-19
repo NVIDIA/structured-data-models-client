@@ -30,7 +30,7 @@ use arrow_schema::SchemaRef;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
     AttachmentId, DataRequest, ExpectedSchema, FetchPlan, Filter, FilterKind, KeyData,
-    ProviderCapabilities, ProviderError, Relation, RelationColumn,
+    NeighborLimit, ProviderCapabilities, ProviderError, Relation, RelationColumn,
 };
 use sdm_contract::ops::{OperationResult, SAMPLER_STATE_VERSION, SamplerMemo, SamplerState};
 use sdm_contract::run::{Endpoint, FetchStep, ModelCall, ReplyId};
@@ -231,6 +231,10 @@ pub struct Asker {
     /// the source holds them, not one a key ([`crate::kept`]): a count of
     /// the table's rows ([`Asker::say_dropped`]). Clone-local.
     whole: bool,
+    /// Whether this scope reads the run's entities' own rows, the entities
+    /// scored, drawn or looked up, which keep their rows with no date
+    /// ([`Asker::entity_rows`]). Clone-local.
+    entity_rows: bool,
 }
 
 impl crate::Zones for Asker {
@@ -418,9 +422,12 @@ impl Asker {
 
     fn fetch_budgeted(
         &self,
-        request: DataRequest,
+        mut request: DataRequest,
         budget: Option<Box<Budget>>,
     ) -> Result<Ask, CoreError> {
+        if Self::bound_as_held(&mut request) {
+            return self.fallback(&request);
+        }
         // A table whose key repeats is read with every column, each key
         // given the row kept of it; one whose time column is empty in some
         // rows is read with that column, those rows left out
@@ -430,7 +437,9 @@ impl Asker {
             && !self.holds(relation)
         {
             let kept = self.kept_columns(relation);
-            let undated = self.undated_column(relation, &request);
+            let undated = (!self.entity_rows)
+                .then(|| self.undated_column(relation, &request))
+                .flatten();
             if kept.is_some() || undated.is_some() {
                 let mut columns = kept.unwrap_or_default();
                 columns.extend(undated.clone());
@@ -485,6 +494,33 @@ impl Asker {
             });
         }
         self.fetch_read(request, budget)
+    }
+
+    /// Reads a served membership relation's neighbors
+    /// (`Relation::membership`) by the bounds the in-memory fallback applies
+    /// to a held one: a negative bound keeps no row. True for a bound that is
+    /// the caller's expression: the fallback refuses it, so it is never
+    /// written into a statement.
+    fn bound_as_held(request: &mut DataRequest) -> bool {
+        let DataRequest::Neighbors {
+            table,
+            per_seed: Some(bound),
+            ..
+        } = request
+        else {
+            return false;
+        };
+        if table.membership.is_none() {
+            return false;
+        }
+        match bound {
+            NeighborLimit::Expression { .. } => true,
+            NeighborLimit::Negative { .. } => {
+                *bound = NeighborLimit::Unsigned(0);
+                false
+            }
+            NeighborLimit::Unsigned(_) => false,
+        }
     }
 
     fn fetch_read(
@@ -550,6 +586,11 @@ impl Asker {
             .undated
             .entry(relation)
             .or_insert(undated);
+    }
+
+    /// Whether the run keeps one row a key of the table `relation` names.
+    pub(crate) fn keeps_first(&self, relation: &Relation) -> bool {
+        lock(&self.shared).repeated.contains_key(relation)
     }
 
     /// Whether the run leaves rows of the table `relation` names out of
@@ -709,6 +750,27 @@ impl Asker {
     pub(crate) fn whole(&self) -> Asker {
         Asker {
             whole: true,
+            ..self.clone()
+        }
+    }
+
+    /// Marks the table `relation` names as the run's entities': its rows
+    /// with no date are never said dropped, as an entity's own such row is
+    /// still scored ([`Asker::entity_rows`]); other reads of it still leave
+    /// them out.
+    pub(crate) fn scores_entities_of(&self, relation: &Relation) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(relation) {
+            undated.said = true;
+        }
+    }
+
+    /// This asker reading the run's entities' own rows: an entity whose
+    /// own date is empty is still scored, drawn or looked up, as it was
+    /// before rows with no date were left out of other reads
+    /// ([`crate::kept::Undated`]).
+    pub(crate) fn entity_rows(&self) -> Asker {
+        Asker {
+            entity_rows: true,
             ..self.clone()
         }
     }
@@ -2352,6 +2414,7 @@ impl Run {
             data,
             retained_memory: 0,
             whole: false,
+            entity_rows: false,
         });
         Self {
             state: State::Ready,
