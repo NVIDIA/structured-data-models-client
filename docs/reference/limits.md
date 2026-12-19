@@ -27,7 +27,7 @@ A table with no key orders such rows by its other columns, in name order.
 This is the same in memory and on every database.
 
 A linked table with no time column is the exception.
-A database keeps its rows with the smallest keys, and in memory a pick seeded by `random_seed` is kept.
+A database or a custom data provider keeps its rows with the smallest keys, and in memory a pick seeded by `random_seed` is kept.
 Of a user's tags 1, 5, 9 and on, `num_neighbors=[3, 3]` keeps tags 1, 5 and 9 on DuckDB, and tags 5, 13 and 17 in memory with the default seed.
 
 A negative entry in `num_neighbors`, written as a number or as text such as `'-1'`, is refused before anything is read, as `INVALID_REQUEST` with reason `negative`: `each hop of num_neighbors is a number of neighbors, zero or more, and one given is -1`.
