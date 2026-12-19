@@ -9,16 +9,24 @@
 //! before such rows were left out.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int64Type};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, TimestampNanosecondArray};
 use arrow_schema::DataType;
 use sdm_testkit::host::{self, Observed};
+use sdm_testkit::layer;
 use serde_json::{Value, json};
 
 #[path = "support/shop_case.rs"]
 mod shop_case;
 use shop_case::{asked, repository, shop};
+
+#[path = "support/frame_graph.rs"]
+#[allow(dead_code, reason = "the frame helper serves several test files")]
+mod frames;
+use frames::Frames;
 
 /// Each store's orders shipped in the 7 days after an anchor.
 const SHIPPED: &str = "PREDICT COUNT(orders.store_id -> orders.*, 0, 7, days ON orders.shipped_at) FOR EACH \
@@ -737,5 +745,309 @@ fn a_user_with_no_date_is_scored_and_left_out_of_its_referrer_s_rows() {
             "{on}: {:?}",
             dropped(&observed)
         );
+    }
+}
+
+/// [`undated`]'s stores and orders as frames, orders dated by `ordered_at`
+/// and later by `shipped_at`; and the warnings preparing them gave.
+fn undated_frames() -> (sdm_host::Attachment, Vec<Value>) {
+    let day = 86_400_000_000_000_i64;
+    let march = 1_709_251_200_000_000_000_i64;
+    let missing = |i: i64| i == 3 || i == 6;
+    let stores = RecordBatch::try_from_iter([(
+        "store_id",
+        Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+    )])
+    .unwrap();
+    let orders = RecordBatch::try_from_iter([
+        (
+            "order_id",
+            Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef,
+        ),
+        (
+            "store_id",
+            Arc::new(Int64Array::from_iter_values((0..10).map(|i| i % 2 + 1))) as ArrayRef,
+        ),
+        (
+            "ordered_at",
+            Arc::new(TimestampNanosecondArray::from_iter(
+                (0..10).map(|i| (!missing(i)).then_some(march + i * day)),
+            )) as ArrayRef,
+        ),
+        (
+            "shipped_at",
+            Arc::new(TimestampNanosecondArray::from_iter_values((0..10).map(
+                |i| {
+                    if missing(i) {
+                        march + 4 * day
+                    } else {
+                        march + (i + 1) * day
+                    }
+                },
+            ))) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    Frames::new(vec![("stores", stores), ("orders", orders)]).graph_warned(|schema| {
+        for table in schema["tables"].as_array_mut().unwrap() {
+            match table["name"].as_str().unwrap() {
+                "stores" => {
+                    table["primary_key"] = json!(["store_id"]);
+                    table["time_column"] = Value::Null;
+                }
+                _ => {
+                    table["primary_key"] = json!(["order_id"]);
+                    table["time_column"] = json!("ordered_at");
+                    table["later_time_columns"] = json!(["shipped_at"]);
+                }
+            }
+        }
+        schema["links"] = json!([[
+            {"table": "orders", "column": "store_id"},
+            {"table": "stores", "column": "store_id"}
+        ]]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = json!([]);
+        }
+    })
+}
+
+/// The report of [`undated`]'s orders with no first date each source is
+/// to give: frames, DuckDB and SQLite count them; the minimal non-SQL
+/// provider counts no rows with no value, and says them uncounted.
+fn undated_report(on: &str) -> Value {
+    match on {
+        "memory" => json!(["uncounted", "orders", "ordered_at"]),
+        _ => json!(["dropped", LEFT_OUT]),
+    }
+}
+
+/// The reports of rows with no date among `warnings`: a dropped-rows
+/// summary, or the table and column of rows left out uncounted.
+fn undated_reports(warnings: &[Value]) -> Vec<Value> {
+    warnings
+        .iter()
+        .filter(|w| w["code"] == "FRAME_SCHEMA")
+        .map(|w| match w["fields"].get("summary") {
+            Some(summary) => json!(["dropped", summary["v"]]),
+            None => json!([
+                "uncounted",
+                w["fields"]["table"]["v"],
+                w["fields"]["column"]["v"]
+            ]),
+        })
+        .collect()
+}
+
+/// The labels of [`SHIPPED`] over [`undated`] at 2024-03-02, keys checked,
+/// in memory (`frames`), on DuckDB, SQLite or the minimal non-SQL provider
+/// (`memory`): each store's count, and the reports of rows with no date.
+fn shipped_on(on: &str) -> (Vec<(i64, f64)>, Vec<Value>) {
+    let call = json!({"query": SHIPPED, "size": 100, "max_iterations": 1,
+        "anchor_time": {"t": "ts", "v": "1709337600000000000", "unit": "ns", "zone": null},
+        "anchor_entity": false, "seed": null, "unseeded": false});
+    let given = case(SHIPPED, undated(), true);
+    let (rows, warnings) = match on {
+        "frames" => {
+            // Frames say the rows they drop as their graph is prepared.
+            let (graph, mut said) = undated_frames();
+            let (rows, warnings) = frames::labels_warned(graph, &call).unwrap();
+            said.extend(warnings);
+            (rows, said)
+        }
+        "memory" => {
+            let (rows, observed) =
+                host::labels_observed_memory(&given, &shop(), &layer::root(), &call).unwrap();
+            (rows.unwrap(), observed.warnings)
+        }
+        _ => {
+            let sqlite = (on == "sqlite").then(repository);
+            let (rows, observed) =
+                host::labels_observed_on(&given, &shop(), sqlite.as_deref(), &call).unwrap();
+            (rows.unwrap(), observed.warnings)
+        }
+    };
+    let entities = rows.column(0).as_primitive::<Int64Type>();
+    let targets = rows.column(2);
+    let target = |row: usize| match targets.data_type() {
+        DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => targets.as_primitive::<Float64Type>().value(row),
+        other => panic!("a count as {other}"),
+    };
+    let mut labels: Vec<(i64, f64)> = (0..rows.num_rows())
+        .map(|row| (entities.value(row), target(row)))
+        .collect();
+    labels.sort_by_key(|label| label.0);
+    (labels, undated_reports(&warnings))
+}
+
+/// A window on a later date of a table leaves out the rows whose first date
+/// is empty on every source, as in memory, and each source reports them:
+/// counted where it counts rows with no value, uncounted where not.
+///
+/// Assumptions:
+/// - [`undated`], keys checked; labelled at 2024-03-02 in memory, on
+///   DuckDB, on SQLite and on the minimal non-SQL provider, which declares
+///   no count of rows with no value.
+/// - By hand, as in
+///   [`a_window_on_a_later_date_leaves_out_rows_with_no_first_date`]:
+///   store 1 counts 2, store 2 counts 3; orders 3 and 6 would make 3 and 4.
+#[test]
+fn a_window_on_a_later_date_leaves_out_rows_with_no_first_date_on_every_source() {
+    for on in ["frames", "duckdb", "sqlite", "memory"] {
+        let (labels, reports) = shipped_on(on);
+        assert_eq!(labels, [(1, 2.0), (2, 3.0)], "{on}");
+        assert_eq!(reports, [undated_report(on)], "{on}");
+    }
+}
+
+/// The model input of [`SHIPPED`] over [`undated`] materialized for stores
+/// 1 and 2 at 2024-04-01, keys checked, in memory (`frames`), on DuckDB,
+/// SQLite or the minimal non-SQL provider (`memory`): the payload, and the
+/// reports of rows with no date.
+fn shipped_input_on(on: &str) -> (Value, Vec<Value>) {
+    let anchor = "1711929600000000000";
+    let mut given = case(SHIPPED, undated(), true);
+    given
+        .core
+        .as_mut()
+        .unwrap()
+        .materialize
+        .as_mut()
+        .unwrap()
+        .anchor_time = json!({"t": "ts", "v": anchor, "unit": "ns", "zone": null});
+    let (payload, warnings) = match on {
+        "frames" => {
+            let call = json!({"candidate_prediction": null, "query": SHIPPED,
+                "candidates": null,
+                "anchor_time": {"t": "ts", "v": anchor, "unit": "ns", "zone": null},
+                "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+                "most_parts": null});
+            let stores = RecordBatch::try_from_iter([(
+                "store_id",
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            )])
+            .unwrap();
+            let (graph, mut said) = undated_frames();
+            let (payload, warnings) = frames::payload_warned(graph, &call, &stores);
+            said.extend(warnings);
+            (payload, said)
+        }
+        _ => {
+            let observed = match on {
+                "memory" => host::run_memory(&given, &shop(), &layer::root()),
+                "sqlite" => host::run_sqlite(&given, &shop(), &repository()),
+                _ => host::run(&given, &shop()),
+            }
+            .unwrap();
+            let materialized = observed
+                .materialized
+                .clone()
+                .unwrap_or_else(|| panic!("{on}: not materialized: {:?}", observed.answer));
+            (materialized["payload"].clone(), observed.warnings)
+        }
+    };
+    (payload, undated_reports(&warnings))
+}
+
+/// The model input holds no row whose first date is empty, on every source,
+/// as in memory: neither among the context's rows nor among the predicted
+/// stores'.
+///
+/// Assumptions:
+/// - [`shipped_input_on`]: orders 3 and 6 hold no `ordered_at`.
+/// - The payload sends each order's `ordered_at`, a column of the orders.
+#[test]
+fn the_model_input_holds_no_row_with_no_first_date_on_every_source() {
+    for on in ["frames", "duckdb", "sqlite", "memory"] {
+        let (payload, reports) = shipped_input_on(on);
+        let mut sent = 0;
+        for part in ["context", "predict"] {
+            for row in rows_in(&payload[part]["related_tables"]["orders"]) {
+                sent += 1;
+                assert_ne!(row["ordered_at"], Value::Null, "{on} {part}: {row:?}");
+            }
+        }
+        assert!(sent > 0, "{on}: no order sent");
+        assert_eq!(reports, [undated_report(on)], "{on}");
+    }
+}
+
+/// Each value and its label among `rows`, the values as text.
+fn value_labels(rows: &RecordBatch) -> Vec<(String, f64)> {
+    let values = rows.column(0);
+    let targets = rows.column(2);
+    let mut labels: Vec<(String, f64)> = (0..rows.num_rows())
+        .map(|row| {
+            let value = match values.data_type() {
+                DataType::Int64 => values.as_primitive::<Int64Type>().value(row).to_string(),
+                _ => values.as_string::<i32>().value(row).to_owned(),
+            };
+            let target = match targets.data_type() {
+                DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+                _ => targets.as_primitive::<Float64Type>().value(row),
+            };
+            (value, target)
+        })
+        .collect();
+    labels.sort_by(|a, b| a.0.cmp(&b.0));
+    labels
+}
+
+/// A window on a later date leaves out the rows whose first date is empty
+/// where the entity is a column's values too, whether the values are of
+/// the summed table or of a table it links to, keys counted or not: on
+/// DuckDB, on SQLite and on the minimal non-SQL provider.
+///
+/// Assumptions:
+/// - [`undated`], store 1 in region `N` and store 2 in `S`; labelled at
+///   2024-03-02. With keys not counted, DuckDB builds the orders' table of
+///   store ids itself.
+/// - By hand, as in
+///   [`a_window_on_a_later_date_leaves_out_rows_with_no_first_date`]: store
+///   (or region) 1 (`N`) counts 2, store 2 (`S`) 3.
+#[test]
+fn a_window_on_a_later_date_leaves_out_rows_with_no_first_date_for_each_value() {
+    let by_store = "PREDICT COUNT(orders.*, 0, 7, days ON orders.shipped_at) FOR EACH \
+                    orders.store_id";
+    let by_region = "PREDICT COUNT(orders.store_id -> orders.*, 0, 7, days ON \
+                     orders.shipped_at) FOR EACH stores.region";
+    let mut regions = undated();
+    regions.extend([
+        "ALTER TABLE stores ADD COLUMN region VARCHAR".to_owned(),
+        "UPDATE stores SET region = CASE WHEN store_id = 1 THEN 'N' ELSE 'S' END".to_owned(),
+    ]);
+    let asked = [
+        (by_store, undated(), [("1", 2.0), ("2", 3.0)]),
+        (by_region, regions, [("N", 2.0), ("S", 3.0)]),
+    ];
+    for (pql, setup, expected) in asked {
+        let call = json!({"query": pql, "size": 100, "max_iterations": 1,
+            "anchor_time": {"t": "ts", "v": "1709337600000000000", "unit": "ns", "zone": null},
+            "anchor_entity": false, "seed": null, "unseeded": false});
+        let expected: Vec<(String, f64)> = expected
+            .iter()
+            .map(|(v, l)| ((*v).to_owned(), *l))
+            .collect();
+        for checked in [true, false] {
+            let given = case(pql, setup.clone(), checked);
+            for on in ["duckdb", "sqlite", "memory"] {
+                let (rows, _) = match on {
+                    "memory" => {
+                        host::labels_observed_memory(&given, &shop(), &layer::root(), &call)
+                    }
+                    "sqlite" => {
+                        host::labels_observed_on(&given, &shop(), Some(&repository()), &call)
+                    }
+                    _ => host::labels_observed_on(&given, &shop(), None, &call),
+                }
+                .unwrap();
+                assert_eq!(
+                    value_labels(&rows.unwrap()),
+                    expected,
+                    "{pql} on {on}, keys counted: {checked}"
+                );
+            }
+        }
     }
 }

@@ -796,6 +796,19 @@ pub fn labels_observed_on(
     }
 }
 
+/// [`labels_observed_on`] over the minimal non-SQL provider holding the
+/// case's data, as [`run_memory`] copies it, through `root`.
+pub fn labels_observed_memory(
+    case: &Case,
+    bases: &Bases,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed)> {
+    let memory = Memory::from_duckdb(&database(case, bases)?)?;
+    labels_observed(case, Source::Memory(&memory, root), call)
+        .map(|(labels, observed, _)| (labels, observed))
+}
+
 /// [`labels_on`] over `memory`, the minimal non-SQL provider holding the
 /// case's data as a test built it, with what it declares.
 pub fn labels_on_memory(

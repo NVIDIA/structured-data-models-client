@@ -450,7 +450,7 @@ impl Asker {
         {
             let kept = self.kept_columns(relation);
             let undated = (!self.with_undated)
-                .then(|| self.undated_column(relation, &request, asked))
+                .then(|| self.undated_column(relation, &request))
                 .flatten();
             if kept.is_some() || undated.is_some() {
                 let mut columns = kept.unwrap_or_default();
@@ -664,31 +664,19 @@ impl Asker {
         Ok(Some(rows))
     }
 
-    /// The column `request`, asking `asked`, leaves out the rows holding no
-    /// value of, where its table may hold rows with no date: every read of
-    /// a table whose schema counted them, and every read but a window by
-    /// its time column, which no such row enters, of one whose schema did
-    /// not; on a source that counts no such rows, only a read that asks
-    /// that column already.
-    fn undated_column(
-        &self,
-        relation: &Relation,
-        request: &DataRequest,
-        asked: &[String],
-    ) -> Option<String> {
-        let counts = self.counts_nulls().unwrap_or(false);
+    /// The column `request` leaves out the rows holding no value of, where
+    /// its table may hold rows with no date: every read of a table whose
+    /// schema counted them, and every read but a window by its time column,
+    /// which no such row enters, of one whose schema did not, on every
+    /// source. The reads of the run's entities' own rows and of the report
+    /// of a link's unlinked rows keep them ([`Asker::with_undated`]).
+    fn undated_column(&self, relation: &Relation, request: &DataRequest) -> Option<String> {
         let shared = lock(&self.shared);
         let undated = shared.undated.get(&undated_key(relation))?;
         let windowed = matches!(
             request,
             DataRequest::Neighbors { window: Some(window), .. } if window.column == undated.time
         );
-        // A source that counts no rows with no date is asked no column more
-        // than before such rows were left out: they are left out where a
-        // read already holds the date.
-        if !counts && !asked.contains(&undated.column) {
-            return None;
-        }
         match undated.rows {
             Some(0) => None,
             Some(_) => Some(undated.column.clone()),
