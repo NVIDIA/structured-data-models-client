@@ -11,7 +11,8 @@ skipped where none is named, and required where ``SDM_REQUIRE_POSTGRES``
 is set, as in CI. The DuckDB twin runs everywhere.
 
 The shop is the core's (`sdm-testkit/tests/support/sales.rs`), its keys and
-links declared in the catalog. Each label is counted by hand.
+links declared in the catalog, with its bridge of the promotions each sale
+had where a case asks for it. Each label is counted by hand.
 """
 
 from __future__ import annotations
@@ -38,15 +39,27 @@ SOLD = {
     4: "TIMESTAMP '2024-02-25'",
     5: "TIMESTAMP '2024-03-11'",
 }
+#: The bridge's rows, `(link_id, sale_id, promotion_id)`: sale 1 had
+#: promotions 1 and 2, sale 3 promotion 1 twice and promotion 2.
+BRIDGE = (
+    (1, 1, 1),
+    (2, 1, 2),
+    (3, 2, 2),
+    (4, 3, 1),
+    (5, 3, 2),
+    (6, 3, 1),
+    (7, 5, 1),
+)
 GROUP = '(customers.gender, promotions.promotion_id)'
 SPEND = f'PREDICT SUM(sales.amount, 0, 30, days) FOR EACH {GROUP}'
 #: A month after the last context date: the context ends at 2024-03-01.
 A_MONTH_LATER = pd.Timestamp('2024-03-31')
 
 
-def statements(sold: dict[int, str]) -> list[str]:
+def statements(sold: dict[int, str], bridge: bool) -> list[str]:
     """The shop's tables, in SQL both databases read: customers, promotions,
-    and five sales, each sold on `sold`'s day for it."""
+    five sales, each sold on `sold`'s day for it, and, where `bridge` asks,
+    the bridge, which has no date of its own."""
     sales = ', '.join(
         f'({sale}, {customer}, {promotion}, {amount}, {sold[sale]})'
         for sale, customer, promotion, amount in (
@@ -57,7 +70,7 @@ def statements(sold: dict[int, str]) -> list[str]:
             (5, 3, 1, 160.0),
         )
     )
-    return [
+    shop = [
         'CREATE TABLE customers (customer_id BIGINT PRIMARY KEY, gender TEXT)',
         'CREATE TABLE promotions (promotion_id BIGINT PRIMARY KEY, name TEXT)',
         'CREATE TABLE sales (sale_id BIGINT PRIMARY KEY, customer_id BIGINT '
@@ -68,6 +81,15 @@ def statements(sold: dict[int, str]) -> list[str]:
         "INSERT INTO promotions VALUES (1, 'spring'), (2, 'summer')",
         f'INSERT INTO sales VALUES {sales}',
     ]
+    if bridge:
+        rows = ', '.join(str(row) for row in BRIDGE)
+        shop += [
+            'CREATE TABLE sale_promotions (link_id BIGINT PRIMARY KEY, '
+            'sale_id BIGINT REFERENCES sales (sale_id), promotion_id BIGINT '
+            'REFERENCES promotions (promotion_id))',
+            f'INSERT INTO sale_promotions VALUES {rows}',
+        ]
+    return shop
 
 
 class Shop:
@@ -77,21 +99,20 @@ class Shop:
         self._connection = connection
         self._source = source
 
-    def schema(self, sold: dict[int, str] = SOLD) -> Schema:
-        """The shop's schema, its sales sold on `sold`'s days: keys and
-        links from the catalog, checked against the rows."""
-        for statement in statements(sold):
+    def schema(
+        self, sold: dict[int, str] = SOLD, bridge: bool = False
+    ) -> Schema:
+        """The shop's schema, its sales sold on `sold`'s days, the bridge
+        where `bridge` asks: keys and links from the catalog, checked
+        against the rows."""
+        for statement in statements(sold, bridge):
             self._connection.execute(statement)
+        times = {'customers': None, 'promotions': None, 'sales': 'sold_at'}
+        if bridge:
+            times['sale_promotions'] = None
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            return Schema.from_source(
-                self._source,
-                time_columns={
-                    'customers': None,
-                    'promotions': None,
-                    'sales': 'sold_at',
-                },
-            )
+            return Schema.from_source(self._source, time_columns=times)
 
 
 @pytest.fixture(params=['postgres', 'duckdb'])
@@ -242,3 +263,48 @@ def test_a_group_whose_one_sale_is_undated_is_an_unknown_value(
         'indices',
     )
     assert '("M", 2)' in str(error)
+
+
+def test_a_bridge_with_no_date_counts_its_rows_by_their_sale_s_day(
+    shop: Shop,
+) -> None:
+    """A group counting the bridge's rows, which have no date of their own,
+    counts each by its sale's day, read through the bridge's link: on
+    Postgres the reads of the group's rows are bounded by that date.
+
+    Assumptions:
+    - The shop with its bridge, asked at 2024-03-31 for (F, 1), (F, 2) and
+      (M, 2); the context's dates step back by 30 days from 2024-03-01 to
+      the first sale, 2023-11-22.
+    - The customer's path from the bridge is written, as two routes lead
+      there.
+    - Counted by hand: (F, 1) holds bridge rows 1 (sale 1, 2023-11-22), 4
+      and 6 (sale 3, 2024-02-20) and 7 (sale 5, 2024-03-11); (F, 2) rows 2
+      (sale 1) and 5 (sale 3); (M, 2) row 3 (sale 2, 2024-02-10), so it is
+      an example at 2024-03-01 only. Each label counts the rows whose sale
+      is in the 30 days after the date.
+    """
+    query = (
+        'PREDICT COUNT(sale_promotions.*, 0, 30, days ON sales.sold_at) '
+        'FOR EACH (sale_promotions.sale_id -> sales.sale_id -> '
+        'sales.customer_id -> customers.customer_id -> customers.gender, '
+        'sale_promotions.promotion_id)'
+    )
+    request = materialized(
+        query,
+        shop.schema(bridge=True),
+        [('F', 1), ('F', 2), ('M', 2)],
+        A_MONTH_LATER,
+    )
+
+    assert context_labels(request) == [
+        (('F', 1), '2023-12-02', 0.0),
+        (('F', 1), '2024-01-01', 0.0),
+        (('F', 1), '2024-01-31', 2.0),
+        (('F', 1), '2024-03-01', 1.0),
+        (('F', 2), '2023-12-02', 0.0),
+        (('F', 2), '2024-01-01', 0.0),
+        (('F', 2), '2024-01-31', 1.0),
+        (('F', 2), '2024-03-01', 0.0),
+        (('M', 2), '2024-03-01', 0.0),
+    ]
