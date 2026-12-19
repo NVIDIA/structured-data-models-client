@@ -311,10 +311,16 @@ def test_stored_clock_scan_is_bounded_before_parsing(composite, limit):
 
 @pytest.mark.parametrize('source', ['sqlite', 'partial', 'custom-neighbors'])
 @pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
-@pytest.mark.parametrize('limit', [-1, -2, -1.0, -100.0, 0, 3])
+@pytest.mark.parametrize('limit', [0, 3])
 def test_parsing_the_clock_keeps_the_sources_neighbor_limit(
     source, format, limit, tmp_path
 ):
+    """Parsing text dates keeps each source's neighbor limit per entity.
+
+    Assumptions:
+    - Sales.PurchasedAt is text in ``format``.
+    - Some instance has at least 3 sales to read.
+    """
     tables = purchases()
     tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
         format
@@ -327,18 +333,10 @@ def test_parsing_the_clock_keeps_the_sources_neighbor_limit(
             'random_seed': 7,
         }
         request = query.materialize(num_neighbors=[limit], **options)
-        all_rows = query.materialize(num_neighbors=[10_000], **options)
     for half in ('context', 'predict'):
         related = request.payloads[0][half]['related_tables']
-        if limit == 0 or (limit < 0 and source != 'sqlite'):
+        if limit == 0:
             assert 'Sales' not in related
-        elif limit < 0:
-            # SQLite accepts integral negative LIMIT values as unlimited;
-            # the scan-only Source retains its existing zero-row fallback.
-            assert (
-                related['Sales']
-                == all_rows.payloads[0][half]['related_tables']['Sales']
-            )
         else:
             table = related['Sales']
             at = table['columns'].index('instance_id')
@@ -346,62 +344,79 @@ def test_parsing_the_clock_keeps_the_sources_neighbor_limit(
             assert counts and max(counts.values()) == limit
 
 
-@pytest.mark.parametrize('limit', [-0.5, -1e100])
-def test_a_parsed_clock_keeps_native_invalid_limit_failures(limit, tmp_path):
+@pytest.mark.parametrize('source', ['sqlite', 'partial', 'custom-neighbors'])
+@pytest.mark.parametrize('format', ['%Y-%m-%d', '%m/%d/%Y'])
+@pytest.mark.parametrize('limit', [-1, -2, -1.0, -100.0, -0.5, -1e100])
+def test_a_negative_neighbor_limit_is_refused_on_every_source(
+    source, format, limit, tmp_path
+):
+    """A negative neighbor limit is refused alike on each source and format.
+
+    Assumptions:
+    - Sales.PurchasedAt is text in ``format``.
+    - ``source`` is SQLite, a partial Source or a caller's native Source.
+    - The refusal leaves ``source_schema``, so its check that a read
+      scanned is skipped: nothing is read.
+    """
     tables = purchases()
     tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
-        '%m/%d/%Y'
+        format
     )
-    with source_schema('sqlite', tables, tmp_path) as schema:
-        with pytest.raises(StructuredDataError) as raised:
+    with pytest.raises(StructuredDataError) as raised:
+        with source_schema(source, tables, tmp_path) as schema:
             PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
                 indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[limit]
             )
-    assert raised.value.code == 'PROVIDER_ERROR'
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert raised.value.details['reason'] == 'negative'
+    assert raised.value.details['given'] == str(limit)
 
 
-@pytest.mark.parametrize('limit', ['rows', 'bytes'])
-def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
-    limit, tmp_path
-):
+class OverReturning(Source):
+    """SQLite answers; each Sales neighbor page comes four times, undated."""
+
+    def __init__(self, sqlite, limit):
+        self.sqlite = sqlite
+        self.limit = limit
+        self.asked = []
+        self.neighbors = 0
+
+    def capabilities(self):
+        return replace(
+            self.sqlite.capabilities(),
+            fallback=Fallback(
+                max_rows=1024 if self.limit == 'rows' else 10_000_000,
+                max_bytes=2**25 if self.limit == 'rows' else 150_000,
+            ),
+        )
+
+    def answer(self, request, expected):
+        self.asked.append(request)
+        answer = pa.table(self.sqlite.answer(request, expected))
+        if isinstance(request, Neighbors) and request.table.table == 'Sales':
+            self.neighbors += 1
+            # One oversized page must be refused before parsing.
+            # Later pages cannot retroactively change a parse error
+            # in an earlier page that was within the allowance.
+            answer = pa.concat_tables([answer] * 4).combine_chunks()
+            at = answer.column_names.index('PurchasedAt')
+            answer = answer.set_column(
+                at,
+                answer.schema.field(at),
+                pa.array(['not a date'] * len(answer)),
+            )
+        return answer
+
+
+@contextmanager
+def over_returning(limit, tmp_path):
+    """The summed-sales query over an OverReturning source, described."""
     tables = purchases()
     tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
         '%m/%d/%Y'
     )
     with opened('sqlite', tables, tmp_path) as sqlite:
-
-        class OverReturning(Source):
-            neighbors = 0
-
-            def capabilities(self):
-                return replace(
-                    sqlite.capabilities(),
-                    fallback=Fallback(
-                        max_rows=1024 if limit == 'rows' else 10_000_000,
-                        max_bytes=2**25 if limit == 'rows' else 150_000,
-                    ),
-                )
-
-            def answer(self, request, expected):
-                answer = pa.table(sqlite.answer(request, expected))
-                if (
-                    isinstance(request, Neighbors)
-                    and request.table.table == 'Sales'
-                ):
-                    self.neighbors += 1
-                    # One oversized page must be refused before parsing.
-                    # Later pages cannot retroactively change a parse error
-                    # in an earlier page that was within the allowance.
-                    answer = pa.concat_tables([answer] * 4).combine_chunks()
-                    at = answer.column_names.index('PurchasedAt')
-                    answer = answer.set_column(
-                        at,
-                        answer.schema.field(at),
-                        pa.array(['not a date'] * len(answer)),
-                    )
-                return answer
-
-        db = OverReturning()
+        db = OverReturning(sqlite, limit)
         schema = Schema.from_source(
             db,
             primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleKey'},
@@ -410,14 +425,45 @@ def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
                 Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')
             ],
         )
+        db.asked.clear()
+        yield db, PredictiveQuery(SUM + 'Customers.CustomerKey', schema)
+
+
+@pytest.mark.parametrize('limit', ['rows', 'bytes'])
+def test_unbounded_native_neighbors_are_checked_before_clock_parsing(
+    limit, tmp_path
+):
+    """An oversized neighbor page is refused at the allowance, before parsing.
+
+    Assumptions:
+    - num_neighbors=[10_000] is over every customer's sales, so reads are whole.
+    - The OverReturning source sends each Sales page four times, undated.
+    """
+    with over_returning(limit, tmp_path) as (db, query):
         with pytest.raises(StructuredDataError) as raised:
-            PredictiveQuery(SUM + 'Customers.CustomerKey', schema).materialize(
-                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[-1]
+            query.materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[10_000]
             )
         assert db.neighbors > 0
         assert raised.value.code == 'UNSUPPORTED_REQUEST'
         assert raised.value.details['rule'] == 'fallback_limit'
         assert raised.value.details['limit'] == 'max_' + limit
+
+
+def test_a_negative_neighbor_bound_asks_the_source_nothing(tmp_path):
+    """num_neighbors=[-1] is refused before the source is asked for anything.
+
+    Assumptions:
+    - The OverReturning source, described; its request log is then cleared.
+    """
+    with over_returning('rows', tmp_path) as (db, query):
+        with pytest.raises(StructuredDataError) as raised:
+            query.materialize(
+                indices=[0, 1], anchor_time=PREDICT_AT, num_neighbors=[-1]
+            )
+        assert db.asked == []
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert raised.value.details['reason'] == 'negative'
 
 
 def test_native_neighbor_text_order_uses_later_pages_of_the_same_fetch(

@@ -588,3 +588,37 @@ def test_the_report_of_unlinked_sales_is_one_warning(tmp_path):
         'matches no row of Products.ProductCode. These rows count for no '
         'entity.'
     )
+
+
+@pytest.mark.parametrize('source', ['custom', 'partial'])
+def test_a_source_that_cannot_count_says_its_undated_sales_went_uncounted(
+    source, tmp_path
+):
+    """A sale with no code and no date is reported as unlinked, and a
+    second warning says the undated sales were left out uncounted.
+
+    Assumptions:
+    - The source declares no row count and no is-null filter.
+    - Sale 0 has neither a code nor a date, so `EXPECTED` holds.
+    """
+    tables = shop()
+    tables['Sales'].loc[0, 'ProductCode'] = pd.NA
+    tables['Sales'].loc[0, 'OrderDate'] = pd.NaT
+    with schema_for(
+        source, tmp_path, tables=tables, unique_columns=UNIQUE
+    ) as schema:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            frame = PredictiveQuery(QUERY, schema).labels(
+                1000, anchor_time=ANCHOR
+            )
+    labels = {int(row.ENTITY): float(row.TARGET) for row in frame.itertuples()}
+    assert labels == EXPECTED
+    assert [w.category for w in caught] == [SDMWarning, SDMWarning]
+    assert sorted(str(w.message) for w in caught) == [
+        '[FRAME_SCHEMA] Sales: the rows with no OrderDate were left out and '
+        'not counted, because the source cannot count rows with no value. '
+        'Such rows count for no entity.',
+        '[UNLINKED_ROWS] Sales.ProductCode: 1 row has no value. This row '
+        'counts for no entity.',
+    ]
