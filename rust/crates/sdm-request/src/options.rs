@@ -1502,6 +1502,19 @@ pub fn options(kind: Kind, given: Option<&Value>) -> Result<Options, CoreError> 
 }
 
 impl Options {
+    /// These options, the statistic the caller chose (`statistic`) as the
+    /// output type too where the caller's `inference_config` (`given`) sets
+    /// none.
+    #[must_use]
+    pub fn with_statistic(mut self, statistic: Option<&String>, given: Option<&Value>) -> Options {
+        if let Some(statistic) = statistic
+            && given.and_then(|config| config.get("output_type")).is_none()
+        {
+            self.output_type.clone_from(statistic);
+        }
+        self
+    }
+
     /// A regression's options as the engine writes them.
     pub fn regression(&self) -> InferenceConfig {
         InferenceConfig {
@@ -2148,6 +2161,32 @@ mod tests {
                 .code,
             ErrorCode::InvalidRequest
         );
+    }
+
+    /// A statistic chosen is the output type where the config sets none,
+    /// with a config or without; an output type the config sets is kept;
+    /// with no statistic, the output type is the default.
+    ///
+    /// Assumptions:
+    /// - A regression's options; the default output type is `median`.
+    #[test]
+    fn a_chosen_statistic_is_the_output_type_unless_the_config_sets_one() {
+        let mean = "mean".to_owned();
+        for (given, expected) in [
+            (None, "mean"),
+            (Some(r#"{"num_estimators": 2}"#), "mean"),
+            (Some(r#"{"output_type": "quantiles"}"#), "quantiles"),
+        ] {
+            let given = given.map(read);
+            let chosen = options(Kind::Regression, given.as_ref())
+                .unwrap()
+                .with_statistic(Some(&mean), given.as_ref());
+            assert_eq!(chosen.output_type, expected, "{given:?}");
+        }
+        let unchosen = options(Kind::Regression, None)
+            .unwrap()
+            .with_statistic(None, None);
+        assert_eq!(unchosen.output_type, "median");
     }
 
     fn asked(text: &str) -> Asked {

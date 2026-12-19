@@ -100,6 +100,52 @@ fn describe_marks_only_the_keys_the_client_picked() {
     );
 }
 
+/// A table given no key in `primary_keys` is described with none, though
+/// left out its key is inferred; the key is then no pick of the client's.
+///
+/// Assumptions:
+/// - `items` holds `item_id` 0 to 4, unique and named for the table, and
+///   `v`.
+#[test]
+fn a_table_given_none_as_its_key_has_no_key() {
+    let described = |keys: Value| {
+        let observed = run(
+            &[
+                "CREATE TABLE items AS SELECT i::BIGINT AS item_id, 1.0::DOUBLE AS v FROM \
+                 range(5) t(i)",
+            ],
+            json!({"tables": [], "primary_keys": keys, "time_columns": {}}),
+            json!([]),
+            "from_source",
+        );
+        observed
+            .described
+            .unwrap_or_else(|| panic!("not described: {:?}", observed.answer))
+    };
+    let key = |described: &Value| {
+        described["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "items")
+            .unwrap()["primary_key"]
+            .clone()
+    };
+    let left_out = described(json!({}));
+    let given_none = described(json!({"items": {"value": null}}));
+    assert_eq!(
+        (key(&left_out), key(&given_none)),
+        (json!(["item_id"]), json!([]))
+    );
+    let inferred = |described: &Value| {
+        described["inference"]["key_inferred"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("items"))
+    };
+    assert_eq!((inferred(&left_out), inferred(&given_none)), (true, false));
+}
+
 /// A key and a type set by edits are declared: the key's table is no
 /// longer marked, the column's type is listed. The time column inference
 /// took is no declared type.

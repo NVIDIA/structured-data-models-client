@@ -678,6 +678,37 @@ fn a_warning_s_message_names_nothing_and_its_fields_name_everything() {
     }
 }
 
+/// A table named with no key (`None`) has none: its key's column means
+/// again what it meant before it was the key, and the key is no guess of
+/// the client's. A key of no column stays refused.
+///
+/// Assumptions:
+/// - `users`, keyed by `user_id` as a guess, which meant a number before
+///   it was the key.
+#[test]
+fn a_table_named_with_no_key_has_none() {
+    let guessed = || {
+        let mut tables = vec![users()];
+        tables[0].key_inferred = true;
+        tables[0].columns[0].stype_before_key = Some(Stype::Numerical);
+        tables
+    };
+    let apply = |tables: &mut [InferredTable], key: Written<Option<Vec<String>>>| {
+        let keys = BTreeMap::from([("users".to_owned(), key)]);
+        assemble::apply_keys_and_times(tables, &keys, &BTreeMap::new(), &BTreeMap::new())
+    };
+    let mut tables = guessed();
+    apply(&mut tables, Written::Value(None)).unwrap();
+    assert!(tables[0].primary_key.is_empty());
+    assert!(!tables[0].key_inferred);
+    assert_eq!(tables[0].columns[0].stype, Stype::Numerical);
+    let refused = apply(&mut guessed(), Written::Value(Some(Vec::new()))).unwrap_err();
+    assert_eq!(
+        refused.fields.get("reason"),
+        Some(&Detail::text("empty_key"))
+    );
+}
+
 /// The keys and time columns a caller names, applied between the
 /// reading and the count as the reference applies them, each refusal
 /// seeded: a table or column the schema does not hold, a key that cannot

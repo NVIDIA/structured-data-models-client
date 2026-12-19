@@ -1420,6 +1420,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::AnchorAfterData => said(
             r#"Anchor timestamp '{anchor!t}' is after the latest timestamp '{latest!t}' in the data. Please make sure this is intended."#,
         ),
+        S::LabelWindowAfterData => said(
+            r#"Labels at anchor timestamp '{anchor!t}' read a window that ends at '{end!t}', after the latest timestamp '{latest!t}' in the data. They count only the data up to then. Please make sure this is intended."#,
+        ),
         S::BinaryTargetAsQuantity => said(
             r#"{table}.{column} holds two whole numbers, which is how a binary label is usually written, and this is being asked as a regression because that is what the column says it holds. If they are labels, say so on the column: schema[{table!r}][{column!r}].stype = 'categorical'."#,
         ),

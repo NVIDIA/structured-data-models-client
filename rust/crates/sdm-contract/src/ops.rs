@@ -744,10 +744,10 @@ pub struct SourceSpec {
     /// source lists, each under its own name.
     pub tables: Vec<NamedTable>,
     /// Declared primary keys, by the schema's name of the table: each its
-    /// columns in order, `null` naming none (refused as an empty key), or
-    /// `unreadable` for a value the host could not write as an ordered
-    /// sequence of names (the conformance rule on [`Given`]), which the
-    /// core refuses.
+    /// columns in order (an empty list refused), `null` giving the table no
+    /// key, or `unreadable` for a value the host could not write as an
+    /// ordered sequence of names (the conformance rule on [`Given`]), which
+    /// the core refuses.
     pub primary_keys: BTreeMap<String, Given<Option<Vec<String>>>>,
     /// Declared time columns, by the schema's name of the table: a name or
     /// a list of names ([`TimeColumns`]), `null` saying the table has none,

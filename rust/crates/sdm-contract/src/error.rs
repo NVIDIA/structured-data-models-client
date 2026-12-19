@@ -1254,6 +1254,7 @@ sentences! {
     ContextBeforeData = "context_before_data", W::ContextBeforeData;
     ContextBeforeDataUntimed = "context_before_data_untimed", W::ContextBeforeData;
     AnchorAfterData = "anchor_after_data", W::AnchorAfterData;
+    LabelWindowAfterData = "label_window_after_data", W::AnchorAfterData;
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;

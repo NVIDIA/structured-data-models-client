@@ -117,6 +117,26 @@ fn invalid_option(field: &str, message: &str) -> CoreError {
         .with_field("reason", Detail::text(message))
 }
 
+/// Warns `sentence`, naming each of `times` (nanoseconds) as `materialize`
+/// names an anchor's times.
+fn warn_times<const N: usize>(
+    asker: &Asker,
+    sentence: Sentence,
+    message: &str,
+    times: [(&str, i64); N],
+) {
+    asker.warn(
+        CoreWarning::new(sentence, message).with_fields(times.map(|(name, value)| {
+            let at = Scalar::Timestamp {
+                unit: Unit::Ns,
+                zone: None,
+                value,
+            };
+            (name, Detail::Scalar(at))
+        })),
+    );
+}
+
 pub(crate) async fn extract(
     asker: &Asker,
     mut inputs: Inputs,
@@ -543,6 +563,19 @@ pub(crate) async fn extract(
                 .with_refusal_reason(Some(RefusalReason::NotEnoughHistory)),
         );
     }
+    // An anchor after the data: `materialize`'s warning of the same anchor
+    // (`anchor_after_data`).
+    let after_data = bounds
+        .as_ref()
+        .filter(|b| i128::from(anchor) > i128::from(b.max) + DAY_NS);
+    if let Some(b) = after_data {
+        warn_times(
+            asker,
+            Sentence::AnchorAfterData,
+            "the anchor time is after the data",
+            [("anchor", anchor), ("latest", b.max)],
+        );
+    }
     let mut columns = BTreeSet::from([key.to_owned()]);
     if let Some(time) = &entity.time_column {
         columns.insert(time.clone());
@@ -724,6 +757,25 @@ pub(crate) async fn extract(
     }
     examples.index.truncate(trials);
     examples.anchors.truncate(trials);
+    // A window ending after the data, at an anchor not after it: its
+    // labels count only the data up to the latest time. A forecast's last
+    // step ends last.
+    if let (Some(b), Some(reach), Some(&last), None) = (
+        &bounds,
+        asked.reach,
+        examples.anchors.iter().max(),
+        after_data,
+    ) {
+        let end = reach.add_to(last, "anchor_time")?;
+        if end > b.max {
+            warn_times(
+                asker,
+                Sentence::LabelWindowAfterData,
+                "the labels' window ends after the data",
+                [("anchor", anchor), ("end", end), ("latest", b.max)],
+            );
+        }
+    }
     let entity_rows: Vec<usize> = examples.index.iter().map(|i| kept[*i]).collect();
     let labelling = Labelling {
         graph: &graph,

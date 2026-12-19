@@ -6137,6 +6137,7 @@ pub(crate) async fn one(
         options::frame_link_options(inference_config.as_ref())?
     } else {
         options::options(asked.task, inference_config.as_ref())?
+            .with_statistic(statistic.as_ref(), inference_config.as_ref())
     };
     // A static target's columns, kept out of what the request reads and
     // sends (`get_exclude_cols_dict`); each must be one of its table's

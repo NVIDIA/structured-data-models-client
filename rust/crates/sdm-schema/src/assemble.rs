@@ -774,9 +774,9 @@ fn named_link(refused: CoreError, link: &[ColumnRef]) -> CoreError {
 /// they meant, as the reference's setter takes `None`. A key
 /// or time column the host could not write as names (`unreadable`) is
 /// refused by name, after its table is found, as `edit_schema` refuses it;
-/// a key of `null` names no column and is refused as an empty key, as the
-/// reference's `_as_key_tuple` reads `None`. Refusals are
-/// `INVALID_REQUEST`, naming the field.
+/// a key of `null` gives the table no key, its columns meaning what they
+/// meant, as the setter's `None` clears a key; a key of no column is
+/// refused. Refusals are `INVALID_REQUEST`, naming the field.
 pub fn apply_keys_and_times(
     tables: &mut [InferredTable],
     primary_keys: &BTreeMap<String, ops::Given<Option<Vec<String>>>>,
@@ -827,11 +827,15 @@ fn apply_described_keys_and_times(
     };
     for (name, key) in primary_keys {
         let at = find(tables, name, "primary_keys")?;
-        let key = match key {
+        let key: &[String] = match key {
             ops::Given::Unreadable | ops::Given::Spelled(_) => {
                 return Err(key_not_names(name, "primary_keys", key.spelled()));
             }
-            ops::Given::Value(None) => return Err(empty_key(name, "primary_keys")),
+            // `None`: the table has no key, whatever its values suggest.
+            ops::Given::Value(None) => &[],
+            ops::Given::Value(Some(key)) if key.is_empty() => {
+                return Err(empty_key(name, "primary_keys"));
+            }
             ops::Given::Value(Some(key)) => key,
         };
         let table = &mut tables[at];
@@ -851,9 +855,6 @@ fn apply_described_keys_and_times(
             )
             .with_field("table", Detail::text(name))
             .with_field("column", Detail::text(twice)));
-        }
-        if key.is_empty() {
-            return Err(empty_key(name, "primary_keys"));
         }
         // Each column of the key, in order, as the reference's `_check_key`
         // holds each: able to identify a row, and not the time column.
@@ -891,7 +892,7 @@ fn apply_described_keys_and_times(
                 keyed.stype = Stype::Id;
             }
         }
-        table.primary_key.clone_from(key);
+        table.primary_key = key.to_vec();
         // The table's other columns, no longer its key, mean again what
         // they meant; one that meant a timestamp orders the table if
         // nothing does.
@@ -1140,8 +1141,8 @@ pub(crate) fn time_column_not_a_name<S: AsRef<str>>(
     }
 }
 
-/// A key naming no column, refused alike by `describe_source` (an empty
-/// list, or `null`) and `edit_schema` (an empty list; its `null` clears).
+/// A key naming no column, an empty list, refused alike by
+/// `describe_source` and `edit_schema`; `null` gives the table no key.
 pub(crate) fn empty_key(table: &str, field: &str) -> CoreError {
     invalid(
         Sentence::EmptyKey,

@@ -1057,7 +1057,11 @@ pub(crate) fn assemble_frame_schema(
         &input.unique_columns,
         input.relationships.as_deref(),
     )?;
-    for name in input.primary_keys.keys() {
+    for (name, key) in &input.primary_keys {
+        // A table given no key has none to count.
+        if matches!(key, sdm_contract::ops::Given::Value(None)) {
+            continue;
+        }
         let table = assembled
             .description
             .tables

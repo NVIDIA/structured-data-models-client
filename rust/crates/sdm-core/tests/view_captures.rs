@@ -1476,7 +1476,7 @@ fn a_views_caller_overrides_use_common_key_time_and_relationship_rules() {
             ..source_spec()
         },
         SourceSpec {
-            primary_keys: BTreeMap::from([("orders".into(), Given::Value(None))]),
+            primary_keys: BTreeMap::from([("orders".into(), Given::Value(Some(Vec::new())))]),
             ..source_spec()
         },
         SourceSpec {

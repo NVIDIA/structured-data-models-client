@@ -11797,7 +11797,7 @@
           }
         },
         "primary_keys": {
-          "description": "Declared primary keys, by the schema's name of the table: each its\ncolumns in order, `null` naming none (refused as an empty key), or\n`unreadable` for a value the host could not write as an ordered\nsequence of names (the conformance rule on [`Given`]), which the\ncore refuses.",
+          "description": "Declared primary keys, by the schema's name of the table: each its\ncolumns in order (an empty list refused), `null` giving the table no\nkey, or `unreadable` for a value the host could not write as an\nordered sequence of names (the conformance rule on [`Given`]), which\nthe core refuses.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Given2"
@@ -17688,6 +17688,7 @@
         "context_before_data",
         "context_before_data_untimed",
         "anchor_after_data",
+        "label_window_after_data",
         "float32_overflow",
         "context_after_anchor",
         "context_leaks",
