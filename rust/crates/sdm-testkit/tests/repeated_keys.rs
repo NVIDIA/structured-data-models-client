@@ -14,7 +14,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type};
 use arrow_schema::DataType;
 
-use sdm_contract::data::{FallbackLimits, OptionalRequest};
+use sdm_contract::data::{DataRequest, FallbackLimits, OptionalRequest};
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Observed};
 use sdm_testkit::memory::Memory;
@@ -266,23 +266,33 @@ const SPENT: &str = "PREDICT SUM(orders.amount, 0, 30, days) FOR EACH customers.
 /// amount 1, on day `i` from 2023-11-28; then a second row of order 5, of
 /// amount 100, on the same day as its first, 2023-12-03.
 fn shop() -> Vec<String> {
+    shop_repeating(5)
+}
+
+/// [`shop`] with the second row of order `oid` in place of order 5's: of
+/// customer `oid % 10`, amount 100, on the same day as its first.
+fn shop_repeating(oid: i64) -> Vec<String> {
     vec![
         "CREATE TABLE customers AS SELECT i::BIGINT AS cid FROM range(0, 10) t(i)".into(),
         "CREATE TABLE orders AS SELECT i::BIGINT AS oid, (i % 10)::BIGINT AS cid, 1.0::DOUBLE AS \
          amount, TIMESTAMP '2023-11-28' + INTERVAL (i) DAY AS at FROM range(0, 100) t(i)"
             .into(),
-        "INSERT INTO orders VALUES (5, 5, 100.0, TIMESTAMP '2023-12-03')".into(),
+        format!(
+            "INSERT INTO orders VALUES ({oid}, {}, 100.0, TIMESTAMP '2023-11-28' + INTERVAL \
+             ({oid}) DAY)",
+            oid % 10
+        ),
     ]
 }
 
-/// [`SPENT`] over [`shop`], keys counted, for customer 2.
-fn spent() -> Observed {
+/// [`SPENT`] over `setup`, keys counted, for `indices`.
+fn spent_over(setup: Vec<String>, indices: &[i64]) -> Case {
     let mut given = asked(
-        shop(),
+        setup,
         json!({"customers": {"value": ["cid"]}, "orders": {"value": ["oid"]}}),
         json!([[{"table": "orders", "column": "cid"}, {"table": "customers", "column": "cid"}]]),
         SPENT,
-        &[2],
+        indices,
     );
     given
         .core
@@ -292,7 +302,12 @@ fn spent() -> Observed {
         .as_mut()
         .unwrap()
         .source["time_columns"] = json!({"orders": {"value": "at"}, "customers": {"value": null}});
-    host::run(&given, &bases()).unwrap()
+    given
+}
+
+/// [`SPENT`] over [`shop`], keys counted, for customer 2.
+fn spent() -> Observed {
+    host::run(&spent_over(shop(), &[2]), &bases()).unwrap()
 }
 
 /// An aggregation counts a repeated key's first row only, and the model
@@ -321,6 +336,71 @@ fn an_aggregation_counts_a_repeated_key_s_first_row_only() {
         dropped(&observed),
         ["[orders: 1 of 101 rows dropped (1 with a repeated primary key)]"]
     );
+}
+
+/// A seed read for its latest rows is given as many kept rows as asked: a
+/// later row of a repeated key among them is dropped and the next row
+/// read in its place.
+///
+/// Assumptions:
+/// - [`shop_repeating`] order 35: customer 5's orders not after
+///   2024-01-03 are 5 (12-03), 15 (12-13), 25 (12-23) and 35 (01-02), the
+///   last held by two rows.
+/// - One hop of two neighbors a seed: by hand, customer 5's prediction
+///   input holds orders 35 and 25; one row of order 35 alone would be
+///   the source's two latest rows less the one dropped.
+#[test]
+fn a_seed_s_latest_rows_are_as_many_kept_rows_as_asked() {
+    let mut given = spent_over(shop_repeating(35), &[5]);
+    given.input.materialize.num_neighbors = Some(case::AsWritten("[2]".into()));
+    given
+        .core
+        .as_mut()
+        .unwrap()
+        .materialize
+        .as_mut()
+        .unwrap()
+        .anchor_time = json!({"t": "ts", "v": "1704240000000000000", "unit": "ns", "zone": null});
+    let observed = host::run(&given, &bases()).unwrap();
+    assert!(observed.materialized.is_some(), "{:?}", observed.answer);
+    let rows = rows_of(&observed, "predict", "orders");
+    let mut days: Vec<String> = rows
+        .iter()
+        .map(|row| text(&row["at"])[..10].into())
+        .collect();
+    days.sort();
+    assert_eq!(days, ["2023-12-23", "2024-01-02"], "{rows:?}");
+}
+
+/// A provider sizing its sample by a table's rows is given the rows kept:
+/// the table's rows less those repeating a key.
+///
+/// Assumptions:
+/// - [`customers`], read by the minimal non-SQL provider declaring
+///   `sample_rows`, which counts rows itself.
+/// - By hand: 101 rows, one of them a second row of customer 7, so 100.
+#[test]
+fn a_sample_sized_by_rows_names_the_rows_kept() {
+    let connection = sdm_testkit::duck::open().unwrap();
+    connection.execute_batch(&customers().join(";")).unwrap();
+    let mut memory = Memory::from_duckdb(&connection).unwrap();
+    let mut declared = Memory::capabilities();
+    declared.sample_rows = true;
+    memory.declared = Some(declared);
+    let keys = json!({"customers": {"value": ["cid"]}});
+    let given = asked(customers(), keys, json!([]), SCORE, &[2]);
+    host::run_memory_over(&given, &memory, &layer::root()).unwrap();
+    let sized: Vec<Option<u64>> = memory
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            DataRequest::SampleEntities { rows, .. } => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sized, [Some(100)]);
 }
 
 /// Each product's sales in the 30 days after an anchor.

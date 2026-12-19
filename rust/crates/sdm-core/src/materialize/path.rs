@@ -44,10 +44,18 @@ pub(super) type TotalKey = (labels::Aggregation, Option<String>, Option<Offset>,
 /// Whether `fetch`'s route is read in one statement: the run's source
 /// declares join path reads, the run reads no frames, and no table of the
 /// route is one the run holds (answered in memory, a step at a time), one
-/// whose time the run derives (a column no source holds), one whose key
-/// repeats (kept to one row a key, a step at a time); nor where it joins on
-/// a column the run folds from several, or aggregates a table folding one.
-pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<bool, CoreError> {
+/// whose time the run derives (a column no source holds), or one whose rows
+/// the run leaves out in part (a repeated key's later rows, or rows with no
+/// date, a step at a time); nor where it joins on a column the run folds
+/// from several, or aggregates a table folding one. A table of the route
+/// whose schema did not count its rows with no date is counted first, once
+/// a run ([`Asker::count_undated`]); but the aggregated table windowed by
+/// its own time, which no such row enters.
+pub(super) async fn in_one(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+) -> Result<bool, CoreError> {
     if times.frames.is_some() || !asker.capabilities()?.join_paths {
         return Ok(false);
     }
@@ -60,11 +68,27 @@ pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<
         let table = &hop.read.table.source;
         asker.folds_column(table, &hop.read.from) || asker.folds_column(table, &hop.to)
     });
-    Ok(!tables
+    if tables
         .clone()
-        .any(|table| asker.holds(table) || asker.derives(table) || asker.keeps_first(table))
-        && !joins_folded
-        && !asker.folds_any(std::iter::once(&fetch.table.source)))
+        .any(|table| asker.holds(table) || asker.derives(table))
+        || joins_folded
+        || asker.folds_any(std::iter::once(&fetch.table.source))
+    {
+        return Ok(false);
+    }
+    let later = fetch.table.time_column != fetch.tables[0].time_column;
+    for table in hops
+        .iter()
+        .map(|hop| &hop.read.table.source)
+        .chain(later.then_some(&fetch.table.source))
+    {
+        // Rows with no date no declared filter could count may be left out:
+        // read a step at a time.
+        if asker.count_undated(table).await?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(!tables.clone().any(|table| asker.drops_rows(table)))
 }
 
 /// The key of `windowed`'s answer where the source sums it exactly

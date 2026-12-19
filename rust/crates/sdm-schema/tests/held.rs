@@ -58,6 +58,7 @@ fn schema() -> HeldSchema {
             unique_columns: Vec::new(),
             end_time_column: None,
             duplicate_keys: Some(Scalar::UInt64(3)),
+            null_time_rows: None,
         }],
         links: vec![],
     }
@@ -86,6 +87,25 @@ fn facts_held_are_read_as_handed_and_written_back_whole() {
     assert_eq!(
         held::held(&read.description, &read.unfacted, &read.retyped),
         schema()
+    );
+}
+
+/// A table's count of rows with no date is read as held and written back.
+///
+/// Assumptions:
+/// - [`schema`] whose users hold 2 rows with no `seen`.
+#[test]
+fn a_count_of_rows_with_no_date_is_read_as_held_and_written_back() {
+    let mut given = schema();
+    given.tables[0].null_time_rows = Some(Scalar::UInt64(2));
+    let read = held::read(given.clone(), &BTreeMap::new(), true).unwrap();
+    assert_eq!(
+        read.description.tables[0].null_time_rows,
+        Some(Scalar::UInt64(2))
+    );
+    assert_eq!(
+        held::held(&read.description, &read.unfacted, &read.retyped),
+        given
     );
 }
 

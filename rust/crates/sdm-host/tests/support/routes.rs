@@ -441,6 +441,7 @@ fn held_of(description: &SourceDescription) -> HeldSchema {
                 unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
+                null_time_rows: table.null_time_rows.clone(),
             })
             .collect(),
         links: description.links.clone(),

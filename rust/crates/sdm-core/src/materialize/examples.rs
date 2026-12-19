@@ -208,7 +208,8 @@ async fn run(
         }
     };
     super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
-    super::composite::warn_unlinked(&asker, &description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&facts)?;
+    super::composite::warn_unlinked(&asker, &description, frames.as_ref(), &reader).await?;
 
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.
@@ -218,10 +219,12 @@ async fn run(
     } else {
         (description, Vec::new())
     };
-    // Each table of the source whose key repeats, kept to one row a key.
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
         let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
         crate::kept::keep_first_of(&asker, &description, &[], &derived);
+        crate::kept::drop_undated(&asker, &description, &derived_times);
     }
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames

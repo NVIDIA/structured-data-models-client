@@ -10,6 +10,8 @@
 //! said by the report of a link going up, one naming no promotion, is not
 //! said again.
 
+use sdm_contract::{Sentence, wording};
+use sdm_testkit::host;
 use serde_json::{Value, json};
 
 #[path = "support/groups.rs"]
@@ -25,7 +27,7 @@ mod groups;
 )]
 mod sales;
 
-use groups::ANCHOR_NS;
+use groups::{ANCHOR_NS, repository};
 use sales::Asked;
 
 /// Every source a group is asked on.
@@ -99,4 +101,64 @@ fn a_sale_naming_no_promotion_is_said_once_by_its_link() {
             run.source
         );
     }
+}
+
+/// The text a host says `warning`'s fields in by `sentence`'s template:
+/// each field as written, a count's thousands grouped.
+fn said(sentence: Sentence, fields: &Value) -> String {
+    let mut text = wording::template(sentence).text.to_owned();
+    for (name, value) in fields.as_object().unwrap() {
+        let written = value["v"].as_str().unwrap().to_owned();
+        let grouped = match value["t"].as_str() {
+            Some("u64") => {
+                let digits: Vec<char> = written.chars().collect();
+                let mut out = String::new();
+                for (at, digit) in digits.iter().enumerate() {
+                    if at > 0 && (digits.len() - at).is_multiple_of(3) {
+                        out.push(',');
+                    }
+                    out.push(*digit);
+                }
+                out
+            }
+            _ => written.clone(),
+        };
+        text = text
+            .replace(&format!("{{{name}:,}}"), &grouped)
+            .replace(&format!("{{{name}}}"), &written);
+    }
+    text
+}
+
+/// Where reading the step leaving the sales whole would pass the memory
+/// the run may take, on a source counting no `has_rows`, the rows reaching
+/// no bridge row are said not counted: they count for no group.
+///
+/// Assumptions:
+/// - SQLite declares no `has_rows`, so the step is read whole; the run
+///   says its process may take 100,000 bytes, less than the bridge's 2,007
+///   rows take read so (64 bytes a row and more).
+/// - The 2,000 rows added to the bridge are sale 1's promotion 1 on the
+///   web.
+#[test]
+fn rows_past_the_memory_left_are_said_not_counted_for_no_group() {
+    let mut asked = Asked::promotions_and_channels(1, "web");
+    for link in 100..2_100 {
+        asked = asked.with_link((link, 1, 1, Some("web")));
+    }
+    let bases = sdm_testkit::bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let observed = host::held_to(100_000, || {
+        host::run_sqlite(&asked.case(ANCHOR_NS, None), &bases, &repository())
+    })
+    .unwrap();
+    let uncounted: Vec<Value> = unlinked(&observed.warnings)
+        .into_iter()
+        .filter(|fields| fields["source"]["v"] == "sales.sale_id" && fields.get("limit").is_some())
+        .collect();
+    assert_eq!(uncounted.len(), 1, "{:?}", observed.warnings);
+    assert_eq!(
+        said(Sentence::UnlinkedRowsUncountedGroup, &uncounted[0]),
+        "sales.sale_id: the rows that match no row of sale_promotions.sale_id were not counted, \
+         because reading them would pass max_bytes (100,000). Such rows count for no group."
+    );
 }

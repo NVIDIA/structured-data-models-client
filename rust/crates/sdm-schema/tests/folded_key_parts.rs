@@ -45,6 +45,7 @@ fn lanes(columns: Vec<DescribedColumn>, key: [&str; 2]) -> SourceDescription {
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
+            null_time_rows: None,
         }],
         links: Vec::new(),
     }

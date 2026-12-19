@@ -29,8 +29,8 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    AttachmentId, DataRequest, ExpectedSchema, FetchPlan, KeyData, ProviderCapabilities,
-    ProviderError, Relation, RelationColumn,
+    AttachmentId, DataRequest, ExpectedSchema, FetchPlan, Filter, FilterKind, KeyData,
+    ProviderCapabilities, ProviderError, Relation, RelationColumn,
 };
 use sdm_contract::ops::{OperationResult, SAMPLER_STATE_VERSION, SamplerMemo, SamplerState};
 use sdm_contract::run::{Endpoint, FetchStep, ModelCall, ReplyId};
@@ -205,6 +205,9 @@ struct Shared {
     /// The tables whose key repeats and the row kept of each key read
     /// ([`Asker::keep_first`]).
     repeated: BTreeMap<Relation, crate::kept::Repeated>,
+    /// The tables whose time column may hold no date in some rows, by
+    /// their relation ([`Asker::drop_undated`]).
+    undated: BTreeMap<Relation, crate::kept::Undated>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -413,15 +416,67 @@ impl Asker {
         budget: Option<Box<Budget>>,
     ) -> Result<Ask, CoreError> {
         // A table whose key repeats is read with every column, each key
-        // given the row kept of it ([`crate::kept`]).
+        // given the row kept of it; one whose time column is empty in some
+        // rows is read with that column, those rows left out
+        // ([`crate::kept`]).
         if let Some((read, relation, asked)) = crate::kept::Read::of(&request)
             && !self.whole
             && !self.holds(relation)
-            && let Some(columns) = self.kept_columns(relation)
         {
-            let (relation, asked) = (relation.clone(), asked.to_vec());
-            let inner = self.fetch_read(crate::kept::widened(request, &columns), budget.clone())?;
-            return Ok(self.kept_pages(inner, budget, read, relation, asked));
+            let kept = self.kept_columns(relation);
+            let undated = self.undated_column(relation, &request);
+            if kept.is_some() || undated.is_some() {
+                let mut columns = kept.unwrap_or_default();
+                columns.extend(undated.clone());
+                let (relation, asked) = (relation.clone(), asked.to_vec());
+                let request = crate::kept::widened(request, &columns);
+                // Each seed's first rows, held to a number: a seed left fewer
+                // by a row dropped is read again for more. Rows with no date
+                // are left out by the pages below only.
+                if undated.is_none()
+                    && budget.is_none()
+                    && let Some(seeds) =
+                        crate::kept::Limited::seeds_named(&request).and_then(|id| self.attached(id))
+                    && let Some(limited) = crate::kept::Limited::new(&request, seeds)
+                {
+                    return Ok(self.kept_limited(limited, request, relation, asked));
+                }
+                let inner = self.fetch_read(request, budget.clone())?;
+                return Ok(self.kept_pages(inner, budget, read, relation, asked, undated));
+            }
+        }
+        // A count of every row of a table whose key repeats, which the
+        // provider answers itself, is of its rows kept: the source's count
+        // less the rows the schema counted as repeating a key. The
+        // in-memory fallback counts the rows its scans keep.
+        if let DataRequest::CountRows { table, filters } = &request
+            && filters.is_empty()
+            && budget.is_none()
+            && !self.whole
+            && !self.holds(table)
+            && let Some(repeats) = self.repeats(table)
+            && self
+                .capabilities()?
+                .optional
+                .contains(&sdm_contract::data::OptionalRequest::CountRows)
+        {
+            let inner = self.fetch_read(request, None)?;
+            return Ok(Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(async move {
+                    match inner.await {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            match crate::kept::rows_kept(data, repeats) {
+                                Ok(data) => Reply::Fetch(FetchResult::Data(data)),
+                                Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+                            }
+                        }
+                        other => other,
+                    }
+                })),
+                budget: None,
+                raw: false,
+            });
         }
         self.fetch_read(request, budget)
     }
@@ -480,9 +535,176 @@ impl Asker {
             .or_insert(repeated);
     }
 
-    /// Whether the run keeps one row a key of the table `relation` names.
-    pub(crate) fn keeps_first(&self, relation: &Relation) -> bool {
-        lock(&self.shared).repeated.contains_key(relation)
+    /// Reads the table `relation` names, whose time column may hold no
+    /// date in some rows, without those rows for the rest of the run
+    /// ([`crate::kept::Undated`]); a table already so read, a forecast's
+    /// later step's, stays as it is.
+    pub(crate) fn drop_undated(&self, relation: Relation, undated: crate::kept::Undated) {
+        lock(&self.shared)
+            .undated
+            .entry(relation)
+            .or_insert(undated);
+    }
+
+    /// Whether the run leaves rows of the table `relation` names out of
+    /// every read: later rows of a repeated key, or the rows with no date
+    /// its schema counted.
+    pub(crate) fn drops_rows(&self, relation: &Relation) -> bool {
+        let shared = lock(&self.shared);
+        shared.repeated.contains_key(relation)
+            || shared
+                .undated
+                .get(relation)
+                .is_some_and(|undated| undated.rows.is_some_and(|rows| rows > 0))
+    }
+
+    /// Whether the source counts a column's rows with no value itself, in
+    /// one count it declares (`count_rows` with `is_null`): the one way the
+    /// run counts rows with no date, so a source is sent no request or
+    /// filter it did not declare, and at most one count a table.
+    pub(crate) fn counts_nulls(&self) -> Result<bool, CoreError> {
+        let can = self.capabilities()?;
+        Ok(can
+            .optional
+            .contains(&sdm_contract::data::OptionalRequest::CountRows)
+            && can.filters.contains(&FilterKind::IsNull))
+    }
+
+    /// The rows with no date of the table `relation` names. Where its schema
+    /// did not count them, they are counted once a run: none, and the table
+    /// is read as any other; some, and it is read as one whose schema
+    /// counted them.
+    pub(crate) async fn count_undated(
+        &self,
+        relation: &Relation,
+    ) -> Result<Option<u64>, CoreError> {
+        let column = match lock(&self.shared).undated.get(relation) {
+            None => return Ok(Some(0)),
+            Some(undated) => match undated.rows {
+                Some(rows) => return Ok(Some(rows)),
+                None => undated.column.clone(),
+            },
+        };
+        let whole = self.whole();
+        let count = |filters: Vec<Filter>| {
+            let counted = DataRequest::CountRows {
+                table: relation.clone(),
+                filters,
+            };
+            let whole = whole.clone();
+            async move { crate::materialize::row_count(&crate::describe::ask(&whole, counted).await?) }
+        };
+        // A source that does not count them itself leaves them uncounted.
+        if !self.counts_nulls()? {
+            return Ok(None);
+        }
+        let rows = count(vec![Filter::IsNull { column }]).await?;
+        if let Some(undated) = lock(&self.shared).undated.get_mut(relation) {
+            undated.rows = Some(rows);
+        }
+        Ok(Some(rows))
+    }
+
+    /// The column `request` leaves out the rows holding no value of, where
+    /// its table may hold rows with no date: every read of a table whose
+    /// schema counted them, and every read but a window by its time column,
+    /// which no such row enters, of one whose schema did not.
+    fn undated_column(&self, relation: &Relation, request: &DataRequest) -> Option<String> {
+        let shared = lock(&self.shared);
+        let undated = shared.undated.get(relation)?;
+        let windowed = matches!(
+            request,
+            DataRequest::Neighbors { window: Some(window), .. } if window.column == undated.time
+        );
+        match undated.rows {
+            Some(0) => None,
+            Some(_) => Some(undated.column.clone()),
+            None => (!windowed).then(|| undated.column.clone()),
+        }
+    }
+
+    /// Says, once a run, the rows with no date the run leaves out of the
+    /// table `relation` names, as frames say them: where its schema counted
+    /// them, at its first read, with the rows a repeated key drops where it
+    /// keeps one row a key; where not, once a read `met` one, counted then.
+    async fn say_undated(&self, relation: &Relation, met: bool) {
+        let (table, rows) = {
+            let mut shared = lock(&self.shared);
+            let kept = shared.repeated.contains_key(relation);
+            let Some(undated) = shared.undated.get_mut(relation) else {
+                return;
+            };
+            if undated.said || (undated.rows.is_none() && !met) {
+                return;
+            }
+            undated.said = true;
+            let (table, rows) = (undated.table.clone(), undated.rows);
+            if kept && let Some(rows) = rows {
+                if let Some(repeated) = shared.repeated.get_mut(relation) {
+                    repeated.undated = rows;
+                }
+                return;
+            }
+            (table, rows)
+        };
+        // Said with counts the source makes itself, as it declares them;
+        // else not said, and nothing is sent.
+        let counts = self.capabilities().is_ok_and(|can| {
+            can.optional
+                .contains(&sdm_contract::data::OptionalRequest::CountRows)
+        });
+        if !counts {
+            return;
+        }
+        let whole = self.whole();
+        let count = |filters: Vec<Filter>| {
+            let whole = whole.clone();
+            let relation = relation.clone();
+            async move {
+                let counted = DataRequest::CountRows {
+                    table: relation,
+                    filters,
+                };
+                match whole.fetch(counted) {
+                    Ok(ask) => match ask.await {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            crate::materialize::row_count(&data).ok()
+                        }
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        };
+        let Some(total) = count(Vec::new()).await else {
+            return;
+        };
+        let undated = match rows {
+            Some(rows) => rows,
+            None => {
+                let column = lock(&self.shared)
+                    .undated
+                    .get(relation)
+                    .map(|undated| undated.column.clone());
+                let Some(column) = column else {
+                    return;
+                };
+                match count(vec![Filter::NotNull { column }]).await {
+                    Some(dated) => total.saturating_sub(dated),
+                    None => return,
+                }
+            }
+        };
+        self.say_dropped_rows(table, total, 0, undated);
+    }
+
+    /// This asker reading every row a source gives, the rows the run
+    /// leaves out too: for a count of them, or a read of one stored value.
+    pub(crate) fn whole(&self) -> Asker {
+        Asker {
+            whole: true,
+            ..self.clone()
+        }
     }
 
     fn kept_columns(&self, relation: &Relation) -> Option<Vec<String>> {
@@ -492,9 +714,114 @@ impl Asker {
             .map(|repeated| repeated.columns.clone())
     }
 
+    /// The rows the schema counted as repeating a key of the table
+    /// `relation` names, where the run keeps one row a key of it.
+    fn repeats(&self, relation: &Relation) -> Option<u64> {
+        lock(&self.shared)
+            .repeated
+            .get(relation)
+            .map(|repeated| repeated.repeats)
+    }
+
+    /// The Arrow data the body attached as `id`, left attached.
+    fn attached(&self, id: AttachmentId) -> Option<ArrowData> {
+        match lock(&self.shared).attachments.get(&id) {
+            Some(Attachment::Arrow(data)) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    /// `request`, a read of each seed's first rows of a table whose key
+    /// repeats held to a number ([`crate::kept::Limited`]): the rows kept
+    /// of each seed, a seed left short read again.
+    fn kept_limited(
+        &self,
+        limited: crate::kept::Limited,
+        request: DataRequest,
+        relation: Relation,
+        asked: Vec<String>,
+    ) -> Ask {
+        let asker = self.clone();
+        Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(Box::pin(async move {
+                asker
+                    .limited(limited, request, &relation, &asked)
+                    .await
+                    .unwrap_or_else(|reply| reply)
+            })),
+            budget: None,
+            raw: false,
+        }
+    }
+
+    /// The answer of [`Asker::kept_limited`]; any reply but data is the
+    /// error.
+    async fn limited(
+        &self,
+        mut limited: crate::kept::Limited,
+        request: DataRequest,
+        relation: &Relation,
+        asked: &[String],
+    ) -> Result<Reply, Reply> {
+        let refused = |error: CoreError| Reply::Fetch(FetchResult::Refused(error));
+        let raw = self.read_data(request).await?;
+        let kept = self.kept_data(relation, raw.clone(), asked).await?;
+        let received = Arc::clone(&kept.received);
+        limited.take(&raw, kept.clone()).map_err(refused)?;
+        let Some(mut seeds) = limited.again().map_err(refused)? else {
+            return Ok(Reply::Fetch(FetchResult::Data(kept)));
+        };
+        loop {
+            let id = self.attach(Attachment::Arrow(seeds)).map_err(refused)?;
+            let raw = self.read_data(limited.request(id)).await?;
+            let kept = self.kept_data(relation, raw.clone(), asked).await?;
+            limited.take(&raw, kept).map_err(refused)?;
+            match limited.again().map_err(refused)? {
+                Some(next) => seeds = next,
+                None => break,
+            }
+        }
+        limited
+            .data(received)
+            .map(|data| Reply::Fetch(FetchResult::Data(data)))
+            .map_err(refused)
+    }
+
+    /// The data `request` reads as the source answers it; any other reply
+    /// is the error.
+    async fn read_data(&self, request: DataRequest) -> Result<ArrowData, Reply> {
+        match self.fetch_read(request, None) {
+            Ok(ask) => match ask.await {
+                Reply::Fetch(FetchResult::Data(data)) => Ok(data),
+                other => Err(other),
+            },
+            Err(error) => Err(Reply::Fetch(FetchResult::Refused(error))),
+        }
+    }
+
+    /// `raw`, a `neighbors` read of the table `relation` names, kept to its
+    /// rows kept ([`Asker::kept_reply`]); any other reply is the error.
+    async fn kept_data(
+        &self,
+        relation: &Relation,
+        raw: ArrowData,
+        asked: &[String],
+    ) -> Result<ArrowData, Reply> {
+        let seen = Mutex::new(BTreeSet::new());
+        match self
+            .kept_reply(crate::kept::Read::Neighbors, relation, raw, asked, &seen)
+            .await
+        {
+            Reply::Fetch(FetchResult::Data(data)) => Ok(data),
+            other => Err(other),
+        }
+    }
+
     /// `inner`, a read of a table whose key repeats, each page kept to the
-    /// rows kept ([`crate::kept::Repeated::keep`]) and with only the
-    /// columns `asked` of the table.
+    /// rows kept ([`crate::kept::Repeated::keep`]), or of one whose time
+    /// column `undated` holds no date in some rows, without those rows; with
+    /// only the columns `asked` of the table.
     fn kept_pages(
         &self,
         inner: Ask,
@@ -502,17 +829,42 @@ impl Asker {
         read: crate::kept::Read,
         relation: Relation,
         asked: Vec<String>,
+        undated: Option<String>,
     ) -> Ask {
         let seen = Arc::new(Mutex::new(BTreeSet::new()));
         let asker = self.clone();
         let keep = move |data: ArrowData| -> Pin<Box<dyn Future<Output = Reply> + Send>> {
-            let (asker, relation, asked, seen) = (
+            let (asker, relation, asked, seen, undated) = (
                 asker.clone(),
                 relation.clone(),
                 asked.clone(),
                 Arc::clone(&seen),
+                undated.clone(),
             );
-            Box::pin(async move { asker.kept_reply(read, &relation, data, &asked, &seen).await })
+            Box::pin(async move {
+                let Some(column) = &undated else {
+                    return asker.kept_reply(read, &relation, data, &asked, &seen).await;
+                };
+                // A key's first row is kept before rows with no date are left
+                // out, as frames do, so a later row never stands in for one.
+                asker.say_undated(&relation, false).await;
+                let mut keep = asked.clone();
+                keep.extend((!asked.contains(column)).then(|| column.clone()));
+                match asker.kept_reply(read, &relation, data, &keep, &seen).await {
+                    Reply::Fetch(FetchResult::Data(data)) => {
+                        match crate::kept::dated(data, column, &asked) {
+                            Ok((data, left)) => {
+                                if left > 0 {
+                                    asker.say_undated(&relation, true).await;
+                                }
+                                Reply::Fetch(FetchResult::Data(data))
+                            }
+                            Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+                        }
+                    }
+                    other => other,
+                }
+            })
         };
         match budget {
             Some(budget) => self.map_pages(inner, *budget, move |data, _| {
@@ -553,14 +905,14 @@ impl Asker {
                 let first = !mem::replace(&mut repeated.said, true);
                 (
                     data,
-                    first.then(|| (repeated.table.clone(), repeated.repeats)),
+                    first.then(|| (repeated.table.clone(), repeated.repeats, repeated.undated)),
                 )
             })
         };
         match kept {
             Ok((data, first)) => {
-                if let Some((table, repeats)) = first {
-                    self.say_dropped(relation, table, repeats).await;
+                if let Some((table, repeats, undated)) = first {
+                    self.say_dropped(relation, table, repeats, undated).await;
                 }
                 Reply::Fetch(FetchResult::Data(data))
             }
@@ -570,41 +922,41 @@ impl Asker {
 
     /// The warning frames give of a table's dropped rows, for the table
     /// `relation` names: `repeats` rows of its rows, which one count of the
-    /// source gives, drop as repeating a key. Unsaid where the count fails.
-    /// The count reads every row, the in-memory fallback's scans too.
-    async fn say_dropped(&self, relation: &Relation, table: String, repeats: u64) {
+    /// source gives, drop as repeating a key, and `undated` as holding no
+    /// date. Unsaid where the count fails. The count reads every row, the
+    /// in-memory fallback's scans too.
+    async fn say_dropped(&self, relation: &Relation, table: String, repeats: u64, undated: u64) {
         let counted = DataRequest::CountRows {
             table: relation.clone(),
             filters: Vec::new(),
         };
-        let whole = Asker {
-            whole: true,
-            ..self.clone()
-        };
-        let rows = match whole.fetch(counted) {
+        let rows = match self.whole().fetch(counted) {
             Ok(ask) => match ask.await {
                 Reply::Fetch(FetchResult::Data(data)) => crate::materialize::row_count(&data).ok(),
                 _ => None,
             },
             Err(_) => None,
         };
-        let Some(rows) = rows.and_then(|rows| usize::try_from(rows).ok()) else {
-            return;
-        };
+        if let Some(rows) = rows {
+            self.say_dropped_rows(table, rows, repeats, undated);
+        }
+    }
+
+    /// The warning frames give of a table's dropped rows: of its `rows`
+    /// rows, `repeats` repeat a key and `undated` hold no date.
+    fn say_dropped_rows(&self, table: String, rows: u64, repeats: u64, undated: u64) {
+        let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         let dropped = sdm_engine::frames::DroppedRows {
             table,
-            input: rows,
+            input: size(rows),
             null_keys: 0,
-            duplicate_keys: usize::try_from(repeats).unwrap_or(usize::MAX),
-            null_times: 0,
+            duplicate_keys: size(repeats),
+            null_times: size(undated),
         };
         if let Some(summary) = sdm_engine::frames::DroppedRows::summary(&[dropped]) {
             self.warn(
-                CoreWarning::new(
-                    Sentence::FrameRowsDropped,
-                    "source rows repeating a key dropped",
-                )
-                .with_field("summary", Detail::text(summary)),
+                CoreWarning::new(Sentence::FrameRowsDropped, "source rows dropped")
+                    .with_field("summary", Detail::text(summary)),
             );
         }
     }

@@ -159,13 +159,13 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
     // which the kit answers once a run. Text-clock inference replays four
     // scoped reads (two clock scans, labels, history), with no extra refresh.
     // Two scans read the route's link whole, for the report of the rows it
-    // leaves unlinked.
+    // leaves unlinked. The description counts the orders with no date once.
     let refreshes = observed
         .fetches
         .iter()
         .filter(|f| f["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
-    assert_eq!((observed.fetches.len(), refreshes), (28, 6));
+    assert_eq!((observed.fetches.len(), refreshes), (29, 6));
     let driver = observed.driver.as_ref().expect("a driver record");
     let statements = driver["capture"]["statements"].as_array().unwrap();
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
@@ -175,9 +175,9 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 18, 0)
+        (11, 18, 0)
     );
-    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(28));
+    assert_eq!(driver["query_log"]["statements"].as_u64(), Some(29));
 
     let bindings = driver["capture"]["bindings"].as_array().unwrap();
     assert_eq!(

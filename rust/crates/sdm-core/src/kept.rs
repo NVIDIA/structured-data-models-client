@@ -8,8 +8,11 @@
 //! given the same row, and every other row of the key is dropped wherever
 //! a read returns it, as frames drop them. Each read of such a table asks
 //! every one of its columns, so the row kept answers any later lookup and
-//! a row is told from it by all its values. A table whose schema counts no
-//! repeat, or holds no count, is read as it was.
+//! a row is told from it by all its values. A count of every row of such a
+//! table is of its rows kept, and a seed read for its first rows is given
+//! as many rows kept as it asks. A table whose schema counts no repeat, or
+//! holds no count, is read as it was. Rows whose time column holds no date
+//! are left out too, as frames leave them out ([`Undated`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,14 +21,15 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sdm_contract::CoreError;
-use sdm_contract::data::{DataRequest, Relation};
+use sdm_contract::data::{AttachmentId, DataRequest, NeighborLimit, Relation, SEED_BATCH};
 use sdm_contract::names::{BATCH_COLUMN, MATCHES_COLUMN};
 
 use sdm_contract::Scalar;
 use sdm_contract::graph::FoldedKey;
 use sdm_contract::ops::SourceDescription;
+use sdm_schema::derive::Derived;
 
 use crate::run::{ArrowData, Asker, internal};
 
@@ -68,6 +72,114 @@ pub(crate) fn keep_first_of(
             ),
         );
     }
+}
+
+/// A table of a source whose time column may hold no date in some rows:
+/// its reads leave such rows out, as frames leave them out of their graph.
+pub(crate) struct Undated {
+    /// The table's name, as the warning names it.
+    pub table: String,
+    /// Its time column, as a window names it.
+    pub time: String,
+    /// The column of its own a row holds no date where it holds no value
+    /// of: the time column, or the one the run reads its time off.
+    pub column: String,
+    /// The rows holding no date, where its schema counted them (keys were
+    /// checked) or the run did ([`Asker::count_undated`]); none where not.
+    pub rows: Option<u64>,
+    /// Whether the run has said the rows it leaves out.
+    pub said: bool,
+}
+
+/// Each table of `description`, read from a source, whose time column may
+/// hold no date in some rows ([`Undated`]): every read of a table whose
+/// schema counted such rows leaves them out, and each read that can return
+/// them of one whose schema did not count them. A count of no rows changes
+/// nothing. A time read through links (`derived`), or one the source
+/// derives, is read as it was.
+pub(crate) fn drop_undated(asker: &Asker, description: &SourceDescription, derived: &[Derived]) {
+    for table in &description.tables {
+        let Some(time) = &table.time_column else {
+            continue;
+        };
+        // A time the run reads off the table's own column (stored as text,
+        // say) has no date where that column holds none.
+        let column = match derived.iter().find(|clock| clock.table == table.name) {
+            Some(clock) if clock.steps.is_empty() => &clock.read,
+            Some(_) => continue,
+            None if sdm_contract::names::is_reserved(time) => continue,
+            None => time,
+        };
+        if !table.columns.iter().any(|c| &c.name == column) {
+            continue;
+        }
+        let rows = match &table.null_time_rows {
+            Some(Scalar::UInt64(0)) => continue,
+            Some(Scalar::UInt64(rows)) => Some(*rows),
+            _ => None,
+        };
+        asker.drop_undated(
+            table.source.clone(),
+            Undated {
+                table: table.name.clone(),
+                time: time.clone(),
+                column: column.clone(),
+                rows,
+                said: false,
+            },
+        );
+    }
+}
+
+/// `data`, a page of a read of a table, without its rows that hold no
+/// value of `column`, the column of its own its date is read off, and how
+/// many it left out; with that column only where `asked`.
+pub(crate) fn dated(
+    data: ArrowData,
+    column: &str,
+    asked: &[String],
+) -> Result<(ArrowData, usize), CoreError> {
+    let batch = arrow_select::concat::concat_batches(&data.schema, &data.batches)
+        .map_err(|_| internal("a read's pages do not make one batch"))?;
+    let at = batch
+        .schema()
+        .index_of(column)
+        .map_err(|_| internal("a read of a table with undated rows does not hold its date"))?;
+    let dated = arrow_array::BooleanArray::from(
+        (0..batch.num_rows())
+            .map(|row| batch.column(at).is_valid(row))
+            .collect::<Vec<_>>(),
+    );
+    let left = dated.false_count();
+    let mut batch = arrow_select::filter::filter_record_batch(&batch, &dated)
+        .map_err(|_| internal("rows with no date could not be left out"))?;
+    let mut schema = Arc::clone(&data.received);
+    if !asked.iter().any(|c| c == column) {
+        let indices: Vec<usize> = (0..batch.num_columns()).filter(|&i| i != at).collect();
+        batch = batch
+            .project(&indices)
+            .map_err(|_| internal("a read's columns do not project"))?;
+        schema = Arc::new(Schema::new(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    data.received
+                        .field_with_name(field.name())
+                        .map_or_else(|_| Field::clone(field), Clone::clone)
+                })
+                .collect::<Vec<_>>(),
+        ));
+    }
+    Ok((
+        ArrowData {
+            schema: batch.schema(),
+            batches: vec![batch],
+            received: schema,
+        },
+        left,
+    ))
 }
 
 /// The reads that give rows of a table by its key, and so keep one a key.
@@ -125,6 +237,9 @@ pub(crate) struct Repeated {
     pub columns: Vec<String>,
     /// The rows the schema counted as repeating a key.
     pub repeats: u64,
+    /// The rows holding no date, where its time column is empty in some
+    /// ([`drop_undated`]), said with them.
+    pub undated: u64,
     /// Whether the run has said the rows it drops of the table.
     pub said: bool,
     kept: Vec<RecordBatch>,
@@ -142,6 +257,7 @@ impl Repeated {
             key,
             columns,
             repeats,
+            undated: 0,
             said: false,
             kept: Vec::new(),
             at: BTreeMap::new(),
@@ -354,6 +470,199 @@ impl Repeated {
         let arrays: Vec<&dyn Array> = sources.iter().map(|a| a.as_ref()).collect();
         arrow_select::interleave::interleave(&arrays, &picks)
             .map_err(|_| internal("a row kept does not read as its table's"))
+    }
+}
+
+/// `data`, a count of every row of a table whose schema counted `repeats`
+/// rows repeating a key, as the count of its rows kept: one row a key.
+pub(crate) fn rows_kept(data: ArrowData, repeats: u64) -> Result<ArrowData, CoreError> {
+    let rows = crate::materialize::row_count(&data)?;
+    let batch = arrow_select::concat::concat_batches(&data.schema, &data.batches)
+        .map_err(|_| internal("a row count does not make one batch"))?;
+    let kept = Int64Array::from(vec![
+        i64::try_from(rows.saturating_sub(repeats)).map_err(|_| internal("too many rows"))?,
+    ]);
+    let mut columns = batch.columns().to_vec();
+    columns[0] = arrow_cast::cast(&kept, columns[0].data_type())
+        .map_err(|_| internal("a row count does not read as its own type"))?;
+    let batch = RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|_| internal("a row count does not make a batch"))?;
+    Ok(ArrowData {
+        schema: batch.schema(),
+        batches: vec![batch],
+        received: data.received,
+    })
+}
+
+/// A `neighbors` read of each seed's first rows of a table whose key
+/// repeats, held to `limit` rows a seed: each seed is given its first
+/// `limit` rows kept, and a seed given fewer, a row read dropped, is read
+/// again for more, as frames hold no dropped row to count.
+pub(crate) struct Limited {
+    /// The read as asked, every column of the table among its columns.
+    request: DataRequest,
+    /// The read's seeds, as attached.
+    seeds: ArrowData,
+    /// The most rows a seed is given.
+    limit: u64,
+    /// The rows a seed was asked in the last read.
+    asked: u64,
+    /// The rows kept of each read.
+    parts: Vec<RecordBatch>,
+    /// Each seed's rows given, by its batch position: `(part, row)`, in
+    /// the source's order.
+    given: BTreeMap<i64, Vec<(usize, usize)>>,
+    /// The seeds whose last read returned every row asked yet kept fewer
+    /// than `limit`, each with the rows kept.
+    short: BTreeMap<i64, u64>,
+}
+
+impl Limited {
+    /// The seeds of a `neighbors` read held to a number of rows a seed.
+    pub(crate) fn seeds_named(request: &DataRequest) -> Option<AttachmentId> {
+        match request {
+            DataRequest::Neighbors {
+                per_seed: Some(NeighborLimit::Unsigned(_)),
+                seeds,
+                ..
+            } => Some(seeds.attachment),
+            _ => None,
+        }
+    }
+
+    /// `request` held to a number of rows a seed, `seeds` its seeds as
+    /// attached; none for any other read.
+    pub(crate) fn new(request: &DataRequest, seeds: ArrowData) -> Option<Limited> {
+        let DataRequest::Neighbors {
+            per_seed: Some(NeighborLimit::Unsigned(limit)),
+            ..
+        } = request
+        else {
+            return None;
+        };
+        Some(Limited {
+            request: request.clone(),
+            seeds,
+            limit: *limit,
+            asked: *limit,
+            parts: Vec::new(),
+            given: BTreeMap::new(),
+            short: BTreeMap::new(),
+        })
+    }
+
+    /// Takes `kept`, the rows kept of `raw`, a read of some of the seeds,
+    /// each named by its own batch position: each seed read is given its
+    /// first `limit` rows kept, in place of any given before.
+    pub(crate) fn take(&mut self, raw: &ArrowData, kept: ArrowData) -> Result<(), CoreError> {
+        let positions = |batch: &RecordBatch| {
+            let at = batch
+                .schema()
+                .index_of(BATCH_COLUMN)
+                .map_err(|_| internal("a neighbors read holds no seed positions"))?;
+            integers(batch.column(at))
+        };
+        let mut read: BTreeMap<i64, u64> = BTreeMap::new();
+        for batch in &raw.batches {
+            for seed in positions(batch)? {
+                *read.entry(seed).or_default() += 1;
+            }
+        }
+        let batch = arrow_select::concat::concat_batches(&kept.schema, &kept.batches)
+            .map_err(|_| internal("a read's pages do not make one batch"))?;
+        let kept_of = positions(&batch)?;
+        let part = self.parts.len();
+        self.parts.push(batch);
+        for seed in read.keys() {
+            self.given.remove(seed);
+            self.short.remove(seed);
+        }
+        for (row, seed) in kept_of.into_iter().enumerate() {
+            let rows = self.given.entry(seed).or_default();
+            if (rows.len() as u64) < self.limit {
+                rows.push((part, row));
+            }
+        }
+        for (seed, rows) in read {
+            let kept = self.given.get(&seed).map_or(0, Vec::len) as u64;
+            if rows == self.asked && kept < self.limit {
+                self.short.insert(seed, kept);
+            }
+        }
+        Ok(())
+    }
+
+    /// The seeds to read again, as their rows, their batch positions kept,
+    /// each asked as many more rows as the seed most short lacks; none
+    /// where no seed is short.
+    pub(crate) fn again(&mut self) -> Result<Option<ArrowData>, CoreError> {
+        let Some(lacking) = self.short.values().map(|kept| self.limit - kept).max() else {
+            return Ok(None);
+        };
+        self.asked = self.asked.saturating_add(lacking);
+        let seeds = arrow_select::concat::concat_batches(&self.seeds.schema, &self.seeds.batches)
+            .map_err(|_| internal("the seeds do not make one batch"))?;
+        let at = seeds
+            .schema()
+            .index_of(SEED_BATCH)
+            .map_err(|_| internal("the seeds hold no batch positions"))?;
+        let rows = integers(seeds.column(at))?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, seed)| self.short.contains_key(seed))
+            .map(|(row, _)| u32::try_from(row).map_err(|_| internal("too many seeds")))
+            .collect::<Result<Vec<u32>, CoreError>>()?;
+        let taken = arrow_select::take::take_record_batch(&seeds, &UInt32Array::from(rows))
+            .map_err(|_| internal("the seeds read again cannot be taken"))?;
+        Ok(Some(ArrowData::new(taken.schema(), vec![taken])))
+    }
+
+    /// The read of the seeds attached as `seeds`, each asked the rows
+    /// [`Limited::again`] set.
+    pub(crate) fn request(&self, seeds: AttachmentId) -> DataRequest {
+        let mut request = self.request.clone();
+        if let DataRequest::Neighbors {
+            seeds: asked,
+            per_seed,
+            ..
+        } = &mut request
+        {
+            asked.attachment = seeds;
+            *per_seed = Some(NeighborLimit::Unsigned(self.asked));
+        }
+        request
+    }
+
+    /// The rows given, seed by seed in order, as one answer.
+    pub(crate) fn data(self, received: SchemaRef) -> Result<ArrowData, CoreError> {
+        let schema = self
+            .parts
+            .first()
+            .map(RecordBatch::schema)
+            .ok_or_else(|| internal("a read held to a number of rows read nothing"))?;
+        let all = arrow_select::concat::concat_batches(&schema, &self.parts)
+            .map_err(|_| internal("the reads of a table do not make one batch"))?;
+        let mut starts = Vec::with_capacity(self.parts.len());
+        let mut start = 0usize;
+        for part in &self.parts {
+            starts.push(start);
+            start += part.num_rows();
+        }
+        let rows = self
+            .given
+            .values()
+            .flatten()
+            .map(|&(part, row)| {
+                u32::try_from(starts[part] + row).map_err(|_| internal("too many rows"))
+            })
+            .collect::<Result<Vec<u32>, CoreError>>()?;
+        let taken = arrow_select::take::take_record_batch(&all, &UInt32Array::from(rows))
+            .map_err(|_| internal("a read's rows cannot be taken"))?;
+        Ok(ArrowData {
+            schema: taken.schema(),
+            batches: vec![taken],
+            received,
+        })
     }
 }
 

@@ -152,7 +152,8 @@ pub(crate) async fn extract(
     }
     kept_checks(&inputs.description)?;
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
-    super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&inputs.facts)?;
+    super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref(), &reader).await?;
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
     if let Some(timed) = super::clock::timed(
@@ -176,20 +177,25 @@ pub(crate) async fn extract(
     // Each key of several columns folded into one hidden column, which
     // every read of a source folds alike (`composite-keys.md`). A part the
     // source stores as text, and the run reads as a time, is folded as that
-    // time. A frame graph's description was folded as the graph was
-    // prepared.
+    // time. A key of one column holding a declared time as text is read by
+    // key sets of times. A frame graph's description was folded as the
+    // graph was prepared.
     let mut folds = match &frames {
         Some(frames) => frames.folds().to_vec(),
         None => {
             super::derived::validate_paths(asker, &inputs.description).await?;
             let folded = sdm_schema::fold::operational(&inputs.description);
+            let reader = crate::describe::text_reader(&inputs.facts)?;
+            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
             asker.fold(
-                crate::folding::Folds::new(&folded.folds, &folded.description).times_of(
-                    &folded.description,
-                    &crate::folding::timed_keys(&folded.folds, &folded.description),
-                    crate::describe::text_reader(&inputs.facts)?,
-                    asker.capabilities()?.text_times == Some(TextTimes::ClientRules),
-                ),
+                crate::folding::Folds::new(&folded.folds, &folded.description)
+                    .times_of(
+                        &folded.description,
+                        &crate::folding::timed_keys(&folded.folds, &folded.description),
+                        reader,
+                        utc,
+                    )
+                    .with_time_keys(&folded.description, reader, utc),
             );
             inputs.description = folded.description;
             folded.folds
@@ -202,10 +208,12 @@ pub(crate) async fn extract(
     } else {
         Vec::new()
     };
-    // Each table of the source whose key repeats, kept to one row a key.
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
         let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
         crate::kept::keep_first_of(asker, &inputs.description, &folds, &derived);
+        crate::kept::drop_undated(asker, &inputs.description, &derived_times);
     }
     let mut graph = match &frames {
         Some(frame) => frame.graph(),
@@ -276,7 +284,7 @@ pub(crate) async fn extract(
         .ok_or_else(|| internal("an accepted query has no plan"))?;
     let pushdown = frames.is_none()
         && asker.capabilities()?.grouped_relations
-        && !super::values_keep_first(asker, &graph, &value_tables);
+        && !super::values_drop_rows(asker, &graph, &value_tables);
     let parts = pushdown && asker.capabilities()?.grouped_parts;
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source, as
@@ -284,12 +292,9 @@ pub(crate) async fn extract(
     if (combined || served) && frames.is_none() {
         let reader = crate::describe::text_reader(&inputs.facts)?;
         let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-        let mut read = crate::folding::Folds::new(&folds, &inputs.description).times_of(
-            &inputs.description,
-            &timed,
-            reader,
-            utc,
-        );
+        let mut read = crate::folding::Folds::new(&folds, &inputs.description)
+            .times_of(&inputs.description, &timed, reader, utc)
+            .with_time_keys(&inputs.description, reader, utc);
         for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
             read = read.with_column(
                 &pushed.source,
@@ -328,6 +333,7 @@ pub(crate) async fn extract(
         &inputs.description,
         inputs.frames.as_ref(),
         &super::routed_links(&plan),
+        &reader,
     )
     .await?;
     let entity = graph

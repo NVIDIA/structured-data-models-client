@@ -166,6 +166,7 @@ fn shop(country_facts: bool, ghost: bool) -> HeldSchema {
                 unique_columns: Vec::new(),
                 end_time_column: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
             HeldTable {
                 calculated_columns: vec![],
@@ -178,6 +179,7 @@ fn shop(country_facts: bool, ghost: bool) -> HeldSchema {
                 unique_columns: Vec::new(),
                 end_time_column: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
         ],
         links: vec![link(("orders", "user_id"), ("users", "user_id"))],

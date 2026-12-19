@@ -158,9 +158,25 @@ impl Answer {
     }
 }
 
+thread_local! {
+    /// The memory a test's runs say their process may still take
+    /// ([`held_to`]); none by default.
+    static HELD_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `run`, every run it starts saying its process may still take
+/// `available` bytes, as a host reading its control group says.
+pub fn held_to<T>(available: u64, run: impl FnOnce() -> T) -> T {
+    HELD_TO.with(|held| held.set(Some(available)));
+    let done = run();
+    HELD_TO.with(|held| held.set(None));
+    done
+}
+
 /// This host's facts: the clock now, no local zone, no lookup roots (the
-/// core's bundled zone database), and the platform's own `strftime` year
-/// padding, which macOS's C library pads and glibc does not.
+/// core's bundled zone database), the platform's own `strftime` year
+/// padding, which macOS's C library pads and glibc does not, and no memory
+/// read, unless a test holds its runs to some ([`held_to`]).
 pub fn facts() -> Result<HostFacts> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -178,7 +194,12 @@ pub fn facts() -> Result<HostFacts> {
             strftime_pads_year: cfg!(target_os = "macos"),
         },
         date_literal_range: None,
-        memory: None,
+        memory: HELD_TO
+            .with(|held| held.get())
+            .map(|available| sdm_contract::facts::MemoryFact {
+                available,
+                read_from: sdm_contract::facts::MemoryReading::Cgroup,
+            }),
     })
 }
 
@@ -746,6 +767,30 @@ pub fn labels_on(
     }
 }
 
+/// [`labels_on`], with what the host saw: the warnings the run gave, and
+/// each fetch, the description's first.
+pub fn labels_observed_on(
+    case: &Case,
+    bases: &Bases,
+    sqlite: Option<&std::path::Path>,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed)> {
+    match sqlite {
+        None => {
+            let connection = database(case, bases)?;
+            labels_observed(case, Source::Duck(&connection), call)
+                .map(|(labels, observed, _)| (labels, observed))
+        }
+        Some(repository) => {
+            let case = &through_until(case, Database::Sqlite.name())?;
+            on_sqlite(case, repository, |source| {
+                labels_observed(case, Source::Sqlite(source), call)
+                    .map(|(labels, observed, _)| (labels, observed))
+            })
+        }
+    }
+}
+
 /// [`labels_on`] over `memory`, the minimal non-SQL provider holding the
 /// case's data as a test built it, with what it declares.
 pub fn labels_on_memory(
@@ -790,6 +835,7 @@ pub fn labels_fetched(
         None => Source::Duck(&connection),
     };
     labels_observed(case, source, call)
+        .map(|(labels, mut observed, described)| (observed.fetches.split_off(described), labels))
 }
 
 /// [`labels_on`] over `source`.
@@ -798,15 +844,16 @@ fn labels_over(
     source: Source<'_>,
     call: &Value,
 ) -> Result<std::result::Result<RecordBatch, Answer>> {
-    labels_observed(case, source, call).map(|(_, labels)| labels)
+    Ok(labels_observed(case, source, call)?.0)
 }
 
-/// [`labels_over`], with each fetch the labels run asked.
+/// [`labels_over`], with what the host saw ([`labels_observed_on`]), and
+/// how many of its fetches are the description's, which come first.
 fn labels_observed(
     case: &Case,
     source: Source<'_>,
     call: &Value,
-) -> Result<(Vec<Value>, std::result::Result<RecordBatch, Answer>)> {
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed, usize)> {
     let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
         bail!("{}: names no describe_source", case.id);
     };
@@ -817,13 +864,12 @@ fn labels_observed(
     }
     let mut log = DriverLog::default();
     let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
+    let described_fetches = observed.fetches.len();
     let Answer::Described(described) = &observed.answer else {
-        return Ok((observed.fetches, Err(observed.answer)));
+        return Ok((Err(observed.answer.clone()), observed, described_fetches));
     };
     let schema: SourceDescription = serde_json::from_value(described.clone())
         .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
-    // The labels run's own fetches, apart from the description's.
-    observed.fetches.clear();
     let (provider, kit) = source
         .provider(&spec.provider)
         .map_err(|error| anyhow!("{}: core.describe_source.provider: {error}", case.id))?;
@@ -849,7 +895,7 @@ fn labels_observed(
     ]);
     let handle = match HostRun::start(&source.root(), &message, attachments) {
         Ok(handle) => handle,
-        Err(refused) => return Ok((Vec::new(), Err(error_of(&refused)?))),
+        Err(refused) => return Ok((Err(error_of(&refused)?), observed, described_fetches)),
     };
     let labels = match drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)? {
         Err(answer) => Err(answer),
@@ -861,7 +907,7 @@ fn labels_observed(
         }
         Ok(_) => bail!("{}: labels answered another operation", case.id),
     };
-    Ok((observed.fetches, labels))
+    Ok((labels, observed, described_fetches))
 }
 
 /// Runs `case` on Postgres as [`run`] runs it on DuckDB, each fetch

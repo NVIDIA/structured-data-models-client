@@ -153,8 +153,9 @@ fn reads(observed: &Observed) -> BTreeSet<String> {
 }
 
 /// One group past the limit is refused with the reason
-/// `too_many_combinations`, having read only the source's catalog and its
-/// keys, while the same request within the limit reads more.
+/// `too_many_combinations`, having read only the source's catalog, its
+/// keys and, as the description does, its count of the orders' rows with
+/// no date, while the same request within the limit reads more.
 ///
 /// Assumptions:
 /// - Four countries asked, every one held by a user, `max_groups` 3; then
@@ -184,7 +185,7 @@ fn past_the_limit_a_request_for_groups_is_refused_before_any_sample() {
     assert_eq!(refusal_reason.as_deref(), Some("too_many_combinations"));
     assert_eq!(
         reads(&refused),
-        BTreeSet::from(["describe", "key_counts", "preview"].map(String::from)),
+        BTreeSet::from(["count_rows", "describe", "key_counts", "preview"].map(String::from)),
     );
     assert!(
         reads(&answered).difference(&reads(&refused)).count() > 0,

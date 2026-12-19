@@ -580,6 +580,7 @@ fn described_table(table: InferredTable, duplicates: Option<Scalar>) -> Describe
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: duplicates,
+        null_time_rows: None,
     }
 }
 

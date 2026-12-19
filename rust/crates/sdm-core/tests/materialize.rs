@@ -119,6 +119,7 @@ fn shop() -> SourceDescription {
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
             DescribedTable {
                 calculated_columns: vec![],
@@ -141,6 +142,7 @@ fn shop() -> SourceDescription {
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
         ],
         links: vec![vec![
@@ -771,6 +773,7 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
+        null_time_rows: None,
     });
     parent.links.push(vec![
         ColumnRef {
@@ -845,6 +848,7 @@ fn with_items() -> SourceDescription {
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
+        null_time_rows: None,
     });
     linked.links.push(vec![
         ColumnRef {
@@ -2841,6 +2845,8 @@ fn shop_born() -> SourceDescription {
         false,
     ));
     born.tables[1].time_column = Some("born".into());
+    // Every user holds a birth date, as the schema counted.
+    born.tables[1].null_time_rows = Some(Scalar::UInt64(0));
     born
 }
 

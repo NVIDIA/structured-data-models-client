@@ -200,6 +200,7 @@ fn description_of(size: usize) -> Vec<u8> {
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
+            null_time_rows: None,
         }],
         links: vec![vec![ColumnRef {
             table: "t".into(),

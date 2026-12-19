@@ -1796,8 +1796,9 @@ impl Times {
         let stored = match known {
             Some(stored) => stored,
             None => {
+                // Any row spells it, one the run leaves out too.
                 let read = ask(
-                    asker,
+                    &asker.whole(),
                     DataRequest::Scan {
                         table: table.source.clone(),
                         columns: vec![window.column.clone()],
@@ -4602,7 +4603,8 @@ pub(crate) async fn one(
     }
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
-    composite::warn_unlinked(asker, &description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&facts)?;
+    composite::warn_unlinked(asker, &description, frames.as_ref(), &reader).await?;
     let lookup_frames = frames.clone();
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
@@ -4623,19 +4625,25 @@ pub(crate) async fn one(
     // the labels read as any other key; a source's rows are read with the
     // key's columns and folded alike (`composite-keys.md`). A part the
     // source stores as text, and the run reads as a time, is folded as that
-    // time. A frame graph's description was folded as the graph was prepared.
+    // time. A key of one column holding a declared time as text is read by
+    // key sets of times. A frame graph's description was folded as the
+    // graph was prepared.
     let mut folds = if let Some(frames) = &frames {
         frames.folds().to_vec()
     } else {
         derived::validate_paths(asker, &description).await?;
         let folded = sdm_schema::fold::operational(&description);
+        let reader = crate::describe::text_reader(&facts)?;
+        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
         asker.fold(
-            crate::folding::Folds::new(&folded.folds, &folded.description).times_of(
-                &folded.description,
-                &crate::folding::timed_keys(&folded.folds, &folded.description),
-                crate::describe::text_reader(&facts)?,
-                asker.capabilities()?.text_times == Some(TextTimes::ClientRules),
-            ),
+            crate::folding::Folds::new(&folded.folds, &folded.description)
+                .times_of(
+                    &folded.description,
+                    &crate::folding::timed_keys(&folded.folds, &folded.description),
+                    reader,
+                    utc,
+                )
+                .with_time_keys(&folded.description, reader, utc),
         );
         description = folded.description;
         folded.folds
@@ -4650,10 +4658,12 @@ pub(crate) async fn one(
     } else {
         Vec::new()
     };
-    // Each table of the source whose key repeats, kept to one row a key.
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
         let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
         crate::kept::keep_first_of(asker, &description, &folds, &derived);
+        crate::kept::drop_undated(asker, &description, &derived_times);
     }
 
     // Normal host admission narrows text that fits small offsets. A retained
@@ -4725,7 +4735,7 @@ pub(crate) async fn one(
     // itself; any other source's rows are read and grouped here.
     let pushdown = frames.is_none()
         && asker.capabilities()?.grouped_relations
-        && !values_keep_first(asker, &graph, &value_tables);
+        && !values_drop_rows(asker, &graph, &value_tables);
     let parts = pushdown && asker.capabilities()?.grouped_parts;
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source: the
@@ -4735,12 +4745,9 @@ pub(crate) async fn one(
     if (combined || served) && frames.is_none() {
         let reader = crate::describe::text_reader(&facts)?;
         let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-        let mut read = crate::folding::Folds::new(&folds, &description).times_of(
-            &description,
-            &timed,
-            reader,
-            utc,
-        );
+        let mut read = crate::folding::Folds::new(&folds, &description)
+            .times_of(&description, &timed, reader, utc)
+            .with_time_keys(&description, reader, utc);
         for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
             read = read.with_column(
                 &pushed.source,
@@ -6523,6 +6530,7 @@ pub(crate) async fn one(
         &description,
         lookup_frames.as_ref(),
         &routed_links(&plan),
+        &reader,
     )
     .await?;
     // What the request leaves out, said once as the client says it of all
@@ -6545,17 +6553,18 @@ pub(crate) async fn one(
     Ok(Gathered::Request(gathered, source_query, report, anchor))
 }
 
-/// Whether a table of values reads a table whose key repeats, which the
-/// run keeps to one row a key ([`crate::kept`]): such values are grouped
-/// from the run's own reads, not by the source, which counts every row.
-fn values_keep_first(asker: &Asker, graph: &Graph, tables: &[values::ValueTable]) -> bool {
+/// Whether a table of values reads a table whose rows the run leaves out
+/// in part (a repeated key's later rows, or rows with no date,
+/// [`crate::kept`]): such values are grouped from the run's own reads, not
+/// by the source, which counts every row.
+fn values_drop_rows(asker: &Asker, graph: &Graph, tables: &[values::ValueTable]) -> bool {
     tables
         .iter()
         .flat_map(|table| &table.columns)
         .any(|column| {
             graph
                 .table(&column.table)
-                .is_some_and(|table| asker.keeps_first(&table.source))
+                .is_some_and(|table| asker.drops_rows(&table.source))
         })
 }
 
@@ -6577,7 +6586,8 @@ async fn dated(
         table: table.source.clone(),
         filters: Vec::new(),
     };
-    let rows = row_count(&ask(asker, counted).await?)?;
+    // Every row the source holds, those repeating a key too.
+    let rows = row_count(&ask(&asker.whole(), counted).await?)?;
     let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
     Err(CoreError::new(
         Sentence::FrameNoValidRows,
@@ -7880,13 +7890,22 @@ impl Labelling<'_> {
     ) -> Result<(BTreeMap<String, labels::Aggregated>, Option<Vec<usize>>), CoreError> {
         let mut summed = BTreeMap::new();
         let mut unreached = None;
-        if !path::in_one(self.asker, self.times, fetch)? {
+        // Frames are summed here, never by a source.
+        if self.times.frames.is_some() {
+            return Ok((summed, unreached));
+        }
+        let exact = wanted
+            .iter()
+            .map(|windowed| path::exact(self.asker, fetch, windowed))
+            .collect::<Result<Vec<_>, _>>()?;
+        if exact.iter().all(Option::is_none) || !path::in_one(self.asker, self.times, fetch).await?
+        {
             return Ok((summed, unreached));
         }
         // Each answer once, however many aggregations share its key.
         let mut totals: Vec<(path::TotalKey, labels::Aggregated)> = Vec::new();
-        for windowed in wanted {
-            let Some(key) = path::exact(self.asker, fetch, windowed)? else {
+        for (windowed, key) in wanted.iter().zip(exact) {
+            let Some(key) = key else {
                 continue;
             };
             let answer = match totals.iter().find(|(total, _)| *total == key) {

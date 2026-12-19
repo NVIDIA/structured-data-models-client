@@ -462,7 +462,8 @@ fn a_link_to_a_date_key_is_counted_and_the_run_answers() {
 /// Assumptions:
 /// - `forecast.steps-3` asks three steps along one link, orders to users,
 ///   on DuckDB, which counts it with three counts of rows (empty, present,
-///   matched); the run counts rows for nothing else.
+///   matched); the run counts rows for nothing else. Its description counts
+///   the orders with no date once.
 #[test]
 fn a_forecast_counts_a_link_s_rows_once() {
     let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
@@ -474,7 +475,7 @@ fn a_forecast_counts_a_link_s_rows_once() {
         .iter()
         .filter(|fetch| fetch["request"]["request"] == "count_rows")
         .count();
-    assert_eq!(counts, 3, "{:?}", observed.answer);
+    assert_eq!(counts, 4, "{:?}", observed.answer);
 }
 
 /// Customers, as `(cid, city, segment, score)`, each joined on

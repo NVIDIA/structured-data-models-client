@@ -411,6 +411,10 @@ fn time_column(
         Given::Value(None) => &[][..],
         Given::Value(Some(columns)) => columns.names(),
     };
+    // The rows with no date were counted of the time column held before.
+    if description.tables[at].time_column.as_ref() != names.first() {
+        description.tables[at].null_time_rows = None;
+    }
     let Some((name, later)) = names.split_first() else {
         description.tables[at].time_column = None;
         description.tables[at].later_time_columns.clear();

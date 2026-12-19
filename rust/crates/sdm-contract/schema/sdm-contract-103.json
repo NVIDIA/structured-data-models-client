@@ -1982,6 +1982,17 @@
               "type": "null"
             }
           ]
+        },
+        "null_time_rows": {
+          "description": "Rows holding no value of the time column, as the host holds it\n([`DescribedTable::null_time_rows`]): a `u64` scalar, or none. A\ntime column edit clears it. Absent from the JSON when none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scalar"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -11957,6 +11968,17 @@
         },
         "duplicate_keys": {
           "description": "Rows sharing a key value, when keys were checked: a `u64` scalar.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scalar"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "null_time_rows": {
+          "description": "Rows holding no value of the time column, when keys were checked: a\n`u64` scalar. Absent where not counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/Scalar"

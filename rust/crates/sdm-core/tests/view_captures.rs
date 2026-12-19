@@ -1065,6 +1065,7 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                 unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: None,
+                null_time_rows: None,
             })
             .collect(),
         links: description.links.clone(),

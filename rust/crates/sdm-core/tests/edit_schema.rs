@@ -106,6 +106,7 @@ fn described() -> SourceDescription {
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
+            null_time_rows: None,
         }],
         links: vec![],
     }
@@ -148,6 +149,7 @@ fn held(description: &SourceDescription) -> HeldSchema {
                 unique_columns: t.unique_columns.clone(),
                 end_time_column: t.end_time_column.clone(),
                 duplicate_keys: t.duplicate_keys.clone(),
+                null_time_rows: t.null_time_rows.clone(),
             })
             .collect(),
         links: description.links.clone(),

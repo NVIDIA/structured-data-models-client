@@ -194,6 +194,7 @@ pub fn held(described: &SourceDescription) -> HeldSchema {
                 unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
+                null_time_rows: table.null_time_rows.clone(),
             })
             .collect(),
         links: described.links.clone(),
@@ -235,6 +236,7 @@ pub fn described(held: &HeldSchema) -> Option<SourceDescription> {
             end_time_column: table.end_time_column.clone(),
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys.clone(),
+            null_time_rows: table.null_time_rows.clone(),
         });
     }
     Some(SourceDescription {

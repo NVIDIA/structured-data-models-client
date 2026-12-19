@@ -100,6 +100,7 @@ fn shop() -> SourceDescription {
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
+                null_time_rows: None,
             },
             DescribedTable {
                 calculated_columns: vec![],
@@ -113,6 +114,7 @@ fn shop() -> SourceDescription {
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
+                null_time_rows: None,
             },
         ],
         links: vec![vec![at("orders", "user_id"), at("users", "user_id")]],
@@ -317,6 +319,25 @@ fn a_time_column_set_means_a_timestamp_the_caller_chose() {
         meaning(&done.description, "orders", "user_id"),
         (Stype::Timestamp, None)
     );
+}
+
+/// A time column moved to another column forgets the schema's count of
+/// rows with no date, counted of the column before; set to the column it
+/// was, it keeps it.
+///
+/// Assumptions:
+/// - [`shop`] whose users hold 2 rows with no `signup`.
+#[test]
+fn a_time_column_moved_forgets_its_count_of_rows_with_no_date() {
+    let mut counted = shop();
+    counted.tables[0].null_time_rows = Some(Scalar::UInt64(2));
+    let kept = made(counted.clone(), &time("users", Some("signup"))).unwrap();
+    assert_eq!(
+        table(&kept.description, "users").null_time_rows,
+        Some(Scalar::UInt64(2))
+    );
+    let moved = made(counted, &time("users", Some("seen"))).unwrap();
+    assert_eq!(table(&moved.description, "users").null_time_rows, None);
 }
 
 #[test]

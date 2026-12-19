@@ -276,8 +276,9 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
         }
     }
     // An unchanged source needs only its two catalog refreshes, not key/preview rereads;
-    // three counts report the rows the route's link leaves unlinked.
-    assert_eq!(observed.fetches.len(), 21);
+    // three counts report the rows the route's link leaves unlinked, and
+    // one the description makes counts the orders with no date.
+    assert_eq!(observed.fetches.len(), 22);
     let refreshed: Vec<_> = observed
         .fetches
         .iter()
@@ -1366,9 +1367,10 @@ fn materialization_records_complete_encodable_database_reads() {
     assert!(comparable > 0);
     assert_eq!(logged["compared"].as_u64(), Some(comparable as u64));
     assert_eq!(logged["differing"], serde_json::json!([]));
-    // The journey's budget: ten reads describe the source; materialize
-    // re-reads the two catalogs (plan B's refreshes) and runs nine more,
-    // three of them counting the rows the route's link leaves unlinked.
+    // The journey's budget: eleven reads describe the source, one counting
+    // the orders with no date; materialize re-reads the two catalogs (plan
+    // B's refreshes) and runs nine more, three of them counting the rows
+    // the route's link leaves unlinked.
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
     assert_eq!(
         (
@@ -1376,14 +1378,14 @@ fn materialization_records_complete_encodable_database_reads() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 11, 0)
+        (11, 11, 0)
     );
     let refreshes = statements
         .iter()
         .filter(|s| s["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
     assert_eq!(refreshes, 2);
-    assert_eq!(logged["statements"].as_u64(), Some(21));
+    assert_eq!(logged["statements"].as_u64(), Some(22));
     // One whole entity lookup and one whole neighbor read, each with the
     // key set it binds.
     let (lookup, neighbors) = keyed_reads(&observed.fetches);

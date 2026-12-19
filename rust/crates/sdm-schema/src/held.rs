@@ -400,6 +400,7 @@ fn read_with_frame_widths(
             end_time_column: table.end_time_column,
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys,
+            null_time_rows: table.null_time_rows,
         });
     }
     let description = SourceDescription {
@@ -500,6 +501,7 @@ pub fn held(
                 unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
+                null_time_rows: table.null_time_rows.clone(),
             })
             .collect(),
         links: description.links.clone(),

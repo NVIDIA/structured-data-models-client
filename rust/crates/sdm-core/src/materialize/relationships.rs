@@ -14,6 +14,8 @@ use sdm_contract::names;
 use sdm_contract::ops::{ColumnRef, DescribedTable, SourceDescription};
 use sdm_contract::{ColumnType, CoreError, CoreWarning, Detail, Scalar, Sentence};
 
+use sdm_engine::time::text::Reader;
+
 use super::frames::FrameGraph;
 use super::{count, named, one_batch, row_count};
 use crate::run::{Asker, Budget, internal};
@@ -35,6 +37,7 @@ pub(super) async fn keys(
     frames: Option<&FrameGraph>,
     columns: &[ColumnRef],
     held_bytes: u64,
+    reader: &Reader,
 ) -> Result<StringArray, CoreError> {
     let column = columns
         .first()
@@ -66,7 +69,28 @@ pub(super) async fn keys(
         values
     } else {
         let names: Vec<String> = columns.iter().map(|column| column.column.clone()).collect();
-        read_whole(asker, &table.source, &names, held_bytes).await?
+        let read = read_whole(asker, &table.source, &names, held_bytes).await?;
+        // Each part the run reads as a time from the source's text, read as
+        // that time before it is folded, as the run's join reads it.
+        let utc =
+            asker.capabilities()?.text_times == Some(sdm_contract::data::TextTimes::ClientRules);
+        read.into_iter()
+            .zip(&names)
+            .map(
+                |(values, name)| match table.columns.iter().find(|c| &c.name == name) {
+                    Some(column) if crate::folding::read_as_time(column) => {
+                        as_times(&values, reader, utc)
+                    }
+                    // A key of one column holding as text a time its source
+                    // declares, compared as that time as the run's join
+                    // compares it, or as held where its text reads as none.
+                    Some(column) if crate::folding::declared_time_text(column) => {
+                        Ok(as_times(&values, reader, utc).unwrap_or(values))
+                    }
+                    _ => Ok(values),
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()?
     };
     let names: Vec<_> = columns.iter().map(|column| column.column.clone()).collect();
     let exact: Vec<_> = names
@@ -95,11 +119,13 @@ pub(super) async fn warn_unlinked(
     schema: &SourceDescription,
     frames: Option<&FrameGraph>,
     links: &[&GraphLink],
+    reader: &Reader,
 ) -> Result<(), CoreError> {
     let mut report = Report {
         asker,
         schema,
         frames,
+        reader,
         counts: frames.is_none() && asker.capabilities()?.filters.contains(&FilterKind::HasRows),
         held_bytes: 0,
     };
@@ -171,6 +197,8 @@ struct Report<'a> {
     asker: &'a Asker,
     schema: &'a SourceDescription,
     frames: Option<&'a FrameGraph>,
+    /// The run's reader of times held as text.
+    reader: &'a Reader,
     /// Whether the source counts a link's rows itself.
     counts: bool,
     held_bytes: u64,
@@ -223,6 +251,7 @@ impl Report<'_> {
             self.frames,
             &target,
             self.held_bytes,
+            self.reader,
         )
         .await?
         .iter()
@@ -239,6 +268,7 @@ impl Report<'_> {
             self.frames,
             &source,
             self.held_bytes,
+            self.reader,
         )
         .await?;
         let unmatched = values
@@ -415,6 +445,39 @@ async fn whole_unmatched(
         .flatten()
         .filter(|value| !held.contains(value))
         .count())
+}
+
+/// `values`, a part the source holds as text and the run reads as a time,
+/// as that time in nanoseconds, read by `reader`, offsets to UTC where
+/// `utc`; a value read as no time is none.
+fn as_times(
+    values: &arrow_array::ArrayRef,
+    reader: &Reader,
+    utc: bool,
+) -> Result<arrow_array::ArrayRef, CoreError> {
+    use arrow_array::cast::AsArray;
+    let text = match values.data_type() {
+        arrow_schema::DataType::Utf8 => std::sync::Arc::clone(values),
+        arrow_schema::DataType::LargeUtf8 | arrow_schema::DataType::Utf8View => {
+            arrow_cast::cast(values, &arrow_schema::DataType::Utf8)
+                .map_err(|_| internal("a time's text could not be read"))?
+        }
+        // A source handing over a time, or no value at all, holds it so.
+        _ => return Ok(std::sync::Arc::clone(values)),
+    };
+    let rows: Vec<Option<&str>> = text.as_string::<i32>().iter().collect();
+    let read = reader
+        .column(&rows, utc)
+        .map_err(crate::materialize::text_unread)?;
+    Ok(std::sync::Arc::new(
+        arrow_array::TimestampNanosecondArray::from(
+            read.into_iter()
+                .map(|at| {
+                    at.and_then(|at| at.to_count(arrow_schema::TimeUnit::Nanosecond, "").ok())
+                })
+                .collect::<Vec<_>>(),
+        ),
+    ))
 }
 
 /// `columns` of `source`, every row read by one `scan` within the read

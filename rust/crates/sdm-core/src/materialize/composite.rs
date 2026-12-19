@@ -18,6 +18,7 @@ pub(super) async fn warn_unlinked(
     asker: &Asker,
     schema: &SourceDescription,
     frames: Option<&frames::FrameGraph>,
+    reader: &sdm_engine::time::text::Reader,
 ) -> Result<(), CoreError> {
     let mut parents: BTreeMap<Vec<(String, String)>, BTreeSet<String>> = BTreeMap::new();
     let mut checked = BTreeSet::new();
@@ -51,7 +52,8 @@ pub(super) async fn warn_unlinked(
         let counted = async {
             if !parents.contains_key(&target_key) {
                 let values =
-                    super::relationships::keys(asker, schema, frames, target, held_bytes).await?;
+                    super::relationships::keys(asker, schema, frames, target, held_bytes, reader)
+                        .await?;
                 let targets: BTreeSet<String> =
                     values.iter().flatten().map(str::to_owned).collect();
                 held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
@@ -61,7 +63,8 @@ pub(super) async fn warn_unlinked(
             }
             let targets = &parents[&target_key];
             let values =
-                super::relationships::keys(asker, schema, frames, source, held_bytes).await?;
+                super::relationships::keys(asker, schema, frames, source, held_bytes, reader)
+                    .await?;
             let unmatched = values
                 .iter()
                 .flatten()

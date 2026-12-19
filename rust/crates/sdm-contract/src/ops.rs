@@ -880,6 +880,10 @@ pub struct DescribedTable {
     pub time_column_inferred: Option<String>,
     /// Rows sharing a key value, when keys were checked: a `u64` scalar.
     pub duplicate_keys: Option<Scalar>,
+    /// Rows holding no value of the time column, when keys were checked: a
+    /// `u64` scalar. Absent where not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_time_rows: Option<Scalar>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1117,6 +1121,11 @@ pub struct HeldTable {
     /// read it. Absent from the JSON when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_keys: Option<Scalar>,
+    /// Rows holding no value of the time column, as the host holds it
+    /// ([`DescribedTable::null_time_rows`]): a `u64` scalar, or none. A
+    /// time column edit clears it. Absent from the JSON when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_time_rows: Option<Scalar>,
 }
 
 /// One column as the host holds it.

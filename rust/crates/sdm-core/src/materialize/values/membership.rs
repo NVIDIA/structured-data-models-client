@@ -643,10 +643,11 @@ impl Membership<'_> {
         if self.frames.is_some() || !self.asker.capabilities()?.group_memberships {
             return Ok(None);
         }
-        // A table whose key repeats is read by the first row of each key
+        // A table whose key repeats is read by the first row of each key,
+        // and one whose rows with no date are left out, without them
         // ([`crate::kept`]), which one statement cannot pick.
         for name in self.wanted()?.keys() {
-            if self.asker.keeps_first(&self.graph_table(name)?.source) {
+            if self.asker.drops_rows(&self.graph_table(name)?.source) {
                 return Ok(None);
             }
         }

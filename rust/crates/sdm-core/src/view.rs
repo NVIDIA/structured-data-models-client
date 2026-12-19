@@ -614,6 +614,7 @@ pub(crate) fn describe(
             end_time_column: None,
             time_column_inferred: inferred_time,
             duplicate_keys: None,
+            null_time_rows: None,
         });
         relations.push((logical.name.clone(), relation));
     }

@@ -71,6 +71,7 @@ fn table(name: &str, columns: Vec<DescribedColumn>, key: Option<&str>) -> Descri
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: Some(Scalar::UInt64(0)),
+        null_time_rows: None,
     }
 }
 

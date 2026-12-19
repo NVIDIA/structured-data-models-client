@@ -163,6 +163,7 @@ fn described_table(name: &str, key: &[&str], columns: Vec<DescribedColumn>) -> D
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
+        null_time_rows: None,
     }
 }
 

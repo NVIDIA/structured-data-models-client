@@ -271,6 +271,7 @@ mod tests {
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
+            null_time_rows: None,
         }
     }
 
