@@ -1195,8 +1195,21 @@ fn member_column(relation: &Relation, column: &str) -> Option<(Relation, String)
 /// it is a table of the source; a derived or masked relation's source
 /// table, each column by the source column it reads; a grouping of values
 /// (`per-value-entities.md`), its first side's, each value column by the
-/// side's column it holds. None where a column reads no column of a table.
+/// side's column it holds; a membership relation's one table its columns
+/// read ([`member_column`]). None where a column reads no column of a
+/// table, or a membership relation's columns read several tables.
 fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec<String>)> {
+    if relation.membership.is_some() {
+        let read = columns
+            .iter()
+            .map(|column| member_column(relation, column))
+            .collect::<Option<Vec<_>>>()?;
+        let table = read.first()?.0.clone();
+        return read
+            .iter()
+            .all(|(other, _)| *other == table)
+            .then(|| (table, read.into_iter().map(|(_, column)| column).collect()));
+    }
     if relation.derived_time.is_some() {
         let table = Relation {
             derived_time: None,

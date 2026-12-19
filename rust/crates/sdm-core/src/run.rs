@@ -332,13 +332,19 @@ impl Asker {
         let shared = lock(&self.shared);
         let catalog = matches!(request, DataRequest::Describe { .. });
         for relation in request.relations_mut() {
-            Self::guard_one(&shared, relation, catalog);
-            // A grouped relation's sides are tables of the source.
-            for side in relation.nested_mut() {
-                Self::guard_one(&shared, side, catalog);
-            }
+            Self::guard_all(&shared, relation, catalog);
         }
         request
+    }
+
+    /// [`Asker::guard_one`] for `relation` and every relation read inside
+    /// it, at any depth: a grouped relation's sides, and the tables a
+    /// membership relation or a derived time reads.
+    fn guard_all(shared: &Shared, relation: &mut Relation, catalog: bool) {
+        Self::guard_one(shared, relation, catalog);
+        for nested in relation.nested_mut() {
+            Self::guard_all(shared, nested, catalog);
+        }
     }
 
     /// `relation` read where the run pinned it, and as the columns the
@@ -2932,6 +2938,83 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         ArrowData::new(schema, Vec::new())
+    }
+
+    /// A table the run pinned is read where it pinned it inside a grouping
+    /// of a membership relation: the summed table and the table of a step.
+    ///
+    /// Assumptions:
+    /// - `sales` and `customers` are pinned to their names in full, as a run
+    ///   pins a table of one part under the namespace its session gave or by
+    ///   the spelling its catalog resolved.
+    /// - The scan is the served route's grouping of a membership relation
+    ///   summing `sales`, its one part `customers.gender`.
+    #[test]
+    fn a_pinned_table_is_read_where_it_was_pinned_inside_a_grouped_membership() {
+        use sdm_contract::data::{
+            Grouped, GroupedSide, Membership, MembershipPart, MembershipStep, Relation,
+        };
+        let full = |name: &str| Relation::of(vec!["DB".into(), "SHOP".into(), name.into()]);
+        let mut run = Run::new(move |asker| async move {
+            asker.pin(&Relation::named("sales"), full("SALES"));
+            asker.pin(&Relation::named("customers"), full("CUSTOMERS"));
+            let members = Relation {
+                membership: Some(Box::new(Membership {
+                    summed: Relation::named("sales"),
+                    key: "sale_id".into(),
+                    time: None,
+                    parts: vec![MembershipPart {
+                        steps: vec![MembershipStep {
+                            from: "customer_id".into(),
+                            table: Relation::named("customers"),
+                            to: "customer_id".into(),
+                        }],
+                        column: "gender".into(),
+                    }],
+                    columns: vec!["__kumo_member_row".into(), "__kumo_member_group".into()],
+                })),
+                ..Relation::named("__kumo_members_x")
+            };
+            let grouping = Relation {
+                group: Some(Box::new(Grouped {
+                    columns: vec!["__kumo_member_group".into(), "__kumo_rows".into()],
+                    sides: vec![GroupedSide {
+                        table: members,
+                        columns: vec!["__kumo_member_group".into()],
+                        members: true,
+                    }],
+                    cutoff: None,
+                    stored: None,
+                    binary_order: true,
+                    floats: false,
+                    parts: Vec::new(),
+                })),
+                ..Relation::named("__kumo_groups_x")
+            };
+            let DataRequest::Scan { table, .. } = asker.guarded(DataRequest::Scan {
+                table: grouping,
+                columns: vec!["__kumo_member_group".into(), "__kumo_rows".into()],
+                filters: Vec::new(),
+                limit: None,
+            }) else {
+                unreachable!("a scan stays a scan")
+            };
+            let read = table.group.unwrap().sides[0]
+                .table
+                .membership
+                .clone()
+                .unwrap();
+            assert_eq!(read.summed, full("SALES"));
+            assert_eq!(read.parts[0].steps[0].table, full("CUSTOMERS"));
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        });
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 
     #[test]

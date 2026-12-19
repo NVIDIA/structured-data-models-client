@@ -18,7 +18,10 @@ use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int64Type};
 use arrow_schema::DataType;
+use sdm_contract::data::DataRequest;
 use sdm_contract::names;
+use sdm_host::kit::{Dialect, SqlChoice};
+use sdm_testkit::sql_source::SqlSource;
 use serde_json::json;
 
 #[path = "support/groups.rs"]
@@ -994,4 +997,90 @@ fn the_served_route_returns_membership_rows_bounded_by_its_seeds() {
             ),
         }
     }
+}
+
+/// Every read of a group's membership relation that the served route sends
+/// plans for Postgres, Snowflake and Databricks given their namespace, and
+/// names each table of the shop only under it, inside the grouping and the
+/// join path too. On Postgres no seed is typed by a subquery: the join
+/// path's seeds, genders, are typed by a customer's row.
+///
+/// Assumptions:
+/// - The reads are DuckDB's, for the two parts and for the exact count of
+///   one part. DuckDB declares every capability of the served route and of
+///   join paths, as the three warehouses do.
+/// - The tables are named by one part, as a schema read from a source names
+///   them; Postgres is given the schema `shop`, Snowflake `DB.SHOP` and
+///   Databricks `cat.shop`, as a source given its schema is.
+#[test]
+fn every_read_of_the_served_route_names_the_shop_s_tables_under_the_namespace_given() {
+    let mut counted = Asked::genders(&["F", "M"]);
+    counted.query = "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH sales.customer_id -> \
+                     customers.customer_id -> customers.gender"
+        .into();
+    let mut reads: Vec<DataRequest> = Vec::new();
+    for asked in [Asked::genders_and_promotions(&BOTH), counted] {
+        for run in asked.runs(A_MONTH_LATER, &["duckdb"]) {
+            reads.extend(
+                run.fetches
+                    .iter()
+                    .filter(|fetch| fetch["request"].to_string().contains("\"membership\""))
+                    .map(|fetch| serde_json::from_value(fetch["request"].clone()).unwrap()),
+            );
+        }
+    }
+    let kinds: BTreeSet<&str> = reads.iter().map(DataRequest::name).collect();
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["neighbors", "path_totals", "scan"]),
+        "the grouping, the seeded reads and the join path"
+    );
+    let mut wrong: Vec<String> = Vec::new();
+    for (dialect, namespace, quote) in [
+        ("postgres", ["shop"].as_slice(), '"'),
+        ("snowflake", ["DB", "SHOP"].as_slice(), '"'),
+        ("databricks", ["cat", "shop"].as_slice(), '`'),
+    ] {
+        let source = SqlSource::new(SqlChoice {
+            timestamp_encoding: None,
+            dialect: Dialect::new(dialect),
+            namespace: namespace.iter().map(|p| Some((*p).to_owned())).collect(),
+            view: None,
+        })
+        .unwrap();
+        let quoted = |name: &str| format!("{quote}{name}{quote}");
+        let under: String = namespace.iter().map(|p| quoted(p) + ".").collect();
+        for read in &reads {
+            let at = format!("{dialect} {}", read.name());
+            let text: String = match source.plan(read) {
+                Ok(plan) => plan.statements.iter().map(|s| s.text.clone()).collect(),
+                Err(error) => {
+                    wrong.push(format!("{at}: refused, {}", error.message));
+                    continue;
+                }
+            };
+            if !text.contains(&format!("{under}{}", quoted("sales"))) {
+                wrong.push(format!("{at}: reads no sale under {under}"));
+            }
+            for table in ["sales", "customers", "promotions"] {
+                let table = quoted(table);
+                if text.matches(&table).count() != text.matches(&format!("{under}{table}")).count()
+                {
+                    wrong.push(format!("{at}: names {table} outside {under}"));
+                }
+            }
+            if dialect == "postgres" && text.contains("ROW(t.*)::(") {
+                wrong.push(format!("{at}: types a seed by a subquery"));
+            }
+            // The join path's seeds are genders, typed by a customer's row.
+            if dialect == "postgres"
+                && read.name() == "path_totals"
+                && !text.contains("jsonb_build_object('gender', ")
+            {
+                wrong.push(format!("{at}: types its seeds by no customer's gender"));
+            }
+        }
+    }
+    let wrong: BTreeSet<String> = wrong.into_iter().collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

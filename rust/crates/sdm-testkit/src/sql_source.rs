@@ -134,7 +134,11 @@ impl SqlSource {
     /// key set it names bound empty, as the kit writes them, or its refusal
     /// by name; nothing is run.
     pub fn plan(&self, request: &DataRequest) -> std::result::Result<SqlPlan, CoreError> {
-        let empty: BTreeMap<AttachmentId, Fetched> = crate::memory::Memory::key_sets(request)
+        let sets = match request {
+            DataRequest::PathTotals { path, .. } => vec![&path.seeds],
+            _ => crate::memory::Memory::key_sets(request),
+        };
+        let empty: BTreeMap<AttachmentId, Fetched> = sets
             .into_iter()
             .map(|set| {
                 let fields: Vec<_> = set.columns.iter().map(|c| c.to_arrow()).collect();
