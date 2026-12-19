@@ -92,6 +92,13 @@ def test_the_providers_import_no_pandas_by_their_source() -> None:
 def test_the_provider_answers_the_core_s_plans_with_pandas_unimportable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The provider loaded where pandas cannot be imported answers the
+    plans that describe a shop as the client's own provider does.
+
+    Assumptions:
+    - The shop's orders are dated by `ts`, and DuckDB declares
+      `count_rows` with `is_null`.
+    """
     # The plans the core makes for base.regression's schema, and the
     # provider's answers, here.
     connection = _connection()
@@ -107,7 +114,9 @@ def test_the_provider_answers_the_core_s_plans_with_pandas_unimportable(
 
     monkeypatch.setattr(DuckDBProvider, '__call__', recording)
     Schema.from_source(DuckDBSource(connection))
-    assert len(steps) == 10
+    # Ten describe reads, then one count of the orders with no date in
+    # `ts`: DuckDB declares `count_rows` with `is_null`.
+    assert len(steps) == 11
     expected = [table.to_pydict() for table in answers]
     # The same plans, answered by the provider loaded on its own in a
     # process where pandas cannot be imported.
