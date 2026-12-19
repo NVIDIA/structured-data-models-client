@@ -47,7 +47,12 @@ class UndatedRowsOnASourceTest {
 
   /** The shop's keys, link and dates on DuckDB, keys checked: orders dated by ordered_at, then shipped_at. */
   static Schema described(Connection connection) {
-    return Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
+    return described(DuckDbSource.of(connection));
+  }
+
+  /** The shop's keys, link and dates on {@code source}, keys checked: orders dated by ordered_at, then shipped_at. */
+  static Schema described(Source source) {
+    return Schema.fromSource(source, FromSourceOptions.builder()
         .primaryKey("stores", "store_id").primaryKey("orders", "order_id").noTimeColumn("stores")
         .timeColumns("orders", "ordered_at", "shipped_at")
         .relationships(List.of(new Relationship("orders", "store_id", "stores", "store_id"))).build());
@@ -140,6 +145,41 @@ class UndatedRowsOnASourceTest {
       assertEquals(Map.of(1L, 2.0, 2L, 3.0), got.get(0));
       assertTrue(said.stream().anyMatch(line -> line.contains("[FRAME_SCHEMA]")
           && line.contains("orders: 2 of 10 rows dropped (2 with no time)")), said::toString);
+    }
+  }
+
+  /**
+   * A source of the caller's own that cannot count rows with no value is sent no count of them; the
+   * orders with no day ordered that a read meets are left out, uncounted, and the run says so once.
+   *
+   * <p>Assumptions: the shop above in {@link GeneratedCasesTest.TablesSource}, which declares no
+   * count and no filter, keys checked; both stores asked at 2024-03-16, a week after the first
+   * context date the shop's history allows, so the run reads the orders' own columns, their day
+   * ordered among them.
+   */
+  @Test void aSourceThatCannotCountRowsWithNoDateLeavesThemOutUncounted() throws Exception {
+    try (Connection connection = shop(); org.apache.arrow.memory.RootAllocator allocator =
+        new org.apache.arrow.memory.RootAllocator()) {
+      Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
+      GeneratedCasesTest.TablesSource source;
+      try {
+        for (String name : List.of("stores", "orders")) tables.put(name, Readers.readTable(connection, name, allocator));
+        source = new GeneratedCasesTest.TablesSource(tables);
+      } finally {
+        tables.values().forEach(org.apache.arrow.vector.table.Table::close);
+      }
+      try (source) {
+        Schema schema = described(source);
+        assertNull(schema.table("orders").nullTimeRowsOrNull());
+        var said = CompositeKeysTest.warnings(() -> PredictiveQuery.parse(SHIPPED).materialize(schema,
+            MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(1L, 2L))
+                .anchorTime(LocalDateTime.of(2024, 3, 16, 0, 0)).build()));
+        assertEquals(1, said.stream().filter(line -> line.contains("[FRAME_SCHEMA]") && line.contains(
+            "orders: the rows with no ordered_at were left out and not counted, because the source cannot count "
+                + "rows with no value. Such rows count for no entity.")).count(), said::toString);
+        assertTrue(source.requests.stream().noneMatch(request -> request.name().equals("count_rows")),
+            source.requests::toString);
+      }
     }
   }
 }

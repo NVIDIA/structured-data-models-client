@@ -57,6 +57,34 @@ class RelationalTest {
     }
   }
 
+  /**
+   * A negative hop of {@code num_neighbors}, given as a number or as text, is refused before
+   * anything is read, in memory and on DuckDB alike: reason {@code negative}, naming the field, the
+   * hop and the size given, the size written as the caller gave it.
+   *
+   * <p>Assumptions: the in-memory fixture and the DuckDB shop; the second hop is given -1.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aNegativeHopOfNumNeighborsIsRefused(String route) throws Exception {
+    try (java.sql.Connection connection = Shop.open("duckdb")) {
+      Schema schema = route.equals("frames") ? fixture(true, false) : Schema.fromSource(Shop.source("duckdb", connection));
+      PredictiveQuery query = PredictiveQuery.parse("PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.user_id");
+      for (Object given : List.of(-1, "-1")) {
+        StructuredDataException refused = assertThrows(StructuredDataException.class,
+            () -> query.materialize(schema, options(1L, 2L).option("num_neighbors", List.of(8, given)).build()));
+        assertEquals("INVALID_REQUEST", refused.code(), refused.getMessage());
+        assertEquals("negative", refused.details().get("reason"), refused.getMessage());
+        assertEquals("num_neighbors", refused.details().get("field"), refused.getMessage());
+        assertEquals(1, ((Number) refused.details().get("hop")).intValue(), refused.getMessage());
+        String written = given instanceof String ? "\"-1\"" : "-1";
+        assertEquals(written, refused.details().get("given"), refused.getMessage());
+        assertEquals("each hop of num_neighbors is a number of neighbors, zero or more, and one given is " + written,
+            refused.getMessage());
+      }
+    }
+  }
+
   @Test void sanitizationReportSurvivesRequestPersistence() throws Exception {
     Schema schema = fixture(false, false);
     Request request = PredictiveQuery.parse(SCALAR).materialize(schema, options(1L, 2L).build());
