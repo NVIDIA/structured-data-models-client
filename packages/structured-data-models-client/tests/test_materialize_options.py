@@ -351,6 +351,74 @@ def test_a_zoned_anchor_time_is_read_at_its_utc_instant() -> None:
     assert codec.timestamp(1, 'ns', 'UTC')['zone'] == 'UTC'
 
 
+class AnchoredShop:
+    """`QUERY` over the shop, in DuckDB or as frames read from it: its
+    labels, and the payload it sends, at an anchor time."""
+
+    def __init__(self, route: str) -> None:
+        connection = _connection()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            schema = (
+                Schema.from_source(DuckDBSource(connection))
+                if route == 'duckdb'
+                else Schema.from_data(
+                    {
+                        name: connection.table(name).df()
+                        for name in ('users', 'orders')
+                    }
+                )
+            )
+        self.query = PredictiveQuery(QUERY, schema)
+
+    def answer(self, call: str, anchor: Any) -> Any:
+        """What `call`, `labels` or `materialize`, gives at `anchor`."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            if call == 'labels':
+                labels = self.query.labels(10, anchor_time=anchor)
+                return labels.to_dict('records')
+            request = self.query.materialize(indices=[0, 1], anchor_time=anchor)
+        return json.loads(json.dumps(request._payloads[0], default=str))
+
+
+@pytest.mark.parametrize('call', ['labels', 'materialize'])
+@pytest.mark.parametrize('route', ['duckdb', 'frames'])
+@pytest.mark.parametrize(
+    'text', ['2024-03-01', '2024-03-01 12:30', '2024-03-01T05:00:00-05:00']
+)
+def test_an_anchor_time_given_as_text_is_that_timestamp(
+    call: str, route: str, text: str
+) -> None:
+    """A date given as text anchors labels and requests as
+    `pandas.Timestamp(text)` does.
+
+    Assumptions:
+    - The shop, in DuckDB or as frames read from it.
+    """
+    shop = AnchoredShop(route)
+
+    assert shop.answer(call, text) == shop.answer(call, pd.Timestamp(text))
+
+
+@pytest.mark.parametrize('call', ['labels', 'materialize'])
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45'])
+def test_an_anchor_time_text_that_is_no_date_is_refused(
+    call: str, text: str
+) -> None:
+    """Text that is no date is refused as an invalid request that quotes
+    it.
+
+    Assumptions:
+    - The shop in DuckDB.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        AnchoredShop('duckdb').answer(call, text)
+
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert repr(text) in str(raised.value)
+
+
 #: Order 3 dated outside the years 1677 to 2262, `ts` stored each way.
 OUT_OF_RANGE = {
     'date 0001': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = 3 THEN DATE '0001-01-01' ELSE ts::DATE END AS ts FROM orders",

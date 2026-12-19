@@ -375,7 +375,15 @@ REF_OK = ('success',)
 
 ROWS = [
     # Keys: section 4's rows 1 to 16.
-    key('k.none', lambda: None, V(None), refused(EMPTY_KEY), REF_REFUSED),
+    # By the owner's ruling, None says the table has no key, as the key's
+    # setter does; the reference refused it.
+    key(
+        'k.none',
+        lambda: None,
+        V(None),
+        ('success', {'primary_key': None, 'time_column': 'ts'}),
+        REF_REFUSED,
+    ),
     key('k.int', lambda: 3, U, NOT_NAMES, REF_REFUSED),
     key('k.float', lambda: 1.5, U, NOT_NAMES, REF_REFUSED),
     key('k.nan', lambda: NAN, U, NOT_NAMES, REF_REFUSED),

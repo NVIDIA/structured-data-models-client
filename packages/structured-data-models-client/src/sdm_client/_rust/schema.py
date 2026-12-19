@@ -28,7 +28,7 @@ def from_source(
     source: Any,
     tables: Mapping[str, str] | None,
     *,
-    primary_keys: Mapping[str, str | Sequence[str]] | None,
+    primary_keys: Mapping[str, str | Sequence[str] | None] | None,
     time_columns: Mapping[str, str | Sequence[str] | None] | None,
     relationships: Sequence[Relationship] | None,
     check_keys: bool,

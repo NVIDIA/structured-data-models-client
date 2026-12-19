@@ -26,6 +26,8 @@ from sdm_client.context_report import ContextReport
 from sdm_client.errors import StructuredDataError
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from sdm_client.materializers.relational import RelationalMaterializer
 
 __all__ = ['CoreQuery', 'gather']
@@ -95,21 +97,43 @@ def _seconds(value: Any) -> Any:
 def _anchor(value: Any) -> dict[str, Any] | None:
     r"""The anchor time as the contract's ``ts`` scalar, in nanoseconds; a
     zoned one as its UTC instant with its zone, which the core reads at its
-    UTC wall clock, as the engine reads it. The literal ``'entity'``
-    is carried as ``anchor_entity``, beside it.
+    UTC wall clock, as the engine reads it. Other text than ``'entity'`` is
+    read as ``pandas.Timestamp`` reads it. The literal ``'entity'`` is
+    carried as ``anchor_entity``, beside it.
     """
     import pandas as pd
 
     if value is None or (isinstance(value, str) and value == 'entity'):
         return None
+    if isinstance(value, str):
+        value = _read_anchor(value)
     if not isinstance(value, pd.Timestamp):
         raise StructuredDataError(
-            f"'anchor_time' must be a pandas.Timestamp or the literal "
-            f"'entity' (got {type(value).__name__})",
+            "'anchor_time' must be a pandas.Timestamp, a date as text or "
+            f"the literal 'entity' (got {type(value).__name__})",
             code='INVALID_REQUEST',
         )
     zone = None if value.tzinfo is None else str(value.tzinfo)
     return codec.timestamp(int(value.as_unit('ns').value), 'ns', zone)
+
+
+def _read_anchor(text: str) -> pd.Timestamp:
+    r"""``text`` as ``pandas.Timestamp`` reads it; refused, quoted, where
+    it reads no date: an empty text or ``'NaT'`` reads as no date."""
+    import pandas as pd
+
+    try:
+        read = pd.Timestamp(text)
+        dated = not pd.isna(read)
+    except (ValueError, OverflowError):
+        dated = False
+    if not dated:
+        raise StructuredDataError(
+            f"'anchor_time' {text!r} is not a date; give a pandas.Timestamp, "
+            "a date as text such as '2024-06-01', or the literal 'entity'",
+            code='INVALID_REQUEST',
+        )
+    return read
 
 
 def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:

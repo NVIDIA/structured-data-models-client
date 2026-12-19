@@ -133,7 +133,8 @@ class PredictiveQuery:
         number of entities.
 
         ``anchor_time='entity'`` uses each entity's timestamp for static
-        targets. A missing anchor uses historical bounds and the full
+        targets. Other text is read as ``pandas.Timestamp`` reads it, such as
+        ``'2024-06-01'``. A missing anchor uses historical bounds and the full
         forecast horizon. No eligible entity is an error; eligible entities
         with no qualifying labels produce a typed empty DataFrame.
         Decimal categories use strings if numeric conversion would merge
@@ -178,7 +179,8 @@ class PredictiveQuery:
             held_back: How many rows to hold back. Fewer come back where fewer
                 have a known answer.
             random_seed: The seed of the sample.
-            anchor_time: The past date to score a windowed query at.
+            anchor_time: The past date to score a windowed query at, as a
+                ``pandas.Timestamp`` or as text such as ``'2024-06-01'``.
             **options: What :meth:`materialize` takes besides the rows to
                 predict, such as ``num_context_samples``.
 
@@ -252,7 +254,8 @@ class PredictiveQuery:
                 settle it. Authoritative, and single-table only: passing it
                 with a relational or decomposed query is refused.
             **options: Relational sampling options, such as ``num_neighbors``
-                and ``anchor_time``; ``prediction_statistic``: what a
+                and ``anchor_time``, a ``pandas.Timestamp``, a date as text
+                or ``'entity'``; ``prediction_statistic``: what a
                 regression's prediction reports of its predicted distribution,
                 ``'median'`` (the default) or ``'mean'``;
                 ``rows_per_call``: how many entities one call scores, 10,000

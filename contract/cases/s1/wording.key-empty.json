@@ -1,6 +1,6 @@
 {
   "format": "sdm-case/1",
-  "id": "wording.key-none",
+  "id": "wording.key-empty",
   "status": "acceptance",
   "slice": "S1",
   "paths": [
@@ -15,7 +15,7 @@
     "base": "shop",
     "from_source": {
       "primary_keys": {
-        "users": null
+        "users": []
       }
     },
     "pql": "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id",
@@ -38,7 +38,7 @@
         "tables": [],
         "primary_keys": {
           "users": {
-            "value": null
+            "value": []
           }
         },
         "time_columns": {}
@@ -52,6 +52,6 @@
     "error": "StructuredDataError",
     "code": "INVALID_REQUEST"
   },
-  "why": "G15: a primary key given as None is refused naming the table given an empty key",
-  "source": "Correctness case wording.key-none using the shop fixture."
+  "why": "G15: a primary key given as an empty tuple is refused naming the table given an empty key",
+  "source": "Correctness case wording.key-empty using the shop fixture."
 }

@@ -22,6 +22,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+from test_linked_dates import described
 
 from sdm_client import Column, Relationship, Schema, SourceTable, Table
 from sdm_client.errors import StructuredDataError
@@ -471,6 +472,48 @@ def test_a_single_name_is_kept_as_the_name_it_is() -> None:
     schema = with_alt([])
     schema['orders'].primary_key = 'alt_id'
     assert schema['orders'].primary_key == 'alt_id'
+
+
+def _items() -> dict[str, pd.DataFrame]:
+    """A table `items` whose unique `item_id` is named for it."""
+    return {'items': pd.DataFrame({'item_id': range(5), 'v': [1.0] * 5})}
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb'])
+def test_a_table_given_none_as_its_key_has_no_key(source, tmp_path) -> None:
+    """`primary_keys={'items': None}` describes `items` with no key, though
+    left out its key would be inferred.
+
+    Assumptions:
+    - `items.item_id` is unique and named for its table, so it is the key
+      when `items` is left out of `primary_keys`, on frames and on DuckDB.
+    """
+    with described(source, _items(), {}, tmp_path) as inferred:
+        left_out = inferred['items'].primary_key
+    keyless = {'primary_keys': {'items': None}}
+    with described(source, _items(), keyless, tmp_path) as described_keyless:
+        given_none = described_keyless['items'].primary_key
+
+    assert (left_out, given_none) == ('item_id', None)
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb'])
+def test_a_table_given_an_empty_tuple_as_its_key_is_refused(
+    source, tmp_path
+) -> None:
+    """`primary_keys={'items': ()}` names no column, so it is refused as an
+    empty key.
+
+    Assumptions:
+    - `items` holds `item_id`, which would otherwise be its key.
+    """
+    empty = {'primary_keys': {'items': ()}}
+    with pytest.raises(StructuredDataError) as raised:
+        with described(source, _items(), empty, tmp_path):
+            pass
+
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert raised.value.details['reason'] == 'empty_key'
 
 
 @pytest.mark.parametrize(

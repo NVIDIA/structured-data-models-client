@@ -17,6 +17,7 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 | PQL date literals | [`sdm-pql` date reader](../../rust/crates/sdm-pql/src/dates.rs), reached through [`sdm-core`](../../rust/crates/sdm-core/src/pql.rs) |
 | Already typed Arrow timestamps | Their declared unit and timezone; no text guessing |
 | Provider data | The provider's declared `text_times` capability, never a guess based on connector name |
+| `anchor_time` given as text in Python | `pandas.Timestamp`, in the client: `'2024-07-11'` is that timestamp, and text it reads as no date, such as `'soon'`, is refused |
 
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
@@ -167,6 +168,11 @@ selection. It does not infer missing records from days without sales. For
 confirmed coverage, calendar month steps use the actual month lengths,
 including leap years. Unknown coverage keeps the previous sampling schedule.
 Neither mode changes the windows specified by the query.
+
+`labels()` warns under `ANCHOR_AFTER_DATA` where its anchor is after the
+latest time in the data, in the words `materialize()` uses. It warns too where
+its window ends after that time, since such labels count only the data up to
+then.
 
 ## The core's text formats
 

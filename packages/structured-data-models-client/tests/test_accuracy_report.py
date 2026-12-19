@@ -208,6 +208,34 @@ def test_a_windowed_query_is_scored_at_the_anchor_time_given(
     )
 
 
+def test_an_anchor_time_given_as_text_is_scored_as_its_timestamp(
+    tmp_path, requests_mock
+):
+    """A date given as text holds back and scores the rows that
+    `pandas.Timestamp` of it does, at that date.
+
+    Assumptions:
+    - The model answers 200.0 for every customer.
+    """
+    given = pd.Timestamp('2024-03-01')
+    endpoint = Endpoint(requests_mock, lambda _: 200.0)
+    with (
+        described('frames', purchases(), tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        query = PredictiveQuery(SPENT, schema)
+        reports = [
+            query.accuracy_report(
+                client, model=KumoRelational(), held_back=5, anchor_time=anchor
+            )
+            for anchor in ('2024-03-01', given)
+        ]
+    assert reports[0].anchor_time == reports[1].anchor_time == given
+    assert anchors_sent(endpoint) == {given}
+    pd.testing.assert_frame_equal(reports[0].rows, reports[1].rows)
+    assert reports[0].score == reports[1].score
+
+
 def test_one_seed_holds_back_the_same_rows_and_another_seed_others(
     tmp_path, requests_mock
 ):

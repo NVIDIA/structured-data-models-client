@@ -433,8 +433,9 @@ that supplies its own labels, while a session pins one context.
 ### Predict for a composite primary key
 
 A budget table is keyed by store and month together. Declare such a key as a
-tuple. A list is refused, because a list names separate things. A link to the
-key pairs each column with the column it names:
+tuple. A list is refused, because a list names separate things. `None` in
+place of a key says the table has none. A link to the key pairs each column
+with the column it names:
 
 ```python
 schema = Schema.from_data(

@@ -1227,7 +1227,7 @@ class Schema:
         cls,
         tables: Mapping[str, pd.DataFrame],
         *,
-        primary_keys: Mapping[str, str | tuple[str, ...]] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...] | None] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
@@ -1248,6 +1248,7 @@ class Schema:
                 column's name, or a tuple of names for a key of several
                 columns, such as ``('StoreKey', 'Month')``. A list names
                 several separate things, so it is refused as a key.
+                ``None`` says the table has no key.
             time_columns: Overrides for the inferred time column of a table.
                 ``None`` says the table has none. A list names several: the
                 first says when a row is known, and each later one is
@@ -1312,7 +1313,7 @@ class Schema:
         source: Source,
         tables: Mapping[str, str] | None = None,
         *,
-        primary_keys: Mapping[str, str | tuple[str, ...]] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...] | None] | None = None,
         time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
         unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
@@ -1385,7 +1386,7 @@ class Schema:
                 table of the semantic model.
             primary_keys: Overrides for a table's key: a column's name, or
                 a tuple of names for a key of several columns. A list is
-                refused as a key.
+                refused as a key. ``None`` says the table has no key.
             time_columns: Overrides for a table's time column. ``None``
                 says the table has none. A list names several: the first
                 says when a row is known, and each later one is blanked on
