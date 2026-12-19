@@ -279,7 +279,8 @@ public sealed interface DataRequest {
    */
   record Relation(
       List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found,
-      Optional<Grouped> group, Optional<Masked> mask, Optional<DerivedTimeColumn> derivedTime) {
+      Optional<Grouped> group, Optional<Masked> mask, Optional<DerivedTimeColumn> derivedTime,
+      Optional<Membership> membership) {
     public Relation {
       parts = List.copyOf(parts);
       columns = List.copyOf(columns);
@@ -287,14 +288,21 @@ public sealed interface DataRequest {
       Objects.requireNonNull(group, "group");
       Objects.requireNonNull(mask, "mask");
       Objects.requireNonNull(derivedTime, "derivedTime");
+      Objects.requireNonNull(membership, "membership");
       if (parts.isEmpty()) {
         throw new IllegalArgumentException("a relation has at least one name part");
       }
     }
 
+    /** A relation with no membership rows: the form before {@code membership} was added. */
+    public Relation(List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found,
+        Optional<Grouped> group, Optional<Masked> mask, Optional<DerivedTimeColumn> derivedTime) {
+      this(parts, columns, filter, found, group, mask, derivedTime, Optional.empty());
+    }
+
     /** A plain or SQL-derived relation, without optimized relation forms. */
     public Relation(List<String> parts, List<RelationColumn> columns, Optional<String> filter, boolean found) {
-      this(parts, columns, filter, found, Optional.empty(), Optional.empty(), Optional.empty());
+      this(parts, columns, filter, found, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** The table {@code parts} names, read whole. */
@@ -312,9 +320,23 @@ public sealed interface DataRequest {
    * columns names value, count, and optional first time. cutoff is zone-less nanoseconds;
    * stored is its original scalar for stored-text comparisons. All member filters are exact. */
   record Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
-      Optional<Value> stored, boolean binaryOrder, boolean floats) {
-    public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); }
+      Optional<Value> stored, boolean binaryOrder, boolean floats, List<GroupedPart> parts) {
+    public Grouped { columns = List.copyOf(columns); sides = List.copyOf(sides); parts = List.copyOf(parts); }
+
+    /** A grouping by one column: the form before {@code parts} was added. */
+    public Grouped(List<String> columns, List<GroupedSide> sides, OptionalLong cutoff,
+        Optional<Value> stored, boolean binaryOrder, boolean floats) {
+      this(columns, sides, cutoff, stored, binaryOrder, floats, List.of());
+    }
   }
+
+  /**
+   * How one column of a grouping by several columns' combinations ({@link Grouped#parts}) is
+   * ordered and read, as {@code binaryOrder} and {@code floats} say of one column. With parts, the
+   * key is the first as many of a grouped relation's columns and of each side's, before the count
+   * and time columns, and the grouped relation's own {@code binaryOrder} and {@code floats} are off.
+   */
+  record GroupedPart(boolean binaryOrder, boolean floats) {}
 
   /** Values in columns[0], followed by the member time column where given. */
   record GroupedSide(Relation table, List<String> columns, boolean members) {
@@ -325,6 +347,29 @@ public sealed interface DataRequest {
   record Masked(String column, List<String> columns, Filter filter) {
     public Masked { columns = List.copyOf(columns); }
   }
+
+  /**
+   * One row per row of summed and group across tables its parts reach, each once; a row with no
+   * key, a null or a link naming no row on a step, or a missing part value gives none. columns
+   * names, in order: summed's key column, each part's value, then, where given, summed's time.
+   */
+  record Membership(Relation summed, String key, Optional<String> time, List<MembershipPart> parts,
+      List<String> columns) {
+    public Membership {
+      Objects.requireNonNull(key, "key");
+      Objects.requireNonNull(time, "time");
+      parts = List.copyOf(parts);
+      columns = List.copyOf(columns);
+    }
+  }
+
+  /** One part of a group: follow steps from summed's rows, none for its own column, then read column. */
+  record MembershipPart(List<MembershipStep> steps, String column) {
+    public MembershipPart { steps = List.copyOf(steps); }
+  }
+
+  /** The rows of table whose to equals the column from of the rows so far, up a link or down it. */
+  record MembershipStep(String from, Relation table, String to) {}
 
   /** Append column from read after following steps; missing links yield null times. */
   record DerivedTimeColumn(String column, List<DerivedTimeStep> steps, String read, TimeReading reading) {

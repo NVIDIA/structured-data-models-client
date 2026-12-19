@@ -29,6 +29,11 @@ use super::{Civil, Instant, Zones};
 
 /// Parse a caller-declared calendar pattern, preserving an explicit UTC offset.
 pub fn formatted(value: &str, format: &str, zones: &dyn Zones) -> Option<i64> {
+    formatted_instant(value, format, zones).and_then(|at| i64::try_from(at.nanos()).ok())
+}
+
+/// [`formatted`]'s instant, a date past what nanoseconds hold included.
+pub fn formatted_instant(value: &str, format: &str, zones: &dyn Zones) -> Option<Instant> {
     let parsed = strtime::parse(format, value.trim()).ok()?;
     if let Some(zone) = parsed.iana_time_zone() {
         let zone = zones.zone(zone).ok()?;
@@ -52,10 +57,10 @@ pub fn formatted(value: &str, format: &str, zones: &dyn Zones) -> Option<i64> {
                 None => zone.to_ambiguous_timestamp(local).unambiguous().ok()?,
             }
         };
-        return i64::try_from(stamp.as_nanosecond()).ok();
+        return Some(Instant::from_nanos(stamp.as_nanosecond()));
     }
     if let Some(stamp) = parsed.timestamp() {
-        return i64::try_from(stamp.as_nanosecond()).ok();
+        return Some(Instant::from_nanos(stamp.as_nanosecond()));
     }
     let at = parsed.to_datetime().ok()?;
     let civil = Civil::new(
@@ -68,12 +73,17 @@ pub fn formatted(value: &str, format: &str, zones: &dyn Zones) -> Option<i64> {
         at.subsec_nanosecond() as u32,
     )?;
     let offset = parsed.offset().map_or(0, |zone| zone.seconds());
-    i64::try_from(Instant::from_civil(&civil, offset).nanos()).ok()
+    Some(Instant::from_civil(&civil, offset))
 }
 
 /// Convert an exact decimal count (including scientific notation) to nanoseconds.
 /// Avoid floating-point arithmetic even for integer timestamps past 2^53.
 pub fn epoch_nanos(value: &str, unit: &str) -> Option<i64> {
+    epoch_instant(value, unit).and_then(|at| i64::try_from(at.nanos()).ok())
+}
+
+/// [`epoch_nanos`]'s instant, a count past what nanoseconds hold included.
+pub fn epoch_instant(value: &str, unit: &str) -> Option<Instant> {
     let power: i32 = match unit {
         "s" => 9,
         "ms" => 6,
@@ -88,7 +98,7 @@ pub fn epoch_nanos(value: &str, unit: &str) -> Option<i64> {
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let coefficient = format!("{whole}{fraction}").parse::<i128>().ok()?;
     if coefficient == 0 {
-        return Some(0);
+        return Some(Instant::EPOCH);
     }
     let shift = power
         .checked_add(exponent)?
@@ -101,7 +111,7 @@ pub fn epoch_nanos(value: &str, unit: &str) -> Option<i64> {
     } else {
         return None;
     };
-    i64::try_from(nanos).ok()
+    Some(Instant::from_nanos(nanos))
 }
 
 /// Why values of text do not read as times here.
@@ -133,22 +143,26 @@ pub struct ColumnContext {
     first: bool,
     second: bool,
     different: bool,
-    outside_both: bool,
+    /// The first value outside the list in both orders.
+    outside_both: Option<String>,
     month: ReadingContext,
     day: ReadingContext,
 }
 
 #[derive(Default)]
 struct ReadingContext {
-    outside: bool,
+    /// The first value outside the list in this order.
+    outside: Option<String>,
     zoned: bool,
     unzoned: bool,
 }
 
 impl ReadingContext {
-    fn push(&mut self, read: Read) {
+    fn push(&mut self, read: Read, value: &str) {
         match read {
-            Read::Outside { .. } => self.outside = true,
+            Read::Outside { .. } => {
+                self.outside.get_or_insert_with(|| value.to_owned());
+            }
             Read::Time(_, Some(_)) => self.zoned = true,
             Read::Time(_, None) => self.unzoned = true,
             Read::Missing => {}
@@ -172,10 +186,11 @@ impl ColumnContext {
                 self.listed = self.listed.saturating_add(1);
             }
             self.different |= month != day;
-            self.outside_both |=
-                matches!(month, Read::Outside { .. }) && matches!(day, Read::Outside { .. });
-            self.month.push(month);
-            self.day.push(day);
+            if matches!(month, Read::Outside { .. }) && matches!(day, Read::Outside { .. }) {
+                self.outside_both.get_or_insert_with(|| (*value).to_owned());
+            }
+            self.month.push(month, value);
+            self.day.push(day, value);
         }
     }
 
@@ -187,6 +202,16 @@ impl ColumnContext {
         self.listed
     }
 
+    /// The first value [`ColumnContext::finish`] finds outside the list,
+    /// in the order it reads the values by.
+    pub fn outside(&self) -> Option<&str> {
+        match (self.first, self.second) {
+            (true, false) => self.day.outside.as_deref(),
+            (false, true) => self.month.outside.as_deref(),
+            _ => self.outside_both.as_deref(),
+        }
+    }
+
     /// Resolve only after all pages, preserving `Reader::column`'s refusal
     /// precedence and its column-wide date-order and timezone rules.
     pub fn finish(&self, utc: bool) -> Result<Order, Unread> {
@@ -194,7 +219,7 @@ impl ColumnContext {
             (true, false) => (Order::DayFirst, &self.day),
             (false, true) => (Order::MonthFirst, &self.month),
             _ => {
-                if self.outside_both {
+                if self.outside_both.is_some() {
                     return Err(Unread::Outside);
                 }
                 if self.different {
@@ -203,7 +228,7 @@ impl ColumnContext {
                 (Order::MonthFirst, &self.month)
             }
         };
-        if read.outside {
+        if read.outside.is_some() {
             return Err(Unread::Outside);
         }
         if !utc && read.zoned && read.unzoned {
@@ -480,6 +505,20 @@ impl Reader {
                 _ => None,
             })
             .collect())
+    }
+
+    /// The first of `values` the list reads in neither order, which
+    /// [`Reader::column`] refuses as outside it.
+    pub fn unread<'a>(&self, values: &[Option<&'a str>]) -> Option<&'a str> {
+        let (month_first, day_first) = self.readings(values);
+        values
+            .iter()
+            .zip(month_first.iter().zip(&day_first))
+            .find_map(|(value, pair)| {
+                matches!(pair, (Read::Outside { .. }, Read::Outside { .. }))
+                    .then_some(*value)
+                    .flatten()
+            })
     }
 
     /// Read a page using the order already established by its complete column.

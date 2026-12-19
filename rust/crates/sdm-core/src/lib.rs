@@ -21,6 +21,7 @@ pub mod exact_number;
 mod fallback;
 mod folding;
 mod held;
+mod kept;
 mod lag;
 pub mod materialize;
 mod memory;

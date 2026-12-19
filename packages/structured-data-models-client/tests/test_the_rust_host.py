@@ -684,9 +684,7 @@ def test_the_schema_s_warnings_are_worded_here_as_the_reference_words_them() -> 
         'about and leave the other out.',
         "[TWO_WAYS_TO_A_TABLE] 'refunds' reaches 'accounts' through "
         "'account_id' and 'payer'. They are all kept because they are all "
-        'real. A query crossing this pair must choose a relationship with '
-        'via or name its link in FOR EACH. To keep only '
-        "'account_id' in the schema, drop the others: "
+        "real. To keep only 'account_id' in the schema, drop the others: "
         'schema.relationships = [link for '
         'link in schema.relationships if not (link.source_table == '
         "'refunds' and link.target_table == 'accounts' and "

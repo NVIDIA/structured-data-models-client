@@ -20,9 +20,22 @@ from customer_journeys import (
 from generated_sources import InMemorySource, arrow, opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client._rust.errors import render
 from sdm_client.errors import StructuredDataError
 
 QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey'
+#: The date of each sale, on the `Dates` row its `OrderDateKey` names,
+#: directly or through a `DateReferences` row.
+LINKED = {
+    1: 'Sales.OrderDateKey -> Dates.DateKey -> Dates.Date',
+    2: 'Sales.OrderDateKey -> DateReferences.ReferenceKey -> '
+    'DateReferences.DateKey -> Dates.DateKey -> Dates.Date',
+}
+
+
+def query(hops: int = 1) -> str:
+    """`QUERY` counting each sale by its linked date."""
+    return QUERY.replace(', 0, 30, days)', f', 0, 30, days ON {LINKED[hops]})')
 
 
 def linked_data(hops=1):
@@ -59,11 +72,7 @@ def linked_data(hops=1):
     return data, dict(
         primary_keys=keys,
         relationships=links,
-        time_columns={
-            'Sales': 'OrderDateKey.'
-            + ('DateKey.' if hops == 2 else '')
-            + 'Date'
-        },
+        time_columns={'Sales': None, 'Dates': 'Date'},
     )
 
 
@@ -105,7 +114,7 @@ def test_each_linked_time_parent_must_be_unique(
         with described(
             source, data, {**options, 'check_keys': check_keys}, tmp_path
         ) as schema:
-            PredictiveQuery(QUERY, schema).labels(24, anchor_time=ANCHOR)
+            PredictiveQuery(query(hops), schema).labels(24, anchor_time=ANCHOR)
     message = str(caught.value)
     assert 'OrderDateKey' in message and parent in message
     assert 'unique' in message.lower() and '1' in message
@@ -122,14 +131,20 @@ def test_linked_parent_is_checked_again_after_source_mutation(tmp_path):
     )
     source.tables['Dates'] = arrow(data['Dates'])
     with pytest.raises(StructuredDataError, match='unique'):
-        PredictiveQuery(QUERY, schema).labels(24, anchor_time=ANCHOR)
+        PredictiveQuery(query(2), schema).labels(24, anchor_time=ANCHOR)
 
 
 @pytest.mark.parametrize('source', SOURCES)
 def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
     source, tmp_path
 ):
-    from test_window_on import KEYS, LINKS, world
+    """A date read through a link whose parent key repeats is refused,
+    naming the link's path as a query writes it.
+
+    Assumptions:
+    - One order is held twice, a day apart.
+    """
+    from test_window_on import ITEMS, KEYS, LINKS, on, world
 
     data = world()
     duplicate = data['orders'].iloc[[0]].copy()
@@ -140,16 +155,21 @@ def test_a_query_inferred_clock_also_requires_unsanitized_unique_parents(
         relationships=LINKS,
         time_columns={'orders': 'order_date', 'reviews': 'review_date'},
     )
-    with pytest.raises(StructuredDataError, match='unique parent key'):
+    with pytest.raises(
+        StructuredDataError, match='unique parent key'
+    ) as refused:
         with described(source, data, options, tmp_path) as schema:
-            PredictiveQuery(
-                'PREDICT COUNT(order_items.*, 0, 30, days) FOR EACH customers.customer_id',
-                schema,
-            ).labels(24, anchor_time=pd.Timestamp('2024-06-01'))
+            PredictiveQuery(on(ITEMS, 'orders.order_date'), schema).labels(
+                24, anchor_time=pd.Timestamp('2024-06-01')
+            )
+    assert (
+        "Linked time 'order_items.order_id -> orders.order_id -> "
+        "orders.order_date' requires unique parent key 'orders.order_id'"
+    ) in str(refused.value)
 
 
 def test_inferred_clock_validation_respects_available_memory(monkeypatch):
-    from test_window_on import KEYS, LINKS, world
+    from test_window_on import ITEMS, KEYS, LINKS, on, world
 
     from sdm_client._rust import facts
 
@@ -163,10 +183,9 @@ def test_inferred_clock_validation_respects_available_memory(monkeypatch):
         facts, 'memory', lambda: {'available': 1, 'read_from': 'meminfo'}
     )
     with pytest.raises(StructuredDataError) as caught:
-        PredictiveQuery(
-            'PREDICT COUNT(order_items.*, 0, 30, days) FOR EACH customers.customer_id',
-            schema,
-        ).labels(24, anchor_time=pd.Timestamp('2024-06-01'))
+        PredictiveQuery(on(ITEMS, 'orders.order_date'), schema).labels(
+            24, anchor_time=pd.Timestamp('2024-06-01')
+        )
     assert caught.value.details['rule'] == 'linked_time_validation_limit'
     assert caught.value.details['limit'] == 'max_bytes'
 
@@ -174,11 +193,19 @@ def test_inferred_clock_validation_respects_available_memory(monkeypatch):
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('hops', [1, 2])
 @pytest.mark.parametrize(
-    'missing', ['null_link', 'unmatched_link', 'null_date', 'invalid_number']
+    'missing', ['null_link', 'unmatched_link', 'null_date']
 )
 def test_missing_resolved_dates_count_source_facts(
     source, hops, missing, tmp_path
 ):
+    """Sales whose linked date is missing are counted, once, in one report
+    naming the linked date by its written path.
+
+    Assumptions:
+    - A date goes missing by a null link, a link to no row, or an empty
+      `Dates.Date`; a number naming no date stops the run instead
+      (`test_a_linked_date_naming_no_date_stops_the_run`).
+    """
     data, options = linked_data(hops)
     sales = data['Sales']
     if missing in ('null_link', 'unmatched_link'):
@@ -190,24 +217,57 @@ def test_missing_resolved_dates_count_source_facts(
     else:
         key = int(sales.OrderDateKey.iloc[0])
         missing_count = int((sales.OrderDateKey == key).sum())
-        if missing == 'invalid_number':
-            data['Dates']['Date'] = (
-                data['Dates'].Date.dt.strftime('%Y%m%d').astype('int64')
-            )
-            data['Dates'].loc[key, 'Date'] = 20240230
-        else:
-            data['Dates'].loc[key, 'Date'] = pd.NaT
+        data['Dates'].loc[key, 'Date'] = pd.NaT
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with described(source, data, options, tmp_path) as schema:
-            PredictiveQuery(QUERY, schema).labels(24, anchor_time=ANCHOR)
+            PredictiveQuery(query(hops), schema).labels(24, anchor_time=ANCHOR)
     reports = [
         str(w.message) for w in caught if 'source row(s)' in str(w.message)
     ]
     assert len(reports) == 1, [str(w.message) for w in caught]
     assert f'{missing_count} of {len(sales)} source row(s)' in reports[0]
-    assert options['time_columns']['Sales'] in reports[0]
+    # The report names the linked date by its written path.
+    assert LINKED[hops] in reports[0]
     assert 'TIME_VALUES_UNREAD' in reports[0] and '__kumo_' not in reports[0]
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('hops', [1, 2])
+def test_a_linked_date_naming_no_date_stops_the_run(source, hops, tmp_path):
+    """A linked date held as a `YYYYMMDD` number that names no date stops
+    the run, naming the number.
+
+    Assumptions:
+    - `Dates.Date` holds `YYYYMMDD` numbers; the row of the first sale's
+      date holds 20240230.
+    - The core names the first reading that meets the number. Frames, and
+      the sources that derive a linked date themselves (declaring
+      `derived_times`: DuckDB and Postgres), meet it reading
+      `Dates.Date`, the dates' own time column. On the sources whose
+      linked date the core derives (SQLite, custom, partner, partial), it
+      is met reading the linked date, and the path is named.
+    """
+    data, options = linked_data(hops)
+    key = int(data['Sales'].OrderDateKey.iloc[0])
+    dates = data['Dates']
+    dates['Date'] = dates.Date.dt.strftime('%Y%m%d').astype('int64')
+    dates.loc[key, 'Date'] = 20240230
+
+    with pytest.raises(StructuredDataError) as caught:
+        with described(source, data, options, tmp_path) as schema:
+            PredictiveQuery(query(hops), schema).labels(24, anchor_time=ANCHOR)
+
+    named = (
+        'Dates.Date'
+        if source in ('frames', 'duckdb', 'postgres')
+        else LINKED[hops]
+    )
+    assert caught.value.code == 'INVALID_REQUEST'
+    assert caught.value.message == render(
+        'time_number_no_date',
+        {'column': named, 'example': '20240230', 'format': 'YYYYMMDD'},
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -217,9 +277,13 @@ def test_invalid_linked_text_names_the_fact_time_path(source, tmp_path):
     data['Dates'].loc[31, 'Date'] = 'not-a-date'
     with pytest.raises(StructuredDataError) as caught:
         with described(source, data, options, tmp_path) as schema:
-            PredictiveQuery(QUERY, schema).labels(24, anchor_time=ANCHOR)
+            PredictiveQuery(query(), schema).labels(24, anchor_time=ANCHOR)
     assert caught.value.code == 'INVALID_REQUEST'
-    assert 'Sales.OrderDateKey.Date' in str(caught.value)
+    # Frames read the declared date itself; sources read it through the link.
+    named = 'Dates.Date' if source == 'frames' else LINKED[1]
+    assert f'{named} contains values that do not read as a date' in str(
+        caught.value
+    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -234,13 +298,13 @@ def test_a_missing_intermediate_link_counts_all_referencing_facts(
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with described(source, data, options, tmp_path) as schema:
-            PredictiveQuery(QUERY, schema).labels(24, anchor_time=ANCHOR)
+            PredictiveQuery(query(2), schema).labels(24, anchor_time=ANCHOR)
     reports = [
         str(w.message) for w in caught if 'source row(s)' in str(w.message)
     ]
     assert len(reports) == 1
     assert '24 of 576 source row(s)' in reports[0]
-    assert 'Sales.OrderDateKey.DateKey.Date' in reports[0]
+    assert LINKED[2] in reports[0]
 
 
 def canonical(request):
@@ -322,7 +386,9 @@ def test_linked_clock_window_endpoints_are_exact(
         }
     )
     with described(source, data, options, tmp_path) as schema:
-        labels = PredictiveQuery(QUERY, schema).labels(24, anchor_time=anchor)
+        labels = PredictiveQuery(query(hops), schema).labels(
+            24, anchor_time=anchor
+        )
     assert labels.loc[labels.ENTITY == 0, 'TARGET'].tolist() == [28.0]
 
 
@@ -332,6 +398,14 @@ def test_linked_clock_window_endpoints_are_exact(
 def test_linked_clock_matches_inline_labels_and_model_inputs(
     source, hops, clock, tmp_path
 ):
+    """Counting each sale by its linked date gives the labels and model
+    inputs that the same date, copied onto the sale, gives.
+
+    Assumptions:
+    - A date named with `ON` must be a declared time column of its table,
+      so both sides declare `Dates.Date`: a date stored as text is read as
+      a date, and sent, on both sides.
+    """
     data, options = linked_data(hops)
     if clock == 'zoned':
         data['Dates']['Date'] = (
@@ -345,11 +419,14 @@ def test_linked_clock_matches_inline_labels_and_model_inputs(
     inline['Sales']['PurchasedAt'] = inline['Sales'].OrderDateKey.map(
         inline['Dates'].set_index('DateKey').Date
     )
-    own_options = {**options, 'time_columns': {'Sales': 'PurchasedAt'}}
+    own_options = {
+        **options,
+        'time_columns': {'Sales': 'PurchasedAt', 'Dates': 'Date'},
+    }
     with described(source, inline, own_options, tmp_path) as schema:
         own = materialized(QUERY, schema, [0, 1])
     with described(source, data, options, tmp_path) as schema:
-        linked = materialized(QUERY, schema, [0, 1])
+        linked = materialized(query(hops), schema, [0, 1])
     assert canonical(linked) == canonical(own)
     for payload in canonical(linked):
         for part in ('context', 'predict'):
@@ -389,7 +466,7 @@ def test_a_fact_just_after_the_anchor_never_reaches_the_model(
         1, unit=precision
     )
     with described(source, data, options, tmp_path) as schema:
-        request = materialized(QUERY, schema, [0, 1])
+        request = materialized(query(2), schema, [0, 1])
     for payload in request.payloads:
         rows = frame(payload['predict']['related_tables']['Sales'])
         # Keys are remapped and wire timestamps are microseconds; retain a source feature.
@@ -442,7 +519,9 @@ def test_neighbor_caps_keep_the_latest_nanosecond_for_inline_and_linked_clocks(
         with described(
             source, tables, {**options, 'time_columns': times}, tmp_path
         ) as schema:
-            request = PredictiveQuery(QUERY, schema).materialize(
+            request = PredictiveQuery(
+                query(2) if linked else QUERY, schema
+            ).materialize(
                 model=KumoRelational(),
                 indices=[0, 1],
                 anchor_time=predict_at,

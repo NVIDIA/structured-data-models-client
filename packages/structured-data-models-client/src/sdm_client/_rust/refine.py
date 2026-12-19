@@ -14,20 +14,13 @@ if TYPE_CHECKING:
 
 
 def changed(schema: Schema, edit: dict) -> Schema:
-    from sdm_client.schema import Relationship, _Links
+    from sdm_client.schema import _Links, relationships_of
 
     result = schema.snapshot()
     answer = edits._made(result, edit)
-    links = [
-        Relationship(
-            foreign['table'],
-            foreign['column'],
-            target['table'],
-            target['column'],
-        )
-        for foreign, target in answer['links']
-    ]
-    object.__setattr__(result, 'relationships', _Links(links, result))
+    object.__setattr__(
+        result, 'relationships', _Links(relationships_of(answer), result)
+    )
     return result
 
 

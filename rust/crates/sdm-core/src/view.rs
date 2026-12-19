@@ -609,9 +609,12 @@ pub(crate) fn describe(
             columns,
             primary_key: logical.primary_key.iter().cloned().collect(),
             time_column,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             time_column_inferred: inferred_time,
             duplicate_keys: None,
+            null_time_rows: None,
         });
         relations.push((logical.name.clone(), relation));
     }

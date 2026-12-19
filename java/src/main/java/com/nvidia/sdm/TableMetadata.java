@@ -6,8 +6,17 @@ package com.nvidia.sdm;
 import java.util.List;
 import java.util.ArrayList;
 
-/** A detached table descriptor without row data. */
-public record TableMetadata(String name, List<ColumnMetadata> columns, List<String> primaryKey, String timeColumn, String endTimeColumn) {
+/**
+ * A detached table descriptor without row data. {@code primaryKeyInferred}: the client picked the
+ * key itself, rather than the caller or the source's own primary key.
+ */
+public record TableMetadata(String name, List<ColumnMetadata> columns, List<String> primaryKey, String timeColumn,
+    String endTimeColumn, boolean primaryKeyInferred) {
+  /** A table whose key is not marked inferred. */
+  public TableMetadata(String name, List<ColumnMetadata> columns, List<String> primaryKey, String timeColumn,
+      String endTimeColumn) {
+    this(name, columns, primaryKey, timeColumn, endTimeColumn, false);
+  }
   public TableMetadata(String name, List<ColumnMetadata> columns, List<String> primaryKey, String timeColumn) {
     this(name, columns, primaryKey, timeColumn, null);
   }
@@ -16,11 +25,13 @@ public record TableMetadata(String name, List<ColumnMetadata> columns, List<Stri
     List<String> lines = new ArrayList<>(); lines.add(name);
     for (ColumnMetadata column : columns) {
       List<String> flags = new ArrayList<>();
-      if (primaryKey.contains(column.name())) flags.add("primary key");
+      if (primaryKey.contains(column.name())) {
+        flags.add("primary key");
+        if (primaryKeyInferred) flags.add("inferred");
+      }
       if (column.name().equals(timeColumn)) flags.add("time column");
       if (column.name().equals(endTimeColumn)) flags.add("end time column");
-      lines.add("  " + column.name() + ": " + column.dtype() + ", " + column.stype()
-          + (flags.isEmpty() ? "" : " (" + String.join(", ", flags) + ")"));
+      lines.add("  " + column.said() + (flags.isEmpty() ? "" : " (" + String.join(", ", flags) + ")"));
     }
     return String.join("\n", lines);
   }

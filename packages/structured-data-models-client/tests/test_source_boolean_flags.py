@@ -90,6 +90,14 @@ def test_integer_and_explicit_boolean_flags(source, boolean, tmp_path):
 )
 @pytest.mark.parametrize('declared', [False, True])
 def test_boolean_filter_through_date_relationship(source, declared, tmp_path):
+    """A boolean flag of the date an order ships on, read along the path
+    written, keeps orders whose flag is nonzero; a null keeps none.
+
+    Assumptions:
+    - Two links join orders to dates; the filter writes the ship date's.
+    - `declared` holds the flags as booleans, else as integers read as
+      booleans.
+    """
     from test_path_choice import ANCHOR, DATE_KEYS, DATE_LINKS, dated_orders
 
     tables = dated_orders()
@@ -120,8 +128,9 @@ def test_boolean_filter_through_date_relationship(source, declared, tmp_path):
         if not declared:
             schema['dates']['weekend'].dtype = 'bool'
         labels = PredictiveQuery(
-            'PREDICT COUNT(orders.* WHERE dates.weekend = true, 0, 30, days) FOR EACH customers.customer_id',
+            'PREDICT COUNT(orders.* WHERE orders.ship_date_id -> '
+            'dates.date_id -> dates.weekend = true, 0, 30, days) '
+            'FOR EACH customers.customer_id',
             schema,
-            via=['orders.ship_date_id'],
         ).labels(100, anchor_time=ANCHOR)
         assert labels.set_index('ENTITY').TARGET.to_dict() == expected

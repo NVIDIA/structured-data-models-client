@@ -102,8 +102,7 @@ def test_configured_entity_clock(source, value, pattern, expected, tmp_path):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('linked', [False, True])
-def test_format_selects_related_rows(source, linked, tmp_path):
+def test_format_selects_related_rows(source, tmp_path):
     frames = {
         'users': pd.DataFrame({'uid': range(40), 'target': range(40)}),
         'events': pd.DataFrame(
@@ -117,18 +116,9 @@ def test_format_selects_related_rows(source, linked, tmp_path):
     }
     keys = {'users': 'uid', 'events': 'eid'}
     links = [Relationship('events', 'uid', 'users', 'uid')]
-    if linked:
-        frames['dates'] = pd.DataFrame(
-            {'date_id': [1, 2], 'day': ['03/04/2024', '04/03/2024']}
-        )
-        keys['dates'] = 'date_id'
-        links.append(Relationship('events', 'date_id', 'dates', 'date_id'))
-        times = {'events': 'date_id.day', 'dates': None}
-        owner = 'dates'
-    else:
-        frames['events']['day'] = ['03/04/2024'] * 40 + ['04/03/2024'] * 40
-        times = {'events': 'day'}
-        owner = 'events'
+    frames['events']['day'] = ['03/04/2024'] * 40 + ['04/03/2024'] * 40
+    times = {'events': 'day'}
+    owner = 'events'
     with configured(
         source,
         frames,
@@ -291,68 +281,6 @@ def test_epoch_expiry_accepts_an_explicit_unit(source, tmp_path):
             'PREDICT events.target FOR EACH events.id', schema
         ).labels(80, anchor_time=pd.Timestamp('1970-01-01 00:00:01'))
         assert set(labels['ENTITY']) == set(range(1, 40, 2))
-
-
-@pytest.mark.parametrize('extra', [False, True])
-def test_configured_link_reads_only_demanded_parent_values(extra):
-    from sdm_client import provider as p
-
-    source = PagedClockSource(
-        {
-            'users': pa.table({'uid': range(40), 'target': range(40)}),
-            'events': pa.table(
-                {
-                    'eid': [0, 1],
-                    'uid': [0, 1],
-                    'date_id': [0, 1],
-                    'marker': [10, 11],
-                }
-            ),
-            'dates': pa.table(
-                {
-                    'date_id': range(2000),
-                    'day': ['03/04/2024', '04/03/2024']
-                    + ['not requested'] * 1998,
-                }
-            ),
-        },
-        extra=extra,
-    )
-    schema = Schema.from_source(
-        source,
-        primary_keys={'users': 'uid', 'events': 'eid', 'dates': 'date_id'},
-        time_columns={'events': 'date_id.day', 'dates': None},
-        timestamp_formats={'dates': {'day': '%m/%d/%Y'}},
-        relationships=[
-            Relationship('events', 'uid', 'users', 'uid'),
-            Relationship('events', 'date_id', 'dates', 'date_id'),
-        ],
-        check_keys=False,
-    )
-    source.reads.clear()
-    result = PredictiveQuery(
-        'PREDICT users.target FOR EACH users.uid', schema
-    ).materialize(
-        indices=[0, 1],
-        anchor_time=pd.Timestamp('2024-03-15'),
-        num_context_samples=4,
-        num_neighbors=[2],
-        random_seed=7,
-    )
-    events = result.payloads[0]['predict']['related_tables']['events']
-    rows = pd.DataFrame(events['rows'], columns=events['columns'])
-    assert rows['marker'].tolist() == [10]
-    reads = [
-        req
-        for req in source.reads
-        if isinstance(req, p.Scan)
-        and req.table.table == 'dates'
-        and 'day' in req.columns
-    ]
-    assert reads
-    assert all(
-        any(isinstance(f, p.KeyIn) for f in req.filters) for req in reads
-    )
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -557,11 +485,10 @@ def test_pql_can_filter_the_parent_column_of_a_configured_clock(
     source, tmp_path
 ):
     from customer_journeys import ANCHOR
-    from test_linked_dates import linked_data
+    from test_linked_dates import LINKED, linked_data
 
     tables, options = linked_data()
     tables['Dates']['Date'] = tables['Dates'].Date.dt.strftime('%d|%m|%Y')
-    options['time_columns']['Dates'] = None
     with configured(
         source,
         tables,
@@ -569,8 +496,12 @@ def test_pql_can_filter_the_parent_column_of_a_configured_clock(
         **options,
         timestamp_formats={'Dates': {'Date': '%d|%m|%Y'}},
     ) as schema:
-        assert schema['Dates'].time_column is None
-        query = 'PREDICT COUNT(Sales.* WHERE Dates.Date > {}, 0, 30, days) FOR EACH Customers.CustomerKey'
+        # `ON` names the parent's date, so it is the parent's time column.
+        assert schema['Dates'].time_column == 'Date'
+        query = (
+            'PREDICT COUNT(Sales.* WHERE Dates.Date > {}, 0, 30, days ON '
+            f'{LINKED[1]}) FOR EACH Customers.CustomerKey'
+        )
         for cutoff, count in [('2024-02-01', 4), ('2024-03-15', 1)]:
             labels = PredictiveQuery(query.format(cutoff), schema).labels(
                 24, anchor_time=ANCHOR
@@ -625,7 +556,7 @@ def test_formatted_composite_key_component_keeps_numeric_identity(
         source,
         {'events': data},
         tmp_path,
-        primary_keys={'events': ['store', 'epoch']},
+        primary_keys={'events': ('store', 'epoch')},
         time_columns={'events': 'epoch'},
         timestamp_formats={'events': {'epoch': 's'}},
     ) as schema:

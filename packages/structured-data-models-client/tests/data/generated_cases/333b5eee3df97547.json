@@ -4,12 +4,11 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "we have found multiple",
-   "by no route of foreign keys within"
-  ],
+  "one_of": [],
   "refusal": "linked-target",
-  "says": []
+  "says": [
+   "we have found multiple"
+  ]
  },
  "indices": [
   {

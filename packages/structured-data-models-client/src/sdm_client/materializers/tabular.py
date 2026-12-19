@@ -58,6 +58,7 @@ def _asking(request: Request, query: Any) -> Request:
     something else.
     """
     request.query = query.to_string()
+    request._result_query = getattr(query, 'result_query', None)
     return request
 
 

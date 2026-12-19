@@ -2,290 +2,294 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tables of a column's values, as a run builds them
-//! (`docs/development/designs/per-value-entities.md`).
+//! Tables of a column's values, or of several columns' combinations, as a
+//! run builds them (`docs/development/designs/per-value-entities.md`).
 //!
 //! The query's validation writes each table into the validated query
-//! (the parser's `validator::values`): its name, its key, the columns linked to
-//! it and the member filter. A run adds each to its graph ([`add`]) and
+//! (the parser's `validator::values`): its name, its key and the columns
+//! linked to it. A run adds each to its graph ([`add`]) and
 //! builds its rows once ([`build`]): one row per distinct non-null value
 //! the linked columns hold, grouped by the row format's order of the
 //! values as SQL compares them (`-0.0` and `0.0` one value, every NaN one),
-//! text by its bytes; a list's elements each a value; with the earliest
-//! time of a member holding the value (`__kumo_first`) where the members'
-//! table has a time column, and the members holding it up to the request's
-//! earliest anchor (`__kumo_rows`), counted once the anchors are known
-//! ([`Values::sized`]). The member filter nulls the column of each member
-//! row it does not hold for, so the graph, the table and the labels see the
-//! same members.
+//! text by its bytes. A row holds the value alone; the request sends it
+//! twice, as the key, which the model reads as an identifier, and as a
+//! feature of the grouping column's own semantic type
+//! ([`Values::attributed`]). Every row holding a value is one of its
+//! members; the query's entity filter only picks values.
+//!
+//! A table of several columns of one table holds one row per distinct
+//! combination with no missing part, ordered part by part: its key, the
+//! combination folded as a key of several columns is ([`folds`]), and each
+//! column, sent as a feature of its own semantic type. The table holding
+//! the columns links to it by the same fold. The run always builds it
+//! from its own reads ([`combined`]).
+//!
+//! A value is an example at an anchor only where one of its member rows
+//! exists by then, by the members' own time column, read as the examples
+//! are drawn ([`Firsts`]); where the members have no time column, every
+//! value is an example at every anchor.
 //!
 //! In memory, the frames are grouped and the graph's snapshot prepared
 //! again with the tables. A provider's rows are read by a `scan` of the
 //! columns the tables need, and the tables held in memory for the run
-//! ([`Asker::hold`]); a table whose column a member filter nulls is held
-//! too (the design's `Scan` fallback, every path's).
+//! ([`Asker::hold`]) (the design's `Scan` fallback, every path's).
 //!
 //! The draw of values is the same on every path ([`Values::draw`]): each
 //! value's rank in that order, from 1, ordered by RS-2's seeded hash of the
 //! rank, then by the rank, the first `n` kept.
+
+mod membership;
+
+pub(super) use membership::{member_folds, serve};
 
 use super::*;
 use crate::fallback;
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use sdm_contract::data::Relation;
 use sdm_contract::ops::DescribedColumn;
-use sdm_contract::plan::QueryTable;
-use sdm_contract::pql::{NamedLink, PqlNode, ValueEntity};
+use sdm_contract::plan::{GroupPlan, QueryTable};
+use sdm_contract::pql::HopKey;
 use sdm_engine::random::hash;
 
-use sdm_contract::names::{self, VALUE_FIRST as FIRST, VALUE_ROWS as ROWS};
-
-/// A table of a column's values as a run builds it: its definition, the
-/// plan's, and, for the one the query predicts for, what the query reads of
-/// the rows of its column's table.
+/// A table of a column's values, or of several columns' combinations, as
+/// a run builds it: its definition, the plan's.
 #[derive(Debug, Clone)]
 pub(super) struct ValueTable {
     pub name: String,
-    /// The key: the values, under the name of the column holding them.
+    /// The key the run reads: the values, under the name of the column
+    /// holding them; for several columns, the column their combinations
+    /// fold into ([`names::folded_key`]).
     pub key: String,
-    /// The columns linked to the table, the referenced column last.
+    /// The key's columns, named as the columns holding them, in the order
+    /// the query writes them.
+    pub parts: Vec<String>,
+    /// The columns linked to the table, one for each of [`ValueTable::parts`].
     pub columns: Vec<ColumnRef>,
-    /// The entity's column, where the query predicts for each value.
-    pub entity: Option<ColumnRef>,
-    /// The member part of the entity filter, over the entity's table.
-    pub member: Option<PqlNode>,
-    /// The member columns a condition mixing both parts read at the
-    /// value's level.
-    pub lifted: Vec<ColumnRef>,
+    /// The entity's columns, where the query predicts for each value or
+    /// combination.
+    pub entity: Option<HopKey>,
+    /// Where the table is a group across tables: how its rows are made
+    /// ([`membership`]).
+    pub group: Option<GroupPlan>,
+    /// Whether the source serves the group's membership table on every
+    /// read, and groups it into the group's table ([`membership::serve`]).
+    pub served: bool,
 }
 
-/// The tables of values a run adds to its graph: the plan's `tables`, the
-/// one the query predicts for (`entity`) with what the query reads of it.
-pub(super) fn tables(tables: &[QueryTable], entity: Option<&ValueEntity>) -> Vec<ValueTable> {
+impl ValueTable {
+    /// Whether the table holds combinations of several columns.
+    fn several(&self) -> bool {
+        self.parts.len() > 1
+    }
+
+    /// The table holding the columns; for a group across tables, the
+    /// table whose rows it counts.
+    fn members(&self) -> Result<&str, CoreError> {
+        if let Some(group) = &self.group {
+            return Ok(&group.summed);
+        }
+        self.columns
+            .first()
+            .map(|c| c.table.as_str())
+            .ok_or_else(|| internal("a table of values links no column"))
+    }
+
+    /// The columns as a message names them: `table.column`, or
+    /// `table.(a, b)` for several; a group across tables as
+    /// [`names::group_shown`] writes it.
+    fn shown(&self) -> String {
+        if self.group.is_some() {
+            let parts: Vec<(String, String)> = self
+                .columns
+                .iter()
+                .map(|c| (c.table.clone(), c.column.clone()))
+                .collect();
+            return names::group_shown(&parts);
+        }
+        let table = self.members().unwrap_or(&self.name);
+        match self.columns.as_slice() {
+            [one] => format!("{table}.{}", one.column),
+            several => {
+                let names: Vec<&str> = several.iter().map(|c| c.column.as_str()).collect();
+                format!("{table}.{}", names::columns_text(&names))
+            }
+        }
+    }
+}
+
+/// The tables of values a run adds to its graph: the plan's `tables`, a
+/// group's paths read by the run's keys of several columns, `folds`, as
+/// the engine reads them.
+pub(super) fn tables(
+    tables: &[QueryTable],
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Vec<ValueTable> {
+    let hidden = crate::pql::HiddenKeys(folds);
     tables
         .iter()
-        .map(|t| {
-            let read = entity.filter(|e| e.table == t.name);
-            ValueTable {
-                name: t.name.clone(),
-                key: t.key.clone(),
-                columns: t.columns.clone(),
-                entity: t.entity.clone(),
-                member: read.and_then(|e| e.member.clone()),
-                lifted: read.map(|e| e.lifted.clone()).unwrap_or_default(),
-            }
+        .map(|t| ValueTable {
+            name: t.name.clone(),
+            key: match t.key.as_slice() {
+                [one] => one.clone(),
+                several => names::folded_key(several),
+            },
+            parts: t.key.clone(),
+            columns: t.columns.clone(),
+            entity: t.entity.clone(),
+            group: t.group.clone().map(|mut group| {
+                hidden.group(&mut group);
+                group
+            }),
+            served: false,
         })
         .collect()
 }
 
-/// `error`, about the entity table `name`, naming the table whose rows are
-/// the members of a table of values, and their time column, in place of
-/// the table and its own; any other as it is.
-pub(super) fn members_named(error: CoreError, graph: &Graph, name: &str) -> CoreError {
-    let Some(names::Hidden::ValueTable { table, .. }) = names::decode(name) else {
-        return error;
-    };
-    let named = error.fields.contains_key("entity_table");
-    let time = graph.table(&table).and_then(|t| t.time_column.clone());
-    let mut error = error;
-    if named {
-        error = error.with_field("entity_table", Detail::text(&table));
-        if let Some(time) = time
-            && error.fields.contains_key("column")
+/// The hidden columns of the tables of several columns' combinations: the
+/// key of each, and the column of the table holding the columns that
+/// links to it, each folded from the columns as a key of several columns
+/// is (`composite-keys.md`).
+pub(super) fn folds(tables: &[ValueTable]) -> Vec<sdm_contract::graph::FoldedKey> {
+    let mut folds = Vec::new();
+    for table in tables.iter().filter(|t| t.several()) {
+        folds.push(sdm_contract::graph::FoldedKey {
+            table: table.name.clone(),
+            column: table.key.clone(),
+            parts: table.parts.clone(),
+        });
+        // A group's membership table holds the folded key itself.
+        if table.group.is_some() {
+            continue;
+        }
+        let parts: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        if let Ok(members) = table.members() {
+            folds.push(sdm_contract::graph::FoldedKey {
+                table: members.to_owned(),
+                column: names::folded_key(&parts),
+                parts,
+            });
+        }
+    }
+    folds
+}
+
+/// Whether the run reads `column`'s values as times from values of
+/// another type, text or numbers: a source groups them as it stores them,
+/// never as the run reads its rows.
+fn read_as_times(column: &DescribedColumn) -> bool {
+    column.stype == Stype::Timestamp
+        && !matches!(
+            column.received,
+            ColumnType::Timestamp { .. } | ColumnType::Date32
+        )
+}
+
+/// For each table of several columns' combinations whose table holding
+/// the columns, in `graph`, stores one as text the run reads as times: that
+/// table, the column the combinations fold into, and which parts it reads
+/// so, folded as those times ([`crate::folding::Folds::times_of`]). A
+/// column the schema folds already (`folded`), a key of several columns,
+/// is left as it is.
+pub(super) fn timed_parts(
+    tables: &[ValueTable],
+    graph: &Graph,
+    folded: &[sdm_contract::graph::FoldedKey],
+) -> Vec<(String, String, Vec<bool>)> {
+    let mut timed = Vec::new();
+    for table in tables.iter().filter(|t| t.several()) {
+        let Ok(members) = table.members() else {
+            continue;
+        };
+        let Some(holding) = graph.table(members) else {
+            continue;
+        };
+        let parts: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        let column = names::folded_key(&parts);
+        if folded
+            .iter()
+            .any(|f| f.table == members && f.column == column)
         {
-            error = error.with_field("column", Detail::text(time));
+            continue;
+        }
+        let read: Vec<bool> = parts
+            .iter()
+            .map(|p| holding.column(p).is_some_and(read_as_times))
+            .collect();
+        if read.iter().any(|r| *r) {
+            timed.push((members.to_owned(), column, read));
         }
     }
-    error
+    timed
 }
 
-/// The column `column` of `table`, `table.column`, as a message names it.
-fn dotted(column: &ColumnRef) -> String {
-    format!("{}.{}", column.table, column.column)
+/// The hidden key of a table of several columns' combinations the
+/// provider builds: its relation's source, the key and its parts, each
+/// part held as the exact text of numbers or not and of the type the table
+/// holding the columns gives it ([`crate::folding::Folds::with_column`]).
+pub(super) struct PushedFold {
+    pub source: Vec<String>,
+    pub column: String,
+    pub parts: Vec<String>,
+    pub exact: Vec<bool>,
+    pub types: Vec<DataType>,
 }
 
-/// Whether the table of values `table` has a time column: one linked
-/// column, of a table with one.
-fn timed(graph: &Graph, table: &ValueTable) -> bool {
-    table.columns.len() == 1
-        && table
+/// Each table of `tables` of several columns' combinations that the
+/// provider builds by its relation in `pushed`, read by its key: the run
+/// asks for the parts and folds them as the table holding them folds them.
+pub(super) fn pushed_folds(
+    tables: &[ValueTable],
+    pushed: &[Option<Relation>],
+    graph: &Graph,
+) -> Vec<PushedFold> {
+    let mut found = Vec::new();
+    for (table, relation) in tables.iter().zip(pushed) {
+        let Some(relation) = relation.as_ref().filter(|_| table.several()) else {
+            continue;
+        };
+        let Some(holding) = table.members().ok().and_then(|m| graph.table(m)) else {
+            continue;
+        };
+        let held: Vec<Option<&DescribedColumn>> = table
             .columns
-            .first()
-            .and_then(|c| graph.table(&c.table))
-            .is_some_and(|t| t.time_column.is_some())
-}
-
-/// The type of a list's elements, or the type itself.
-fn element(column_type: &ColumnType) -> ColumnType {
-    match column_type {
-        ColumnType::List { item } => item.column_type.clone(),
-        other => other.clone(),
-    }
-}
-
-fn element_dtype(dtype: Dtype) -> Dtype {
-    match dtype {
-        Dtype::Floatlist => Dtype::Float,
-        Dtype::Intlist => Dtype::Int,
-        Dtype::Stringlist => Dtype::String,
-        other => other,
-    }
-}
-
-/// What a value filter on a column of `received` compares exactly as the
-/// labels do: integers, booleans and text, by equality for text.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Exact {
-    Integer,
-    Bool,
-    Text,
-}
-
-impl Exact {
-    fn of(received: &ColumnType) -> Option<Exact> {
-        Some(match received {
-            ColumnType::Int8
-            | ColumnType::Int16
-            | ColumnType::Int32
-            | ColumnType::Int64
-            | ColumnType::Uint8
-            | ColumnType::Uint16
-            | ColumnType::Uint32
-            | ColumnType::Uint64 => Exact::Integer,
-            ColumnType::Bool => Exact::Bool,
-            ColumnType::Utf8 | ColumnType::LargeUtf8 => Exact::Text,
-            _ => return None,
-        })
-    }
-}
-
-/// `shape`, a member filter over `table`'s columns, as a value filter
-/// holding exactly where it does (or, `negated`, exactly where it does
-/// not): a null meets no comparison, and a negated condition holds where
-/// the column is null, as the labels read it. `None` where that is not
-/// certain, the table then built from the run's own reads.
-fn exact(shape: &Shape, table: &Table, negated: bool) -> Option<Filter> {
-    use sdm_contract::data::CompareOp;
-    let scalar = |constant: &labels::Constant, kind: Exact| match (constant, kind) {
-        (labels::Constant::Int(v), Exact::Integer) => i64::try_from(*v).ok().map(Scalar::Int64),
-        (labels::Constant::Bool(v), Exact::Bool) => Some(Scalar::Bool(*v)),
-        (labels::Constant::Text(v), Exact::Text) => Some(Scalar::Utf8(v.clone())),
-        _ => None,
-    };
-    match shape {
-        Shape::Condition { target, test } => {
-            let Shape::Column(column) = target.as_ref() else {
-                return None;
-            };
-            let kind = Exact::of(&table.column(column)?.received)?;
-            let compare = |op: labels::RelOp, value: Scalar| -> Option<Filter> {
-                let (op, flipped) = match op {
-                    labels::RelOp::Eq => (CompareOp::Eq, CompareOp::Ne),
-                    labels::RelOp::Ne => (CompareOp::Ne, CompareOp::Eq),
-                    _ if kind == Exact::Text => return None,
-                    labels::RelOp::Lt => (CompareOp::Lt, CompareOp::Ge),
-                    labels::RelOp::Le => (CompareOp::Le, CompareOp::Gt),
-                    labels::RelOp::Gt => (CompareOp::Gt, CompareOp::Le),
-                    labels::RelOp::Ge => (CompareOp::Ge, CompareOp::Lt),
-                };
-                Some(Filter::Compare {
-                    column: column.clone(),
-                    op: if negated { flipped } else { op },
-                    value,
+            .iter()
+            .map(|c| holding.column(&c.column))
+            .collect();
+        found.push(PushedFold {
+            source: relation.source.clone(),
+            column: table.key.clone(),
+            parts: table.parts.clone(),
+            exact: held
+                .iter()
+                .map(|c| {
+                    c.is_some_and(|c| {
+                        c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+                    })
                 })
-            };
-            let held = match test {
-                Test::Compare(op, Some(constant)) => compare(*op, scalar(constant, kind)?)?,
-                Test::Compare(_, None) | Test::Text(..) => return None,
-                Test::In(values) => {
-                    let values = values
-                        .iter()
-                        .map(|v| scalar(v, kind))
-                        .collect::<Option<Vec<_>>>()?;
-                    if negated {
-                        Filter::AllOf {
-                            filters: values
-                                .into_iter()
-                                .map(|value| Filter::Compare {
-                                    column: column.clone(),
-                                    op: CompareOp::Ne,
-                                    value,
-                                })
-                                .collect(),
-                        }
-                    } else {
-                        Filter::In {
-                            column: column.clone(),
-                            values,
-                        }
-                    }
-                }
-            };
-            Some(if negated {
-                Filter::AnyOf {
-                    filters: vec![
-                        held,
-                        Filter::IsNull {
-                            column: column.clone(),
-                        },
-                    ],
-                }
-            } else {
-                held
-            })
-        }
-        Shape::Not(inner) => exact(inner, table, !negated),
-        Shape::Both { op, left, right } => {
-            let filters = vec![exact(left, table, negated)?, exact(right, table, negated)?];
-            Some(if matches!(op, labels::BoolOp::And) != negated {
-                Filter::AllOf { filters }
-            } else {
-                Filter::AnyOf { filters }
-            })
-        }
-        Shape::Column(_) | Shape::Aggregated(_) | Shape::Links(_) => None,
+                .collect(),
+            types: held
+                .iter()
+                .map(|c| c.map_or(DataType::Null, |c| c.received.to_arrow()))
+                .collect(),
+        });
     }
+    found
 }
 
 /// The grouped relation the provider builds `table` by, where it reads
-/// the core's grouped relations (`pushdown`) and the table's member
-/// filter, if any, is one it writes exactly; with the member filter
-/// written as a mask on the entity's table in `graph`. `None` where the run
-/// builds the table from its own reads.
+/// the core's grouped relations (`pushdown`), of several columns where it
+/// reads those (`parts`). `None` where the run builds the table from its
+/// own reads, as it does for times it reads from text.
 fn pushed(
-    graph: &mut Graph,
+    graph: &Graph,
     table: &ValueTable,
     pushdown: bool,
+    parts: bool,
 ) -> Result<Option<Relation>, CoreError> {
-    if !pushdown {
-        return Ok(None);
-    }
-    // Grouped SQL cutoffs carry no source timestamp type. A zone-less
-    // literal can therefore be interpreted in a warehouse's session zone
-    // when the member clock holds instants. Use the bounded, normalized
-    // core reader for those members; unzoned clocks retain pushdown.
-    if table
-        .columns
-        .last()
-        .and_then(|member| graph.table(&member.table))
-        .and_then(|table| {
-            table
-                .time_column
-                .as_ref()
-                .and_then(|time| table.column(time))
-        })
-        .is_some_and(|column| !grouped_clock(&column.received, column.declared_type.as_deref()))
-    {
+    if !pushdown || (table.several() && !parts) {
         return Ok(None);
     }
     for linked in &table.columns {
-        let holding = graph
-            .table(&linked.table)
-            .and_then(|t| t.column(&linked.column))
-            .ok_or_else(|| internal("a linked column is not the graph's"))?;
-        if matches!(holding.received, ColumnType::List { .. }) {
-            return Ok(None);
-        }
         // A table whose time the run derives is held in memory, so the
         // values are grouped here (`sdm_schema::derive`).
         if graph
@@ -296,70 +300,91 @@ fn pushed(
             return Ok(None);
         }
     }
-    if let (Some(member), Some(entity)) = (&table.member, &table.entity) {
-        let holding = graph
-            .table(&entity.table)
-            .ok_or_else(|| internal("the entity's table is not the graph's"))?;
-        if holding.source.is_derived() {
-            return Ok(None);
-        }
-        let shape = own_condition(member, &entity.table)?;
-        let Some(filter) = exact(&shape, holding, false) else {
-            return Ok(None);
-        };
-        let columns = holding.columns.iter().map(|c| c.name.clone()).collect();
-        let masked = sdm_contract::data::Masked {
-            column: entity.column.clone(),
-            columns,
-            filter: sdm_contract::data::MemberFilter(filter),
-        };
-        if let Some(holding) = graph.tables.iter_mut().find(|t| t.name == entity.table) {
-            holding.source.mask = Some(Box::new(masked));
-        }
-    }
     let members = table
         .columns
         .last()
         .ok_or_else(|| internal("a table of values links no column"))?;
-    let member_table = graph
-        .table(&members.table)
-        .ok_or_else(|| internal("a table of values' members are not the graph's"))?;
-    let received = &member_table
-        .column(&members.column)
-        .ok_or_else(|| internal("a table of values' column is not the graph's"))?
-        .received;
-    let time = member_table.time_column.clone();
-    let sides = table
+    let held = |linked: &ColumnRef| {
+        graph
+            .table(&linked.table)
+            .and_then(|t| t.column(&linked.column))
+            .ok_or_else(|| internal("a table of values' column is not the graph's"))
+    };
+    let linked = table
         .columns
         .iter()
-        .map(|linked| {
-            let source = graph
-                .table(&linked.table)
-                .map(|t| t.source.clone())
-                .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
-            let members = linked == members;
-            let mut columns = vec![linked.column.clone()];
-            if members {
-                columns.extend(time.clone());
-            }
-            Ok(sdm_contract::data::GroupedSide {
-                table: source,
-                columns,
-                members,
-            })
-        })
+        .map(held)
         .collect::<Result<Vec<_>, CoreError>>()?;
-    let mut columns = vec![table.key.clone(), ROWS.to_owned()];
-    if timed(graph, table) {
-        columns.push(FIRST.to_owned());
+    if linked.iter().any(|c| read_as_times(c)) {
+        return Ok(None);
     }
+    let text = |c: &DescribedColumn| matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8);
+    let float =
+        |c: &DescribedColumn| matches!(c.received, ColumnType::Float32 | ColumnType::Float64);
+    let column = held(members)?;
+    // The members' time, so the source gives each value's earliest member
+    // time beside how many members hold it.
+    let time = graph
+        .table(&members.table)
+        .and_then(|t| t.time_column.clone());
+    let source = |linked: &ColumnRef| {
+        graph
+            .table(&linked.table)
+            .map(|t| t.source.clone())
+            .ok_or_else(|| internal("a linked column's table is not the graph's"))
+    };
+    let (keys, sides, grouped_parts) = if table.several() {
+        // One side, the table holding the columns, each combination of
+        // them a value.
+        let mut columns: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        columns.extend(time.clone());
+        let side = sdm_contract::data::GroupedSide {
+            table: source(members)?,
+            columns,
+            members: true,
+        };
+        let grouped_parts = linked
+            .iter()
+            .map(|c| sdm_contract::data::GroupedPart {
+                binary_order: text(c),
+                floats: float(c),
+            })
+            .collect();
+        (table.parts.clone(), vec![side], grouped_parts)
+    } else {
+        let sides = table
+            .columns
+            .iter()
+            .map(|linked| {
+                let counted = linked == members;
+                let mut columns = vec![linked.column.clone()];
+                if counted {
+                    columns.extend(time.clone());
+                }
+                Ok(sdm_contract::data::GroupedSide {
+                    table: source(linked)?,
+                    columns,
+                    members: counted,
+                })
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        (vec![table.key.clone()], sides, Vec::new())
+    };
+    let mut columns = keys;
+    columns.push(names::VALUE_ROWS.to_owned());
+    if time.is_some() {
+        columns.push(names::VALUE_FIRST.to_owned());
+    }
+    // Every member is counted, and the earliest of all of them read: no
+    // cutoff.
     let group = sdm_contract::data::Grouped {
         columns,
         sides,
         cutoff: None,
         stored: None,
-        binary_order: matches!(received, ColumnType::Utf8 | ColumnType::LargeUtf8),
-        floats: matches!(received, ColumnType::Float32 | ColumnType::Float64),
+        binary_order: grouped_parts.is_empty() && text(column),
+        floats: grouped_parts.is_empty() && float(column),
+        parts: grouped_parts,
     };
     Ok(Some(Relation {
         group: Some(Box::new(group)),
@@ -367,104 +392,148 @@ fn pushed(
     }))
 }
 
-/// Whether a grouped cutoff can compare the clock to a wall-time literal.
-/// Some source transports normalize instants and strip the Arrow zone.
-/// Admit their opaque declarations only when they explicitly name wall
-/// time. Bare TIMESTAMP is ambiguous across sources and falls back too.
-fn grouped_clock(received: &ColumnType, declared: Option<&str>) -> bool {
-    let ColumnType::Timestamp { zone, .. } = received else {
-        return true;
-    };
-    if zone.is_some() {
-        return false;
+/// The key of a table of values, as the column `column` holding its
+/// values is read, a time read from text as a time: an identifier, never
+/// null, each value once.
+fn key_column(name: &str, column: &DescribedColumn) -> DescribedColumn {
+    DescribedColumn {
+        name: name.to_owned(),
+        received: if read_as_times(column) {
+            ColumnType::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+            }
+        } else {
+            column.received.clone()
+        },
+        dtype: column.dtype,
+        stype: Stype::Id,
+        timestamp_format: None,
+        stype_before_key: None,
+        nullable: false,
+        unique: true,
+        declared_type: None,
+        catalog: None,
+        exact_number: None,
     }
-    let Some(declared) = declared else {
-        return true;
-    };
-    let mut precision = false;
-    let kind: String = declared
-        .chars()
-        .filter(|&c| match c {
-            '(' => {
-                precision = true;
-                false
-            }
-            ')' => {
-                precision = false;
-                false
-            }
-            _ => !precision,
-        })
-        .collect();
-    matches!(
-        kind.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase()
-            .as_str(),
-        "TIMESTAMP WITHOUT TIME ZONE"
-            | "TIMESTAMP_NTZ"
-            | "TIMESTAMP_NS"
-            | "TIMESTAMP_MS"
-            | "TIMESTAMP_S"
-    )
+}
+
+/// The column several columns' combinations fold into: text, an
+/// identifier, as a key of several columns is folded
+/// (`sdm_schema::fold`).
+fn folded_column(name: &str, unique: bool) -> DescribedColumn {
+    DescribedColumn {
+        name: name.to_owned(),
+        received: ColumnType::Utf8,
+        dtype: Dtype::String,
+        stype: Stype::Id,
+        timestamp_format: None,
+        stype_before_key: None,
+        nullable: !unique,
+        unique,
+        declared_type: None,
+        catalog: None,
+        exact_number: None,
+    }
 }
 
 /// Each table of values added to `graph`, with a link from each column
 /// holding its values: read through the grouped relation the provider
-/// builds it by, where `pushdown` and its member filter allow
-/// ([`pushed`]). The grouped relations, in the tables' order.
+/// builds it by, where `pushdown` allows, and `parts` for several columns
+/// ([`pushed`]). A table of several
+/// columns' combinations holds its key and each column, typed as `frames`
+/// hold it where the run reads frames, and is linked by the column the
+/// combinations fold into, added to the table holding them. The grouped
+/// relations, in the tables' order.
 pub(super) fn add(
     graph: &mut Graph,
     tables: &[ValueTable],
     pushdown: bool,
+    parts: bool,
+    frames: Option<&frames::FrameGraph>,
 ) -> Result<Vec<Option<Relation>>, CoreError> {
     let mut relations = Vec::with_capacity(tables.len());
     for table in tables {
-        let grouped = pushed(graph, table, pushdown)?;
-        let holding = table
+        // A group across tables is made in memory on every source.
+        if let Some(group) = &table.group {
+            membership::add(graph, table, group, frames)?;
+            relations.push(None);
+            continue;
+        }
+        let grouped = pushed(graph, table, pushdown, parts)?;
+        let holding = graph
+            .table(table.members()?)
+            .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+        let linked = table
             .columns
-            .last()
-            .ok_or_else(|| internal("a table of values links no column"))?;
-        let column = graph
-            .table(&holding.table)
-            .and_then(|t| t.column(&holding.column))
-            .ok_or_else(|| internal("a table of values' column is not the graph's"))?
-            .clone();
-        let described =
-            |name: &str, received: ColumnType, dtype: Dtype, stype: Stype| DescribedColumn {
-                name: name.to_owned(),
-                received,
-                dtype,
-                stype,
-                timestamp_format: None,
-                stype_before_key: None,
-                nullable: name != table.key,
-                unique: name == table.key,
-                declared_type: None,
-                catalog: None,
-                exact_number: None,
-            };
-        let mut columns = vec![
-            described(
-                &table.key,
-                element(&column.received),
-                element_dtype(column.dtype),
-                Stype::Id,
-            ),
-            described(ROWS, ColumnType::Int64, Dtype::Int, Stype::Numerical),
-        ];
-        let timed = timed(graph, table);
-        if timed {
-            columns.push(described(
-                FIRST,
-                ColumnType::Timestamp {
-                    unit: sdm_contract::types::Unit::Ns,
-                    zone: None,
-                },
-                Dtype::Date,
-                Stype::Timestamp,
-            ));
+            .iter()
+            .map(|c| {
+                holding
+                    .column(&c.column)
+                    .cloned()
+                    .ok_or_else(|| internal("a table of values' column is not the graph's"))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let columns = match linked.as_slice() {
+            // The value alone, as the column holding it is read.
+            [column] => vec![key_column(&table.key, column)],
+            // The combination, and each column as the table holding it
+            // reads it.
+            several => {
+                let mut columns = vec![folded_column(&table.key, true)];
+                for (part, column) in table.parts.iter().zip(several) {
+                    // A time as frames hold it: of no zone, in nanoseconds.
+                    let received = match frames {
+                        Some(frames) => ColumnType::from_arrow(
+                            part,
+                            &frames.column_type(&holding.name, &column.name)?,
+                        )?,
+                        None if column.stype == Stype::Timestamp => ColumnType::Timestamp {
+                            unit: sdm_contract::types::Unit::Ns,
+                            zone: None,
+                        },
+                        None => column.received.clone(),
+                    };
+                    columns.push(DescribedColumn {
+                        name: part.clone(),
+                        received,
+                        nullable: false,
+                        unique: false,
+                        ..column.clone()
+                    });
+                }
+                columns
+            }
+        };
+        let members = holding.name.clone();
+        if table.several() {
+            let folded = names::folded_key(
+                &table
+                    .columns
+                    .iter()
+                    .map(|c| c.column.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let holding = graph
+                .tables
+                .iter_mut()
+                .find(|t| t.name == members)
+                .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+            if holding.column(&folded).is_none() {
+                holding.columns.push(folded_column(&folded, false));
+            }
+            graph
+                .edges
+                .push(GraphLink::one(&members, &folded, &table.name, &table.key));
+        } else {
+            for linked in &table.columns {
+                graph.edges.push(GraphLink::one(
+                    &linked.table,
+                    &linked.column,
+                    &table.name,
+                    &table.key,
+                ));
+            }
         }
         graph.tables.push(Table {
             name: table.name.clone(),
@@ -473,17 +542,11 @@ pub(super) fn add(
                 .unwrap_or_else(|| Relation::named(table.name.clone())),
             columns,
             primary_key: Some(table.key.clone()),
-            time_column: timed.then(|| FIRST.to_owned()),
+            time_column: None,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         });
-        for linked in &table.columns {
-            graph.edges.push(GraphLink::one(
-                &linked.table,
-                &linked.column,
-                &table.name,
-                &table.key,
-            ));
-        }
         relations.push(grouped);
     }
     Ok(relations)
@@ -492,17 +555,16 @@ pub(super) fn add(
 /// One table of values as the run built it.
 pub(super) struct Built {
     pub table: ValueTable,
-    /// Its rows, in the order of their values: the key, the size feature
-    /// (counted by [`Values::sized`]) and, where timed, the time column.
+    /// Its rows, in the order of their values: the key alone.
     rows: RecordBatch,
-    /// Each value's members' times, ascending; none where the members'
-    /// table has no time column, every member then counted. Empty where
-    /// the provider builds the table.
-    members: Vec<Vec<Option<i64>>>,
-    /// How many members hold each value, whatever their time.
+    /// The earliest time of a member row holding each value, where the
+    /// run read the members and their table has a time column.
+    firsts: Option<Vec<Option<i64>>>,
+    /// How many members hold each value; empty where the provider builds
+    /// the table.
     counts: Vec<usize>,
     /// The grouped relation the provider builds the table by, where it
-    /// does: its rows are then the values and their counts only.
+    /// does: its rows are then the values only.
     pushed: Option<Relation>,
     /// The values in the row format, each to its row.
     index: BTreeMap<OwnedRow, usize>,
@@ -516,62 +578,6 @@ pub(super) struct Values {
     pub built: Vec<Built>,
     /// The frames with the tables added, where the run reads frames.
     pub frames: Option<frames::FrameGraph>,
-}
-
-/// One linked column's values, each element of a list its own: the
-/// values, and the row of its table each came from.
-struct Held {
-    values: ArrayRef,
-    rows: Vec<usize>,
-}
-
-/// `array`'s values, a list's elements each its own, with the row each is
-/// of; a null list or element holds none.
-fn elements(array: &ArrayRef) -> Result<Held, CoreError> {
-    let list = match array.data_type() {
-        DataType::List(_) => Some(array.as_list::<i32>().clone()),
-        DataType::LargeList(_) => {
-            let large = array.as_list::<i64>();
-            let mut rows = Vec::new();
-            let mut taken = Vec::new();
-            for row in 0..large.len() {
-                if large.is_null(row) {
-                    continue;
-                }
-                let (start, end) = (large.value_offsets()[row], large.value_offsets()[row + 1]);
-                for at in start..end {
-                    taken.push(u32::try_from(at).map_err(|_| internal("a list past u32"))?);
-                    rows.push(row);
-                }
-            }
-            let values =
-                arrow_select::take::take(large.values().as_ref(), &UInt32Array::from(taken), None)
-                    .map_err(|_| internal("a list's elements cannot be taken"))?;
-            return Ok(Held { values, rows });
-        }
-        _ => None,
-    };
-    let Some(list) = list else {
-        return Ok(Held {
-            values: Arc::clone(array),
-            rows: (0..array.len()).collect(),
-        });
-    };
-    let mut rows = Vec::new();
-    let mut taken = Vec::new();
-    for row in 0..list.len() {
-        if list.is_null(row) {
-            continue;
-        }
-        let (start, end) = (list.value_offsets()[row], list.value_offsets()[row + 1]);
-        for at in start..end {
-            taken.push(u32::try_from(at).map_err(|_| internal("a list past u32"))?);
-            rows.push(row);
-        }
-    }
-    let values = arrow_select::take::take(list.values().as_ref(), &UInt32Array::from(taken), None)
-        .map_err(|_| internal("a list's elements cannot be taken"))?;
-    Ok(Held { values, rows })
 }
 
 /// A linked column's rows as read: the batch, read for its times.
@@ -607,22 +613,6 @@ async fn rows_of(
     times.read(asker, table, read)
 }
 
-/// `batch` with `column` null where `keep` does not hold.
-fn nulled(batch: &RecordBatch, column: &str, keep: &[bool]) -> Result<RecordBatch, CoreError> {
-    let at = batch
-        .schema()
-        .index_of(column)
-        .map_err(|_| internal("a member filter's column is not its table's"))?;
-    let mask = arrow_array::BooleanArray::from(keep.to_vec());
-    let null = arrow_array::new_null_array(batch.column(at).data_type(), batch.num_rows());
-    let kept = arrow_select::zip::zip(&mask, batch.column(at), &null)
-        .map_err(|_| internal("a member filter does not null its column"))?;
-    let mut columns = batch.columns().to_vec();
-    columns[at] = kept;
-    RecordBatch::try_new(batch.schema(), columns)
-        .map_err(|_| internal("a member filter's rows do not keep their schema"))
-}
-
 /// Builds each table of values over the rows of the columns linked to it,
 /// and the graph the run reads them through: for frames, the frames with
 /// the tables added; for a provider, the tables held in memory.
@@ -638,7 +628,39 @@ pub(super) async fn build(
     let mut replaced: BTreeMap<String, RecordBatch> = BTreeMap::new();
     for (table, relation) in tables.iter().zip(pushed) {
         if let Some(relation) = relation {
-            built.push(scanned(asker, graph, table, relation).await?);
+            built.push(scanned(asker, graph, times, table, relation).await?);
+            continue;
+        }
+        if let Some(group) = &table.group {
+            let made = membership::Membership {
+                asker,
+                frames,
+                graph,
+                times,
+                table,
+                group,
+            };
+            // The membership rows are the source's, read on demand.
+            if table.served {
+                built.push(made.served().await?);
+                continue;
+            }
+            let (table_built, members) = made.build().await?;
+            // The membership table is read as the group's table is.
+            if frames.is_none() {
+                asker.hold(Relation::named(group.members.clone()), members);
+            } else {
+                replaced.insert(group.members.clone(), members);
+            }
+            built.push(table_built);
+            continue;
+        }
+        if table.several() {
+            let (table_built, members) = combined(asker, frames, graph, times, table).await?;
+            if let Some((name, rows)) = members {
+                replaced.insert(name, rows);
+            }
+            built.push(table_built);
             continue;
         }
         let members = table
@@ -651,43 +673,17 @@ pub(super) async fn build(
             let holding = graph
                 .table(&column.table)
                 .ok_or_else(|| internal("a linked column's table is not the graph's"))?;
-            let is_entity = table.entity.as_ref() == Some(column);
-            let filter = match (&table.member, is_entity) {
-                (Some(member), true) => Some(own_condition(member, &column.table)?),
-                _ => None,
-            };
-            // A member filter's table is held whole, its column nulled
-            // where the filter does not hold; any other only by the
-            // columns the table of values reads.
+            // The columns the table of values reads: its values, and the
+            // members' time.
             let mut wanted: BTreeSet<String> = BTreeSet::from([column.column.clone()]);
             if let Some(time) = &holding.time_column {
                 wanted.insert(time.clone());
             }
-            if let Some(filter) = &filter {
-                filter.entity_columns(&mut wanted);
-                wanted.extend(holding.columns.iter().map(|c| c.name.clone()));
-            }
             let wanted = holding.ordered(&wanted);
             let rows = rows_of(asker, frames, times, holding, &wanted).await?;
-            if is_entity {
+            if table.entity.is_some() {
                 null_rows = named(&rows, &column.column)?.null_count();
             }
-            let rows = match &filter {
-                Some(filter) => {
-                    let keep = labels::truth(&row_condition(filter, &rows)?)?.values;
-                    let kept = nulled(&rows, &column.column, &keep)?;
-                    // Held as read, its times read as the run reads them, so
-                    // the in-memory fallback compares them on any source.
-                    match frames {
-                        Some(_) => {
-                            replaced.insert(holding.name.clone(), kept.clone());
-                        }
-                        None => asker.hold(holding.source.clone(), kept.clone()),
-                    }
-                    kept
-                }
-                None => rows,
-            };
             linked.push(Linked {
                 column: column.clone(),
                 rows,
@@ -713,135 +709,130 @@ pub(super) async fn build(
     Ok(Values { built, frames })
 }
 
-/// The member filter of the link the entity names, `named`, written as a
-/// mask on its table in `graph` (`CASE WHEN <filter> THEN column END`
-/// wherever the provider reads it), where the provider reads the core's
-/// masked relations (`pushdown`), the table is no derived relation and the
-/// filter is one it writes exactly, as for a table of values ([`pushed`]).
-/// Whether it was: where not, the run reads the table through
-/// [`mask_link`].
-pub(super) fn push_link_mask(
-    graph: &mut Graph,
-    named: &NamedLink,
-    pushdown: bool,
-) -> Result<bool, CoreError> {
-    let Some(member) = &named.member else {
-        return Ok(false);
-    };
-    if !pushdown {
-        return Ok(false);
-    }
-    let holding = graph
-        .table(&named.from.table)
-        .ok_or_else(|| internal("a named link's table is not the graph's"))?;
-    // A table whose time the run derives is held in memory, and masked
-    // there (`sdm_schema::derive`).
-    if holding.source.is_derived()
-        || holding
-            .time_column
-            .as_deref()
-            .is_some_and(sdm_contract::names::is_reserved)
-    {
-        return Ok(false);
-    }
-    let shape = own_condition(member, &named.from.table)?;
-    let Some(filter) = exact(&shape, holding, false) else {
-        return Ok(false);
-    };
-    let masked = sdm_contract::data::Masked {
-        column: named.from.column.clone(),
-        columns: holding.columns.iter().map(|c| c.name.clone()).collect(),
-        filter: sdm_contract::data::MemberFilter(filter),
-    };
-    if let Some(holding) = graph.tables.iter_mut().find(|t| t.name == named.from.table) {
-        holding.source.mask = Some(Box::new(masked));
-    }
-    Ok(true)
-}
-
-/// The link the entity names, `named`, read through its member filter
-/// (`ambiguous-links.md`): its column null in each row of its table the
-/// filter does not hold for, so the graph and the labels see only the rows
-/// it keeps reach the entity through the link. For frames, the frames with
-/// the table replaced; for a provider, the table held in memory for the
-/// run, every request on it answered by the in-memory fallback. `None`
-/// where there is no member filter, the provider reads it as a mask
-/// (`pushed`, [`push_link_mask`]), or nothing is replaced in frames. A
-/// condition the filter lifted to the entity's level is said.
-pub(super) async fn mask_link(
-    asker: &Asker,
-    frames: Option<&frames::FrameGraph>,
-    graph: &Graph,
-    times: &Times,
-    named: &NamedLink,
-    pushed: bool,
-) -> Result<Option<frames::FrameGraph>, CoreError> {
-    if !named.lifted.is_empty() {
-        asker.warn(
-            CoreWarning::new(
-                Sentence::ValuesMixedCondition,
-                "a condition mixing the link's table's columns with the link is read at the \
-                 entity's level",
-            )
-            .with_fields([
-                ("column", Detail::text(dotted(&named.from))),
-                (
-                    "columns",
-                    Detail::List(
-                        named
-                            .lifted
-                            .iter()
-                            .map(|c| Scalar::Utf8(dotted(c)))
-                            .collect(),
-                    ),
-                ),
-            ]),
-        );
-    }
-    let Some(member) = named.member.as_ref().filter(|_| !pushed) else {
-        return Ok(None);
-    };
-    let holding = graph
-        .table(&named.from.table)
-        .ok_or_else(|| internal("a named link's table is not the graph's"))?;
-    let filter = own_condition(member, &holding.name)?;
-    let wanted: BTreeSet<String> = holding.columns.iter().map(|c| c.name.clone()).collect();
-    let wanted = holding.ordered(&wanted);
-    let rows = rows_of(asker, frames, times, holding, &wanted).await?;
-    let keep = labels::truth(&row_condition(&filter, &rows)?)?.values;
-    let kept = nulled(&rows, &named.from.column, &keep)?;
-    match frames {
-        Some(frames) => Ok(Some(
-            frames.with_tables(graph, BTreeMap::from([(holding.name.clone(), kept)]))?,
-        )),
-        None => {
-            asker.hold(holding.source.clone(), kept);
-            Ok(None)
-        }
-    }
-}
-
 /// A table of values the provider builds by `relation`, as the run reads
-/// it: its values and how many members hold each, by one `scan` of the
-/// grouped relation, and the rows of the entity's table holding null.
+/// it: its values, how many members hold each and the earliest of their
+/// times, by one `scan` of the grouped relation, and the rows of the
+/// entity's table holding null.
 async fn scanned(
     asker: &Asker,
     graph: &Graph,
+    times: &Times,
     table: &ValueTable,
     relation: &Relation,
 ) -> Result<Built, CoreError> {
-    let rows = one_batch(
+    let columns = relation
+        .group
+        .as_ref()
+        .map(|g| g.columns.clone())
+        .ok_or_else(|| internal("a pushed table of values is no grouped relation"))?;
+    let read = one_batch(
         &ask(
             asker,
             DataRequest::Scan {
                 table: relation.clone(),
-                columns: vec![table.key.clone(), ROWS.to_owned()],
+                columns: columns.clone(),
                 filters: Vec::new(),
                 limit: None,
             },
         )
         .await?,
     )?;
+    // The values in their order, whatever order the source gave them in:
+    // the run draws from them by their ranks in it, as from a table it
+    // builds itself ([`Built::draw`]).
+    let read = in_values_order(
+        &read,
+        if table.several() {
+            &table.parts
+        } else {
+            std::slice::from_ref(&table.key)
+        },
+    )?;
+    let counted = arrow_cast::cast(named(&read, names::VALUE_ROWS)?, &DataType::Int64)
+        .map_err(|_| internal("a grouped relation's count is not a count"))?;
+    let counts = counted
+        .as_primitive::<arrow_array::types::Int64Type>()
+        .iter()
+        .map(|n| usize::try_from(n.unwrap_or(0)).unwrap_or(0))
+        .collect();
+    // Each value's earliest member time, read as the run reads the
+    // members' time column.
+    let firsts = match (
+        columns.iter().any(|c| c == names::VALUE_FIRST),
+        table.columns.last().and_then(|c| graph.table(&c.table)),
+    ) {
+        (true, Some(members)) => {
+            let time = members
+                .time_column
+                .as_ref()
+                .ok_or_else(|| internal("the members read for their times have none"))?;
+            let earliest = named(&read, names::VALUE_FIRST)?;
+            let batch = RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                    time,
+                    earliest.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::clone(earliest)],
+            )
+            .map_err(|_| internal("a grouped relation's earliest times do not make a batch"))?;
+            let (at, far) = times.read_marking(asker, members, batch, None)?;
+            if far.is_empty() {
+                Some(times_ns(named(&at, time)?, time)?)
+            } else {
+                // An earliest member time too far to hold: that member row
+                // is left out, as frames leave it out, and each value's
+                // earliest time read from the members' own rows.
+                Some(usable_firsts(asker, graph, times, table, &read).await?)
+            }
+        }
+        _ => None,
+    };
+    let rows = if table.several() {
+        // Each combination's key, its parts folded as the table holding
+        // them folds them where the run reads it.
+        let holding = graph
+            .table(table.members()?)
+            .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+        let names: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+        let exact: Vec<bool> = names
+            .iter()
+            .map(|n| {
+                holding.column(n).is_some_and(|c| {
+                    c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+                })
+            })
+            .collect();
+        let parts = table
+            .parts
+            .iter()
+            .map(|p| named(&read, p).map(Arc::clone))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        let key: ArrayRef = Arc::new(sdm_engine::fold::encode_arrays(&parts, &names, &exact)?);
+        let mut fields = vec![arrow_schema::Field::new(&table.key, DataType::Utf8, false)];
+        let mut arrays = vec![key];
+        for (part, values) in table.parts.iter().zip(parts) {
+            fields.push(arrow_schema::Field::new(
+                part,
+                values.data_type().clone(),
+                false,
+            ));
+            arrays.push(values);
+        }
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+            .map_err(|_| internal("a table of values' columns do not make one batch"))?
+    } else {
+        let key = named(&read, &table.key)?;
+        RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                &table.key,
+                key.data_type().clone(),
+                false,
+            )])),
+            vec![Arc::clone(key)],
+        )
+        .map_err(|_| internal("a table of values' key does not make one batch"))?
+    };
     let key = named(&rows, &table.key)?;
     let converter = RowConverter::new(vec![SortField::new(key.data_type().clone())])
         .map_err(|_| not_yet("value_type"))?;
@@ -851,42 +842,200 @@ async fn scanned(
     let index = (0..rows.num_rows())
         .map(|at| (converted.row(at).owned(), at))
         .collect();
-    let counted = arrow_cast::cast(named(&rows, ROWS)?, &DataType::Int64)
-        .map_err(|_| internal("a grouped relation's size is not a count"))?;
-    let counts = counted
-        .as_primitive::<Int64Type>()
-        .iter()
-        .map(|n| usize::try_from(n.unwrap_or(0)).unwrap_or(0))
-        .collect();
-    let null_rows = match &table.entity {
+    let null_rows = match table.entity.as_ref().and(table.columns.first()) {
         Some(entity) => {
             let holding = graph
                 .table(&entity.table)
                 .ok_or_else(|| internal("the entity's table is not the graph's"))?;
-            let nulls = ask(
-                asker,
-                DataRequest::CountRows {
-                    table: holding.source.plain(),
-                    filters: vec![Filter::IsNull {
-                        column: entity.column.clone(),
-                    }],
-                },
-            )
-            .await?;
-            usize::try_from(row_count(&nulls)?).unwrap_or(usize::MAX)
+            // A row missing a part of a combination holds none.
+            let columns: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+            null_count(asker, holding, &columns).await?.unwrap_or(0)
         }
         None => 0,
     };
     Ok(Built {
         table: table.clone(),
         rows,
-        members: Vec::new(),
+        firsts,
         counts,
         index,
         converter,
         null_rows,
         pushed: Some(relation.clone()),
     })
+}
+
+/// `read`'s rows ordered by the values of `keys`, part by part, as the run
+/// orders the rows of a table it builds ([`grouped`], [`combined`]).
+fn in_values_order(read: &RecordBatch, keys: &[String]) -> Result<RecordBatch, CoreError> {
+    let compared = keys
+        .iter()
+        .map(|key| named(read, key).map(fallback::compared))
+        .collect::<Result<Vec<ArrayRef>, CoreError>>()?;
+    let converter = RowConverter::new(
+        compared
+            .iter()
+            .map(|values| SortField::new(values.data_type().clone()))
+            .collect(),
+    )
+    .map_err(|_| not_yet("value_type"))?;
+    let rows = converter
+        .convert_columns(&compared)
+        .map_err(|_| not_yet("value_type"))?;
+    let mut order: Vec<usize> = (0..read.num_rows()).collect();
+    order.sort_by(|a, b| rows.row(*a).cmp(&rows.row(*b)));
+    super::take_batch(read, &order)
+}
+
+/// The earliest time a member row holding each value of `read`, a grouped
+/// relation's answer, holds, read from the members' rows as the run reads
+/// them building a table itself: a time too far to hold is left out, and a
+/// value with no other member time has none.
+async fn usable_firsts(
+    asker: &Asker,
+    graph: &Graph,
+    times: &Times,
+    table: &ValueTable,
+    read: &RecordBatch,
+) -> Result<Vec<Option<i64>>, CoreError> {
+    let members = table
+        .columns
+        .last()
+        .ok_or_else(|| internal("a table of values links no column"))?;
+    let holding = graph
+        .table(&members.table)
+        .ok_or_else(|| internal("a table of values' members are not the graph's"))?;
+    let time = holding
+        .time_column
+        .as_ref()
+        .ok_or_else(|| internal("the members read for their times have none"))?;
+    // The value's columns on the members' rows, and in the answer: one
+    // column's, or each part's in the key's order.
+    let (held, given): (Vec<String>, Vec<String>) = if table.several() {
+        (
+            table.columns.iter().map(|c| c.column.clone()).collect(),
+            table.parts.clone(),
+        )
+    } else {
+        (vec![members.column.clone()], vec![table.key.clone()])
+    };
+    let mut wanted: BTreeSet<String> = held.iter().cloned().collect();
+    wanted.insert(time.clone());
+    let rows = rows_of(asker, None, times, holding, &holding.ordered(&wanted)).await?;
+    // Each value folded as a key is, on the members' rows and in the
+    // answer alike.
+    let exact: Vec<bool> = held
+        .iter()
+        .map(|c| {
+            holding.column(c).is_some_and(|c| {
+                c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
+            })
+        })
+        .collect();
+    let folded = |batch: &RecordBatch, columns: &[String]| {
+        let parts = columns
+            .iter()
+            .map(|c| named(batch, c).map(Arc::clone))
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        sdm_engine::fold::encode_arrays(&parts, &held, &exact)
+    };
+    let values = folded(&rows, &held)?;
+    let dated = times_ns(named(&rows, time)?, time)?;
+    let mut earliest: BTreeMap<&str, i64> = BTreeMap::new();
+    for (at, day) in dated.iter().enumerate() {
+        if let (true, Some(day)) = (values.is_valid(at), *day) {
+            earliest
+                .entry(values.value(at))
+                .and_modify(|first| *first = (*first).min(day))
+                .or_insert(day);
+        }
+    }
+    let keys = folded(read, &given)?;
+    Ok((0..keys.len())
+        .map(|at| {
+            keys.is_valid(at)
+                .then(|| earliest.get(keys.value(at)).copied())
+                .flatten()
+        })
+        .collect())
+}
+
+/// How many rows of `holding` hold no value in some one of `columns`:
+/// counted by the source where it declares the null test (and `any_of`
+/// for several columns); else by a read of the columns within the
+/// fallback's limits where it declares them, none past them; else not
+/// counted.
+async fn null_count(
+    asker: &Asker,
+    holding: &Table,
+    columns: &[String],
+) -> Result<Option<usize>, CoreError> {
+    use sdm_contract::data::FilterKind;
+    let can = asker.capabilities()?;
+    let missing: Vec<Filter> = columns
+        .iter()
+        .map(|column| Filter::IsNull {
+            column: column.clone(),
+        })
+        .collect();
+    if can.filters.contains(&FilterKind::IsNull)
+        && (missing.len() == 1 || can.filters.contains(&FilterKind::AnyOf))
+    {
+        let filters = match <[Filter; 1]>::try_from(missing) {
+            Ok(one) => one.to_vec(),
+            Err(several) => vec![Filter::AnyOf { filters: several }],
+        };
+        let nulls = ask(
+            asker,
+            DataRequest::CountRows {
+                table: holding.source.plain(),
+                filters,
+            },
+        )
+        .await?;
+        return Ok(Some(
+            usize::try_from(row_count(&nulls)?).unwrap_or(usize::MAX),
+        ));
+    }
+    if can.fallback.is_none() {
+        return Ok(None);
+    }
+    let limits = asker.fallback_limits()?;
+    let request = DataRequest::Scan {
+        table: holding.source.plain(),
+        columns: columns.to_vec(),
+        filters: Vec::new(),
+        limit: Some(limits.max_rows.saturating_add(1)),
+    };
+    let budget = |rows: u64| Budget {
+        rows: limits.max_rows.saturating_add(1).saturating_sub(rows),
+        bytes: limits.max_bytes,
+        copies: 1,
+        per_row: 0,
+        past_rows: fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+    let (mut rows, mut nulls) = (0u64, 0usize);
+    while let Some(reply) = scan.next_page(budget(rows)).await {
+        let data = match crate::describe::data(reply, "scan") {
+            Ok(data) => data,
+            // Rows past the limits are not read.
+            Err(error) if error.sentence == Sentence::FallbackLimit => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        for batch in data.batches {
+            rows = rows.saturating_add(batch.num_rows() as u64);
+            let held = columns
+                .iter()
+                .map(|column| named(&batch, column))
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            nulls += (0..batch.num_rows())
+                .filter(|&row| held.iter().any(|values| values.is_null(row)))
+                .count();
+        }
+    }
+    Ok((rows <= limits.max_rows).then_some(nulls))
 }
 
 /// The values `linked` hold, grouped into the rows of `table`.
@@ -897,27 +1046,27 @@ fn grouped(
     linked: &[Linked],
 ) -> Result<Built, CoreError> {
     // The values of every side read as the members' column holds them.
-    let mut sides = Vec::with_capacity(linked.len());
-    for linked in linked {
-        sides.push(elements(named(&linked.rows, &linked.column.column)?)?);
-    }
-    let key_type = sides
-        .last()
-        .ok_or_else(|| internal("a table of values links no column"))?
-        .values
-        .data_type()
-        .clone();
+    let key_type = named(
+        &linked
+            .last()
+            .ok_or_else(|| internal("a table of values links no column"))?
+            .rows,
+        &members.column,
+    )?
+    .data_type()
+    .clone();
     let mut arrays: Vec<ArrayRef> = Vec::new();
-    // Each element: its side, and its row there.
+    // Each value: its side, and its row there.
     let mut owners: Vec<(usize, usize)> = Vec::new();
-    for (side, held) in sides.into_iter().enumerate() {
-        let values = if held.values.data_type() == &key_type {
-            held.values
+    for (side, linked) in linked.iter().enumerate() {
+        let held = named(&linked.rows, &linked.column.column)?;
+        let values = if held.data_type() == &key_type {
+            Arc::clone(held)
         } else {
-            arrow_cast::cast(&held.values, &key_type)
+            arrow_cast::cast(held, &key_type)
                 .map_err(|_| internal("a linked column's values do not cast to the key's type"))?
         };
-        owners.extend(held.rows.iter().map(|&row| (side, row)));
+        owners.extend((0..values.len()).map(|row| (side, row)));
         arrays.push(fallback::compared(&values));
     }
     let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
@@ -935,12 +1084,12 @@ fn grouped(
             index.entry(rows.row(at).owned()).or_insert(at);
         }
     }
-    let firsts: Vec<usize> = index.values().copied().collect();
+    let first_at: Vec<usize> = index.values().copied().collect();
     for (position, at) in index.values_mut().enumerate() {
         *at = position;
     }
-    let keys = take(&all, &firsts)?;
-    // The members: each element of the last column's side.
+    let keys = take(&all, &first_at)?;
+    // The members: each row of the last column's side holding a value.
     let member_side = linked.len() - 1;
     let member_rows = &linked[member_side].rows;
     let member_table = graph
@@ -950,49 +1099,184 @@ fn grouped(
         Some(time) => Some(times_ns(named(member_rows, time)?, time)?),
         None => None,
     };
-    let mut held: Vec<Vec<Option<i64>>> = vec![Vec::new(); firsts.len()];
+    let mut counts = vec![0; first_at.len()];
+    let mut firsts: Vec<Option<i64>> = vec![None; first_at.len()];
     for (at, &(side, row)) in owners.iter().enumerate() {
         if side != member_side || !all.is_valid(at) {
             continue;
         }
         let value = index[&rows.row(at).owned()];
-        held[value].push(member_times.as_ref().map_or(Some(i64::MIN), |t| t[row]));
+        counts[value] += 1;
+        if let Some(time) = member_times.as_ref().and_then(|t| t[row]) {
+            firsts[value] = Some(firsts[value].map_or(time, |first| first.min(time)));
+        }
     }
-    for times in &mut held {
-        times.sort_unstable();
-    }
-    let mut fields = vec![
-        arrow_schema::Field::new(&table.key, key_type, false),
-        arrow_schema::Field::new(ROWS, DataType::Int64, false),
-    ];
-    let mut columns: Vec<ArrayRef> = vec![
-        keys,
-        Arc::new(arrow_array::Int64Array::from(vec![0i64; firsts.len()])),
-    ];
-    if timed(graph, table) {
-        fields.push(arrow_schema::Field::new(
-            FIRST,
-            DataType::Timestamp(ArrowUnit::Nanosecond, None),
-            true,
-        ));
-        columns.push(Arc::new(TimestampNanosecondArray::from(
-            held.iter()
-                .map(|times| times.iter().flatten().copied().min())
-                .collect::<Vec<_>>(),
-        )));
-    }
-    let rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-        .map_err(|_| internal("a table of values' columns do not make one batch"))?;
+    let rows = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            &table.key, key_type, false,
+        )])),
+        vec![keys],
+    )
+    .map_err(|_| internal("a table of values' columns do not make one batch"))?;
     Ok(Built {
         table: table.clone(),
         rows,
-        counts: held.iter().map(Vec::len).collect(),
-        members: held,
+        firsts: member_times.is_some().then_some(firsts),
+        counts,
         index,
         converter,
         null_rows: 0,
         pushed: None,
     })
+}
+
+/// A table of several columns' combinations, built over the rows of the
+/// table holding the columns: one row per distinct combination with no
+/// missing part, in the order of its parts' values, part by part, each
+/// holding the combination folded, its key, and each part. A combination
+/// is folded as a key of several columns is: from the source's rows by
+/// the run's reads, from the frames' rows here. Where the frames hold no
+/// folded column, also the rows of the table holding the columns with it,
+/// which link them to the table.
+async fn combined(
+    asker: &Asker,
+    frames: Option<&frames::FrameGraph>,
+    graph: &Graph,
+    times: &Times,
+    table: &ValueTable,
+) -> Result<(Built, Option<(String, RecordBatch)>), CoreError> {
+    let holding = graph
+        .table(table.members()?)
+        .ok_or_else(|| internal("a table of values' columns are not the graph's"))?;
+    let columns: Vec<String> = table.columns.iter().map(|c| c.column.clone()).collect();
+    let folded = names::folded_key(&columns);
+    let mut wanted: BTreeSet<String> = columns.iter().cloned().collect();
+    wanted.insert(folded.clone());
+    if let Some(time) = &holding.time_column {
+        wanted.insert(time.clone());
+    }
+    let wanted = holding.ordered(&wanted);
+    let (rows, members) = match frames {
+        Some(frames) => {
+            let rows = frames.admitted(&holding.name)?;
+            if rows.column_by_name(&folded).is_some() {
+                (rows, None)
+            } else {
+                let values = sdm_engine::fold::encode(&rows, &columns, &[])?;
+                let mut fields = rows.schema().fields().to_vec();
+                fields.push(Arc::new(arrow_schema::Field::new(
+                    &folded,
+                    DataType::Utf8,
+                    true,
+                )));
+                let mut arrays = rows.columns().to_vec();
+                arrays.push(Arc::new(values));
+                let rows =
+                    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+                        .map_err(|_| {
+                            internal("a folded combination does not align with its rows")
+                        })?;
+                (rows.clone(), Some((holding.name.clone(), rows)))
+            }
+        }
+        None => (rows_of(asker, None, times, holding, &wanted).await?, None),
+    };
+    let keys = named(&rows, &folded)?;
+    let parts = columns
+        .iter()
+        .map(|c| named(&rows, c).map(Arc::clone))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    let compared: Vec<ArrayRef> = parts.iter().map(fallback::compared).collect();
+    let converter = RowConverter::new(
+        compared
+            .iter()
+            .map(|a| SortField::new(a.data_type().clone()))
+            .collect(),
+    )
+    .map_err(|_| not_yet("value_type"))?;
+    let converted = converter
+        .convert_columns(&compared)
+        .map_err(|_| not_yet("value_type"))?;
+    // The distinct combinations, in their parts' order: a row whose
+    // combination folds to none misses a part.
+    let mut order: BTreeMap<OwnedRow, usize> = BTreeMap::new();
+    for at in 0..rows.num_rows() {
+        if keys.is_valid(at) {
+            order.entry(converted.row(at).owned()).or_insert(at);
+        }
+    }
+    let first_at: Vec<usize> = order.values().copied().collect();
+    for (position, at) in order.values_mut().enumerate() {
+        *at = position;
+    }
+    let key = take(keys, &first_at)?;
+    let key_converter = RowConverter::new(vec![SortField::new(DataType::Utf8)])
+        .map_err(|_| not_yet("value_type"))?;
+    let key_rows = key_converter
+        .convert_columns(&[Arc::clone(&key)])
+        .map_err(|_| not_yet("value_type"))?;
+    let mut index: BTreeMap<OwnedRow, usize> = BTreeMap::new();
+    for position in 0..key.len() {
+        if index
+            .insert(key_rows.row(position).owned(), position)
+            .is_some()
+        {
+            return Err(internal("two combinations fold alike"));
+        }
+    }
+    let times_read = match &holding.time_column {
+        Some(time) => Some(times_ns(named(&rows, time)?, time)?),
+        None => None,
+    };
+    let mut counts = vec![0; first_at.len()];
+    let mut firsts: Vec<Option<i64>> = vec![None; first_at.len()];
+    for at in 0..rows.num_rows() {
+        if !keys.is_valid(at) {
+            continue;
+        }
+        let value = order[&converted.row(at).owned()];
+        counts[value] += 1;
+        if let Some(time) = times_read.as_ref().and_then(|t| t[at]) {
+            firsts[value] = Some(firsts[value].map_or(time, |first| first.min(time)));
+        }
+    }
+    let mut fields = vec![arrow_schema::Field::new(&table.key, DataType::Utf8, false)];
+    let mut arrays = vec![key];
+    let added = graph
+        .table(&table.name)
+        .ok_or_else(|| internal("a table of values is not the graph's"))?;
+    for (part, values) in table.parts.iter().zip(&parts) {
+        let mut values = take(values, &first_at)?;
+        // Each part as the table declares it: a time as frames hold it.
+        if let Some(declared) = added.column(part).map(|c| c.received.to_arrow())
+            && matches!(declared, DataType::Timestamp(..))
+            && values.data_type() != &declared
+        {
+            values = arrow_cast::cast(&values, &declared)
+                .map_err(|_| internal("a part of a combination does not read as a time"))?;
+        }
+        fields.push(arrow_schema::Field::new(
+            part,
+            values.data_type().clone(),
+            false,
+        ));
+        arrays.push(values);
+    }
+    let built_rows = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+        .map_err(|_| internal("a table of values' columns do not make one batch"))?;
+    Ok((
+        Built {
+            table: table.clone(),
+            rows: built_rows,
+            firsts: times_read.is_some().then_some(firsts),
+            counts,
+            index,
+            converter: key_converter,
+            null_rows: keys.null_count(),
+            pushed: None,
+        },
+        members,
+    ))
 }
 
 impl Values {
@@ -1001,23 +1285,36 @@ impl Values {
         self.built.iter().find(|b| b.table.name == entity)
     }
 
-    /// Each walked table of values with its size feature: the members
-    /// holding each value whose time is at or before `earliest`, the
-    /// request's earliest anchor (every member where they have no time);
-    /// counted by the provider where it builds the table, by a lookup of
-    /// the walked values in its grouped relation cut off there.
-    pub(super) async fn sized(
+    /// Each walked table of values with its grouping column's values once
+    /// more, as a feature of that column's semantic type
+    /// ([`names::group_attribute`]): its key holds the same values, which
+    /// the model reads as an identifier only. A table of several columns'
+    /// combinations holds each column as such a feature already, named so.
+    pub(super) fn attributed(
         &self,
-        asker: &Asker,
         graph: &Graph,
-        times: &Times,
         tables: &mut [sdm_request::payload::SampledTable],
-        earliest: i64,
     ) -> Result<(), CoreError> {
         for sampled in tables {
             let Some(built) = self.of(&sampled.name) else {
                 continue;
             };
+            if built.table.several() {
+                for part in &built.table.parts {
+                    let name = names::group_attribute(part);
+                    for (column, _) in &mut sampled.columns {
+                        if column == part {
+                            column.clone_from(&name);
+                        }
+                    }
+                    for (column, _) in &mut sampled.stypes {
+                        if column == part {
+                            column.clone_from(&name);
+                        }
+                    }
+                }
+                continue;
+            }
             let key = sampled
                 .columns
                 .iter()
@@ -1030,100 +1327,93 @@ impl Values {
                     _ => None,
                 })
                 .ok_or_else(|| internal("a table of values was sent without its key"))?;
-            let sizes = match &built.pushed {
-                Some(relation) => {
-                    built
-                        .counted(asker, graph, times, relation, &key, earliest)
-                        .await?
-                }
-                None => {
-                    let rows = built
-                        .converter
-                        .convert_columns(&[fallback::compared(&key)])
-                        .map_err(|_| not_yet("value_type"))?;
-                    (0..key.len())
-                        .map(|at| {
-                            built.index.get(&rows.row(at).owned()).map_or(0, |&value| {
-                                built.members[value]
-                                    .iter()
-                                    .filter(|t| t.is_some_and(|t| t <= earliest))
-                                    .count() as i64
-                            })
-                        })
-                        .collect()
-                }
-            };
-            for (name, column) in &mut sampled.columns {
-                if name == ROWS {
-                    *column = sdm_request::payload::SampledColumn::Arrow(Arc::new(
-                        arrow_array::Int64Array::from(sizes.clone()),
-                    ));
-                }
-            }
+            let grouping = built
+                .table
+                .columns
+                .last()
+                .ok_or_else(|| internal("a table of values links no column"))?;
+            let stype = graph
+                .table(&grouping.table)
+                .and_then(|t| t.column(&grouping.column))
+                .ok_or_else(|| internal("a table of values' column is not the graph's"))?
+                .stype;
+            let name = names::group_attribute(&grouping.column);
+            sampled.columns.push((
+                name.clone(),
+                sdm_request::payload::SampledColumn::Arrow(key),
+            ));
+            sampled.stypes.push((name, stype));
         }
         Ok(())
     }
 }
 
+/// When each value of a table of values first has a member row, by the
+/// members' own time column, read as the examples are drawn: a value is
+/// an example at an anchor only where one of its member rows exists by
+/// then. Nothing is added to the table for it.
+pub(super) struct Firsts<'r> {
+    built: &'r Built,
+    /// The members' table, where it has a time column.
+    members: Option<&'r Table>,
+    /// The latest anchor an example is drawn at: no later member row
+    /// makes a value an example.
+    until: i64,
+}
+
+impl<'r> Firsts<'r> {
+    pub(super) fn new(built: &'r Built, graph: &'r Graph, until: i64) -> Self {
+        Firsts {
+            built,
+            members: built.members(graph),
+            until,
+        }
+    }
+
+    /// The earliest time, at or before the latest anchor, of a member row
+    /// holding each of `keys`; none for a value with no such row. `None`
+    /// where the members have no time column: every value is then an
+    /// example at every anchor. Read with the table, by the run or by the
+    /// provider building it.
+    pub(super) fn of(&self, keys: &ArrayRef) -> Result<Option<Vec<Option<i64>>>, CoreError> {
+        if self.members.is_none() {
+            return Ok(None);
+        }
+        let firsts = self
+            .built
+            .firsts
+            .as_ref()
+            .ok_or_else(|| internal("a table of values' first member times were not read"))?;
+        let rows = self
+            .built
+            .converter
+            .convert_columns(&[fallback::compared(keys)])
+            .map_err(|_| not_yet("value_type"))?;
+        let until = self.until;
+        Ok(Some(
+            (0..keys.len())
+                .map(|at| {
+                    self.built
+                        .index
+                        .get(&rows.row(at).owned())
+                        .and_then(|&value| firsts[value])
+                        .filter(|&first| first <= until)
+                })
+                .collect(),
+        ))
+    }
+}
+
 impl Built {
-    /// The members holding each of `keys` up to `earliest`, counted by the
-    /// provider: a lookup of the keys in `relation` cut off there.
-    async fn counted(
-        &self,
-        asker: &Asker,
-        graph: &Graph,
-        times: &Times,
-        relation: &Relation,
-        keys: &ArrayRef,
-        earliest: i64,
-    ) -> Result<Vec<i64>, CoreError> {
-        let mut relation = relation.clone();
-        if let Some(group) = relation.group.as_mut() {
-            group.cutoff = Some(earliest);
-            // A source comparing stored text spells the cutoff as one of
-            // the members' times is stored.
-            let members = self.table.columns.last().map(|c| c.table.clone());
-            group.stored = members.and_then(|t| {
-                times
-                    .stored
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&t)
-                    .cloned()
-                    .flatten()
-                    .map(|text| sdm_contract::data::StoredTime(Scalar::Utf8(text)))
-            });
-        }
-        let table = Table {
-            source: relation,
-            ..graph
-                .table(&self.table.name)
-                .ok_or_else(|| internal("a table of values is not the graph's"))?
-                .clone()
+    /// The table of the rows holding the values, where it has a time
+    /// column: when a value first exists is read from it. For a group
+    /// across tables, the table whose rows it counts.
+    pub(super) fn members<'g>(&self, graph: &'g Graph) -> Option<&'g Table> {
+        let members = match &self.table.group {
+            Some(group) => &group.summed,
+            None => &self.table.columns.last()?.table,
         };
-        let looked = one_batch(
-            &ask(
-                asker,
-                sample::by_pkey(
-                    &table,
-                    vec![self.table.key.clone(), ROWS.to_owned()],
-                    key_set(asker, sample::seeds(Arc::clone(keys), vec![])?)?,
-                    false,
-                )?,
-            )
-            .await?,
-        )?;
-        let positions = batches(&looked, keys.len())?;
-        let counted = arrow_cast::cast(named(&looked, ROWS)?, &DataType::Int64)
-            .map_err(|_| internal("a grouped relation's size is not a count"))?;
-        let counted = counted.as_primitive::<Int64Type>();
-        let mut sizes = vec![0; keys.len()];
-        for (row, &at) in positions.iter().enumerate() {
-            if let Some(size) = sizes.get_mut(at) {
-                *size = counted.value(row);
-            }
-        }
-        Ok(sizes)
+        graph.table(members).filter(|t| t.time_column.is_some())
     }
 
     /// A seeded draw of at most `n` of the table's values meeting
@@ -1174,9 +1464,55 @@ impl Built {
             .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
-    /// Whether the run built the table and draws its values in memory.
-    pub(super) fn drawn_here(&self) -> bool {
-        self.pushed.is_none()
+    /// At most `limit` of the table's values, `columns` of them, drawn as
+    /// frames draw an entity table's rows: the rows, in the values' order,
+    /// permuted by the legacy generator of `seed`, the first `limit` kept in
+    /// that order; a seed past 32 bits refused as frames refuse it.
+    pub(super) fn permuted(
+        &self,
+        columns: &[String],
+        limit: usize,
+        seed: &Seed,
+    ) -> Result<RecordBatch, CoreError> {
+        let rows = self.rows.num_rows();
+        let drawn: Vec<usize> = if rows > limit {
+            let seed = seed
+                .to_u128()
+                .and_then(|seed| u32::try_from(seed).ok())
+                .ok_or_else(|| {
+                    CoreError::new(
+                        Sentence::SeedPastRange,
+                        "entity seed exceeds the legacy generator range",
+                    )
+                    .with_field("request", Detail::text("sample_entities"))
+                    .with_field("field", Detail::text("seed"))
+                    .with_field("max_seed", Detail::Scalar(Scalar::UInt64(u32::MAX as u64)))
+                })?;
+            sdm_engine::random::Mt19937::seeded(seed)
+                .permutation(rows)
+                .into_iter()
+                .take(limit)
+                .collect()
+        } else {
+            (0..rows).collect()
+        };
+        let indices = super::take_indices(&drawn);
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for name in columns {
+            let array = named(&self.rows, name)?;
+            fields.push(arrow_schema::Field::new(
+                name,
+                array.data_type().clone(),
+                true,
+            ));
+            arrays.push(
+                arrow_select::take::take(array.as_ref(), indices.as_ref(), None)
+                    .map_err(|_| internal("a draw of values cannot be taken"))?,
+            );
+        }
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+            .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
     /// The refusal of entities to predict for that are no value of the
@@ -1208,10 +1544,13 @@ impl Built {
         let fold = |text: &str| text.trim().to_lowercase();
         let key = named(&self.rows, &self.table.key)?;
         let mut near = Vec::new();
-        if matches!(
-            key.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        ) {
+        // A combination's key is its parts folded, no text of the caller's.
+        if !self.table.several()
+            && matches!(
+                key.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
             let wanted: BTreeSet<_> = missing
                 .iter()
                 .filter_map(|&at| match keys::named(indices.as_ref(), at) {
@@ -1236,12 +1575,10 @@ impl Built {
         keys: Vec<Scalar>,
         near: Vec<Scalar>,
     ) -> CoreError {
-        let column = self
-            .table
-            .entity
-            .as_ref()
-            .map(dotted)
-            .unwrap_or_else(|| self.table.name.clone());
+        let column = match self.table.entity {
+            Some(_) => self.table.shown(),
+            None => self.table.name.clone(),
+        };
         let refused = if near.is_empty() {
             invalid(
                 Sentence::ValuesAbsent,
@@ -1262,12 +1599,10 @@ impl Built {
             .with_field("reason", Detail::text("not_in_table"))
             .with_field(
                 "table",
-                Detail::text(
-                    self.table
-                        .entity
-                        .as_ref()
-                        .map_or(&self.table.name, |c| &c.table),
-                ),
+                Detail::text(match self.table.entity {
+                    Some(_) => self.table.members().unwrap_or(&self.table.name),
+                    None => &self.table.name,
+                }),
             )
             .with_field("column", Detail::text(column))
             .with_field("shown", keys::shown_keys(&keys))
@@ -1276,36 +1611,25 @@ impl Built {
     }
 
     /// The warnings of the table: a column read as it is now, the rows
-    /// holding no value, values differing only by case or spaces, values
-    /// held by one row each, a mixed condition read at the value's level, a
-    /// list's elements and a link to a column that is not a key.
-    pub(super) fn warn(&self, asker: &Asker, graph: &Graph) {
+    /// holding no value, values differing only by case or spaces, and
+    /// values held by one row each (where the run counted the rows).
+    /// `counted` are the tables the query's target counts.
+    pub(super) fn warn(&self, asker: &Asker, graph: &Graph, counted: &[String]) {
         let null_rows = self.null_rows;
         let said = |sentence, message: &str, fields: Vec<(&str, Detail)>| {
             asker.warn(CoreWarning::new(sentence, message).with_fields(fields));
         };
-        if let [source, target] = self.table.columns.as_slice() {
-            said(
-                Sentence::ValuesLinkToAValue,
-                "a link to a column that is not a key goes through a table of its values",
-                vec![
-                    ("source", Detail::text(dotted(source))),
-                    ("target", Detail::text(dotted(target))),
-                    ("source_table", Detail::text(&source.table)),
-                    ("target_table", Detail::text(&target.table)),
-                    ("table", Detail::text(&self.table.name)),
-                ],
-            );
+        // A group across tables says its parts' as it is built.
+        if self.table.entity.is_none() || self.table.group.is_some() {
+            return;
         }
-        let Some(entity) = &self.table.entity else {
+        let Ok(members) = self.table.members() else {
             return;
         };
-        let column = dotted(entity);
-        let child = graph
-            .edges
-            .iter()
-            .find(|e| e.parent == entity.table && e.child != entity.table)
-            .map(|e| e.child.clone());
+        let column = self.table.shown();
+        // A table the query counts, other than the one holding the column:
+        // each of its rows could hold its own value in a column of its own.
+        let child = counted.iter().find(|t| t.as_str() != members).cloned();
         match child {
             Some(child) => said(
                 Sentence::ValuesReadAsNowChild,
@@ -1321,30 +1645,20 @@ impl Built {
                 vec![("column", Detail::text(&column))],
             ),
         }
-        if graph
-            .table(&entity.table)
-            .and_then(|t| t.column(&entity.column))
-            .is_some_and(|c| matches!(c.received, ColumnType::List { .. }))
-        {
-            said(
-                Sentence::ValuesListElements,
-                "each row of a list column counts toward each of its elements",
-                vec![("column", Detail::text(&column))],
-            );
-        }
         if null_rows > 0 {
             said(
                 Sentence::ValuesNullsLeftOut,
                 "rows holding no value reach no entity",
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("rows", count(null_rows)),
                 ],
             );
         }
         if let Ok(key) = named(&self.rows, &self.table.key)
             && let Some(text) = key.as_string_opt::<i32>()
+            && !self.table.several()
         {
             let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for value in text.iter().flatten() {
@@ -1379,9 +1693,7 @@ impl Built {
         sizes.sort_unstable();
         if let (Some(&median), Some(key)) = (
             sizes.get(sizes.len() / 2),
-            graph
-                .table(&entity.table)
-                .and_then(|t| t.primary_key.clone()),
+            graph.table(members).and_then(|t| t.primary_key.clone()),
         ) && median == 1
         {
             said(
@@ -1389,27 +1701,8 @@ impl Built {
                 "most values are held by one row each",
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("key", Detail::text(key)),
-                ],
-            );
-        }
-        if !self.table.lifted.is_empty() {
-            said(
-                Sentence::ValuesMixedCondition,
-                "a condition mixing member columns with the value is read at the value's level",
-                vec![
-                    ("column", Detail::text(&column)),
-                    (
-                        "columns",
-                        Detail::List(
-                            self.table
-                                .lifted
-                                .iter()
-                                .map(|c| Scalar::Utf8(dotted(c)))
-                                .collect(),
-                        ),
-                    ),
                 ],
             );
         }
@@ -1420,22 +1713,27 @@ impl Built {
 const MOST_HOPS: usize = 6;
 
 /// The hops of a walk from the table of values `built`: one more, in front,
-/// for the hop from each value to its rows, the last dropped past
-/// [`MOST_HOPS`], and said.
+/// for the hop from each value to its rows (two for a group across tables,
+/// through its membership table), the last dropped past [`MOST_HOPS`], and
+/// said.
 pub(super) fn hops(
     asker: &Asker,
     built: &Built,
     hops: options::Hops,
     listed: bool,
 ) -> options::Hops {
-    let (taken, dropped) = hops.with_value_hop(MOST_HOPS);
-    if dropped && let Some(entity) = &built.table.entity {
-        let column = dotted(entity);
+    let group = built.table.group.is_some();
+    let (taken, dropped) = hops.with_value_hops(if group { 2 } else { 1 }, MOST_HOPS);
+    if dropped
+        && built.table.entity.is_some()
+        && let Ok(members) = built.table.members()
+    {
+        let column = built.table.shown();
         let sizes = |hops: &options::Hops| {
             Detail::List(hops.sizes().into_iter().map(Scalar::Utf8).collect())
         };
-        let (sentence, fields) = if listed {
-            (
+        let (sentence, fields) = match (group, listed) {
+            (false, true) => (
                 Sentence::ValuesNeighborDropped,
                 vec![
                     ("column", Detail::text(&column)),
@@ -1443,16 +1741,33 @@ pub(super) fn hops(
                     ("read", sizes(&taken)),
                     ("hops", count(MOST_HOPS)),
                 ],
-            )
-        } else {
-            (
+            ),
+            (false, false) => (
                 Sentence::ValuesHopTaken,
                 vec![
                     ("column", Detail::text(&column)),
-                    ("table", Detail::text(&entity.table)),
+                    ("table", Detail::text(members)),
                     ("hops", count(MOST_HOPS)),
                 ],
-            )
+            ),
+            (true, true) => (
+                Sentence::GroupNeighborsDropped,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(members)),
+                    ("given", sizes(&hops)),
+                    ("read", sizes(&taken)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            ),
+            (true, false) => (
+                Sentence::GroupHopsTaken,
+                vec![
+                    ("column", Detail::text(&column)),
+                    ("table", Detail::text(members)),
+                    ("hops", count(MOST_HOPS)),
+                ],
+            ),
         };
         asker.warn(
             CoreWarning::new(
@@ -1463,40 +1778,4 @@ pub(super) fn hops(
         );
     }
     taken
-}
-
-#[cfg(test)]
-mod cutoff_tests {
-    use super::*;
-
-    #[test]
-    fn grouped_cutoffs_refuse_zones_stripped_by_source_transport() {
-        let normalized = ColumnType::Timestamp {
-            unit: Unit::Us,
-            zone: None,
-        };
-        for declared in [
-            "TIMESTAMP_LTZ(6)",
-            "TIMESTAMP_TZ(9)",
-            "timestamptz",
-            "timestamp(3) with time zone",
-            "TIMESTAMP",
-        ] {
-            assert!(!grouped_clock(&normalized, Some(declared)), "{declared}");
-        }
-        for declared in [
-            None,
-            Some("TIMESTAMP_NTZ(9)"),
-            Some("TIMESTAMP_NS"),
-            Some("timestamp(3) without time zone"),
-        ] {
-            assert!(grouped_clock(&normalized, declared), "{declared:?}");
-        }
-        let zoned = ColumnType::Timestamp {
-            unit: Unit::Us,
-            zone: Some("UTC".into()),
-        };
-        assert!(!grouped_clock(&zoned, None));
-        assert!(grouped_clock(&ColumnType::Date32, Some("DATE")));
-    }
 }

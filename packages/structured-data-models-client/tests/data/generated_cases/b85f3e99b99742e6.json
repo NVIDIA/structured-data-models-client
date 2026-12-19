@@ -34,9 +34,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "meaning",
+  "refusal": "link-not-the-key",
   "says": [
-   "which cannot mean"
+   "does not join to a primary key or a unique column",
+   "unique"
   ]
  },
  "indices": [
@@ -136,7 +137,7 @@
   ]
  ],
  "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-rank-int-text-nulls-0..30-where-key-duckdb-s0",
- "query": "PREDICT LIST_DISTINCT(facts.d0_id WHERE facts.fid > 20, 0, 30, days) RANK TOP 2 FOR EACH facts_promos.promos_id",
+ "query": "PREDICT LIST_DISTINCT(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.d0_id WHERE facts.fid > 20, 0, 30, days) RANK TOP 2 FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

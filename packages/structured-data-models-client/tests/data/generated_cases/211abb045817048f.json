@@ -94,7 +94,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-key_time-timestamp-count-float-numerical-nulls-0..30-frames-s0-complete",
- "query": "PREDICT COUNT(facts.*, 0, 30, days) FOR EACH brands.brands_id",
+ "query": "PREDICT COUNT(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.*, 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

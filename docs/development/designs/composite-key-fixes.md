@@ -1,5 +1,8 @@
 # Fixes for keys of several columns
 
+Since then, no link of several columns is found by name: it is given as its column pairs, so the rows below that look for links by name no longer hold.
+A link to one part of such a key is refused, asking for the pairs.
+
 Tests: `test_composite_keys_adversarial.py`.
 Each label there is checked against a plain SQL join.
 This note says what each fix is and where it lives.

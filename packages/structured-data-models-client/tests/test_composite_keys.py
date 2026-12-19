@@ -7,14 +7,21 @@
 `offers` is keyed by `(offer_id, product_id)`, and each line points at one
 offer by both columns together. The client keeps the key the catalog
 declares, reads the foreign key of two columns as a link, and folds both of
-its ends into one hidden column inside the core only. A query through
-`offers` then has the answer a direct computation gives, on every route:
-DuckDB, SQLite, frames in memory and a caller's own source.
+its ends into one hidden column inside the core only. A query along that
+link alone has the answer a direct computation gives, on every route:
+DuckDB, SQLite, frames in memory and a caller's own source. A count of
+lines per seller crosses it and one more link, the one route between them,
+and follows that route as if it were written.
 
-`schema.relationships` stays a list of single-column `Relationship`s and
-never holds the link of two columns or a hidden name: the schema keeps that
-link privately and prints it by its real columns. Copying preserves it;
-rebuilding from explicit tables and relationships does not infer more links.
+`schema.relationships` lists the link of two columns as its column pairs,
+beside the links of one column, and never holds a hidden name; the schema
+prints the link by its real columns. Copying preserves it; rebuilding from
+explicit tables and relationships does not infer more links.
+
+No link of two columns is found by names: the catalog declares it, or the
+caller gives its column pairs, and relationships given replace the
+catalog's. A link of one column to one column of the key is refused unless
+that column is declared unique.
 
 `FOR EACH offers.offer_id` names one column of the key, and is one
 prediction per distinct `offer_id` (a table of values,
@@ -34,7 +41,6 @@ import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
-from generated_sources import own_clock
 from sql_source import Engine, SqlSource
 
 from sdm_client import (
@@ -66,11 +72,18 @@ OFFERS_TO_PRODUCTS = Relationship(
     'offers', 'product_id', 'products', 'product_id'
 )
 OFFERS_TO_SELLERS = Relationship('offers', 'seller_id', 'sellers', 'seller_id')
+LINES_TO_OFFERS = Relationship(
+    'lines', {'offer_id': 'offer_id', 'product_id': 'product_id'}, 'offers'
+)
+#: A link of `lines.offer_id` alone, one column of the key, and the
+#: relationships naming it beside the links of one column.
+TO_OFFER_ID = Relationship('lines', 'offer_id', 'offers', 'offer_id')
+TO_ONE_COLUMN = [TO_OFFER_ID, OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
 
 KEYS: dict[str, Any] = {
     'products': 'product_id',
     'sellers': 'seller_id',
-    'offers': list(KEY),
+    'offers': KEY,
     'lines': 'line_id',
 }
 TIMES = {'offers': 'listed', 'lines': 'sold'}
@@ -79,13 +92,18 @@ TIMES = {'offers': 'listed', 'lines': 'sold'}
 THROUGH_OFFERS = (
     'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id'
 )
+#: `THROUGH_OFFERS` with the path of its one route written.
+THROUGH_OFFERS_WRITTEN = (
+    'PREDICT COUNT(offers.seller_id -> offers.(offer_id, product_id) -> '
+    'lines.(offer_id, product_id) -> lines.*, 0, 30, days) '
+    'FOR EACH sellers.seller_id'
+)
 OFFERS_PER_PRODUCT = (
     'PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id'
 )
 FOR_EACH_OFFER = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id'
-VISITS_PER_OFFER = (
-    'PREDICT COUNT(visits.*, 0, 30, days) FOR EACH offers.offer_id'
-)
+#: The refusal of a count no route reaches.
+MISSING = 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
 def _days(n: int) -> pd.Timestamp:
@@ -240,7 +258,9 @@ class CompositeSource(SqlSource):
             ]
         if request.part is p.DescribePart.KEYS:
             keyed = KEYS[request.tables[0].table]
-            return [('primary', [keyed] if isinstance(keyed, str) else keyed)]
+            return [
+                ('primary', [keyed] if isinstance(keyed, str) else list(keyed))
+            ]
         if request.part is p.DescribePart.FOREIGN_KEYS:
             table = request.tables[0].table
             if table == 'offers':
@@ -288,13 +308,21 @@ SOURCES = {
 
 def described(route: str, tmp_path: Path) -> tuple[Schema, list[str]]:
     """The schema `route` describes, and every warning describing it gave.
-    Only the time columns are named: the keys and links are the catalog's,
-    or, for frames, inferred from the names."""
+    A source is given only the time columns: the keys and links are its
+    catalog's. Frames are given the keys and every link, the link of two
+    columns as its column pairs."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         if route == 'frames':
             schema = Schema.from_data(
-                frames(), primary_keys=KEYS, time_columns=TIMES
+                frames(),
+                primary_keys=KEYS,
+                time_columns=TIMES,
+                relationships=[
+                    OFFERS_TO_PRODUCTS,
+                    OFFERS_TO_SELLERS,
+                    LINES_TO_OFFERS,
+                ],
             )
         else:
             schema = Schema.from_source(
@@ -312,9 +340,7 @@ def context_labels(query: str, schema: Schema) -> pd.DataFrame:
     """The context's labels, one row for each entity at each anchor."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        request = PredictiveQuery(
-            query, schema, **own_clock(query, schema)
-        ).materialize(
+        request = PredictiveQuery(query, schema).materialize(
             indices=[0],
             model=KumoRelational(),
             anchor_time=_days(90),
@@ -334,23 +360,18 @@ def context_labels(query: str, schema: Schema) -> pd.DataFrame:
 
 
 def expected(labels: pd.DataFrame, query: str) -> list[float]:
-    """Each context row's label, computed directly: a line reaches the
-    seller of the offer its two columns name, an offer its own product."""
-    if query == THROUGH_OFFERS:
-        rows = lines().merge(offers(), on=list(KEY), suffixes=('', '_offer'))
-        rows = rows.assign(
-            value=1.0, time=rows['sold'], entity=rows['seller_id']
-        )
-    elif query == FOR_EACH_OFFER:
-        # A line counts toward the offer id of the offer its two columns
-        # name.
+    """Each context row's label, computed directly: a line counts toward
+    the offer id, or the seller, of the offer its two columns name, at its
+    own time; an offer toward its own product."""
+    if query == FOR_EACH_OFFER:
         rows = lines().merge(offers(), on=list(KEY), suffixes=('', '_offer'))
         rows = rows.assign(
             value=1.0, time=rows['sold'], entity=rows['offer_id']
         )
-    elif query == VISITS_PER_OFFER:
-        rows = visits().assign(
-            value=1.0, time=visits()['seen'], entity=visits()['offer_id']
+    elif query == THROUGH_OFFERS:
+        rows = lines().merge(offers(), on=list(KEY))
+        rows = rows.assign(
+            value=1.0, time=rows['sold'], entity=rows['seller_id']
         )
     else:
         rows = offers().assign(
@@ -365,12 +386,17 @@ def expected(labels: pd.DataFrame, query: str) -> list[float]:
             & (rows['time'] > anchor)
             & (rows['time'] <= anchor + WINDOW)
         ]
-        if query in (THROUGH_OFFERS, FOR_EACH_OFFER):
-            # E.g. line 4 was sold March 16, but its offer (4, 0) was
-            # listed April 10, after the March 31 label upper bound.
-            hits = hits[hits['listed'] <= anchor + WINDOW]
         answers.append(float(hits['value'].sum()))
     return answers
+
+
+def refused(query: str, schema: Schema) -> str:
+    """The code `query`'s labels are refused with."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        with pytest.raises(StructuredDataError) as refusal:
+            PredictiveQuery(query, schema).labels(10, anchor_time=ANCHOR)
+    return refusal.value.details['reason']
 
 
 def assert_labels_match(query: str, schema: Schema) -> None:
@@ -380,6 +406,19 @@ def assert_labels_match(query: str, schema: Schema) -> None:
     assert labels.label.tolist() == want, labels
     # Something was reached, or the comparison above proves nothing.
     assert any(want)
+
+
+def assert_follows_the_one_route(
+    schema: Schema, written: str = THROUGH_OFFERS_WRITTEN
+) -> None:
+    """Lines counted per seller with no path written label as `written`,
+    the path of their one route, does, and as computed directly."""
+    labels = context_labels(THROUGH_OFFERS, schema)
+    pd.testing.assert_frame_equal(labels, context_labels(written, schema))
+    assert len(labels), 'no context rows'
+    assert labels.label.tolist() == expected(labels, THROUGH_OFFERS), labels
+    # Something was reached, or the comparisons above prove nothing.
+    assert labels.label.any()
 
 
 def links_printed(schema: Schema) -> list[str]:
@@ -407,90 +446,116 @@ def test_a_key_of_two_columns_is_kept(route, tmp_path):
 
 
 @pytest.mark.parametrize('route', ROUTES)
-def test_a_foreign_key_of_two_columns_is_kept_apart_from_relationships(
+def test_a_foreign_key_of_two_columns_is_listed_as_its_column_pairs(
     route, tmp_path
 ):
-    """Every relationship is one column to one column; the link of two
-    columns is not among them, is printed by its real columns, and is named
-    in the one warning building the schema gives."""
+    """The link of two columns is listed among the relationships as its
+    column pairs, beside the links of one column, and printed by its real
+    columns. A catalog's link is named in the one warning building the
+    schema gives; a link the caller gives as pairs is named in none.
+
+    Assumptions:
+    - Frames are given the link as pairs; every source's catalog declares
+      it.
+    """
     schema, said = described(route, tmp_path)
     links = list(schema.relationships)
-    assert all(
-        isinstance(link, Relationship)
-        and isinstance(link.source_column, str)
-        and isinstance(link.target_column, str)
-        for link in links
-    ), links
     # Only the declared links of one column: `lines.product_id` is part of
     # the link of two columns, so no name guesses a link of its own to
     # products.
     assert sorted(links, key=str) == sorted(
-        [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS], key=str
+        [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS, LINES_TO_OFFERS], key=str
     ), links
     assert COMPOSITE_LINK in links_printed(schema)
-    assert len(said) == 1, said
-    assert COMPOSITE_LINK in said[0], said
+    if route == 'frames':
+        assert said == [], said
+    else:
+        assert len(said) == 1, said
+        assert COMPOSITE_LINK in said[0], said
     assert_no_hidden_name(schema, said)
 
 
-@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
-def test_relationships_given_keep_the_declared_link_of_two_columns(
-    route, tmp_path
-):
-    """Relationships given name one column a side, so they cannot state
-    the link of two columns: the source's declaration of it is kept, and
-    the labels follow it."""
+def given_to(route: str, tmp_path: Path, links: list[Relationship]) -> Schema:
+    """The schema of `route`'s source, given `links` as its relationships."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
-        schema = Schema.from_source(
-            SOURCES[route](tmp_path),
-            time_columns=TIMES,
-            relationships=[OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS],
+        return Schema.from_source(
+            SOURCES[route](tmp_path), time_columns=TIMES, relationships=links
         )
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
+def test_relationships_given_replace_the_declared_link_of_two_columns(
+    route, tmp_path
+):
+    """Relationships given replace the source's declared links, the link
+    of two columns too: given links of one column only, it is not listed,
+    and a count of lines per seller, which only it reaches, is refused.
+
+    Assumptions:
+    - The source's catalog declares the link of two columns.
+    """
+    given = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    schema = given_to(route, tmp_path, given)
     assert schema['offers'].primary_key == KEY
+    assert list(schema.relationships) == given
+    assert COMPOSITE_LINK not in links_printed(schema)
+    assert refused(THROUGH_OFFERS, schema) == MISSING
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom'])
+def test_relationships_given_with_the_pairs_keep_the_link_of_two_columns(
+    route, tmp_path
+):
+    """Relationships given with the link of two columns as its column
+    pairs keep it. A count of lines per seller follows it and one more
+    link, its one route, as written.
+
+    Assumptions:
+    - The source's catalog declares the link of two columns too.
+    """
+    schema = given_to(
+        route,
+        tmp_path,
+        [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS, LINES_TO_OFFERS],
+    )
     assert COMPOSITE_LINK in links_printed(schema)
-    assert_labels_match(THROUGH_OFFERS, schema)
+    assert_follows_the_one_route(schema)
 
 
 @pytest.mark.parametrize('route', ROUTES)
-@pytest.mark.parametrize('keep_scalar_links', [False, True])
+@pytest.mark.parametrize('keep_links', [False, True])
 def test_a_rebuilt_schema_uses_only_its_declared_relationships(
-    route, tmp_path, keep_scalar_links
+    route, tmp_path, keep_links
 ):
-    """Explicit relationships never acquire an undeclared compound link."""
+    """A schema rebuilt from its listed relationships has the same links,
+    the link of two columns among them; rebuilt from none, it has none.
+
+    Assumptions:
+    - The schema lists the link of two columns as its column pairs.
+    - A count of lines per seller crosses that link and one more: rebuilt
+      with them, it follows that one route as written; rebuilt from none,
+      no route reaches the lines, and it is refused.
+    """
     schema, _ = described(route, tmp_path)
-    links = list(schema.relationships) if keep_scalar_links else []
+    links = list(schema.relationships) if keep_links else []
     rebuilt = Schema(schema.tables, links, source=schema.source)
     assert list(rebuilt.relationships) == links
-    assert COMPOSITE_LINK not in links_printed(rebuilt)
-    with pytest.raises(
-        StructuredDataError, match='No configured relationship path connects'
-    ):
-        PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(10, anchor_time=ANCHOR)
-
-
-@pytest.mark.parametrize('source', ['custom', 'partner', 'partial'])
-def test_declared_non_sql_schema_does_not_infer_compound_links(
-    source, tmp_path
-):
-    from test_linked_dates import described as source_schema
-
-    with source_schema(
-        source, frames(), dict(primary_keys=KEYS, time_columns=TIMES), tmp_path
-    ) as schema:
-        assert COMPOSITE_LINK in links_printed(schema)
-        rebuilt = Schema(schema.tables, [], source=schema.source)
-        assert COMPOSITE_LINK not in links_printed(rebuilt)
-        with pytest.raises(
-            StructuredDataError,
-            match='No configured relationship path connects',
-        ):
-            PredictiveQuery(THROUGH_OFFERS, rebuilt).labels(
-                10, anchor_time=ANCHOR
-            )
+    assert (COMPOSITE_LINK in links_printed(rebuilt)) == keep_links
+    if keep_links:
+        assert_follows_the_one_route(rebuilt)
+    else:
+        assert refused(THROUGH_OFFERS, rebuilt) == MISSING
 
 
 def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
+    """A copy keeps the link of two columns; a count of lines per seller
+    follows it and one more link, its one route, on each copy alike, as
+    written.
+
+    Assumptions:
+    - The frames are given the link of two columns as its column pairs.
+    """
     import copy
     import pickle
 
@@ -502,7 +567,137 @@ def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
     ):
         assert list(kept.relationships) == list(schema.relationships)
         assert COMPOSITE_LINK in links_printed(kept)
-        assert_labels_match(THROUGH_OFFERS, kept)
+        assert_follows_the_one_route(kept)
+
+
+# --- a link of two columns is declared, never found by names ---------------
+
+
+def pairs_listed(schema: Schema) -> list[Relationship]:
+    """The links of several columns `schema` lists."""
+    return [
+        r for r in schema.relationships if not isinstance(r.source_column, str)
+    ]
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_link_of_two_columns_is_recorded_as_declared(route, tmp_path):
+    """The link of two columns reports its origin as declared, whether the
+    caller gives it or the catalog declares it.
+
+    Assumptions:
+    - Frames are given the link as pairs; every source's catalog declares
+      it.
+    """
+    schema, _ = described(route, tmp_path)
+    origins = {each.relationship: each.origin for each in schema.link_origins}
+    assert origins[LINES_TO_OFFERS] == 'declared'
+
+
+def test_inferring_links_finds_no_link_of_two_columns_by_names():
+    """`infer_links` links `lines` to `offers` by no names, though `lines`
+    holds both columns of the key of `offers`.
+
+    Assumptions:
+    - The frames are given no relationship.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            frames(), primary_keys=KEYS, time_columns=TIMES, relationships=[]
+        ).infer_links()
+    assert pairs_listed(schema) == []
+    assert COMPOSITE_LINK not in links_printed(schema)
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'sqlite', 'custom', 'constraints'])
+def test_inferring_links_takes_the_link_of_two_columns_the_catalog_declares(
+    route, tmp_path
+):
+    """`infer_links` takes the link of two columns the source's catalog
+    declares, recorded as declared. No name links `lines.product_id`, a
+    column of that link, to `products` alone.
+
+    Assumptions:
+    - The schema is given no relationship.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = given_to(route, tmp_path, []).infer_links()
+    assert pairs_listed(schema) == [LINES_TO_OFFERS]
+    origins = {each.relationship: each.origin for each in schema.link_origins}
+    assert origins[LINES_TO_OFFERS] == 'declared'
+    assert not [
+        r
+        for r in schema.relationships
+        if (r.source_table, r.source_column) == ('lines', 'product_id')
+    ], schema.relationships
+
+
+def test_setting_a_key_of_two_columns_finds_no_link_by_names():
+    """Setting the key of two columns of `offers` links no table to it by
+    the names of its columns, though `lines` holds both.
+
+    Assumptions:
+    - `offers` has no key, and no relationship points at it.
+    """
+    keys = {table: key for table, key in KEYS.items() if table != 'offers'}
+    given = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = Schema.from_data(
+            frames(), primary_keys=keys, time_columns=TIMES, relationships=given
+        )
+        assert schema['offers'].primary_key is None
+        schema['offers'].primary_key = KEY
+    assert list(schema.relationships) == given
+    assert COMPOSITE_LINK not in links_printed(schema)
+
+
+def keyed_by_offer_id() -> Schema:
+    """`offers` keyed by `offer_id`, each held once, and given
+    `TO_ONE_COLUMN`."""
+    tables = frames()
+    tables['offers'] = tables['offers'].drop_duplicates('offer_id')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return Schema.from_data(
+            tables,
+            primary_keys={**KEYS, 'offers': 'offer_id'},
+            time_columns=TIMES,
+            relationships=TO_ONE_COLUMN,
+        )
+
+
+def test_a_key_of_two_columns_under_a_link_to_one_of_them_is_refused():
+    """Setting the key of two columns while a link of one column points
+    at one of them is refused, and the schema stays as it was.
+
+    Assumptions:
+    - `TO_OFFER_ID` points at `offer_id`, the key set now.
+    """
+    schema = keyed_by_offer_id()
+    with pytest.raises(StructuredDataError) as refusal:
+        schema['offers'].primary_key = KEY
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert schema['offers'].primary_key == 'offer_id'
+    assert list(schema.relationships) == TO_ONE_COLUMN
+
+
+def test_a_key_of_two_columns_set_without_the_link_takes_it_as_pairs():
+    """With the link of one column left out first, the key of two columns
+    is set, and the link is then given as its column pairs.
+
+    Assumptions:
+    - `TO_OFFER_ID` points at `offer_id` until it is left out.
+    """
+    schema = keyed_by_offer_id()
+    schema.relationships = [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
+    schema['offers'].primary_key = KEY
+    schema.relationships.append(LINES_TO_OFFERS)
+    assert schema['offers'].primary_key == KEY
+    assert pairs_listed(schema) == [LINES_TO_OFFERS]
+    assert COMPOSITE_LINK in links_printed(schema)
 
 
 # --- labels through a table keyed by two columns ---------------------------
@@ -510,88 +705,106 @@ def test_a_copied_or_pickled_schema_keeps_the_link_of_two_columns(tmp_path):
 
 @pytest.mark.parametrize('route', ROUTES)
 @pytest.mark.parametrize(
-    'query',
-    [THROUGH_OFFERS, OFFERS_PER_PRODUCT],
-    ids=['lines through offers', 'offers per product'],
+    'query', [OFFERS_PER_PRODUCT], ids=['offers per product']
 )
 def test_labels_through_a_table_keyed_by_two_columns(route, query, tmp_path):
     schema, _ = described(route, tmp_path)
     assert_labels_match(query, schema)
 
 
+@pytest.mark.parametrize('route', ROUTES)
+def test_lines_per_seller_follow_the_one_route_across_the_key_of_two(
+    route, tmp_path
+):
+    """Lines reach a seller across the link of two columns and the link of
+    offers to sellers, the one route between them: with no path written,
+    they are counted along it as with it written, and as computed directly.
+
+    Assumptions:
+    - No foreign key of `lines` points at the sellers' key.
+    """
+    schema, _ = described(route, tmp_path)
+    assert_follows_the_one_route(schema)
+
+
 # --- a link to one column of a key of two ----------------------------------
 
 
+def given_one_column(route: str, tmp_path: Path, **options: Any) -> Schema:
+    """The schema `route` builds, given `TO_ONE_COLUMN` and `options`."""
+    given = dict(
+        primary_keys=KEYS,
+        time_columns=TIMES,
+        relationships=TO_ONE_COLUMN,
+        **options,
+    )
+    if route == 'frames':
+        return Schema.from_data(frames(), **given)
+    return Schema.from_source(duckdb_source(tmp_path), **given)
+
+
 @pytest.mark.parametrize('route', ['frames', 'duckdb'])
-def test_a_link_to_one_column_of_the_key_is_read_as_the_whole_key(
+def test_a_link_to_one_column_of_the_key_is_refused_though_both_are_held(
     route, tmp_path
 ):
     """`lines.offer_id -> offers.offer_id` names one column of a key of
-    two. `lines` holds both, so the best answer is the link of both, said
-    in a warning naming the key; not a refusal."""
-    named = [
-        Relationship('lines', 'offer_id', 'offers', 'offer_id'),
-        OFFERS_TO_PRODUCTS,
-        OFFERS_TO_SELLERS,
-    ]
+    two. `lines` holds both, yet the link is not read as the whole key:
+    the schema is refused, saying to give the link as its pairs.
+
+    Assumptions:
+    - No column of `offers` is declared unique.
+    """
+    with pytest.raises(StructuredDataError) as refusal:
+        given_one_column(route, tmp_path)
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert 'give the relationship as pairs' in str(refusal.value)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+def test_a_link_to_one_column_of_the_key_declared_unique_is_kept(
+    route, tmp_path
+):
+    """Declared unique, `offers.offer_id` keeps the link naming it as a
+    link of one column. No link of two columns is read, and none is named
+    in a warning.
+
+    Assumptions:
+    - `offers.offer_id` repeats: declaring it unique is the caller's word.
+    """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        if route == 'frames':
-            schema = Schema.from_data(
-                frames(),
-                primary_keys=KEYS,
-                time_columns=TIMES,
-                relationships=named,
-            )
-        else:
-            schema = Schema.from_source(
-                duckdb_source(tmp_path),
-                primary_keys=KEYS,
-                time_columns=TIMES,
-                relationships=named,
-            )
+        schema = given_one_column(
+            route, tmp_path, unique_columns={'offers': ['offer_id']}
+        )
     said = [str(w.message) for w in caught]
-    assert any(
-        'offers' in text and 'offer_id' in text and 'product_id' in text
-        for text in said
-    ), said
-    assert list(schema.relationships) == [OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS]
-    assert COMPOSITE_LINK in links_printed(schema)
-    assert_no_hidden_name(schema, said)
-    assert_labels_match(THROUGH_OFFERS, schema)
+    assert list(schema.relationships) == TO_ONE_COLUMN
+    assert COMPOSITE_LINK not in links_printed(schema)
+    assert not [text for text in said if '(offer_id, product_id)' in text]
 
 
-def test_a_link_to_one_column_of_the_key_without_the_other_is_a_value():
-    """`visits` holds an offer id and no product, so its link to
-    `offers.offer_id` goes through the table of the offer ids' values, as a
-    link to any column that is not a key does, with its warning."""
+def test_a_link_to_one_column_of_the_key_is_refused():
+    """`visits` holds an offer id and no product, so its link points at
+    `offers.offer_id`, one column of the key: the schema is refused when it
+    is built, and the refusal says to declare that column unique.
+
+    Assumptions:
+    - `lines` links to `offers` by both columns of its key.
+    """
     tables = {**frames(), 'visits': visits()}
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        schema = Schema.from_data(
+    with pytest.raises(StructuredDataError) as refusal:
+        Schema.from_data(
             tables,
             primary_keys={**KEYS, 'visits': 'visit_id'},
             time_columns={**TIMES, 'visits': 'seen'},
             relationships=[
                 Relationship('visits', 'offer_id', 'offers', 'offer_id'),
-                Relationship('lines', 'offer_id', 'offers', 'offer_id'),
+                LINES_TO_OFFERS,
                 OFFERS_TO_PRODUCTS,
                 OFFERS_TO_SELLERS,
             ],
         )
-        PredictiveQuery(VISITS_PER_OFFER, schema).materialize(
-            indices=[0],
-            model=KumoRelational(),
-            anchor_time=_days(90),
-            context_anchor_time=ANCHOR,
-        )
-    said = [str(w.message) for w in caught]
-    labels = context_labels(VISITS_PER_OFFER, schema)
-    assert any('visits.offer_id' in text for text in said), said
-    assert_no_hidden_name(schema, said)
-    assert len(labels)
-    assert labels.label.tolist() == expected(labels, VISITS_PER_OFFER)
-    assert labels.label.any()
+    assert refusal.value.details['reason'] == 'composite_key'
+    assert 'declare that column unique' in str(refusal.value)
 
 
 # --- FOR EACH one column of a key of two -----------------------------------
@@ -601,13 +814,136 @@ def test_a_link_to_one_column_of_the_key_without_the_other_is_a_value():
 def test_for_each_one_column_of_the_key_predicts_per_value(route, tmp_path):
     """`FOR EACH offers.offer_id` names one column of the key: one
     prediction per distinct offer id, each counting the lines of every
-    offer holding it."""
+    offer holding it, by the lines' own time.
+
+    Assumptions:
+    - A middle table's time plays no part: line 4, sold March 16, counts
+      though its offer (4, 0) is listed April 10, after the window.
+    - No semantic type is declared: a column of the key reads as an ID.
+    """
     schema, _ = described(route, tmp_path)
     labels = context_labels(FOR_EACH_OFFER, schema)
     assert set(labels.entity) <= set(range(OFFER_IDS))
     assert len(set(labels.entity)) > 1
     assert labels.label.tolist() == expected(labels, FOR_EACH_OFFER)
     assert labels.label.any()
+
+
+def test_one_column_of_the_key_names_groups_on_frames_as_on_a_source(
+    tmp_path,
+):
+    """On frames, `offers.offer_id`, one column of the key, reads as an ID,
+    as on a source: `FOR EACH offers.offer_id` answers with the labels
+    DuckDB gives.
+
+    Assumptions:
+    - No semantic type is declared on `offers.offer_id`.
+    - DuckDB's catalog declares the keys and links the frames are given.
+    """
+    labels = []
+    for route in ('frames', 'duckdb'):
+        schema, _ = described(route, tmp_path)
+        assert schema['offers']['offer_id'].stype == 'ID', route
+        found = context_labels(FOR_EACH_OFFER, schema)
+        labels.append(
+            found.sort_values(['entity', 'anchor']).reset_index(drop=True)
+        )
+    assert len(labels[0]), 'no context rows'
+    pd.testing.assert_frame_equal(*labels)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+@pytest.mark.parametrize('aggregation', ['SUM', 'AVG'])
+def test_a_sum_or_mean_of_a_number_part_of_the_key_is_answered(
+    route, aggregation, tmp_path
+):
+    """`offers.offer_id`, a part of the key stored as whole numbers and in
+    no link of one column, is summed and averaged as the numbers it holds,
+    as computed directly.
+
+    Assumptions:
+    - An offer counts toward its product at its listing time.
+    - A product with no offer in the window sums to 0 and is no example
+      of an average.
+    """
+    schema, _ = described(route, tmp_path)
+    query = (
+        f'PREDICT {aggregation}(offers.offer_id, 0, 30, days) '
+        'FOR EACH products.product_id'
+    )
+    labels = context_labels(query, schema)
+    rows = offers()
+    want = []
+    for entity, anchor in zip(labels.entity, labels.anchor, strict=True):
+        held = rows[
+            (rows['product_id'] == entity)
+            & (rows['listed'] > anchor)
+            & (rows['listed'] <= anchor + WINDOW)
+        ]['offer_id']
+        want.append(
+            float(held.sum()) if aggregation == 'SUM' else float(held.mean())
+        )
+    assert len(labels), 'no context rows'
+    assert labels.label.tolist() == want, labels
+    assert any(want)
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+@pytest.mark.parametrize('column', ['lines.line_id', 'offers.product_id'])
+def test_a_sum_of_a_key_or_of_a_linked_part_of_one_is_refused(
+    route, column, tmp_path
+):
+    """A sum of a key of one column, or of a key part that also ends a
+    link of one column, is refused as an aggregation of a key.
+
+    Assumptions:
+    - `lines.line_id` is the key of `lines`; `offers.product_id`, a part
+      of the key of `offers`, also links offers to products.
+    """
+    schema, _ = described(route, tmp_path)
+    query = f'PREDICT SUM({column}, 0, 30, days) FOR EACH sellers.seller_id'
+    assert refused(query, schema) == 'PQL_TYPE_AGGREGATION_ON_KEY_COLUMN'
+
+
+@pytest.mark.parametrize('route', ['frames', 'duckdb'])
+def test_a_sum_of_a_text_part_of_the_key_is_refused(route, tmp_path):
+    """A sum of a key part stored as text is refused as a sum of what is
+    no number.
+
+    Assumptions:
+    - `stock` is keyed by `(store, bin)`, `bin` text; `stock.store` links
+      to `stores`.
+    """
+    from generated_sources import opened
+
+    tables = {
+        'stores': pd.DataFrame({'store': [1, 2]}),
+        'stock': pd.DataFrame(
+            {
+                'store': [1, 1, 2],
+                'bin': ['x', 'y', 'x'],
+                'at': pd.to_datetime(
+                    ['2024-03-05', '2024-03-06', '2024-03-07']
+                ),
+            }
+        ),
+    }
+    options: dict[str, Any] = dict(
+        primary_keys={'stores': 'store', 'stock': ('store', 'bin')},
+        time_columns={'stores': None, 'stock': 'at'},
+        relationships=[Relationship('stock', 'store', 'stores', 'store')],
+    )
+    with opened(route, tables, tmp_path) as db, warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        schema = (
+            Schema.from_data(tables, **options)
+            if db is None
+            else Schema.from_source(db, **options)
+        )
+        reason = refused(
+            'PREDICT SUM(stock.bin, 0, 30, days) FOR EACH stores.store', schema
+        )
+    assert reason == 'PQL_TYPE_AGGREGATION_NEEDS_NUMERIC'
 
 
 # --- every part of a key folds exactly -------------------------------------
@@ -670,35 +1006,34 @@ def typed_source(kind: str, tmp_path: Path) -> DuckDBSource:
     return DuckDBSource(connection)
 
 
-def typed_expected(labels: pd.DataFrame, kind: str) -> list[float]:
-    tables = typed_frames(kind)
-    rows = tables['lines'].merge(
-        tables['offers'], on=['offer_id', 'part'], suffixes=('', '_offer')
-    )
-    answers = []
-    for entity, anchor in zip(labels.entity, labels.anchor, strict=True):
-        hits = rows[
-            (rows['seller_id'] == entity)
-            & (rows['sold'] > anchor)
-            & (rows['sold'] <= anchor + WINDOW)
-            & (rows['listed'] <= anchor + WINDOW)
-        ]
-        answers.append(float(len(hits)))
-    return answers
-
-
 @pytest.mark.parametrize('route', ['duckdb', 'frames'])
 @pytest.mark.parametrize('kind', sorted(PARTS))
-def test_every_part_of_a_key_folds_exactly(route, kind, tmp_path):
+def test_every_part_of_a_key_is_kept(route, kind, tmp_path):
     """A float, a date, a timestamp or a decimal with a fraction as one
-    part of the key: the key is kept, and lines reach their offers."""
-    keys = {'sellers': 'seller_id', 'offers': ['offer_id', 'part']}
+    part of the key: the key and its link are kept. A count of lines per
+    seller follows the link and one more, its one route, as written.
+
+    Assumptions:
+    - Each product's `part` is its own, so the lines reach the offers they
+      reach by `product_id`, and count as in the untyped fixture.
+    """
+    keys = {'sellers': 'seller_id', 'offers': ('offer_id', 'part')}
     keys['lines'] = 'line_id'
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         if route == 'frames':
             schema = Schema.from_data(
-                typed_frames(kind), primary_keys=keys, time_columns=TIMES
+                typed_frames(kind),
+                primary_keys=keys,
+                time_columns=TIMES,
+                relationships=[
+                    OFFERS_TO_SELLERS,
+                    Relationship(
+                        'lines',
+                        {'offer_id': 'offer_id', 'part': 'part'},
+                        'offers',
+                    ),
+                ],
             )
         else:
             schema = Schema.from_source(
@@ -709,10 +1044,9 @@ def test_every_part_of_a_key_folds_exactly(route, kind, tmp_path):
     assert 'lines (offer_id, part) -> offers (offer_id, part)' in links_printed(
         schema
     ), said
-    labels = context_labels(THROUGH_OFFERS, schema)
-    assert len(labels)
-    assert labels.label.tolist() == typed_expected(labels, kind)
-    assert labels.label.any()
+    assert_follows_the_one_route(
+        schema, THROUGH_OFFERS_WRITTEN.replace('product_id', 'part')
+    )
 
 
 @pytest.mark.parametrize('route', ['duckdb', 'sqlite'])
@@ -771,17 +1105,37 @@ def snapshots() -> dict[str, pd.DataFrame]:
 def test_the_time_column_can_be_one_part_of_the_key():
     """`snapshots` is keyed by `(account_id, snapshot_date)`, whose second
     column is also its time column: it orders the rows as ever, and events
-    reach the snapshot they name."""
+    link to the snapshot they name. A count of events per region follows
+    that link and one more, its one route, as written, and as counted
+    directly.
+
+    Assumptions:
+    - Events count at their own time; a snapshot's time plays no part.
+    """
     query = 'PREDICT COUNT(events.*, 0, 30, days) FOR EACH regions.region_id'
+    written = (
+        'PREDICT COUNT(snapshots.region_id -> '
+        'snapshots.(account_id, snapshot_date) -> '
+        'events.(account_id, snapshot_date) -> events.*, 0, 30, days) '
+        'FOR EACH regions.region_id'
+    )
     tables = snapshots()
     schema = Schema.from_data(
         tables,
         primary_keys={
             'regions': 'region_id',
-            'snapshots': ['account_id', 'snapshot_date'],
+            'snapshots': ('account_id', 'snapshot_date'),
             'events': 'event_id',
         },
         time_columns={'snapshots': 'snapshot_date', 'events': 'ts'},
+        relationships=[
+            Relationship('snapshots', 'region_id', 'regions', 'region_id'),
+            Relationship(
+                'events',
+                {'account_id': 'account_id', 'snapshot_date': 'snapshot_date'},
+                'snapshots',
+            ),
+        ],
     )
     assert schema['snapshots'].primary_key == ('account_id', 'snapshot_date')
     assert schema['snapshots'].time_column == 'snapshot_date'
@@ -790,6 +1144,7 @@ def test_the_time_column_can_be_one_part_of_the_key():
         'snapshots (account_id, snapshot_date)' in links_printed(schema)
     )
     labels = context_labels(query, schema)
+    pd.testing.assert_frame_equal(labels, context_labels(written, schema))
     rows = tables['events'].merge(
         tables['snapshots'], on=['account_id', 'snapshot_date']
     )
@@ -811,14 +1166,19 @@ def test_the_time_column_can_be_one_part_of_the_key():
 # --- a window read through a key of several columns, on stored text --------
 
 
-def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
+def test_a_count_through_a_key_of_two_columns_is_alike_on_both_databases(
     tmp_path,
 ):
-    """SQLite compares a window's bound with the time column's stored text,
-    so the bound is spelled as the column stores it. Read through a key of
-    several columns, the bound keeps that spelling: a line stamped at the
-    anchor, stored as `...T00:00:00Z`, is in the history as it is in DuckDB's
-    and as it is through a key of one column."""
+    """A count of lines per seller follows the link of two columns and one
+    more, its one route: alike on SQLite, which stores its times as text,
+    and on DuckDB, as written, and as counted by hand.
+
+    Assumptions:
+    - Line 3, of seller 1, is sold February 1: on the window's upper bound
+      at January 2, so counted; on its lower bound at February 1, so not.
+    - Lines 1 and 2, of sellers 1 and 2, are sold March 1; line 4, of
+      seller 2, January 1, before both windows.
+    """
     dbapi = pytest.importorskip('adbc_driver_sqlite.dbapi')
     ddl = (
         'CREATE TABLE sellers (seller_id INTEGER PRIMARY KEY, region TEXT)',
@@ -832,22 +1192,11 @@ def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
         'INSERT INTO offers VALUES (1, 1, 1, 1.0), (1, 2, 2, 2.0)',
     )
     days = ['2025-03-01', '2025-03-01', '2025-02-01', '2025-01-01']
-    query = 'PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id'
-
-    def history(schema: Schema) -> list[str]:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            request = PredictiveQuery(
-                query, schema, **own_clock(query, schema)
-            ).materialize(
-                indices=[1, 2],
-                model=KumoRelational(),
-                anchor_time=pd.Timestamp('2025-03-01'),
-            )
-        table = request.payloads[0]['predict']['related_tables']['lines']
-        at = table['columns'].index('sold')
-        return sorted(str(row[at])[:10] for row in table['rows'])
-
+    # Each seller's lines in the 30 days after each anchor.
+    by_hand = {
+        pd.Timestamp('2025-01-02'): {1: 1.0, 2: 0.0},
+        pd.Timestamp('2025-02-01'): {1: 1.0, 2: 1.0},
+    }
     path = tmp_path / 'stored.sqlite'
     with sqlite3.connect(path) as connection:
         for statement in ddl:
@@ -859,7 +1208,6 @@ def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
                 for i, day in enumerate(days)
             ],
         )
-    stored = history(Schema.from_source(SQLiteSource(dbapi.connect(str(path)))))
     duck = duckdb.connect(str(tmp_path / 'times.duckdb'))
     for statement in ddl:
         duck.execute(statement)
@@ -867,11 +1215,17 @@ def test_a_window_through_a_key_of_two_columns_reads_stored_text_times_as_times(
         'INSERT INTO lines VALUES (?, ?, ?, ?, ?)',
         [(i + 1, 1, 1 + i % 2, 1, day) for i, day in enumerate(days)],
     )
-    assert (
-        stored
-        == history(Schema.from_source(DuckDBSource(duck)))
-        == sorted(days)
-    )
+    for source in (SQLiteSource(dbapi.connect(str(path))), DuckDBSource(duck)):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            schema = Schema.from_source(source)
+            for anchor, want in by_hand.items():
+                for query in (THROUGH_OFFERS, THROUGH_OFFERS_WRITTEN):
+                    got = PredictiveQuery(query, schema).labels(
+                        10, anchor_time=anchor
+                    )
+                    labels = dict(zip(got.ENTITY, got.TARGET, strict=True))
+                    assert labels == want, (query, anchor)
 
 
 @pytest.mark.parametrize('column', ['a', 'b'])
@@ -879,7 +1233,8 @@ def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
     r"""A tabular request over a table keyed by several columns resolves
     its query against the key folded into one column, as the query was
     validated, not against the key's first column: a query naming one part
-    of the key as its entity is refused alike for every part."""
+    of the key as its entity is refused alike for every part, its target a
+    column that is not aggregated for the groups the part names."""
     from sdm_client.models import KumoTabular
 
     frame = pd.DataFrame(
@@ -888,12 +1243,13 @@ def test_a_tabular_question_reads_a_composite_key_as_one(column: str) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data({'t': frame})
-    schema['t'].primary_key = ['a', 'b']
+    schema['t'].primary_key = ('a', 'b')
     with pytest.raises(StructuredDataError) as refused:
         PredictiveQuery(f'PREDICT t.y FOR EACH t.{column}', schema).materialize(
             indices=[1], model=KumoTabular()
         )
-    assert f"for a single 'values of t.{column}'" in str(refused.value)
+    assert "'t.y' is a column, not an aggregation" in str(refused.value)
+    assert f'FOR EACH t.{column} predicts' in str(refused.value)
 
 
 def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (
@@ -918,7 +1274,7 @@ def test_a_column_named_as_a_folded_key_is_refused_not_read_as_the_key() -> (
         warnings.simplefilter('ignore')
         with pytest.raises(StructuredDataError) as refused:
             Schema.from_data(
-                {'items': items}, primary_keys={'items': ['a', 'b']}
+                {'items': items}, primary_keys={'items': ('a', 'b')}
             )
     message = str(refused.value)
     assert f'items.{hidden}' in message
@@ -939,7 +1295,7 @@ def _held_with_a_folded_keys_name(hidden: str) -> Schema:
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
-            {'items': items}, primary_keys={'items': ['a', 'b']}
+            {'items': items}, primary_keys={'items': ('a', 'b')}
         )
     columns = schema.tables['items'].columns
     mine = columns.pop('mine')

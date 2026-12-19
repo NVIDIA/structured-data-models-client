@@ -45,19 +45,6 @@ public final class Request {
   private byte[] predictData;
   private Map<String, Object> direct;
   private com.nvidia.sdm.internal.MaterializedRequest materialized;
-  private List<String> via = List.of();
-  private String windowOn;
-
-  Request withQueryOptions(PredictiveQuery asked) {
-    via = asked.via();
-    windowOn = asked.windowOn();
-    return this;
-  }
-
-  private PredictiveQuery question(String text) {
-    PredictiveQuery asked = PredictiveQuery.parse(text).via(via);
-    return windowOn == null ? asked : asked.windowOn(windowOn);
-  }
 
   /** A Tabular request from Arrow tables. The constructor takes an owned snapshot. */
   public Request(org.apache.arrow.vector.table.Table context,
@@ -121,6 +108,16 @@ public final class Request {
   public RequestSplit predict() { return new RequestSplit(this, "predict"); }
 
   boolean direct() { return direct != null; }
+
+  /** The task the model is asked, such as {@code regression}: as the first call writes it, or the Tabular route's. */
+  String taskKind() {
+    if (direct()) return (String) direct.get("task");
+    try {
+      return String.valueOf(((Map<?, ?>) ((Map<?, ?>) Json.read(payloads.get(0))).get("task")).get("kind"));
+    } catch (Json.JsonException e) {
+      throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
+    }
+  }
   Map<String, Object> directInput() { return direct; }
   byte[] contextData() { return contextData; }
   byte[] predictData() { return predictData; }
@@ -151,9 +148,9 @@ public final class Request {
     saved.put("context_report", contextReport.saved());
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
+    // Validated again on restore, the query would lose its anchor.
+    if (facts instanceof Results.QueryFacts q && q.resultQuery() != null) saved.put("result_query", q.resultQuery());
     saved.put("query", query); saved.put("inference", inference); saved.put("task_options", taskOptions);
-    if (!via.isEmpty()) saved.put("query_via", via);
-    if (windowOn != null) saved.put("query_window_on", windowOn);
     if (direct()) {
       saved.put("kind", "direct_request"); saved.put("input", direct);
       saved.put("context", writer.blob(contextData)); saved.put("predict", writer.blob(predictData));
@@ -177,10 +174,10 @@ public final class Request {
     }
     Schema schema = Schema.restored(saved.get("schema"), reader);
     String query = Snapshots.text(saved.get("query"));
-    List<String> via = saved.containsKey("query_via") ? Snapshots.texts(saved.get("query_via")) : List.of();
-    String windowOn = saved.containsKey("query_window_on") ? Snapshots.text(saved.get("query_window_on")) : null;
-    PredictiveQuery asked = query.isEmpty() ? null : PredictiveQuery.parse(query).via(via);
-    if (asked != null && windowOn != null) asked = asked.windowOn(windowOn);
+    if (saved.containsKey("query_via"))
+      throw Snapshots.invalid("snapshot holds query_via: the route is now written in the query", null);
+    if (saved.containsKey("query_window_on"))
+      throw Snapshots.invalid("snapshot holds query_window_on: the date is now written in the query with ON", null);
     Map<String, Object> inference = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("inference")));
     Map<String, Object> taskOptions = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("task_options")));
     Request request;
@@ -222,11 +219,22 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(asked == null ? query : asked.question()), 2, Host.attachment(schema.toHeld())))) {
+          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated result = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!result.accepted() || result.query() == null) throw Snapshots.invalid("snapshot query is not accepted", null);
+        Results.QueryFacts facts = result.query();
+        if (saved.containsKey("result_query")) {
+          try {
+            facts = facts.saying(saved.get("result_query"));
+          } catch (IllegalArgumentException malformed) {
+            throw Snapshots.invalid("snapshot result query is malformed", malformed);
+          }
+        } else {
+          // Nothing was saved of it: validation alone knows no anchor to say.
+          facts = facts.unsaid();
+        }
         request = new Request(schema, com.nvidia.sdm.internal.MaterializedRequest.restored(state, attachments),
-            query, result.query(), Snapshots.texts(saved.get("inference_asked")));
+            query, facts, Snapshots.texts(saved.get("inference_asked")));
       }
       }
     }
@@ -238,7 +246,6 @@ public final class Request {
     }
     request.inference = inference;
     request.taskOptions = taskOptions;
-    if (asked != null) request.withQueryOptions(asked);
     reader.complete();
     return request;
   }
@@ -345,6 +352,11 @@ public final class Request {
     return key instanceof String name && name.startsWith("client_");
   }
 
+  /** What a result says of the query that made this request (its {@code metadata["query"]}); null where none made it. */
+  Map<String, Object> resultQuery() {
+    return facts instanceof Results.QueryFacts q ? q.resultQuery() : null;
+  }
+
   /** The table whose entities the query is about. */
   public String entityTable() {
     return direct() ? (String) direct.get("entity_table") : facts.entityTable();
@@ -366,16 +378,15 @@ public final class Request {
     List<Request> result = new ArrayList<>();
     for (com.nvidia.sdm.internal.MaterializedRequest part : materialized.questions()) {
       String text = part.query();
-      PredictiveQuery asked = question(text);
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(asked.question()), 2, Host.attachment(schema.toHeld())))) {
+          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
-        result.add(new Request(schema, part, text, validated.query(), inferenceAsked)
-            .withQueryOptions(asked)
+        // A part says nothing of its query, as in Python: materialize described only the whole.
+        result.add(new Request(schema, part, text, validated.query().unsaid(), inferenceAsked)
             .withSanitizationReport(sanitizationReport)
             .withContextReport(contextReport));
       }

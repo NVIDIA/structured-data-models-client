@@ -26,18 +26,7 @@ public final class QueryValidation {
    * and the schema travel as attachments, so neither meets the control cap.
    */
   public static Validation validate(String text, Map<String, Object> schema, Profile profile) {
-    Objects.requireNonNull(text, "text");
-    Objects.requireNonNull(schema, "schema");
-    Objects.requireNonNull(profile, "profile");
-    Map<String, Object> operation = new LinkedHashMap<>();
-    operation.put("op", "validate_query");
-    operation.put("query", 1);
-    operation.put("schema", 2);
-    operation.put("profile", Contract.profile(profile));
-    Map<Integer, Object> attachments = new LinkedHashMap<>();
-    attachments.put(1, Host.attachment(text));
-    attachments.put(2, Host.attachment(schema));
-    try (Host.Finished finished = Host.run(operation, attachments)) {
+    try (Host.Finished finished = run(text, schema, profile)) {
       Results.Validated validated =
           (Results.Validated) Results.expect(finished.result(), "validate_query");
       List<Validation.Diagnostic> diagnostics = new ArrayList<>();
@@ -61,5 +50,29 @@ public final class QueryValidation {
           given,
           validated.accepted() && query != null ? query.text() : null, query != null && query.compositeEntity());
     }
+  }
+
+  /** What the core resolved of {@code text} over {@code schema}; null where it refuses the query. */
+  public static Results.QueryFacts facts(String text, Map<String, Object> schema, Profile profile) {
+    try (Host.Finished finished = run(text, schema, profile)) {
+      Results.Validated validated =
+          (Results.Validated) Results.expect(finished.result(), "validate_query");
+      return validated.accepted() ? validated.query() : null;
+    }
+  }
+
+  private static Host.Finished run(String text, Map<String, Object> schema, Profile profile) {
+    Objects.requireNonNull(text, "text");
+    Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(profile, "profile");
+    Map<String, Object> operation = new LinkedHashMap<>();
+    operation.put("op", "validate_query");
+    operation.put("query", 1);
+    operation.put("schema", 2);
+    operation.put("profile", Contract.profile(profile));
+    Map<Integer, Object> attachments = new LinkedHashMap<>();
+    attachments.put(1, Host.attachment(text));
+    attachments.put(2, Host.attachment(schema));
+    return Host.run(operation, attachments);
   }
 }

@@ -28,13 +28,28 @@ pub fn state(schema: &SourceDescription) -> SchemaInference {
 }
 
 pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
-    state
-        .unique_links
-        .retain(|constraint| schema.links.contains(&constraint.link));
-    state
-        .links
-        .retain(|origin| schema.links.contains(&origin.link));
-    for link in &schema.links {
+    // A composite link whose table, column or referenced key is gone goes
+    // with it (`composite-keys.md`).
+    state.composite_links = crate::fold::retained(&schema.tables, &state.composite_links);
+    let pairs = &state.composite_links;
+    // Each link's origin, a link of pairs' as its pairs stand now; one with
+    // no origin recorded, as on a schema saved before, is unknown.
+    state.links.retain_mut(|origin| {
+        if !crate::fold::is_composite(&origin.link) {
+            return schema.links.contains(&origin.link);
+        }
+        match pairs
+            .iter()
+            .find(|held| crate::fold::same_pairs(held, &origin.link))
+        {
+            Some(held) => {
+                origin.link.clone_from(held);
+                true
+            }
+            None => false,
+        }
+    });
+    for link in schema.links.iter().chain(pairs) {
         if !state.links.iter().any(|origin| &origin.link == link) {
             state.links.push(LinkOrigin {
                 link: link.clone(),
@@ -42,13 +57,21 @@ pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
             });
         }
     }
-    // A composite link whose table, column or referenced key is gone goes
-    // with it (`composite-keys.md`).
-    state.composite_links = crate::fold::retained(&schema.tables, &state.composite_links);
-    // Follow schema ordering, including idempotent edits and reordered relationships.
-    state
-        .links
-        .sort_by_key(|origin| schema.links.iter().position(|link| link == &origin.link));
+    // Follow schema ordering, including idempotent edits and reordered
+    // relationships; links of pairs after those of one column.
+    let at = |link: &Vec<_>| {
+        schema
+            .links
+            .iter()
+            .position(|held| held == link)
+            .or_else(|| {
+                pairs
+                    .iter()
+                    .position(|held| held == link)
+                    .map(|at| schema.links.len() + at)
+            })
+    };
+    state.links.sort_by_key(|origin| at(&origin.link));
     state.times.retain(|name, choice| {
         schema.tables.iter().any(|table| {
             &table.name == name
@@ -58,6 +81,22 @@ pub fn retain(schema: &SourceDescription, state: &mut SchemaInference) {
                     .is_none_or(|column| table.columns.iter().any(|c| &c.name == column))
         })
     });
+    // A pick stands while the table keeps a key the caller did not name.
+    let declared = &state.key_declared;
+    state.key_inferred.retain(|name| {
+        !declared.contains(name)
+            && schema
+                .tables
+                .iter()
+                .any(|table| &table.name == name && !table.primary_key.is_empty())
+    });
+    if let Some(typed) = &mut state.stype_declared {
+        typed.retain(|at| {
+            schema.tables.iter().any(|table| {
+                table.name == at.table && table.columns.iter().any(|c| c.name == at.column)
+            })
+        });
+    }
 }
 
 pub fn settle(schema: &mut SourceDescription, state: &SchemaInference) {
@@ -95,7 +134,7 @@ pub fn infer(
     types: &HostTypes,
 ) -> Result<(), CoreError> {
     if links {
-        let catalog = candidate
+        let (pairs, catalog): (Vec<_>, Vec<_>) = candidate
             .inference
             .as_ref()
             .map(|s| {
@@ -105,12 +144,34 @@ pub fn infer(
                     .map(|v| v.link.clone())
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
-        for link in catalog
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|link| crate::fold::is_composite(link));
+        // The links of pairs declared, each joining as the schema stands;
+        // none is found by names.
+        for link in pairs {
+            if let Ok(kept) = crate::fold::settled(&schema.tables, &link)
+                && !state.composite_links.contains(&kept)
+            {
+                state.composite_links.push(kept.clone());
+                state.links.push(LinkOrigin {
+                    link: kept,
+                    origin: InferenceOrigin::Declared,
+                });
+            }
+        }
+        // A column of a link of pairs refers through it, so no name guesses
+        // another link for it, as in assembly.
+        let covered: BTreeSet<(String, String)> = state
+            .composite_links
             .iter()
-            .cloned()
-            .chain(assemble::by_name(&schema.tables))
-        {
+            .flat_map(|link| crate::fold::ends(link).0)
+            .map(|c| (c.table.clone(), c.column.clone()))
+            .collect();
+        let by_name = assemble::by_name(&schema.tables)
+            .into_iter()
+            .filter(|link| !covered.contains(&(link[0].table.clone(), link[0].column.clone())));
+        for link in catalog.iter().cloned().chain(by_name) {
             if schema.links.iter().any(|old| old.first() == link.first()) {
                 continue;
             }
@@ -124,14 +185,6 @@ pub fn infer(
             };
             schema.links.push(link.clone());
             state.links.push(LinkOrigin { link, origin });
-        }
-        // The composite links by name too, each joining as it stands.
-        for link in crate::fold::links_by_name(&schema.tables) {
-            if let Ok(kept) = crate::fold::settled(&schema.tables, &link)
-                && !state.composite_links.contains(&kept)
-            {
-                state.composite_links.push(kept);
-            }
         }
     } else {
         for table in &mut schema.tables {
@@ -160,6 +213,14 @@ pub fn infer(
             {
                 table.primary_key.clone_from(&fresh.primary_key);
                 table.duplicate_keys.clone_from(&fresh.duplicate_keys);
+                // As fresh inference took it: the source's key, or a pick.
+                if candidate
+                    .inference
+                    .as_ref()
+                    .is_some_and(|s| s.key_inferred.contains(&table.name))
+                {
+                    state.key_inferred.insert(table.name.clone());
+                }
             }
             if table.time_column.is_none()
                 && !state.time_declared.contains(&table.name)

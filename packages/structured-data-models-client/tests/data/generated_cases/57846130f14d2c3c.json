@@ -4,12 +4,11 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "required links",
+  "one_of": [],
+  "refusal": "no-context",
+  "says": [
    "Failed to collect any context examples"
-  ],
-  "refusal": "required-links-or-no-context",
-  "says": []
+  ]
  },
  "indices": [
   {
@@ -111,7 +110,7 @@
   ]
  ],
  "name": "d3_bridge_role_int_entity-value_time-linked_star2-first-decimal-numerical-nulls-10..40-where-linked-text-custom-s0",
- "query": "PREDICT FIRST(facts.value WHERE d0.city = 'Paris', 10, 40, days) FOR EACH promos.city",
+ "query": "PREDICT FIRST(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE d0.city = 'Paris', 10, 40, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH promos.city",
  "settings": {
   "depth": "3",
   "diamond": "False",
@@ -191,6 +190,7 @@
   "promos"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

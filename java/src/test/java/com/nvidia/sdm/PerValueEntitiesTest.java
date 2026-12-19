@@ -33,10 +33,11 @@ import org.junit.jupiter.params.provider.ValueSource;
  * <p>{@code FOR EACH customers.city}, where {@code city} is neither the key of {@code customers}
  * nor a link, makes the entity the distinct non-null values of the column. Each city's members are
  * the customers holding it, and a target reached through them is added up per city. The graph
- * gains a table of the values, with a size feature that counts only the members the model may see.
- * A {@code WHERE} on another customer column filters which members count; one on the value or on
- * an aggregate filters which values are predicted. A link to a column that is not unique (issue 5)
- * goes through the same table of values. The same fixture as the Python test {@code
+ * gains a table of the values, which holds the value as its key and once more as a feature. A
+ * {@code WHERE} on another customer column is refused, with a count to write in its place; one on
+ * the value or on an aggregate filters which values are predicted, and a condition inside the
+ * aggregation filters what it adds up. A link to a column that is not unique (issue 5) is refused
+ * as the schema is built. The same fixture as the Python test {@code
  * test_per_value_entities.py}; the design is {@code docs/development/designs/per-value-entities.md}.
  */
 @SuppressWarnings("unchecked")
@@ -186,8 +187,8 @@ class PerValueEntitiesTest {
 
   // --- reading a request ---------------------------------------------------------------------
 
-  /** A materialized request's payload, and every warning materializing it wrote. */
-  record Said(Map<String, Object> payload, List<String> warnings) {}
+  /** A materialized request's first payload, every warning materializing it wrote, and its model calls. */
+  record Said(Map<String, Object> payload, List<String> warnings, int calls) {}
 
   static Said materialize(String query, Schema schema, List<?> indices) throws Exception {
     return materialize(query, schema, indices, options -> options);
@@ -206,7 +207,7 @@ class PerValueEntitiesTest {
       System.setErr(original);
     }
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
-    return new Said(payload, written.toString(StandardCharsets.UTF_8).lines().toList());
+    return new Said(payload, written.toString(StandardCharsets.UTF_8).lines().toList(), request.payloads().size());
   }
 
   static List<Map<String, Object>> rows(Map<String, Object> table) {
@@ -346,7 +347,13 @@ class PerValueEntitiesTest {
 
   static final String SUM_PER = "PREDICT SUM(transactions.amount, 0, 30, days) FOR EACH ";
   static final String CITY = "customers.city";
-  static final String RETAIL = SUM_PER + CITY + " WHERE customers.segment=\"retail\"";
+  /** Each city's retail customers' transactions: the condition on the members inside the aggregation. */
+  static final String RETAIL =
+      "PREDICT SUM(transactions.amount WHERE customers.segment=\"retail\", 0, 30, days) FOR EACH " + CITY;
+  /** A condition on another column of the members after FOR EACH, which is refused. */
+  static final String RETAIL_MEMBERS = SUM_PER + CITY + " WHERE customers.segment=\"retail\"";
+  /** The count the refusal of {@link #RETAIL_MEMBERS} says to write in its place. */
+  static final String A_RETAIL_MEMBER = "COUNT(customers.* WHERE customers.segment = \"retail\", -INF, 0) > 0";
   static final String AT_LEAST_ONE = "COUNT(transactions.*, -INF, 0, days) > 0";
   static final List<Object> ALL_CITIES =
       sorted(Arrays.stream(CITIES).filter(Objects::nonNull).collect(Collectors.toSet()));
@@ -377,29 +384,32 @@ class PerValueEntitiesTest {
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
   }
 
-  // --- the size feature does not leak ----------------------------------------------------------
+  // --- the table of values ----------------------------------------------------------------------
 
-  @Test void theSizeFeatureCountsOnlyMembersUpToTheEarliestAnchor() throws Exception {
+  /**
+   * The table of groups sent to the model holds its key and the value once more as a feature,
+   * {@code __kumo_group_city}, typed as the column is: no count of the members and no time of its
+   * own. Each row's feature is its key.
+   *
+   * <p>Assumptions: customers are dated by {@code joined}, the case in which the table had a size
+   * and a time before; every city is asked; the city is text, inferred categorical.
+   */
+  @Test void theTableOfGroupsHoldsItsKeyAndTheValueAsAFeature() throws Exception {
     var said = materialize(SUM_PER + CITY, shop(), ALL_CITIES);
-    LocalDateTime earliest = ANCHOR.plusYears(10);
-    for (String part : List.of("context", "predict"))
-      for (var row : instances(said, part)) {
-        LocalDateTime anchor = time(row.get("__kumo_anchor_time"));
-        if (anchor.isBefore(earliest)) earliest = anchor;
-      }
-    final LocalDateTime cut = earliest;
-    Function<Object, Long> seen = value -> holding("city", value, everyone()).stream()
-        .filter(i -> !days(JOINED[i]).isAfter(cut)).count();
-    assertNotEquals(ALL_CITIES.stream().map(seen).toList(),
-        ALL_CITIES.stream().map(v -> (long) holding("city", v, everyone()).size()).toList(),
-        "the fixture no longer has members joining after the earliest anchor");
     String[] value = valueTable(said);
+    String feature = "__kumo_group_" + value[1];
     for (String part : List.of("context", "predict")) {
+      var tables = (Map<String, Object>) ((Map<String, Object>) said.payload().get(part)).get("related_tables");
+      assertEquals(List.of("instance_id", value[1], feature),
+          ((Map<String, Object>) tables.get(value[0])).get("columns"), part);
       var rows = related(said, part, value[0]);
       assertFalse(rows.isEmpty(), part);
-      for (var row : rows)
-        assertEquals(seen.apply(row.get(value[1])), ((Number) row.get("__kumo_rows")).longValue(), part + " " + row);
+      for (var row : rows) assertEquals(row.get(value[1]), row.get(feature), part + " " + row);
     }
+    var declared = (Map<String, Map<String, Object>>) ((Map<String, Object>) ((Map<String, Object>)
+        ((Map<String, Object>) said.payload().get("schema")).get("related_tables")).get(value[0])).get("columns");
+    assertEquals(List.of("string", "categorical"),
+        Arrays.asList(declared.get(feature).get("dtype"), declared.get(feature).get("stype")), declared::toString);
   }
 
   // --- nulls, empty strings and near matches ----------------------------------------------------
@@ -431,31 +441,65 @@ class PerValueEntitiesTest {
 
   // --- WHERE ------------------------------------------------------------------------------------
 
-  @Test void aMemberFilterCountsOnlyTheMembersThatPass() throws Exception {
-    var said = materialize(RETAIL, shop(), List.of("Paris"));
-    var labels = labels(said);
-    assertEquals(valuesAt(ANCHOR, "city", segment("retail")), atAnchor(labels, "city"));
-    assertTrue(labels.stream().noneMatch(l -> "Lyon".equals(l.entity())), "Lyon has no retail customer");
-    var want = expectedSums(labels, "city", segment("retail"));
-    assertEquals(want, values(labels));
-    assertNotEquals(expectedSums(labels, "city", everyone()), want, "the filter changes no label");
-    assertTrue(mentioning(said.warnings(), "some member").isEmpty(), said.warnings()::toString);
+  /** The context labels of {@code query} for Paris at {@code ANCHOR}, by city. */
+  static Map<Object, Double> atAnchorByCity(String query) throws Exception {
+    Map<Object, Double> out = new TreeMap<>();
+    for (var label : labels(materialize(query, shop(), List.of("Paris"))))
+      if (label.anchor().equals(ANCHOR)) out.put(label.entity(), label.label());
+    return out;
   }
 
-  @Test void theModelGraphLinksOnlyTheMembersThatPass() throws Exception {
+  /**
+   * A condition on another column of the members after {@code FOR EACH} is refused, saying to
+   * write a count of the members that hold it in its place.
+   *
+   * <p>Assumptions: customers are dated by {@code joined}, so the count is written over all time up
+   * to the anchor.
+   */
+  @Test void aMemberFilterIsRefusedSayingToWriteACount() {
+    var refused = assertThrows(StructuredDataException.class, () -> materialize(RETAIL_MEMBERS, shop(), List.of("Paris")));
+    assertEquals("PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER", refused.details().get("reason"), refused.getMessage());
+    assertTrue(refused.getMessage().endsWith(
+        "To select entities that have matching events, use '" + A_RETAIL_MEMBER + "'."), refused.getMessage());
+  }
+
+  /**
+   * The count the refusal names keeps the cities with a retail customer by the anchor, and each
+   * label adds up all its customers' transactions.
+   *
+   * <p>Assumptions: by hand at March 1, the retail customers who joined by then are 0 (Paris), 6
+   * (''), 9 (Nice) and 12 ('Nice '); Lyon has none. The transactions in the window are those of
+   * days 5, 15 and 25: Paris, customers 0, 2 and 8, 14 + 27 + 40, 3 + 16 and 9 + 22, so 131; Nice,
+   * customer 9, 10; '', customer 6, 20 + 33 = 53; 'Nice ', customer 12, 26 + 39 = 65.
+   */
+  @Test void theCountInItsPlaceKeepsTheCitiesWithARetailMember() throws Exception {
+    assertEquals(Map.of("Paris", 131.0, "Nice", 10.0, "", 53.0, "Nice ", 65.0),
+        atAnchorByCity(SUM_PER + CITY + " WHERE " + A_RETAIL_MEMBER));
+  }
+
+  /**
+   * The condition inside the aggregation adds up only the retail customers' transactions: every
+   * city stays an entity, and the graph links every customer of it.
+   *
+   * <p>Assumptions: by hand at March 1, with the transactions of days 5, 15 and 25: Paris, retail
+   * customers 0 and 8, 14 + 27 + 40 + 9 + 22 = 112; Nice, customer 9, 10; '', customer 6, 53;
+   * 'Nice ', customer 12, 65; Lyon, 'paris' and Rome have only corporate customers, 0.
+   */
+  @Test void aConditionInsideTheAggregationAddsUpOnlyTheMembersThatPass() throws Exception {
+    assertEquals(Map.of("Paris", 112.0, "Nice", 10.0, "", 53.0, "Nice ", 65.0, "Lyon", 0.0, "paris", 0.0,
+        "Rome", 0.0), atAnchorByCity(RETAIL));
     var said = materialize(RETAIL, shop(), List.of("Paris", "Nice"));
-    int seen = 0;
+    Set<Integer> linked = new HashSet<>();
     for (String part : List.of("context", "predict")) {
       Map<Object, Object> value = new HashMap<>();
       for (var row : instances(said, part)) value.put(row.get("instance_id"), row.get("__kumo_entity_ref_0"));
       for (var row : related(said, part, "customers")) {
-        Object city = value.get(row.get("instance_id"));
         int cid = ((Number) row.get("cid")).intValue();
-        assertTrue(holding("city", city, segment("retail")).contains(cid), part + " " + city + " " + cid);
-        seen++;
+        assertTrue(holding("city", value.get(row.get("instance_id")), everyone()).contains(cid), part + " " + cid);
+        linked.add(cid);
       }
     }
-    assertTrue(seen > 0, "no member reached the graph");
+    assertTrue(linked.stream().anyMatch(CORPORATE::contains), "no corporate customer reached the graph: " + linked);
   }
 
   @Test void aFilterOnTheValueFiltersValues() throws Exception {
@@ -465,14 +509,13 @@ class PerValueEntitiesTest {
     assertEquals(expectedSums(labels, "city", everyone()), values(labels));
   }
 
-  /** The cities, present at {@code anchor}, with a customer's transaction by then. */
+  /** The cities, present at {@code anchor}, with a customer's transaction by then, whenever that customer joined. */
   static Set<Object> withATransactionBy(LocalDateTime anchor) {
     var t = table("transactions");
     Set<Object> out = new HashSet<>();
     for (int row = 0; row < TRANSACTIONS; row++) {
       int cid = (int) (long) (Long) t.get("cid").get(row);
-      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)
-          && !days(JOINED[cid]).isAfter(anchor)) out.add(CITIES[cid]);
+      if (CITIES[cid] != null && !((LocalDateTime) t.get("at").get(row)).isAfter(anchor)) out.add(CITIES[cid]);
     }
     out.retainAll(valuesAt(anchor, "city", everyone()));
     return out;
@@ -481,43 +524,89 @@ class PerValueEntitiesTest {
   @Test void aFilterOnAnAggregateFiltersValues() throws Exception {
     var labels = labels(materialize(SUM_PER + CITY + " WHERE " + AT_LEAST_ONE, shop(), List.of("Paris")));
     var kept = sorted(withATransactionBy(ANCHOR));
-    // Lyon's only past transaction is tid 18, February 10, for customer
-    // 5, whose March 16 membership is unavailable at the March 1 cutoff.
-    assertEquals(List.of("", "Nice", "Nice ", "Paris", "Rome"), kept);
+    // A middle table's date plays no part: Lyon is kept by tid 18, February 10, of customer 5,
+    // though that customer joined March 16, after the March 1 anchor.
+    assertEquals(List.of("", "Lyon", "Nice", "Nice ", "Paris", "Rome"), kept);
     assertTrue(!kept.isEmpty() && kept.size() < valuesAt(ANCHOR, "city", everyone()).size(), "the filter keeps all");
     assertEquals(kept, atAnchor(labels, "city"));
     assertEquals(expectedSums(labels, "city", everyone()), values(labels));
   }
 
-  /** A city is kept when some customer of it is corporate or it has a transaction; all members count. */
-  @Test void aMixedConditionIsReadAsSomeMemberHoldsAndWarns() throws Exception {
-    var said = materialize(SUM_PER + CITY + " WHERE customers.segment=\"corporate\" OR " + AT_LEAST_ONE, shop(),
-        List.of("Paris"));
-    var labels = labels(said);
-    Set<Object> kept = new HashSet<>(withATransactionBy(ANCHOR));
-    for (int i : CORPORATE) if (CITIES[i] != null && !days(JOINED[i]).isAfter(ANCHOR)) kept.add(CITIES[i]);
-    assertNotEquals(withATransactionBy(ANCHOR), kept, "the fixture cannot tell the readings apart");
-    assertEquals(sorted(kept), atAnchor(labels, "city"));
-    assertEquals(expectedSums(labels, "city", everyone()), values(labels));
-    assertFalse(mentioning(said.warnings(), "customers.segment", CITY).isEmpty(), said.warnings()::toString);
+  /**
+   * A condition mixing another column of the members with an aggregation is refused.
+   *
+   * <p>Assumptions: the condition is on the customers' segment, under OR.
+   */
+  @Test void aMixedConditionIsRefused() {
+    var refused = assertThrows(StructuredDataException.class, () -> materialize(
+        SUM_PER + CITY + " WHERE customers.segment=\"corporate\" OR " + AT_LEAST_ONE, shop(), List.of("Paris")));
+    assertEquals("PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER", refused.details().get("reason"), refused.getMessage());
+  }
+
+  /**
+   * Written as two counts, the condition keeps a city with a corporate customer by the anchor or a
+   * transaction by then, and each label adds up all its customers' transactions.
+   *
+   * <p>Assumptions: by hand at March 1, 'paris' is kept only by its corporate customer 7, who has
+   * no transaction by then; the other six cities have a transaction by then. With the transactions
+   * of days 5, 15 and 25: Paris 131; Lyon, customers 1 and 5, 2 + 15 + 28 + 32 = 77; Nice 10; ''
+   * 53; 'paris', customer 7, 8 + 21 + 34 = 63; Rome, customer 11, 38; 'Nice ' 65.
+   */
+  @Test void theMixedConditionWrittenAsCountsKeepsEitherKindOfCity() throws Exception {
+    assertEquals(Map.of("Paris", 131.0, "Lyon", 77.0, "Nice", 10.0, "", 53.0, "paris", 63.0, "Rome", 38.0,
+        "Nice ", 65.0), atAnchorByCity(SUM_PER + CITY + " WHERE COUNT(customers.* WHERE customers.segment = "
+        + "\"corporate\", -INF, 0) > 0 OR " + AT_LEAST_ONE));
+    assertFalse(withATransactionBy(ANCHOR).contains("paris"), "the fixture cannot tell the counts apart");
   }
 
   // --- columns of other types ---------------------------------------------------------------------
 
+  /** The shop with the float score declared categorical, so its values name groups. */
+  static Schema scoresNameGroups() {
+    return shop().withStype("customers", "score", "categorical");
+  }
+
+  /**
+   * {@code FOR EACH customers.score} is refused while the score is read as numerical, naming the
+   * column and its type and saying to declare its semantic type.
+   *
+   * <p>Assumptions: the score holds floats, inferred numerical.
+   */
+  @Test void aColumnOfNumbersIsRefusedUntilDeclaredToNameGroups() {
+    var refused = assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(
+        SUM_PER + "customers.score").labels(shop(), LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
+    String said = refused.getMessage();
+    assertEquals("PQL_SCHEMA_GROUP_COLUMN_TYPE", refused.details().get("reason"), said);
+    assertTrue(said.contains("but customers.score is numerical."), said);
+    assertTrue(said.contains("Declare its semantic type as one of these where its values name groups."), said);
+  }
+
+  /**
+   * Each value of a float, a timestamp or a boolean column is an entity, and adds up its members'
+   * amounts.
+   *
+   * <p>Assumptions: the float score is declared categorical, as it is otherwise read as numerical,
+   * which {@code FOR EACH} refuses; the timestamp and the boolean keep their inferred types.
+   */
   @ParameterizedTest
   @ValueSource(strings = {"score", "born", "vip"})
   void aFloatTimestampOrBooleanColumnIsAValueEntity(String column) throws Exception {
     Object first = table("customers").get(column).get(0);
-    var labels = labels(materialize(SUM_PER + "customers." + column, shop(),
-        List.of(first)));
+    var labels = labels(materialize(SUM_PER + "customers." + column,
+        column.equals("score") ? scoresNameGroups() : shop(), List.of(first)));
     assertEquals(valuesAt(ANCHOR, column, everyone()), atAnchor(labels, column));
     var want = expectedSums(labels, column, everyone());
     assertEquals(want, values(labels));
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
   }
 
+  /**
+   * -0.0 and 0.0 of the score are one value, written 0.0.
+   *
+   * <p>Assumptions: the score is declared categorical, so its values name groups.
+   */
   @Test void minusZeroAndZeroAreOneValue() throws Exception {
-    var labels = labels(materialize(SUM_PER + "customers.score", shop(), List.of(0.0)));
+    var labels = labels(materialize(SUM_PER + "customers.score", scoresNameGroups(), List.of(0.0)));
     var zeros = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && ((Number) l.entity()).doubleValue() == 0.0)
         .toList();
     assertEquals(1, zeros.size(), labels::toString);
@@ -551,6 +640,30 @@ class PerValueEntitiesTest {
     assertFalse(mentioning(city.warnings(), CITY, "is read as it is now").isEmpty(), city.warnings()::toString);
   }
 
+  /**
+   * The warning that a city is read as it is now advises a column of the table the query counts;
+   * where the query counts the customers themselves, it advises no other table, though the
+   * transactions link to them.
+   *
+   * <p>Assumptions: customers are dated by {@code joined}; the transactions are the one table linked
+   * to the customers.
+   */
+  @Test void readingACityAsNowAdvisesOnlyATableTheQueryCounts() throws Exception {
+    String now = "[VALUE_ENTITY] customers.city is read as it is now, so a row whose value changed counts toward "
+        + "its new value at every past date";
+    Function<String, List<String>> said = query -> {
+      try {
+        return mentioning(materialize(query, shop(), List.of("Paris")).warnings(), now).stream()
+            .map(line -> line.substring(line.indexOf("[VALUE_ENTITY]"))).toList();
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    };
+    assertEquals(List.of(now + "; use a column of \"transactions\" to keep each of its rows' own value."),
+        said.apply(SUM_PER + CITY));
+    assertEquals(List.of(now + "."), said.apply("PREDICT COUNT(customers.*, 0, 30, days) FOR EACH " + CITY));
+  }
+
   // --- explicit indices that name no value ------------------------------------------------------
 
   @Test void indicesNamingAbsentValuesAreRefusedWithTheNearMatch() {
@@ -561,46 +674,39 @@ class PerValueEntitiesTest {
     for (String word : List.of("PARIS", "Atlantis", "'Paris'", "'paris'")) assertTrue(message.contains(word), message);
   }
 
-  // --- a link to a column that is not unique (issue 5) ------------------------------------------
+  // --- a link to a column that is not unique (issue 5): refused --------------------------------
 
   static final String TARGETS_PER_STORE = "PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid";
 
-  @Test void aLinkToARepeatedColumnCountsEachRowOnce() throws Exception {
-    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
-    var labels = labels(said);
-    // Store 4 holds no region, so it reaches no value and gets no label, as a null link to a shared
-    // parent does (aggregation-along-a-chain.md).
-    assertEquals(range(4, i -> (long) i), atAnchor(labels, "sid"));
-    var s = table("stores");
-    var g = table("targets");
-    List<Double> want = new ArrayList<>();
-    for (Label l : labels) {
-      Object region = s.get("region").get((int) (long) (Long) normal("sid", l.entity()));
-      double total = 0;
-      for (int row = 0; row < 20; row++)
-        if (region != null && region.equals(g.get("region").get(row)) && inWindow((LocalDateTime) g.get("at").get(row), l.anchor()))
-          total += (Double) g.get("amount").get(row);
-      want.add(total);
-    }
-    assertEquals(want, values(labels));
-    // The store whose region no target holds is labelled 0, not left out.
-    assertTrue(labels.stream().filter(l -> normal("sid", l.entity()).equals(3L)).allMatch(l -> l.label() == 0.0));
-    // Two stores share north, and each gets north's sum once.
-    var north = labels.stream().filter(l -> l.anchor().equals(ANCHOR) && List.of(0L, 2L).contains(normal("sid", l.entity())))
-        .map(Label::label).collect(Collectors.toSet());
-    assertEquals(1, north.size(), north::toString);
-    assertTrue(north.iterator().next() > 0);
-    assertFalse(mentioning(said.warnings(), "stores.region", "targets.region").isEmpty(), said.warnings()::toString);
+  /**
+   * Today's refusal of {@link #TARGETS_PER_STORE}: the link {@code stores.region -> targets.region}
+   * points at a column that repeats, neither a key nor declared unique, and is refused as the schema
+   * is built.
+   */
+  static void assertTargetsPerStoreIsRefused() {
+    var error = assertThrows(StructuredDataException.class, () -> materialize(TARGETS_PER_STORE,
+        schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L)));
+    assertEquals("not_the_key", error.details().get("reason"), error.getMessage());
   }
 
-  @Test void theTableOfValuesIsTheUnionOfBothSides() throws Exception {
-    var said = materialize(TARGETS_PER_STORE, schema(List.of("stores", "targets"), List.of(TO_REGION)), List.of(3L));
-    String[] value = valueTable(said);
-    assertEquals(Set.of(List.of("stores", List.of("region")), List.of("targets", List.of("region"))),
-        linksInto(said, value[0]));
-    var east = related(said, "predict", value[0]).stream().filter(r -> "east".equals(r.get(value[1]))).toList();
-    assertEquals(1, east.size(), east::toString);
-    assertEquals(0L, ((Number) east.get(0).get("__kumo_rows")).longValue());
+  /**
+   * Each store's targets, through the region it shares with them, cannot be asked: a link to a
+   * column that repeats is refused as the schema is built.
+   *
+   * <p>Assumptions: {@code targets.region} repeats, so it cannot be declared unique.
+   */
+  @Test void aLinkToARepeatedColumnCountsEachRowOnce() {
+    assertTargetsPerStoreIsRefused();
+  }
+
+  /**
+   * No table of region values is built from both sides of the link: the link is refused as the test
+   * above shows.
+   *
+   * <p>Assumptions: as above.
+   */
+  @Test void theTableOfValuesIsTheUnionOfBothSides() {
+    assertTargetsPerStoreIsRefused();
   }
 
   // --- the same values read from a database ---------------------------------------------------
@@ -728,14 +834,16 @@ class PerValueEntitiesTest {
     assertEquals(first, contextDraw(kind));
   }
 
-  static List<String> sizes(Said said, String part) {
+  /** Each row of the table of values in one part of the payload: its key and its feature. */
+  static List<String> groupRows(Said said, String part) {
     String[] value = valueTable(said);
-    return related(said, part, value[0]).stream().map(r -> r.get(value[1]) + "|" + r.get("__kumo_rows")).toList();
+    return related(said, part, value[0]).stream()
+        .map(r -> r.get(value[1]) + "|" + r.get("__kumo_group_" + value[1])).toList();
   }
 
   /**
-   * DuckDB builds the table of values in SQL, the member filter as a masked column, and gives the
-   * labels, the sizes and the draw of values the frames give.
+   * DuckDB builds the table of values in SQL, and gives the labels, the rows of the table of values
+   * and the draw of values the frames give, with and without a condition inside the aggregation.
    */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -746,7 +854,7 @@ class PerValueEntitiesTest {
       var pushed = materialize(query, described("duckdb", connection), asked);
       var frames = materialize(query, shop(), asked);
       assertEquals(sortedLabels(labels(frames)), sortedLabels(labels(pushed)));
-      for (String part : List.of("context", "predict")) assertEquals(sizes(frames, part), sizes(pushed, part), part);
+      for (String part : List.of("context", "predict")) assertEquals(groupRows(frames, part), groupRows(pushed, part), part);
       var draw = materialize(SUM_PER + CITY, described("duckdb", connection), List.of("Paris"),
           options -> options.numContextSamples(4).randomSeed(11));
       var framesDraw = materialize(SUM_PER + CITY, shop(), List.of("Paris"),

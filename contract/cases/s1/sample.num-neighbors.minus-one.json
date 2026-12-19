@@ -80,16 +80,16 @@
         "zone": null
       },
       "seed": null
-    },
-    "predict": {
-      "model": "kumo-relational"
     }
   },
   "expect": {
-    "outcome": "success",
-    "stage": "predict"
+    "outcome": "refusal",
+    "stage": "materialize",
+    "error": "StructuredDataError",
+    "code": "INVALID_REQUEST",
+    "message": "each hop of num_neighbors is a number of neighbors, zero or more, and one given is -1"
   },
-  "why": "Negative neighbor-count option through materialization and prediction, with the expected diagnostic checked across providers.",
+  "why": "num_neighbors=[-1] asks a negative hop size: refused INVALID_REQUEST at materialize, before anything is read, on every provider",
   "source": "Correctness case sample.num-neighbors.minus-one using the shop fixture.",
   "register": "P2I-4"
 }

@@ -41,8 +41,8 @@ use std::collections::BTreeSet;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef};
@@ -113,6 +113,9 @@ pub struct SampledLink {
     pub fkey: String,
     pub dst: String,
     pub pairs: Vec<(usize, usize)>,
+    /// The column of `dst` declared unique that the link points at; none
+    /// for a link to its key.
+    pub unique: Option<String>,
 }
 
 /// The values of one lagged target column (`__kumo_arl<k>__`), one
@@ -268,10 +271,12 @@ fn type_dtype(data_type: &DataType) -> Result<Dtype, CoreError> {
         DataType::Utf8 => Dtype::String,
         DataType::Boolean => Dtype::Bool,
         // A time of day is a timestamp column the reference's engine reads
-        // as holding no time: every cell null ([`cell`]).
-        DataType::Timestamp(_, None) | DataType::Time32(_) | DataType::Time64(_) => {
-            Dtype::TimestampMicros
-        }
+        // as holding no time: every cell null ([`cell`]). A date is the
+        // timestamp of its midnight, as frames hold it.
+        DataType::Timestamp(_, None)
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Time64(_) => Dtype::TimestampMicros,
         _ => return Err(sdm_engine::not_yet("wire_dtype")),
     })
 }
@@ -428,13 +433,38 @@ fn to_ns(value: i64, unit: TimeUnit, column: &str) -> Result<i64, CoreError> {
         TimeUnit::Microsecond => 1_000,
         TimeUnit::Nanosecond => 1,
     };
-    value.checked_mul(per).ok_or_else(|| {
-        CoreError::new(
-            Sentence::ColumnTimePastNanoseconds,
-            "a time is outside what nanoseconds since the epoch hold",
-        )
-        .with_field("column", Detail::text(column))
-    })
+    value
+        .checked_mul(per)
+        .ok_or_else(|| past_nanoseconds(column))
+}
+
+/// The refusal of a time in `column` past what nanoseconds since the
+/// epoch hold, the years 1677 to 2262, said by the column alone: one of
+/// the payload's own, the target's or a link target's, of no table.
+fn past_nanoseconds(column: &str) -> CoreError {
+    CoreError::new(
+        Sentence::PayloadTimePastNanoseconds,
+        "a time is outside what nanoseconds since the epoch hold",
+    )
+    .with_field("column", Detail::text(column))
+}
+
+/// [`past_nanoseconds`] in `table`'s column `column`, said by both.
+pub fn table_past_nanoseconds(table: &str, column: &str) -> CoreError {
+    in_table(past_nanoseconds(column), table)
+}
+
+/// `error`, met writing a cell of `table`, naming the table: a time past
+/// what nanoseconds hold then said by its table and column.
+fn in_table(error: CoreError, table: &str) -> CoreError {
+    let error = error.with_field("table", Detail::text(table));
+    if error.sentence != Sentence::PayloadTimePastNanoseconds {
+        return error;
+    }
+    CoreError {
+        sentence: Sentence::ColumnTimePastNanoseconds,
+        ..error
+    }
 }
 
 /// Row `row` of `array`, written under its column's wire dtype `dtype`.
@@ -475,6 +505,14 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
                 TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row),
             };
             Ok(Value::Text(iso_microseconds(to_ns(value, *unit, column)?)))
+        }
+        DataType::Date32 => {
+            let seconds = i64::from(array.as_primitive::<Date32Type>().value(row)) * 86_400;
+            Ok(Value::Text(iso_microseconds(to_ns(
+                seconds,
+                TimeUnit::Second,
+                column,
+            )?)))
         }
         // A time of day, which the reference's engine reads as no time.
         DataType::Time32(_) | DataType::Time64(_) => Ok(Value::Null),
@@ -1057,10 +1095,8 @@ fn build_mode(
         .iter()
         .enumerate()
         .map(|(at, row)| match row {
-            Some(row) => cell(key_array, *row, &reference, reference_dtype).map_err(|e| {
-                e.with_field("table", Detail::text(INSTANCE_TABLE))
-                    .with_field("row", count(at))
-            }),
+            Some(row) => cell(key_array, *row, &reference, reference_dtype)
+                .map_err(|e| in_table(e, INSTANCE_TABLE).with_field("row", count(at))),
             None => Ok(Value::Null),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1206,8 +1242,7 @@ fn build_mode(
             }
             let key = table.primary_key.as_deref() == Some(name.as_str());
             frame.columns.push(
-                sampled_column(name, column, &rows, key)
-                    .map_err(|e| e.with_field("table", Detail::text(&table.name)))?,
+                sampled_column(name, column, &rows, key).map_err(|e| in_table(e, &table.name))?,
             );
         }
         let mut stypes = vec![(INSTANCE_ID.to_owned(), Stype::Id)];
@@ -1274,7 +1309,9 @@ fn build_mode(
         if link.pairs.is_empty() {
             continue;
         }
-        let dst_key = frames[dst].2.clone();
+        // A link to a column declared unique keeps that column's values
+        // and names it; any other is written as its parent's key.
+        let dst_key = link.unique.clone().unwrap_or_else(|| frames[dst].2.clone());
         let (dst_rows, key_cells, key_dtype) = {
             let column = frames[dst]
                 .1
@@ -1552,8 +1589,35 @@ fn build_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{decimal_float, iso_microseconds};
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+    use sdm_contract::{Detail, ErrorCode, Sentence};
+
+    use super::{Dtype, TARGET, cell, decimal_float, in_table, iso_microseconds};
     use sdm_wire::json::Value;
+
+    /// A time past what nanoseconds hold is said by its column alone in a
+    /// cell of no table, as the target's, and by its table and column once
+    /// its cell's table is named.
+    ///
+    /// Assumptions:
+    /// - 2400-01-01 is 157,054 days after the epoch (430 years, 104 of them
+    ///   leap), 13,569,465,600,000,000 microseconds.
+    #[test]
+    fn a_time_past_nanoseconds_names_its_table_where_its_cell_has_one() {
+        let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            13_569_465_600_000_000,
+        ]));
+        let refused = cell(&far, 0, TARGET, Dtype::TimestampMicros).unwrap_err();
+        assert_eq!(refused.sentence, Sentence::PayloadTimePastNanoseconds);
+        assert_eq!(refused.fields.get("table"), None);
+        let named = in_table(refused, "orders");
+        assert_eq!(named.sentence, Sentence::ColumnTimePastNanoseconds);
+        assert_eq!(named.code, ErrorCode::ValueOutOfRange);
+        assert_eq!(named.fields["table"], Detail::text("orders"));
+        assert_eq!(named.fields["column"], Detail::text(TARGET));
+    }
 
     #[test]
     fn times_are_written_as_the_reference_writes_them() {

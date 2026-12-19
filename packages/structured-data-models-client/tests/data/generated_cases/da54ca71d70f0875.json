@@ -3,14 +3,35 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "Nice"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "paris"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "Nice"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 2.0}],
+     [{"type": "str", "value": "paris"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 3.0}],
+     [{"type": "str", "value": "Nice"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 6.0}],
+     [{"type": "str", "value": "paris"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "Lyon"}, {"type": "float", "value": 3.0}],
+     [{"type": "str", "value": "Nice"}, {"type": "float", "value": 4.0}],
+     [{"type": "str", "value": "Paris"}, {"type": "float", "value": 7.0}],
+     [{"type": "str", "value": "paris"}, {"type": "float", "value": 0.0}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {
@@ -65,7 +86,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-value_time-date-count-float-numerical-nulls-0..30-where-key-duckdb-s0",
- "query": "PREDICT COUNT(facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.city",
+ "query": "PREDICT COUNT(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.* WHERE facts.fid > 20, 0, 30, days) FOR EACH brands.city",
  "settings": {
   "depth": "1",
   "diamond": "False",

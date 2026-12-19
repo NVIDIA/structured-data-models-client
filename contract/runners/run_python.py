@@ -327,8 +327,8 @@ def _cut(document: Any, lists: Any) -> Any:
 def _indices(given: dict[str, Any]) -> str | None:
     r"""An entity key is a JSON integer literal of any size, or a string,
     in ``indices`` and ``candidates`` alike; ``top_k`` and ``fail_call``
-    are integers (``rows_per_call`` and ``lag_timesteps`` are passed as
-    written, whatever they are).
+    are integers (``rows_per_call``, ``max_groups`` and ``lag_timesteps``
+    are passed as written, whatever they are).
 
     JSON Schema counts ``1.0`` as an integer; ``json`` reads it as a float,
     and a bool is no index either, so the type read is checked too, as
@@ -4336,6 +4336,7 @@ def _materialize_arguments(spec: dict[str, Any]) -> dict[str, Any]:
         arguments['top_k'] = spec['top_k']
     for key in (
         'rows_per_call',
+        'max_groups',
         'lag_timesteps',
         # The quickstart's context size.
         'num_context_samples',
@@ -4362,24 +4363,41 @@ SAMPLING_OPTIONS = (
 )
 
 
-def _from_source_arguments(spec: dict[str, Any]) -> dict[str, Any]:
-    r"""``Schema.from_source``'s keyword arguments, each relationship as a
-    ``Relationship``."""
+def _relationship(link: dict[str, Any]) -> Any:
+    r"""A case's relationship as a ``Relationship``: its four fields, or
+    its column pairs."""
     from sdm_client import Relationship
 
+    if 'columns' in link:
+        return Relationship(
+            link['source_table'], link['columns'], link['target_table']
+        )
+    return Relationship(**link)
+
+
+def _key(key: Any) -> Any:
+    r"""A case's key as the client takes it: a list of columns as a tuple."""
+    return tuple(key) if isinstance(key, list) else key
+
+
+def _from_source_arguments(spec: dict[str, Any]) -> dict[str, Any]:
+    r"""``Schema.from_source``'s keyword arguments, each relationship as a
+    ``Relationship`` and each key of several columns as a tuple."""
     arguments = copy.deepcopy(spec)
     if 'relationships' in arguments:
         arguments['relationships'] = [
-            Relationship(**link) for link in arguments['relationships']
+            _relationship(link) for link in arguments['relationships']
         ]
+    if isinstance(arguments.get('primary_keys'), dict):
+        arguments['primary_keys'] = {
+            table: _key(key) for table, key in arguments['primary_keys'].items()
+        }
     return arguments
 
 
 def _edit(schema: Any, edits: list[dict[str, Any]]) -> None:
     r"""The case's edits to the schema, in order (a
     key, a time column, a meaning and the relationships set)."""
-    from sdm_client import Relationship
-
     for edit in edits:
         op = edit['op']
         if op == 'clear_time_column':
@@ -4387,14 +4405,14 @@ def _edit(schema: Any, edits: list[dict[str, Any]]) -> None:
         elif op == 'delete_column':
             del schema[edit['table']][edit['column']]
         elif op == 'set_primary_key':
-            schema[edit['table']].primary_key = edit['column']
+            schema[edit['table']].primary_key = _key(edit['column'])
         elif op == 'set_time_column':
             schema[edit['table']].time_column = edit['column']
         elif op == 'set_stype':
             schema[edit['table']][edit['column']].stype = edit['stype']
         else:
             schema.relationships = [
-                Relationship(**link) for link in edit['relationships']
+                _relationship(link) for link in edit['relationships']
             ]
 
 
@@ -4434,15 +4452,26 @@ def presented(schema: Any, described: Any = None) -> list[str]:
                 built._stype_before_key != column['stype_before_key']
             ):
                 found.append(f'{table["name"]}.{column["name"]}: its meaning')
-    links = [
-        [
-            {'table': link.source_table, 'column': link.source_column},
-            {'table': link.target_table, 'column': link.target_column},
-        ]
-        for link in schema.relationships
-    ]
+    links, several = [], []
+    for link in schema.relationships:
+        if isinstance(link.source_column, str):
+            links.append(
+                [
+                    {'table': link.source_table, 'column': link.source_column},
+                    {'table': link.target_table, 'column': link.target_column},
+                ]
+            )
+            continue
+        pairs = link.source_column.items()
+        several.append(
+            [{'table': link.source_table, 'column': s} for s, _ in pairs]
+            + [{'table': link.target_table, 'column': t} for _, t in pairs]
+        )
     if links != described['links']:
         found.append('the links')
+    inference = described.get('inference') or {}
+    if several != inference.get('composite_links', []):
+        found.append('the links of several columns')
     return found
 
 
@@ -4493,7 +4522,8 @@ def _schema_projection(schema: Any) -> dict[str, Any]:
     r"""The public ``Schema``: each table's columns with their dtype and
     stype, its key, time column and duplicate-key count, and its
     relationships, each as source table and column, then target table and
-    column."""
+    column; a link of several columns as source table, its pairs, and
+    target table."""
     tables = []
     for name, table in schema.tables.items():
         key = table.primary_key
@@ -4518,6 +4548,8 @@ def _schema_projection(schema: Any) -> dict[str, Any]:
             link.target_table,
             link.target_column,
         ]
+        if isinstance(link.source_column, str)
+        else [link.source_table, dict(link.source_column), link.target_table]
         for link in schema.relationships
     ]
     return {'tables': tables, 'links': links}

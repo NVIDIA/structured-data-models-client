@@ -83,6 +83,12 @@ const IDENTIFIERS: &[&str] = &[
     // reads there (`Relation::derived_time`, contract 88).
     "link",
     "read",
+    // A group's membership relation: the summed table's date column, and
+    // each step's column of the rows so far and of the table it reaches
+    // (`Relation::membership`).
+    "time",
+    "from",
+    "to",
 ];
 
 /// The reviewed exceptions of contract v28: a

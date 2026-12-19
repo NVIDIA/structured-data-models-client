@@ -45,7 +45,7 @@ fn holds_packed_date(query: &str) -> bool {
 fn is_packed_refusal(answer: &Answer) -> bool {
     matches!(
         answer,
-        Answer::Error { kind, code, fields }
+        Answer::Error { kind, code, fields, .. }
             if kind == "invalid_request"
                 && code == "INVALID_REQUEST"
                 && fields.get("operation").map(String::as_str) == Some("validate_query")

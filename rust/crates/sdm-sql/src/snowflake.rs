@@ -153,6 +153,9 @@ impl SqlDialect for Snowflake {
             fallback: None,
             derived_relations: true,
             grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            grouped_parts: true,
             derived_times: true,
             join_paths: true,
             // The sample's size is its own `n ROWS`.

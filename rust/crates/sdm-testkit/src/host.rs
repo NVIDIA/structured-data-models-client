@@ -33,7 +33,7 @@ use std::sync::Arc;
 use duckdb::arrow::array::{ArrayRef, RecordBatch};
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::{Field, Schema};
-use sdm_contract::data::{AttachmentId, ProviderChoice};
+use sdm_contract::data::{AttachmentId, ProviderCapabilities, ProviderChoice};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
     DescribeSource, EditSchema, ForecastStep, GivenCandidate, HeldSchema, Materialize, Operation,
@@ -78,6 +78,13 @@ pub struct Observed {
     /// `materialize`'s request state, when it gave one: kept apart from
     /// the answer, which a later `predict` replaces.
     pub materialized: Option<Value>,
+    /// A forecast's later steps, as `materialize` attached them: each
+    /// step's payload, each number as its text, in step order. Written by
+    /// no observation.
+    pub forecast: Vec<Value>,
+    /// What `materialize` resolved of the query (`QueryFacts`), as JSON,
+    /// when it said; written by no observation.
+    pub facts: Option<Value>,
     /// `validate_query`'s acceptance where the call went on past it (off
     /// DuckDB): kept apart from the answer, which a later
     /// `materialize` replaces, as python-core records both.
@@ -124,14 +131,18 @@ pub enum Answer {
     /// each number as its text, the model and call id the endpoint named,
     /// its metadata, and the result's columns and rows.
     Predicted(Value),
-    /// A core error's kind and code, as the contract spells them, and its
+    /// A core error's kind and code, as the contract spells them, its
     /// text fields by name (`operation` and `rule` for a refusal of a rule
-    /// not ported), which the refusal maps read; the observation
-    /// records the kind and code.
+    /// not ported), which the refusal maps read, and its refusal reason,
+    /// where it has one; the observation records the kind and code.
     Error {
         kind: String,
         code: String,
         fields: BTreeMap<String, String>,
+        refusal_reason: Option<String>,
+        /// The sentence a host words the refusal by; none for one this
+        /// host makes itself.
+        sentence: Option<String>,
     },
 }
 
@@ -150,9 +161,25 @@ impl Answer {
     }
 }
 
+thread_local! {
+    /// The memory a test's runs say their process may still take
+    /// ([`held_to`]); none by default.
+    static HELD_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// `run`, every run it starts saying its process may still take
+/// `available` bytes, as a host reading its control group says.
+pub fn held_to<T>(available: u64, run: impl FnOnce() -> T) -> T {
+    HELD_TO.with(|held| held.set(Some(available)));
+    let done = run();
+    HELD_TO.with(|held| held.set(None));
+    done
+}
+
 /// This host's facts: the clock now, no local zone, no lookup roots (the
-/// core's bundled zone database), and the platform's own `strftime` year
-/// padding, which macOS's C library pads and glibc does not.
+/// core's bundled zone database), the platform's own `strftime` year
+/// padding, which macOS's C library pads and glibc does not, and no memory
+/// read, unless a test holds its runs to some ([`held_to`]).
 pub fn facts() -> Result<HostFacts> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -170,7 +197,12 @@ pub fn facts() -> Result<HostFacts> {
             strftime_pads_year: cfg!(target_os = "macos"),
         },
         date_literal_range: None,
-        memory: None,
+        memory: HELD_TO
+            .with(|held| held.get())
+            .map(|available| sdm_contract::facts::MemoryFact {
+                available,
+                read_from: sdm_contract::facts::MemoryReading::Cgroup,
+            }),
     })
 }
 
@@ -189,7 +221,8 @@ fn spelled(value: impl serde::Serialize) -> Result<String> {
     }
 }
 
-fn answer_of(error: &CoreError) -> Result<Answer> {
+/// `error` as a host reads it: its kind, code, text fields and reason.
+pub fn answer_of(error: &CoreError) -> Result<Answer> {
     let fields = error
         .fields
         .iter()
@@ -202,6 +235,8 @@ fn answer_of(error: &CoreError) -> Result<Answer> {
         kind: spelled(error.kind)?,
         code: spelled(error.code)?,
         fields,
+        refusal_reason: error.refusal_reason.map(spelled).transpose()?,
+        sentence: Some(spelled(error.sentence)?),
     })
 }
 
@@ -360,6 +395,8 @@ pub fn run_edited(case: &Case, bases: &Bases, edits: &[SchemaEdit]) -> Result<Ob
         fetches: vec![],
         described: None,
         materialized: None,
+        forecast: vec![],
+        facts: None,
         accepted: None,
         answer,
         warnings: vec![],
@@ -376,16 +413,6 @@ pub fn run_edited(case: &Case, bases: &Bases, edits: &[SchemaEdit]) -> Result<Ob
 /// the current one, which no host fact here places).
 fn written_back(pql: &str) -> String {
     sdm_host::normalized_query(pql).unwrap_or_else(|| pql.to_owned())
-}
-
-/// The schema this host holds ([`edits::held`]) with what inference
-/// recorded of it, as the Python host sends `validate_query` the schema it
-/// holds: the core reads the query's graph from it.
-fn held_for_query(description: &SourceDescription) -> HeldSchema {
-    HeldSchema {
-        inference: description.inference.clone(),
-        ..edits::held(description)
-    }
 }
 
 /// The days since 1970-01-01 of `date`, written `YYYY-MM-DD` (Howard
@@ -505,6 +532,7 @@ pub fn through_until(case: &Case, dialect: &str) -> Result<Case> {
             indices,
             anchor_time,
             seed: None,
+            tuples: None,
         });
     }
     if case.until == Until::Predict && core.predict.is_none() {
@@ -580,6 +608,10 @@ fn validate(
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Duck(&'a duckdb::Connection),
+    /// DuckDB through its kit, the provider declaring what is given in
+    /// place of what the kit declares: every request it does not declare is
+    /// the core's in-memory fallback's.
+    DuckDeclaring(&'a duckdb::Connection, &'a ProviderCapabilities),
     Sqlite(&'a Sqlite),
     Replay {
         answers: &'a Replay<'a>,
@@ -603,6 +635,10 @@ impl Source<'_> {
                 preserve_provider: true,
                 ..
             } => SqlSource::from_json(given)?,
+            Source::DuckDeclaring(_, declared) => {
+                let built = SqlSource::from_json(given)?;
+                return Ok((ProviderChoice::new(declared.clone()), Some(built)));
+            }
             Source::Sqlite(_) => SqlSource::of(Database::Sqlite.name()),
             Source::Replay { .. } => SqlSource::of(Database::Postgres.name()),
             Source::Memory(memory, _) => {
@@ -664,6 +700,22 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
     if bases.get(&case.input.base).is_none() {
         bail!("{}: unknown base", case.id);
     }
+    on_sqlite(case, repository, |source| {
+        let mut log = DriverLog::default();
+        let mut observed = describe_on(case, spec, Source::Sqlite(source), &mut log, &edits)?;
+        observed.driver = Some(log.record(&source.logged()));
+        Ok(observed)
+    })
+}
+
+/// `run` over `case`'s base and setup loaded into a new SQLite file by the
+/// contract loader ([`crate::sqlite::load`], run from `repository`), the
+/// file removed after.
+fn on_sqlite<T>(
+    case: &Case,
+    repository: &std::path::Path,
+    run: impl FnOnce(&Sqlite) -> Result<T>,
+) -> Result<T> {
     let directory = std::env::temp_dir().join(format!(
         "sdm-case-{}-{}",
         std::process::id(),
@@ -673,7 +725,7 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
             .unwrap_or_default()
     ));
     std::fs::create_dir_all(&directory)?;
-    let loaded = (|| -> Result<Observed> {
+    let loaded = (|| -> Result<T> {
         // What the loader reads of the case: its base and setup.
         let input = directory.join("case.json");
         std::fs::write(
@@ -689,13 +741,191 @@ pub fn run_sqlite(case: &Case, bases: &Bases, repository: &std::path::Path) -> R
         let file = directory.join("case.sqlite");
         crate::sqlite::load(repository, &input, &file)?;
         let source = Sqlite::open(&file)?;
-        let mut log = DriverLog::default();
-        let mut observed = describe_on(case, spec, Source::Sqlite(&source), &mut log, &edits)?;
-        observed.driver = Some(log.record(&source.logged()));
-        Ok(observed)
+        run(&source)
     })();
     std::fs::remove_dir_all(&directory).ok();
     loaded
+}
+
+/// `case`'s `describe_source`, then the labels operation of `call` (the
+/// call the clients' `labels` sends, as JSON) over the same source: DuckDB,
+/// or, where `sqlite` names the repository, the case's data loaded into
+/// SQLite as [`run_sqlite`] loads it. The labels' rows, or the run's
+/// answer where it gave none.
+pub fn labels_on(
+    case: &Case,
+    bases: &Bases,
+    sqlite: Option<&std::path::Path>,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    match sqlite {
+        None => {
+            let connection = database(case, bases)?;
+            labels_over(case, Source::Duck(&connection), call)
+        }
+        Some(repository) => {
+            let case = &through_until(case, Database::Sqlite.name())?;
+            on_sqlite(case, repository, |source| {
+                labels_over(case, Source::Sqlite(source), call)
+            })
+        }
+    }
+}
+
+/// [`labels_on`], with what the host saw: the warnings the run gave, and
+/// each fetch, the description's first.
+pub fn labels_observed_on(
+    case: &Case,
+    bases: &Bases,
+    sqlite: Option<&std::path::Path>,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed)> {
+    match sqlite {
+        None => {
+            let connection = database(case, bases)?;
+            labels_observed(case, Source::Duck(&connection), call)
+                .map(|(labels, observed, _)| (labels, observed))
+        }
+        Some(repository) => {
+            let case = &through_until(case, Database::Sqlite.name())?;
+            on_sqlite(case, repository, |source| {
+                labels_observed(case, Source::Sqlite(source), call)
+                    .map(|(labels, observed, _)| (labels, observed))
+            })
+        }
+    }
+}
+
+/// [`labels_observed_on`] over the minimal non-SQL provider holding the
+/// case's data, as [`run_memory`] copies it, through `root`.
+pub fn labels_observed_memory(
+    case: &Case,
+    bases: &Bases,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed)> {
+    let memory = Memory::from_duckdb(&database(case, bases)?)?;
+    labels_observed(case, Source::Memory(&memory, root), call)
+        .map(|(labels, observed, _)| (labels, observed))
+}
+
+/// [`labels_on`] over `memory`, the minimal non-SQL provider holding the
+/// case's data as a test built it, with what it declares.
+pub fn labels_on_memory(
+    case: &Case,
+    memory: &Memory,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    labels_over(case, Source::Memory(memory, root), call)
+}
+
+/// The case's data copied into the minimal non-SQL provider, as
+/// [`run_memory`] copies it: for [`labels_on_memory`].
+pub fn memory_of(case: &Case, bases: &Bases) -> Result<Memory> {
+    Memory::from_duckdb(&database(case, bases)?)
+}
+
+/// [`labels_on`] on DuckDB, the provider declaring `declared` in place of
+/// what its kit declares ([`run_declaring`]).
+pub fn labels_declaring(
+    case: &Case,
+    bases: &Bases,
+    declared: &ProviderCapabilities,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    let connection = database(case, bases)?;
+    labels_over(case, Source::DuckDeclaring(&connection, declared), call)
+}
+
+/// [`labels_on`] on DuckDB, the provider declaring `declared` where given
+/// ([`run_declaring`]), with each fetch the labels run asked, as
+/// [`Observed::fetches`] records them.
+pub fn labels_fetched(
+    case: &Case,
+    bases: &Bases,
+    declared: Option<&ProviderCapabilities>,
+    call: &Value,
+) -> Result<(Vec<Value>, std::result::Result<RecordBatch, Answer>)> {
+    let connection = database(case, bases)?;
+    let source = match declared {
+        Some(declared) => Source::DuckDeclaring(&connection, declared),
+        None => Source::Duck(&connection),
+    };
+    labels_observed(case, source, call)
+        .map(|(labels, mut observed, described)| (observed.fetches.split_off(described), labels))
+}
+
+/// [`labels_on`] over `source`.
+fn labels_over(
+    case: &Case,
+    source: Source<'_>,
+    call: &Value,
+) -> Result<std::result::Result<RecordBatch, Answer>> {
+    Ok(labels_observed(case, source, call)?.0)
+}
+
+/// [`labels_over`], with what the host saw ([`labels_observed_on`]), and
+/// how many of its fetches are the description's, which come first.
+fn labels_observed(
+    case: &Case,
+    source: Source<'_>,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed, usize)> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let mut described_only = case.clone();
+    if let Some(core) = described_only.core.as_mut() {
+        core.materialize = None;
+        core.predict = None;
+    }
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
+    let described_fetches = observed.fetches.len();
+    let Answer::Described(described) = &observed.answer else {
+        return Ok((Err(observed.answer.clone()), observed, described_fetches));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, kit) = source
+        .provider(&spec.provider)
+        .map_err(|error| anyhow!("{}: core.describe_source.provider: {error}", case.id))?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+            provider,
+            schema: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+    ]);
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok((Err(error_of(&refused)?), observed, described_fetches)),
+    };
+    let labels = match drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)? {
+        Err(answer) => Err(answer),
+        Ok(OperationResult::Labels(rows)) => {
+            let Ok(Some(Attachment::Arrow(data))) = handle.take_attachment(rows.data) else {
+                bail!("{}: the labels are not attached", case.id);
+            };
+            Ok(concat_batches(&data.schema, &data.batches)?)
+        }
+        Ok(_) => bail!("{}: labels answered another operation", case.id),
+    };
+    Ok((labels, observed, described_fetches))
 }
 
 /// Runs `case` on Postgres as [`run`] runs it on DuckDB, each fetch
@@ -849,6 +1079,127 @@ pub fn run_memory_over(case: &Case, memory: &Memory, root: &CompositionRoot) -> 
     )
 }
 
+/// Runs `case`'s `describe_source` over its base copied into the minimal
+/// non-SQL provider, as [`run_memory`] does, then `labels_source` over the
+/// schema described, `call` the labels call (`LabelsCall`), as the Python
+/// host makes them for `PredictiveQuery.labels`: the warnings both gave,
+/// and the run's result or the core's error.
+pub fn labels_memory(
+    case: &Case,
+    bases: &Bases,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<(Vec<Value>, std::result::Result<OperationResult, Answer>)> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: reads no data (names no describe_source)", case.id);
+    };
+    let memory = Memory::from_duckdb(&database(case, bases)?)?;
+    let source = Source::Memory(&memory, root);
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(case, spec, source, &mut log, &[])?;
+    let Answer::Described(described) = &observed.answer else {
+        return Ok((observed.warnings, Err(observed.answer)));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, _) = source.provider(&spec.provider)?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+            provider,
+            schema: AttachmentId(1),
+            input: AttachmentId(2),
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+    ]);
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok((observed.warnings, Err(error_of(&refused)?))),
+    };
+    let outcome = drive(case, &handle, source, None, &mut observed, &mut log)?;
+    Ok((observed.warnings, outcome))
+}
+
+/// `case`'s `describe_source` on DuckDB, then the examples route of `call`
+/// over the same source, `context` and `predict` the caller's examples, as
+/// the clients' `materialize_examples` sends them: the warnings the route
+/// gave, and its result or the core's error.
+pub fn examples_on(
+    case: &Case,
+    bases: &Bases,
+    call: &sdm_contract::examples::ExampleCall,
+    context: &RecordBatch,
+    predict: &RecordBatch,
+) -> Result<(Vec<Value>, std::result::Result<OperationResult, Answer>)> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let connection = database(case, bases)?;
+    let source = Source::Duck(&connection);
+    let mut described_only = case.clone();
+    if let Some(core) = described_only.core.as_mut() {
+        core.materialize = None;
+        core.predict = None;
+    }
+    let mut log = DriverLog::default();
+    let mut observed = describe_on(&described_only, spec, source, &mut log, &[])?;
+    let Answer::Described(described) = &observed.answer else {
+        return Ok((observed.warnings, Err(observed.answer)));
+    };
+    let schema: SourceDescription = serde_json::from_value(described.clone())
+        .map_err(|_| anyhow!("{}: the description is not a SourceDescription", case.id))?;
+    let (provider, kit) = source.provider(&spec.provider)?;
+    let start = ControlMessage::Start(Box::new(StartRun {
+        contract: CONTRACT_VERSION,
+        facts: facts()?,
+        operation: Operation::MaterializeExamples(sdm_contract::examples::MaterializeExamples {
+            source: sdm_contract::examples::ExampleSource::Sql {
+                provider: Box::new(provider),
+                schema: AttachmentId(1),
+            },
+            input: AttachmentId(2),
+            context: AttachmentId(3),
+            predict: AttachmentId(4),
+            inference: None,
+        }),
+    }));
+    let message = encode(&start).map_err(|_| anyhow!("{}: its start does not encode", case.id))?;
+    let rows = |batch: &RecordBatch| {
+        Attachment::Arrow(ArrowData::new(batch.schema(), vec![batch.clone()]))
+    };
+    let attachments = BTreeMap::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&edits::held(&schema))?),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(call)?),
+        ),
+        (AttachmentId(3), rows(context)),
+        (AttachmentId(4), rows(predict)),
+    ]);
+    // The route's own warnings, apart from the description's.
+    observed.warnings.clear();
+    let handle = match HostRun::start(&source.root(), &message, attachments) {
+        Ok(handle) => handle,
+        Err(refused) => return Ok((observed.warnings, Err(error_of(&refused)?))),
+    };
+    let outcome = drive(case, &handle, source, kit.as_ref(), &mut observed, &mut log)?;
+    Ok((observed.warnings, outcome))
+}
+
 /// What the driver ran for a replayed fetch, recorded as run: each
 /// statement the recording names on the fetch's own cursor, the last with
 /// this host's read of the answer replayed (or its failure), as the DuckDB
@@ -977,7 +1328,8 @@ fn drive(
                                 }
                                 fetches.push(fetched);
                                 Ok(match source {
-                                    Source::Duck(connection) => {
+                                    Source::Duck(connection)
+                                    | Source::DuckDeclaring(connection, _) => {
                                         duck::run_plan(connection, fetch.plan, fetch.keys, log)
                                     }
                                     Source::Sqlite(source) => {
@@ -1020,6 +1372,27 @@ fn drive(
             ),
         }
     }
+}
+
+/// [`run`] on DuckDB, the provider declaring `declared` in place of what
+/// its kit declares, as a source answering only some requests itself does.
+pub fn run_declaring(
+    case: &Case,
+    bases: &Bases,
+    declared: &ProviderCapabilities,
+) -> Result<Observed> {
+    let Some(spec) = case.core.as_ref().and_then(|c| c.describe_source.as_ref()) else {
+        bail!("{}: names no describe_source", case.id);
+    };
+    let connection = database(case, bases)?;
+    let mut log = DriverLog::default();
+    describe_on(
+        case,
+        spec,
+        Source::DuckDeclaring(&connection, declared),
+        &mut log,
+        &[],
+    )
 }
 
 /// `describe_source` over the case's DuckDB base, each fetch answered by
@@ -1089,6 +1462,8 @@ fn describe_on(
         fetches: Vec::new(),
         described: None,
         materialized: None,
+        forecast: Vec::new(),
+        facts: None,
         accepted: None,
         answer: Answer::Validated(false),
         warnings: Vec::new(),
@@ -1165,7 +1540,7 @@ fn describe_on(
     {
         Some(ValidateQueryInput {
             profile: json!({"name": "RELATIONAL", "model": null}),
-            schema: serde_json::to_value(held_for_query(&schema))?,
+            schema: serde_json::to_value(edits::held(&schema))?,
         })
     } else {
         None
@@ -1175,7 +1550,7 @@ fn describe_on(
         let given = if off_duckdb {
             described = ValidateQueryInput {
                 profile: validating.profile.clone(),
-                schema: serde_json::to_value(held_for_query(&schema))?,
+                schema: serde_json::to_value(edits::held(&schema))?,
             };
             &described
         } else {
@@ -1518,6 +1893,11 @@ fn materialize(
             Ok(None)
         }
         Ok(OperationResult::Materialize(materialized)) => {
+            observed.facts = materialized
+                .query
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?;
             let state = materialized.state;
             let bytes = |id| -> Result<Vec<u8>> {
                 match handle.take_attachment(id) {
@@ -1531,6 +1911,10 @@ fn materialize(
                 for step in steps {
                     later.push((step.step, bytes(step.payload)?, bytes(step.query)?));
                 }
+                observed.forecast = later
+                    .iter()
+                    .map(|(_, payload, _)| Ok(numbers_as_text(serde_json::from_slice(payload)?)))
+                    .collect::<Result<_>>()?;
                 forecast = Some(later);
             }
             let mut batches = None;
@@ -1613,7 +1997,10 @@ fn start_materialize(
                 .map_err(|_| anyhow!("{}: core.materialize.seed is not a seed", case.id))?,
         ),
     };
-    let column = column_of(&indices)?;
+    let column = match &spec.tuples {
+        Some(tuples) => Arc::clone(tuples),
+        None => column_of(&indices)?,
+    };
     let field = Field::new("indices", column.data_type().clone(), true);
     let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
     // What this host sends, as it encodes it, is what it records: the
@@ -1632,11 +2019,15 @@ fn start_materialize(
     };
     let query_bytes = serde_json::to_vec(&query)?;
     // The call's option values, as the client passes them (
-    // `Materialize.values`, `_rust/materialize.py`): the context size, none
-    // here, since the case format carries none, and of the options whose
-    // values the core reads, those the case's call gives: its inference
-    // options as written (for `base.adventureworks`).
-    let mut values = serde_json::Map::from_iter([("num_context_samples".to_owned(), Value::Null)]);
+    // `Materialize.values`, `_rust/materialize.py`): the context size the
+    // case gives, as written, or none, and of the options whose values the
+    // core reads, those the case's call gives: its inference options as
+    // written (for `base.adventureworks`).
+    let context_size = match &case.input.materialize.num_context_samples {
+        Some(written) => serde_json::from_str(&written.0)?,
+        None => Value::Null,
+    };
+    let mut values = serde_json::Map::from_iter([("num_context_samples".to_owned(), context_size)]);
     if let Some(options) = &case.input.materialize.inference_config {
         values.insert(
             "inference_config".to_owned(),
@@ -1689,11 +2080,28 @@ fn start_materialize(
                 kind: spelled(ErrorKind::InvalidRequest)?,
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "rows_per_call".to_owned())]),
+                refusal_reason: None,
+                sentence: None,
             };
             return Ok(None);
         };
         values_bytes.pop();
         values_bytes.extend_from_slice(format!(r#","rows_per_call":{sent}}}"#).as_bytes());
+    }
+    // `max_groups` as the case wrote it, passed as `rows_per_call` is.
+    if let Some(written) = &case.input.materialize.max_groups {
+        let Some(sent) = as_python_sends(&written.0)? else {
+            observed.answer = Answer::Error {
+                kind: spelled(ErrorKind::InvalidRequest)?,
+                code: spelled(ErrorCode::InvalidRequest)?,
+                fields: BTreeMap::from([("field".to_owned(), "max_groups".to_owned())]),
+                refusal_reason: None,
+                sentence: None,
+            };
+            return Ok(None);
+        };
+        values_bytes.pop();
+        values_bytes.extend_from_slice(format!(r#","max_groups":{sent}}}"#).as_bytes());
     }
     // A ranking's `top_k` as the case wrote it, whatever integer it
     // is, as the Python host hands the caller's value over: the core holds
@@ -1722,6 +2130,8 @@ fn start_materialize(
                 kind: spelled(ErrorKind::InvalidRequest)?,
                 code: spelled(ErrorCode::InvalidRequest)?,
                 fields: BTreeMap::from([("field".to_owned(), "lag_timesteps".to_owned())]),
+                refusal_reason: None,
+                sentence: None,
             };
             return Ok(None);
         };
@@ -1930,6 +2340,8 @@ pub fn materialize_repeatedly_holding(
             fetches: Vec::new(),
             described: None,
             materialized: None,
+            forecast: Vec::new(),
+            facts: None,
             accepted: None,
             answer: Answer::Validated(false),
             warnings: Vec::new(),

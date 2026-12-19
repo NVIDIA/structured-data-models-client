@@ -161,7 +161,7 @@ def test_what_the_core_does_not_describe_yet_is_refused_by_name(
         assert refused.value.details['rule'] == rule
     schema = Schema.from_source(
         DuckDBSource(_connection()),
-        primary_keys={'orders': ['order_id', 'user_id']},
+        primary_keys={'orders': ('order_id', 'user_id')},
     )
     assert tuple(schema['orders'].primary_key) == ('order_id', 'user_id')
 

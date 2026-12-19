@@ -157,7 +157,8 @@ public final class HostProviders {
         return true;
       }
       if (wire instanceof Map<?, ?> map) {
-        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("derived_time")) {
+        if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("membership")
+            || map.containsKey("derived_time")) {
           return true;
         }
         return map.values().stream().anyMatch(Adapter::namesTheCores);
@@ -212,6 +213,9 @@ public final class HostProviders {
     optional.put(
         "fallback_text_order", declared.fallbackTextOrder().map(HostProviders::named).orElse(null));
     optional.put("grouped_relations", declared.groupedRelations());
+    optional.put("group_memberships", declared.groupMemberships());
+    optional.put("group_member_reads", declared.groupMemberReads());
+    optional.put("grouped_parts", declared.groupedParts());
     optional.put("derived_times", declared.derivedTimes());
     optional.put("join_paths", declared.joinPaths());
     optional.put("derived_relations", declared.derivedRelations());
@@ -293,6 +297,9 @@ public final class HostProviders {
               (String) view.get("name"), Boolean.TRUE.equals(view.get("trust_expressions"))));
     }
     builder.groupedRelations(Boolean.TRUE.equals(wire.get("grouped_relations")));
+    builder.groupMemberships(Boolean.TRUE.equals(wire.get("group_memberships")));
+    builder.groupMemberReads(Boolean.TRUE.equals(wire.get("group_member_reads")));
+    builder.groupedParts(Boolean.TRUE.equals(wire.get("grouped_parts")));
     builder.derivedTimes(Boolean.TRUE.equals(wire.get("derived_times")));
     builder.joinPaths(Boolean.TRUE.equals(wire.get("join_paths")));
     builder.derivedRelations(Boolean.TRUE.equals(wire.get("derived_relations")));
@@ -623,7 +630,25 @@ public final class HostProviders {
             return new DataRequest.Masked((String) mask.get("column"), strings(mask.get("columns")),
                 filter((Map<String,Object>) mask.get("filter"), keys));
           }),
-          Optional.ofNullable(relation.get("derived_time")).map(d -> derivedTime((Map<String,Object>) d, keys)));
+          Optional.ofNullable(relation.get("derived_time")).map(d -> derivedTime((Map<String,Object>) d, keys)),
+          Optional.ofNullable(relation.get("membership")).map(m -> membership((Map<String,Object>) m, keys)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static DataRequest.Membership membership(Map<String,Object> wire, Function<Integer,ArrowReader> keys) {
+      var parts = new ArrayList<DataRequest.MembershipPart>();
+      for (Object item : (List<?>) wire.get("parts")) {
+        var part = (Map<String,Object>) item;
+        var steps = new ArrayList<DataRequest.MembershipStep>();
+        for (Object each : (List<?>) part.getOrDefault("steps", List.of())) {
+          var step = (Map<String,Object>) each;
+          steps.add(new DataRequest.MembershipStep((String) step.get("from"), relation(step.get("table"), keys),
+              (String) step.get("to")));
+        }
+        parts.add(new DataRequest.MembershipPart(steps, (String) part.get("column")));
+      }
+      return new DataRequest.Membership(relation(wire.get("summed"), keys), (String) wire.get("key"),
+          Optional.ofNullable((String) wire.get("time")), parts, strings(wire.get("columns")));
     }
 
     @SuppressWarnings("unchecked")
@@ -633,9 +658,15 @@ public final class HostProviders {
         var side = (Map<String,Object>) item;
         sides.add(new DataRequest.GroupedSide(relation(side.get("table"), keys), strings(side.get("columns")), Boolean.TRUE.equals(side.get("members"))));
       }
+      var parts = new ArrayList<DataRequest.GroupedPart>();
+      for (Object item : (List<?>) wire.getOrDefault("parts", List.of())) {
+        var part = (Map<String,Object>) item;
+        parts.add(new DataRequest.GroupedPart(Boolean.TRUE.equals(part.get("binary_order")),
+            Boolean.TRUE.equals(part.get("floats"))));
+      }
       return new DataRequest.Grouped(strings(wire.get("columns")), sides, optionalLong(wire.get("cutoff")),
           Optional.ofNullable((Map<String,Object>) wire.get("stored")).map(Values::read),
-          Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")));
+          Boolean.TRUE.equals(wire.get("binary_order")), Boolean.TRUE.equals(wire.get("floats")), parts);
     }
 
     @SuppressWarnings("unchecked")
@@ -823,6 +854,12 @@ public final class HostProviders {
         g.stored().ifPresent(v -> group.put("stored", Values.write(v)));
         if (g.binaryOrder()) group.put("binary_order", true);
         if (g.floats()) group.put("floats", true);
+        if (!g.parts().isEmpty()) group.put("parts", g.parts().stream().map(part -> {
+          var out = new LinkedHashMap<String,Object>();
+          if (part.binaryOrder()) out.put("binary_order", true);
+          if (part.floats()) out.put("floats", true);
+          return out;
+        }).toList());
         wire.put("group", group);
       });
       relation.mask().ifPresent(m -> wire.put("mask", Map.of("column", m.column(), "columns", m.columns(), "filter", writeFilter(m.filter(), sets))));
@@ -831,6 +868,20 @@ public final class HostProviders {
         time.put("column", d.column()); time.put("read", d.read()); time.put("reading", named(d.reading()));
         if (!d.steps().isEmpty()) time.put("steps", d.steps().stream().map(t -> Map.of("link", t.link(), "table", write(t.table(), sets), "key", t.key())).toList());
         wire.put("derived_time", time);
+      });
+      relation.membership().ifPresent(m -> {
+        var membership = new LinkedHashMap<String,Object>();
+        membership.put("summed", write(m.summed(), sets)); membership.put("key", m.key());
+        m.time().ifPresent(t -> membership.put("time", t));
+        membership.put("parts", m.parts().stream().map(part -> {
+          var out = new LinkedHashMap<String,Object>();
+          if (!part.steps().isEmpty()) out.put("steps", part.steps().stream().map(step -> Map.of(
+              "from", step.from(), "table", write(step.table(), sets), "to", step.to())).toList());
+          out.put("column", part.column());
+          return out;
+        }).toList());
+        membership.put("columns", m.columns());
+        wire.put("membership", membership);
       });
       return wire;
     }

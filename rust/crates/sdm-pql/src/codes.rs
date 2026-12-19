@@ -14,6 +14,16 @@ pub const SCHEMA_UNKNOWN_TABLE: &str = "PQL_SCHEMA_UNKNOWN_TABLE";
 pub const SCHEMA_UNKNOWN_COLUMN: &str = "PQL_SCHEMA_UNKNOWN_COLUMN";
 pub const SCHEMA_ENTITY_NOT_PRIMARY_KEY: &str = "PQL_SCHEMA_ENTITY_NOT_PRIMARY_KEY";
 pub const SCHEMA_WILDCARD_POSITION: &str = "PQL_SCHEMA_WILDCARD_POSITION";
+/// `FOR EACH` on a column whose semantic type is not an ID, a category or a
+/// time, so its values are no groups to predict for: no `codes.py`
+/// counterpart.
+pub const SCHEMA_GROUP_COLUMN_TYPE: &str = "PQL_SCHEMA_GROUP_COLUMN_TYPE";
+/// A group's paths that do not all start at one table: no `codes.py`
+/// counterpart.
+pub const SCHEMA_GROUP_PATHS_START: &str = "PQL_SCHEMA_GROUP_PATHS_START";
+/// `FOR EACH` on a column declared unique, each value one row: no `codes.py`
+/// counterpart.
+pub const SCHEMA_GROUP_UNIQUE_COLUMN: &str = "PQL_SCHEMA_GROUP_UNIQUE_COLUMN";
 pub const TARGET_EMPTY: &str = "PQL_TARGET_EMPTY";
 pub const TARGET_IS_ENTITY_KEY: &str = "PQL_TARGET_IS_ENTITY_KEY";
 pub const TARGET_AGGREGATION_ON_PRIMARY_KEY: &str = "PQL_TARGET_AGGREGATION_ON_PRIMARY_KEY";
@@ -22,6 +32,12 @@ pub const TARGET_LIST_DISTINCT_NEEDS_TIME_RANGE: &str = "PQL_TARGET_LIST_DISTINC
 pub const TARGET_LIST_DISTINCT_TIME_COLUMNS: &str = "PQL_TARGET_LIST_DISTINCT_TIME_COLUMNS";
 pub const TARGET_FILTER_REFERENCES_ENTITY: &str = "PQL_TARGET_FILTER_REFERENCES_ENTITY";
 pub const TARGET_FILTER_ONLY_ENTITY_COLUMNS: &str = "PQL_TARGET_FILTER_ONLY_ENTITY_COLUMNS";
+/// A target that reads a column for each value of a column, which many rows
+/// hold: no `codes.py` counterpart.
+pub const TARGET_GROUP_NOT_AGGREGATED: &str = "PQL_TARGET_GROUP_NOT_AGGREGATED";
+/// An aggregation of a group across tables that counts another table than
+/// the one the group's paths start at: no `codes.py` counterpart.
+pub const TARGET_GROUP_OTHER_TABLE: &str = "PQL_TARGET_GROUP_OTHER_TABLE";
 pub const TASK_TOP_K_NOT_POSITIVE: &str = "PQL_TASK_TOP_K_NOT_POSITIVE";
 pub const TASK_TOP_K_REQUIRES_RANK: &str = "PQL_TASK_TOP_K_REQUIRES_RANK";
 pub const TASK_RANK_REQUIRES_TOP_K: &str = "PQL_TASK_RANK_REQUIRES_TOP_K";
@@ -51,6 +67,12 @@ pub const TIME_PAST_NOT_ALLOWED: &str = "PQL_TIME_PAST_NOT_ALLOWED";
 pub const TIME_STATIC_CONDITION_NOT_ALLOWED: &str = "PQL_TIME_STATIC_CONDITION_NOT_ALLOWED";
 pub const TIME_ASSUMING_REQUIRES_TEMPORAL: &str = "PQL_TIME_ASSUMING_REQUIRES_TEMPORAL";
 pub const TIME_POTENTIAL_LEAKAGE: &str = "PQL_TIME_POTENTIAL_LEAKAGE";
+/// A window in the filter of a target aggregation that does not cover the
+/// window of the aggregation whose filter holds it: no `codes.py` counterpart.
+pub const TIME_NESTED_WINDOW_NOT_COVERED: &str = "PQL_TIME_NESTED_WINDOW_NOT_COVERED";
+/// A window in the filter of a target aggregation in another unit than the
+/// window of the aggregation whose filter holds it: no `codes.py` counterpart.
+pub const TIME_NESTED_WINDOW_UNITS_DIFFER: &str = "PQL_TIME_NESTED_WINDOW_UNITS_DIFFER";
 pub const TYPE_AGGREGATION_NEEDS_NUMERIC: &str = "PQL_TYPE_AGGREGATION_NEEDS_NUMERIC";
 pub const TYPE_AGGREGATION_ON_BOOL: &str = "PQL_TYPE_AGGREGATION_ON_BOOL";
 pub const TYPE_AGGREGATION_ON_KEY_COLUMN: &str = "PQL_TYPE_AGGREGATION_ON_KEY_COLUMN";
@@ -73,14 +95,18 @@ pub const JOIN_MISSING_FOREIGN_KEY: &str = "PQL_JOIN_MISSING_FOREIGN_KEY";
 pub const JOIN_AMBIGUOUS_FOREIGN_KEY: &str = "PQL_JOIN_AMBIGUOUS_FOREIGN_KEY";
 pub const JOIN_AMBIGUOUS_TARGET_VALUE: &str = "PQL_JOIN_AMBIGUOUS_TARGET_VALUE";
 pub const JOIN_EVENT_COLUMN_IN_ENTITY_FILTER: &str = "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER";
-/// An entity filter repeating a table many of whose rows one entity
-/// reaches other than side by side in one `AND` or one `OR` with no `NOT`
-/// on them (owner, 4 Dec): no `codes.py` counterpart.
-pub const JOIN_REPEATED_TABLE_NEEDS_COUNT: &str = "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT";
-/// A `via` given with the query that no path of the query can use: a
-/// column that is no link, a link no path uses, or links no single path
-/// uses together (`path-choice.md`): no `codes.py` counterpart.
-pub const VIA_NOT_USABLE: &str = "PQL_VIA_NOT_USABLE";
+/// A hop of a written path that starts but has no end: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_INCOMPLETE: &str = "PQL_JOIN_PATH_INCOMPLETE";
+/// A hop of a written path that is no link of the schema: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_NOT_A_LINK: &str = "PQL_JOIN_PATH_NOT_A_LINK";
+/// A written path off the table it is read on, or a last column off the
+/// table its last hop ends on: no `codes.py` counterpart.
+pub const JOIN_PATH_DISCONNECTED: &str = "PQL_JOIN_PATH_DISCONNECTED";
+/// A hop of a column's written path that reaches many rows: no `codes.py`
+/// counterpart.
+pub const JOIN_PATH_MANY_ROWS: &str = "PQL_JOIN_PATH_MANY_ROWS";
 pub const MODEL_FOR_REQUIRES_PRETRAINED: &str = "PQL_MODEL_FOR_REQUIRES_PRETRAINED";
 pub const MODEL_ENTITY_IDS_REQUIRE_PRETRAINED: &str = "PQL_MODEL_ENTITY_IDS_REQUIRE_PRETRAINED";
 pub const MODEL_FOR_REQUIRES_ENTITY_IDS: &str = "PQL_MODEL_FOR_REQUIRES_ENTITY_IDS";
@@ -117,12 +143,15 @@ pub const VALUE_INT_OUT_OF_RANGE: &str = "PQL_VALUE_INT_OUT_OF_RANGE";
 pub const VALUE_INVALID_LITERAL: &str = "PQL_VALUE_INVALID_LITERAL";
 
 /// Every code, in the order `codes.py` defines them.
-pub const ALL: [&str; 93] = [
+pub const ALL: [&str; 102] = [
     PARSE_SYNTAX,
     SCHEMA_UNKNOWN_TABLE,
     SCHEMA_UNKNOWN_COLUMN,
     SCHEMA_ENTITY_NOT_PRIMARY_KEY,
     SCHEMA_WILDCARD_POSITION,
+    SCHEMA_GROUP_COLUMN_TYPE,
+    SCHEMA_GROUP_PATHS_START,
+    SCHEMA_GROUP_UNIQUE_COLUMN,
     TARGET_EMPTY,
     TARGET_IS_ENTITY_KEY,
     TARGET_AGGREGATION_ON_PRIMARY_KEY,
@@ -131,6 +160,8 @@ pub const ALL: [&str; 93] = [
     TARGET_LIST_DISTINCT_TIME_COLUMNS,
     TARGET_FILTER_REFERENCES_ENTITY,
     TARGET_FILTER_ONLY_ENTITY_COLUMNS,
+    TARGET_GROUP_NOT_AGGREGATED,
+    TARGET_GROUP_OTHER_TABLE,
     TASK_TOP_K_NOT_POSITIVE,
     TASK_TOP_K_REQUIRES_RANK,
     TASK_RANK_REQUIRES_TOP_K,
@@ -154,6 +185,8 @@ pub const ALL: [&str; 93] = [
     TIME_STATIC_CONDITION_NOT_ALLOWED,
     TIME_ASSUMING_REQUIRES_TEMPORAL,
     TIME_POTENTIAL_LEAKAGE,
+    TIME_NESTED_WINDOW_NOT_COVERED,
+    TIME_NESTED_WINDOW_UNITS_DIFFER,
     TYPE_AGGREGATION_NEEDS_NUMERIC,
     TYPE_AGGREGATION_ON_BOOL,
     TYPE_AGGREGATION_ON_KEY_COLUMN,
@@ -175,8 +208,10 @@ pub const ALL: [&str; 93] = [
     JOIN_AMBIGUOUS_FOREIGN_KEY,
     JOIN_AMBIGUOUS_TARGET_VALUE,
     JOIN_EVENT_COLUMN_IN_ENTITY_FILTER,
-    JOIN_REPEATED_TABLE_NEEDS_COUNT,
-    VIA_NOT_USABLE,
+    JOIN_PATH_INCOMPLETE,
+    JOIN_PATH_NOT_A_LINK,
+    JOIN_PATH_DISCONNECTED,
+    JOIN_PATH_MANY_ROWS,
     MODEL_FOR_REQUIRES_PRETRAINED,
     MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,
     MODEL_FOR_REQUIRES_ENTITY_IDS,
@@ -212,3 +247,72 @@ pub const ALL: [&str; 93] = [
     VALUE_INT_OUT_OF_RANGE,
     VALUE_INVALID_LITERAL,
 ];
+
+/// The codes that refuse a well-formed part of a query the model does not
+/// serve: a refusal with one has the reason `unsupported_theme`. No other
+/// code has a reason.
+pub const UNSUPPORTED_THEME: [&str; 18] = [
+    TARGET_LIST_DISTINCT_CLASSIFY_STATIC,
+    TIME_AGGREGATION_UNSUPPORTED,
+    MODEL_NO_STATIC_MULTILABEL,
+    MODEL_NO_MULTILABEL,
+    MODEL_NO_STATIC_LINK_PREDICTION,
+    MODEL_NO_STRING_COMPARISON,
+    MODEL_NO_KEY_COLUMN_FILTER,
+    MODEL_UNSUPPORTED_COLUMN_OPERATION,
+    MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
+    MODEL_NO_NESTED_AGGREGATION,
+    MODEL_CANNOT_RANK_FOREIGN_KEY,
+    MODEL_NO_RELATIONSHIPS,
+    MODEL_NO_TEMPORAL_TARGET,
+    MODEL_NO_STATIC_TARGET,
+    MODEL_NO_FORECASTING,
+    MODEL_NO_ENTITY_FILTER,
+    MODEL_NO_COUNTERFACTUAL,
+    MODEL_NO_DERIVED_TARGET,
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{ALL, UNSUPPORTED_THEME};
+
+    /// The codes of a part the model does not serve are the decided ones,
+    /// each a code this crate defines.
+    ///
+    /// Assumptions:
+    /// - The narrow mapping: every `PQL_MODEL_NO_*` code but
+    ///   `PQL_MODEL_NO_KEY_COLUMN_REFERENCE`, both `PQL_MODEL_UNSUPPORTED_*`
+    ///   codes, `PQL_MODEL_CANNOT_RANK_FOREIGN_KEY`,
+    ///   `PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC` and
+    ///   `PQL_TIME_AGGREGATION_UNSUPPORTED`: 13 + 2 + 1 + 1 + 1 = 18 codes.
+    #[test]
+    fn the_codes_of_a_part_the_model_does_not_serve_are_the_decided_ones() {
+        let decided = BTreeSet::from([
+            "PQL_MODEL_NO_STATIC_MULTILABEL",
+            "PQL_MODEL_NO_MULTILABEL",
+            "PQL_MODEL_NO_STATIC_LINK_PREDICTION",
+            "PQL_MODEL_NO_STRING_COMPARISON",
+            "PQL_MODEL_NO_KEY_COLUMN_FILTER",
+            "PQL_MODEL_NO_NESTED_AGGREGATION",
+            "PQL_MODEL_NO_RELATIONSHIPS",
+            "PQL_MODEL_NO_TEMPORAL_TARGET",
+            "PQL_MODEL_NO_STATIC_TARGET",
+            "PQL_MODEL_NO_FORECASTING",
+            "PQL_MODEL_NO_ENTITY_FILTER",
+            "PQL_MODEL_NO_COUNTERFACTUAL",
+            "PQL_MODEL_NO_DERIVED_TARGET",
+            "PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION",
+            "PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN",
+            "PQL_MODEL_CANNOT_RANK_FOREIGN_KEY",
+            "PQL_TARGET_LIST_DISTINCT_CLASSIFY_STATIC",
+            "PQL_TIME_AGGREGATION_UNSUPPORTED",
+        ]);
+
+        let listed: BTreeSet<&str> = UNSUPPORTED_THEME.into_iter().collect();
+
+        assert_eq!(listed, decided);
+        assert!(listed.iter().all(|code| ALL.contains(code)));
+    }
+}

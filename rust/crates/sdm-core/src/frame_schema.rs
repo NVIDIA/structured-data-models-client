@@ -110,6 +110,7 @@ pub(crate) fn describe(
         choices,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         None,
     )?;
     for warning in built.warnings {

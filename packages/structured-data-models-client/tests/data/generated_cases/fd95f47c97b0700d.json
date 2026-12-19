@@ -4,15 +4,12 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
-  ],
-  "refusal": "aggregate",
-  "says": []
+  "one_of": [],
+  "refusal": "link-not-the-key",
+  "says": [
+   "does not join to a primary key or a unique column",
+   "unique"
+  ]
  },
  "indices": [
   {

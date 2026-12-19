@@ -98,7 +98,7 @@
   ]
  ],
  "name": "d1_up_role_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-frames-s0",
- "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT SUM(facts.p1_id -> facts.value, 0, 30, days) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -144,8 +144,5 @@
  ],
  "times": {
   "facts": "at"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

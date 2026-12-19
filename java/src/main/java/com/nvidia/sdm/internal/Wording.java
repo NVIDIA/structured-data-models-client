@@ -128,6 +128,9 @@ public final class Wording {
     spelled.put("nothing", given -> "null");
     spelled.put("optimize_indices", given -> "an index on the key column");
     spelled.put("predict_call", given -> "predict()");
+    spelled.put(
+        "raise_max_groups",
+        given -> "MaterializeOptions.builder().maxGroups(" + plainText(given.get(0)) + ")");
     spelled.put("raise_most_parts", given -> "a higher limit on the parts one question is asked as");
     spelled.put("result_frame", given -> "PredictionResult.read()");
     spelled.put(

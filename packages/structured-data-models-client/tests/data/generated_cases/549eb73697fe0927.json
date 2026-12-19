@@ -95,7 +95,7 @@
   ]
  ],
  "name": "d1_up_plain_text_entity-link_time-timestamp_orphan-binary-bool-categorical-whole-10..40-where-time-duckdb-s0",
- "query": "PREDICT COUNT(facts.* WHERE facts.at > 2024-02-01, 10, 40, days) > 1 FOR EACH facts.p1_id",
+ "query": "PREDICT COUNT(facts.p1_id -> facts.* WHERE facts.at > 2024-02-01, 10, 40, days) > 1 FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

@@ -55,8 +55,8 @@ def runner() -> ModuleType:
 #: the request).
 NAMED: dict[str, list[str]] = {
     # G15, at from_source.
+    'wording.key-empty': ["'users'", 'empty primary key'],
     'wording.key-missing-table': ["'nope'", "['orders', 'users']"],
-    'wording.key-none': ["'users'", 'empty primary key'],
     'wording.key-number': ['primary key', '5'],
     'wording.time-missing-column': [
         "'orders'",

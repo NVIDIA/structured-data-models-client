@@ -33,7 +33,9 @@ pub struct Permits {
     pub text_order: bool,
     /// `PQL_MODEL_UNSUPPORTED_COLUMN_OPERATION`.
     pub any_column_in_filters: bool,
-    /// `PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN`.
+    /// `PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN`, but for `MIN` and `MAX`
+    /// of a category or an ID held as text or as a boolean, which every
+    /// mode refuses.
     pub non_numeric_aggregation: bool,
     /// `PQL_MODEL_AGGREGATION_NEEDS_FOREIGN_KEY`.
     pub list_distinct_anywhere: bool,

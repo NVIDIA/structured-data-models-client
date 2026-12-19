@@ -12,11 +12,16 @@ fn invalid_tuple(message: &str) -> CoreError {
 /// Report incomplete and unmatched child tuples using the same exact encoding
 /// as graph joins. These rows remain unlinked; no component is matched alone.
 /// Parent sets are local to this request and reused by all links to that key.
+/// A link whose columns would pass a read limit is said uncounted, and the
+/// run goes on.
 pub(super) async fn warn_unlinked(
     asker: &Asker,
     schema: &SourceDescription,
     frames: Option<&frames::FrameGraph>,
+    reader: &sdm_engine::time::text::Reader,
 ) -> Result<(), CoreError> {
+    // Rows with no date are counted here, as frames count them.
+    let asker = &asker.with_undated();
     let mut parents: BTreeMap<Vec<(String, String)>, BTreeSet<String>> = BTreeMap::new();
     let mut checked = BTreeSet::new();
     let mut held_bytes = 0_u64;
@@ -35,26 +40,6 @@ pub(super) async fn warn_unlinked(
         if !checked.insert((columns(source), target_key.clone())) {
             continue;
         }
-        if !parents.contains_key(&target_key) {
-            let values =
-                super::relationships::keys(asker, schema, frames, target, held_bytes).await?;
-            let targets: BTreeSet<String> = values.iter().flatten().map(str::to_owned).collect();
-            held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
-                total.saturating_add(key.len() as u64 + 64)
-            }));
-            parents.insert(target_key.clone(), targets);
-        }
-        let targets = &parents[&target_key];
-        let values = super::relationships::keys(asker, schema, frames, source, held_bytes).await?;
-        let missing = values.null_count();
-        let unmatched = values
-            .iter()
-            .flatten()
-            .filter(|value| !targets.contains(*value))
-            .count();
-        if missing + unmatched == 0 {
-            continue;
-        }
         let name = |parts: &[ColumnRef]| {
             format!(
                 "{}.({})",
@@ -66,28 +51,89 @@ pub(super) async fn warn_unlinked(
                     .join(", ")
             )
         };
-        asker.warn(
-            CoreWarning::new(
-                Sentence::RelationshipUnlinkedAllowed,
-                "incomplete or unmatched composite keys remain unlinked",
-            )
-            .with_field("source", Detail::text(name(source)))
-            .with_field("target", Detail::text(name(target)))
-            .with_field("missing", count(missing))
-            .with_field("unmatched", count(unmatched)),
-        );
+        let counted = async {
+            if !parents.contains_key(&target_key) {
+                let values =
+                    super::relationships::keys(asker, schema, frames, target, held_bytes, reader)
+                        .await?;
+                let targets: BTreeSet<String> =
+                    values.iter().flatten().map(str::to_owned).collect();
+                held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
+                    total.saturating_add(key.len() as u64 + 64)
+                }));
+                parents.insert(target_key.clone(), targets);
+            }
+            let targets = &parents[&target_key];
+            let values =
+                super::relationships::keys(asker, schema, frames, source, held_bytes, reader)
+                    .await?;
+            let unmatched = values
+                .iter()
+                .flatten()
+                .filter(|value| !targets.contains(*value))
+                .count();
+            Ok::<_, CoreError>((values.null_count(), unmatched))
+        }
+        .await;
+        let (missing, unmatched) = match counted {
+            Ok(counts) => counts,
+            Err(error) => {
+                asker.warn(
+                    super::relationships::uncounted(&error, &name(source), &name(target))
+                        .ok_or(error)?,
+                );
+                continue;
+            }
+        };
+        if let Some(warning) =
+            super::relationships::unlinked(&name(source), &name(target), missing, unmatched)
+        {
+            asker.warn(warning);
+        }
     }
     Ok(())
 }
 
+/// The group `value` asks for, as the query writes it:
+/// `customers.(city, segment)`, or `(customers.gender,
+/// promotions.promotion_id)` across tables.
+pub(super) fn group_written(value: &sdm_contract::pql::ValueEntity) -> String {
+    if value.parts.is_empty() {
+        format!(
+            "{}.{}",
+            value.entity.table,
+            names::columns_text(&value.entity.columns)
+        )
+    } else {
+        let parts: Vec<(String, String)> = value
+            .parts
+            .iter()
+            .map(|c| (c.table.clone(), c.column.clone()))
+            .collect();
+        names::group_shown(&parts)
+    }
+}
+
+/// The IDs of `input`, tuples of `parts`, each folded as the key is; a
+/// tuple missing a part, of another number of parts or of a part of
+/// another type refused: for a key of several columns, as its declared
+/// order says, and for `group`, a group the query writes, as its columns
+/// say.
 pub(super) fn indices(
     input: &ArrayRef,
     entity: &Table,
     frames: Option<&frames::FrameGraph>,
     parts: &[String],
+    group: Option<&str>,
 ) -> Result<ArrayRef, CoreError> {
-    let refused = || {
-        invalid_tuple("Scoring IDs must be complete typed tuples in declared primary-key order.")
+    let refused = || match group {
+        Some(group) => invalid_tuple(&format!(
+            "Each ID of {group} must hold one value for each of its columns, in the order the \
+             query writes them, each of that column's type."
+        )),
+        None => invalid_tuple(
+            "Scoring IDs must be complete typed tuples in declared primary-key order.",
+        ),
     };
     let rows = input
         .as_any()
@@ -160,6 +206,8 @@ pub(super) fn wire_parts(
     Ok(())
 }
 
+/// Warns of the rows of `entity` whose key of several columns, `parts`,
+/// misses a part. A repeated key is read as a key of one column's is.
 pub(super) async fn validate(
     asker: &Asker,
     entity: &Table,
@@ -212,14 +260,7 @@ pub(super) async fn validate(
     if missing < 0 || distinct < 0 || missing > rows || distinct > rows - missing {
         return Err(internal("invalid tuple key population"));
     }
-    let repeats = rows - missing - distinct;
-    if repeats > 0 {
-        return Err(invalid_tuple(&format!(
-            "The primary key {}.({}) has {repeats} duplicate complete keys.",
-            entity.name,
-            parts.join(", ")
-        )));
-    }
+    // A repeated key is read as a key of one column's is on each route.
     if missing > 0 {
         asker.warn(
             CoreWarning::new(

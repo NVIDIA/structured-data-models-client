@@ -217,8 +217,14 @@ def _predicted(
     ],
 )
 def test_response_item_metadata_and_explanation_are_preserved(
-    explanation: Any, metadata: Any
+    explanation: Any, metadata: Any, answered_metadata: Any
 ) -> None:
+    """An item's metadata and explanation are kept as answered, and the
+    result's metadata is the endpoint's, with its query beside.
+
+    Assumptions:
+    - The endpoint answers one item, with or without each.
+    """
     request = _gathered(COUNT, indices=[0])
     assert isinstance(request, Request), request
     item = {
@@ -245,7 +251,8 @@ def test_response_item_metadata_and_explanation_are_preserved(
         ].values.tolist() == [[0.25, 0.75]]
         assert result.to_pandas()['id'].tolist() == [0]
         assert result.to_pandas()['prediction'].tolist() == [True]
-        assert result.metadata == {'served_by': 'a'}
+        assert answered_metadata(result.metadata) == {'served_by': 'a'}
+        assert result.metadata['query']['text'] == COUNT
         assert result.explanation == (expected_explanation or None)
         missing = (
             ('explanation',)

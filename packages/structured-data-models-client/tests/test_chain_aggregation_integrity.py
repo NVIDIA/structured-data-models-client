@@ -26,7 +26,19 @@ from sdm_client.provider import (
     SampleEntities,
 )
 
-QUERY = 'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey'
+#: Category totals along `LINKS`, the written path from a category to its
+#: products' sales.
+QUERY = (
+    'PREDICT SUM(Products.CategoryKey -> Products.ProductKey -> '
+    'Sales.ProductKey -> Sales.Amount, 0, 30, days) '
+    'FOR EACH Categories.CategoryKey'
+)
+#: The same totals through the product-category bridge.
+BRIDGE_QUERY = (
+    'PREDICT SUM(ProductCategories.CategoryKey -> ProductCategories.ProductKey '
+    '-> Products.ProductKey -> Sales.ProductKey -> Sales.Amount, 0, 30, days) '
+    'FOR EACH Categories.CategoryKey'
+)
 KEYS = {
     'Categories': 'CategoryKey',
     'Products': 'ProductKey',
@@ -91,8 +103,8 @@ def described(source, data, scratch, *, links=None, check_keys=True):
         )
 
 
-def materialized(schema, neighbors, *, via=None):
-    return PredictiveQuery(QUERY, schema, via=via).materialize(
+def materialized(schema, neighbors, query=QUERY):
+    return PredictiveQuery(query, schema).materialize(
         model=KumoRelational(),
         indices=[10, 20],
         anchor_time=ANCHOR + pd.Timedelta(days=60),
@@ -129,7 +141,11 @@ def test_complete_totals_ignore_feature_limits_and_duplicate_links(
         links=links,
     ) as schema:
         for limit in (1, 32):
-            request = materialized(schema, [limit] * (3 if bridge else 2))
+            request = materialized(
+                schema,
+                [limit] * (3 if bridge else 2),
+                BRIDGE_QUERY if bridge else QUERY,
+            )
             context = request.payloads[0]['context']
             labels = frame(context['instance_table'])
             assert (
@@ -155,45 +171,6 @@ def test_past_anchors_use_supplied_product_mappings(source, tmp_path):
                 20: 39.0,
                 30: 65.0,
                 40: 0.0,
-            }
-
-
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('broken', [False, True])
-def test_explicit_path_checks_required_links_and_keeps_optional_entities(
-    source, broken, tmp_path
-):
-    data = tables()
-    data['Categories']['FeaturedProductKey'] = [1, 2, 3, 999]
-    if broken:
-        selected = data['Sales'].index[
-            data['Sales'].PurchasedAt == ANCHOR + pd.Timedelta(days=10)
-        ][0]
-        data['Sales'].loc[selected, 'ProductKey'] = 999
-    links = [
-        *LINKS,
-        Relationship(
-            'Categories', 'FeaturedProductKey', 'Products', 'ProductKey'
-        ),
-    ]
-    with described(source, data, tmp_path, links=links) as schema:
-        if broken:
-            with pytest.raises(StructuredDataError, match='reach'):
-                materialized(
-                    schema, [1, 1], via=['Categories.FeaturedProductKey']
-                )
-        else:
-            request = materialized(
-                schema, [1, 1], via=['Categories.FeaturedProductKey']
-            )
-            labels = frame(request.payloads[0]['context']['instance_table'])
-            # Each category counts its featured product, not its ordinary
-            # category membership. Product 4 needs no optional category
-            # child, and category 40 has no parent so receives no label.
-            assert labels.set_index('__kumo_entity_ref_0').TARGET.to_dict() == {
-                10: 13.0,
-                20: 26.0,
-                30: 39.0,
             }
 
 
@@ -237,11 +214,12 @@ def test_a_bounded_chain_read_refuses_partial_totals(budget):
     )
     with pytest.raises(StructuredDataError) as error:
         PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
+    # The run stops at its first bounded read, before any total: the
+    # parents' key counts, or where they fit, the chain's neighbors. A count
+    # of a link's unlinked rows past the limit is said uncounted, not a stop.
     assert error.value.code == 'UNSUPPORTED_REQUEST'
-    assert error.value.details['rule'] in {
-        'fallback_limit',
-        'target_path_validation_limit',
-    }
-    if error.value.details['rule'] == 'fallback_limit':
-        assert error.value.details['request'] == 'neighbors'
+    assert error.value.details['rule'] == 'fallback_limit'
+    assert error.value.details['request'] == (
+        'neighbors' if budget == 'rows' else 'key_counts'
+    )
     assert error.value.details['limit'] == f'max_{budget}'

@@ -90,7 +90,9 @@ FORECAST can only be used with targets that have a forward-looking time range
 A ranking asks which supplied candidates an entity reaches in the window.
 Use `LIST_DISTINCT` over a foreign key, an event value such as a sales channel,
 or a category reached from the event. For example, `LIST_DISTINCT(items.kind,
-0, 30, days)` can rank product categories for users linked to items through orders. A numerical
+0, 30, days ON orders.ordered_at)` ranks item kinds for users linked to items
+through orders. Items have no date, so `ON` names the date of the orders
+that reach them. A numerical
 sum asks a different question and cannot be ranked:
 
 ```
@@ -99,7 +101,8 @@ the problem type RANK OR change the target to a multicategorical column
 ```
 
 Every query names columns as `table.column`, and `table.*` for the rows of a
-table rather than a column of it. A keyword may be written in upper case or in
+table rather than a column of it. Where it crosses tables it may write the
+path, the columns joined by `->`, as described below. A keyword may be written in upper case or in
 lower case, and in nothing in between: `PREDICT` and `predict` both parse,
 `Predict` does not, and nor does a time unit spelled `Days`. The examples here
 use upper case for the language and lower case for your names.
@@ -172,8 +175,13 @@ PREDICT SUM(orders.channel, 0, 30, days) FOR EACH users.user_id
 ```
 
 That is a rule of its own: **`SUM`, `AVG`, `MIN` and `MAX` aggregate a number,
-not a category.** A category is asked about with `FIRST`, `LAST`,
-`COUNT_DISTINCT`, or a windowed `LIST_DISTINCT` with supplied candidates.
+not a category.** `MIN` and `MAX` read a category or an ID held as numbers as a
+number. Of a text category, an ID held as text or a boolean they are refused,
+in a filter as well as in the target. A date's `MIN` or `MAX` is no target on
+its own; compared with a date it is a yes-or-no question:
+`MAX(orders.ordered_at, 0, 30, days) > 2026-03-01`. A category is asked about
+with `FIRST`, `LAST`, `COUNT_DISTINCT`, or a windowed `LIST_DISTINCT` with
+supplied candidates.
 
 **Give `LIST_DISTINCT` the clause `RANK TOP k`.** On a foreign key, leaving
 out the ranking clause asks for candidate-free temporal link prediction,
@@ -233,6 +241,27 @@ That is the one rule that catches people, because the past is where the data
 is. The past is what the model reads as context; the query asks about what has
 not happened.
 
+## The date a window counts by
+
+A window counts rows by a date. A table with one date, as `orders` here, needs
+nothing more. `ON`, written after the unit, names the date where there is a
+choice.
+
+A table can have several dates: `time_columns={'orders': ['ordered_at',
+'shipped_at']}`. The first says when a row is known, and a later one is blank
+on a row while it is after the example's anchor. Every window over such a
+table writes `ON`, as `COUNT(orders.*, 0, 30, days ON orders.shipped_at)`;
+without it the query is refused, and the refusal lists the dates.
+
+A table with no date of its own counts by a date of a table it links to, or of
+a table on the route, named with `ON`. Items have none, so a count of items
+names the date of the orders that reach them:
+`LIST_DISTINCT(items.kind, 0, 30, days ON orders.ordered_at)`. `ON` can carry
+the path to the date, as a column can: with `order_lines` linked to `orders`,
+`ON order_lines.order_id -> orders.order_id -> orders.ordered_at`. It needs one
+only where several routes reach the date's table. `ON` works in every clause
+with a window, `ASSUMING` and the entity filter included.
+
 ## A plain column of another table
 
 A column of a table the entity's row reaches by links up, one value for each
@@ -242,6 +271,20 @@ predicts its kind, and the column is kept out of what the model reads. Inside an
 aggregation's filter the same holds for the aggregated rows: `COUNT(orders.*
 WHERE items.kind = 'a', 0, 30, days)` reads each order's item and keeps those of
 kind `a`. The column is read as its row is now, whatever the anchor time.
+
+Both leave out the path, because one route reaches `items`. A path names every
+link, its columns joined by `->`: `PREDICT orders.item -> items.item ->
+items.kind FOR EACH orders.order_id` asks the same as the first. Each step
+crosses a link, end to end, or moves to another column of the same table.
+
+**Write the path when several routes reach the table.** Two links from
+`orders` to `users`, or a table reached through two others, are several
+routes. The query is then refused, and the refusal lists one path for each, to
+write in place of the column. An aggregation writes its path from the column
+that links to the entity, as `COUNT(orders.user_id -> orders.*, 0, 30, days)`;
+routes are searched within six links. A route that leaves the entity's own row
+by a link up, as cards and transactions that each name a customer meet at the
+customer, cannot be written, and is refused.
 
 A column of a table the entity's row reaches down a link holds many values for
 one entity, and is refused as the target:
@@ -253,7 +296,10 @@ PREDICT orders.price FOR EACH users.user_id
 ```
 
 Aggregate it instead: `SUM(orders.price, 0, 30, days) FOR EACH users.user_id`
-crosses the same link.
+crosses the same link. In a filter such a column is refused too, and the
+refusal gives the count to write in its place: in the entity filter,
+`WHERE COUNT(orders.* WHERE orders.channel = 'web', -INF, 0) > 0` keeps the
+users with a web order.
 
 ## Which entities get scored
 
@@ -286,6 +332,49 @@ satisfy the condition if that is what you meant.
 So to score a particular set of entities, pass that set as `indices`. Use the
 entity filter to choose what the model learns from, which is a different
 question and a useful one.
+
+## One prediction per value of a column
+
+`FOR EACH` a key predicts once per row. `FOR EACH` a column that is not a key
+predicts once per value of it, and `indices` names the values:
+
+```
+PREDICT SUM(orders.price, 0, 30, days) FOR EACH orders.channel
+```
+
+asked with `indices=['web', 'app']`. Each value stands for the orders that hold
+it.
+
+- The column's semantic type must be ID, categorical or timestamp. A number is refused until it is declared one of those.
+- The target must be an aggregation, since many rows hold each value: `PREDICT users.segment FOR EACH orders.channel` is refused.
+- A column declared unique is refused, since each value is one row: predict for the key instead.
+- A value in `indices` that no row holds is refused. Rows with no value belong to no group.
+- The column is read as it is now, and a warning says so.
+
+`WHERE` here takes conditions on the value: it chooses the values the model
+learns from, as the entity filter does for a key. A condition on another column
+of the value's table, such as `FOR EACH orders.channel WHERE orders.price > 60`,
+is refused, since many orders hold each channel. The refusal offers two
+rewrites, and they ask different things:
+
+- `WHERE COUNT(orders.* WHERE orders.price > 60, -INF, 0) > 0` chooses which channels the model learns from: those with an order above 60 by the example's date. Each label still sums every order of the channel.
+- `SUM(orders.price WHERE orders.price > 60, 0, 30, days)` changes what is summed: only the orders above 60, for every channel.
+
+The client states the groups and the model calls before anything is sent, as
+the warning `GROUP_CALLS`. Above 10,000 groups the request is refused before
+any model call; `materialize(..., max_groups=20_000)` raises the limit.
+
+A group can be several columns of one table, `FOR EACH orders.(channel,
+item)`, or columns of several tables, `FOR EACH (users.segment, items.kind)`.
+Name each group as a tuple of its values in the order the query writes them,
+`indices=[('a', 'b')]`, and the results come back under the same tuples. A
+row missing a part is in no group, and a combination that no row reaches is
+refused. Across tables, each part is reached from the summed table, here
+`orders`, by its links; where several routes reach a part's table, write its
+path, the parts then separated by commas with no parentheses. An order counts
+once in each group it reaches. A forecast, `ASSUMING` and `ON` a later date of
+the summed table work with such a group. A date or timestamp column can be a
+group, or a part of one; a date's group is its midnight timestamp.
 
 ## Filtering what is counted
 
@@ -340,6 +429,23 @@ For example, count non-web orders, including those with no channel recorded:
 ```
 PREDICT COUNT(orders.* WHERE orders.channel IS NULL OR orders.channel != 'web', 0, 30, days) FOR EACH users.user_id
 ```
+
+## An aggregation inside another's filter
+
+An aggregation can sit in another aggregation's filter. With a `returns`
+table linked to `orders`, this totals each user's orders in the next 30 days
+that have no return in that time:
+
+```
+PREDICT SUM(orders.price WHERE COUNT(returns.*, 0, 30, days) = 0, 0, 30, days) FOR EACH users.user_id
+```
+
+Both windows count from the same anchor. In the target the inner window must
+cover the outer one, in the same unit: it starts at or before the outer start,
+or at `-INF`, and ends at or after the outer end. Otherwise the refusal gives
+the window to write. A forecast moves both windows at each step. The entity
+filter has no such rule, and `ASSUMING` takes no aggregation inside another's
+filter.
 
 ## Asking a counterfactual
 

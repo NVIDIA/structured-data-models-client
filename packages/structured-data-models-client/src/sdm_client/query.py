@@ -53,6 +53,8 @@ TABULAR = 'TABULAR'
 
 if TYPE_CHECKING:
     from sdm_client._rust.results import CoreParts, CoreQuery
+    from sdm_client.accuracy import AccuracyReport
+    from sdm_client.client import SDMClient
 
 
 def _refuse_the_task(task: str, why: str) -> NoReturn:
@@ -81,19 +83,13 @@ class PredictiveQuery:
     The query is resolved and validated when:meth:`materialize` builds a
     request.
 
+    A window counts by its table's time column. Where the table has
+    several, or none, the query names the date after the window:
+    ``COUNT(sales.*, 0, 30, days ON sales.shipped_at)``.
+
     Args:
         query: PQL query text.
         data: A schema or mapping of table names to DataFrames.
-        via: The link columns the query's paths must use, each
-            ``'table.column'``, where two tables are joined by more than one
-            path. Parallel relationships require a choice here or a link named
-            in ``FOR EACH``. Rankings also require a choice between competing
-            event paths. Other equally preferred routes use the path most rows
-            follow and warn with the ``via`` for each alternative.
-        window_on: The table whose time a window in the target counts by,
-            where several tables on the query's path have a time, e.g.
-            ``window_on='orders'``. Where exactly one does, it is used and
-            this need not be given.
 
     Raises:
         StructuredDataError: If the query is empty or the data is invalid.
@@ -103,32 +99,12 @@ class PredictiveQuery:
         self,
         query: str,
         data: Schema | Mapping[str, pd.DataFrame],
-        *,
-        via: Sequence[str] | None = None,
-        window_on: str | None = None,
     ) -> None:
         if not isinstance(query, str) or not query.strip():
             raise StructuredDataError(
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
-        if via is not None and (
-            isinstance(via, str)
-            or not isinstance(via, Sequence)
-            or not all(isinstance(v, str) and v.strip() for v in via)
-        ):
-            raise StructuredDataError(
-                "via must be a list of link columns, such as ['orders.store_id']",
-                code='INVALID_REQUEST',
-            )
         self.text = query
-        self.via: tuple[str, ...] = () if via is None else tuple(via)
-        if window_on is not None and (
-            not isinstance(window_on, str) or not window_on.strip()
-        ):
-            raise StructuredDataError(
-                'window_on must be a table name or None', code='INVALID_REQUEST'
-            )
-        self.window_on = window_on
         self.schema = (
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
@@ -145,13 +121,20 @@ class PredictiveQuery:
         """Compute historical ground truth without calling a model.
 
         Returns ENTITY, ANCHOR_TIMESTAMP and TARGET columns, with at most
-        ``size`` rows. Rust evaluates the query using at most
-        ``size * max_iterations`` candidate examples. Link targets contain
-        lists of identifiers. Forecasts select one entity and return one
-        scalar target per successive anchor, capped by ``size``.
+        ``size`` rows, drawn from at most ``size * max_iterations``
+        candidate examples. Each label covers the query's window after its
+        anchor. An entity with no label there is absent, as for an average
+        over a window that holds no row. Link targets contain lists of
+        identifiers. Forecasts select one entity and return one scalar
+        target per successive anchor, capped by ``size``.
+
+        For past totals, call it once per past period, with
+        ``anchor_time`` at the period's start and ``size`` at least the
+        number of entities.
 
         ``anchor_time='entity'`` uses each entity's timestamp for static
-        targets. A missing anchor uses historical bounds and the full
+        targets. Other text is read as ``pandas.Timestamp`` reads it, such as
+        ``'2024-06-01'``. A missing anchor uses historical bounds and the full
         forecast horizon. No eligible entity is an error; eligible entities
         with no qualifying labels produce a typed empty DataFrame.
         Decimal categories use strings if numeric conversion would merge
@@ -166,8 +149,52 @@ class PredictiveQuery:
             anchor_time,
             random_seed,
             max_iterations,
-            self.via,
-            self.window_on,
+        )
+
+    def accuracy_report(
+        self,
+        client: SDMClient,
+        *,
+        model: str | Model,
+        held_back: int = 100,
+        random_seed: int = 42,
+        anchor_time: pd.Timestamp | str | None = None,
+        **options: Any,
+    ) -> AccuracyReport:
+        r"""Score ``model`` on rows of this query's past whose answer is known.
+
+        Holds back ``held_back`` such rows, a random sample drawn with
+        ``random_seed``, hides their answers from the model as any prediction
+        does, predicts them, and compares. A yes/no or class prediction
+        scores the share predicted right; a number, the mean absolute error.
+
+        A query with a time window is scored at one past date: the latest
+        whose window is complete, or ``anchor_time``. Gathering, predicting
+        and scoring is one call, with one model call per 10,000 held-back
+        rows. A forecast and a ranking are refused before any source is read.
+
+        Args:
+            client: The client that calls the model.
+            model: A model handle such as ``KumoRelational``, or a model id.
+            held_back: How many rows to hold back. Fewer come back where fewer
+                have a known answer.
+            random_seed: The seed of the sample.
+            anchor_time: The past date to score a windowed query at, as a
+                ``pandas.Timestamp`` or as text such as ``'2024-06-01'``.
+            **options: What :meth:`materialize` takes besides the rows to
+                predict, such as ``num_context_samples``.
+
+        Returns:
+            An :class:`~sdm_client.accuracy.AccuracyReport`.
+
+        Raises:
+            StructuredDataError: If the query is a forecast or a ranking, or
+                no row has a known answer.
+        """
+        from sdm_client.accuracy import _HeldBack
+
+        return _HeldBack(self, client, model, options).report(
+            held_back, random_seed, anchor_time
         )
 
     def materialize(
@@ -227,11 +254,15 @@ class PredictiveQuery:
                 settle it. Authoritative, and single-table only: passing it
                 with a relational or decomposed query is refused.
             **options: Relational sampling options, such as ``num_neighbors``
-                and ``anchor_time``; ``prediction_statistic``: what a
+                and ``anchor_time``, a ``pandas.Timestamp``, a date as text
+                or ``'entity'``; ``prediction_statistic``: what a
                 regression's prediction reports of its predicted distribution,
-                ``'median'`` (the default) or ``'mean'``; and
+                ``'median'`` (the default) or ``'mean'``;
                 ``rows_per_call``: how many entities one call scores, 10,000
-                by default, taken as asked. ``data_coverage`` maps table names
+                by default, taken as asked; and ``max_groups``: the most
+                groups a ``FOR EACH`` on a column that is not a key predicts
+                for, 10,000 by default. A request for more is refused before
+                any model call. ``data_coverage`` maps table names
                 to confirmed recording intervals, each a pair of ISO date or
                 timestamp strings with an inclusive start and exclusive end.
                 Temporal context uses complete intervals without changing
@@ -460,6 +491,11 @@ class PredictiveQuery:
                     f'{type(indices).__name__}',
                     code='INVALID_REQUEST',
                 )
+            from sdm_client._rust.codec import id_not_a_tuple
+
+            for value in indices:
+                if isinstance(value, list):
+                    raise id_not_a_tuple(value, 'indices')
             unusable = [value for value in indices if not _is_hashable(value)]
             if unusable:
                 kinds = sorted({type(v).__name__ for v in unusable})
@@ -629,6 +665,7 @@ class PredictiveQuery:
             ),
         )
         carrier._asked = self.text
+        carrier._result_query = whole._result_query
         return carrier
 
     def _kept_as_steps(
@@ -674,6 +711,7 @@ class PredictiveQuery:
             parts=tuple((query, step) for _, query, step in gathered),
         )
         carrier._asked = self.text
+        carrier._result_query = whole._result_query
         return carrier
 
     def _resolve(
@@ -691,16 +729,10 @@ class PredictiveQuery:
                 self.text,
                 schema,
                 chosen,
-                self.via,
-                **(
-                    {}
-                    if self.window_on is None
-                    else {'window_on': self.window_on}
-                ),
                 **({'defer_refusal_warnings': True} if route_composite else {}),
             )
 
-        accepted, messages, held, resolved, remedy = validate(profile)
+        accepted, messages, held, resolved, remedy, reason = validate(profile)
         if not accepted and route_composite:
             # A tuple query may use relational-only expressions or filters.
             # Retry that profile only after Tabular refuses; retain its usual
@@ -711,10 +743,10 @@ class PredictiveQuery:
                 and alternative[3] is not None
                 and alternative[3].composite_entity
             ):
-                accepted, messages, held, resolved, remedy = alternative
+                accepted, messages, held, resolved, remedy, reason = alternative
         errors.warn_held(held)
         if not accepted:
-            raise self._refusal(messages, profile, remedy)
+            raise self._refusal(messages, profile, remedy, reason)
         return CoreQuery(
             text=str(
                 (None if resolved is None else resolved.text) or self.text
@@ -722,13 +754,16 @@ class PredictiveQuery:
             num_forecasts=None if resolved is None else resolved.num_forecasts,
             refusal=None,
             columns=None if resolved is None else resolved.columns,
-            via=self.via,
-            window_on=self.window_on,
             composite_entity=resolved is not None and resolved.composite_entity,
+            result_query=None if resolved is None else resolved.result_query,
         )
 
     def _refusal(
-        self, messages: list[str], profile: str, remedy: str
+        self,
+        messages: list[str],
+        profile: str,
+        remedy: str,
+        reason: str | None = None,
     ) -> StructuredDataError:
         r"""The refusal of a query the language does not accept.
 
@@ -749,6 +784,7 @@ class PredictiveQuery:
             f'{self._why_the_target_is_text(reasons, profile)}'
             f'{remedy}',
             code='INVALID_REQUEST',
+            reason=reason,
         )
         # The refusal the core gives an unresolved query, named alike
         # whichever side words it.
@@ -816,10 +852,7 @@ class PredictiveQuery:
         return table, name
 
     def __repr__(self) -> str:
-        via = f', via={list(self.via)!r}' if self.via else ''
-        if self.window_on is not None:
-            via += f', window_on={self.window_on!r}'
-        return f'PredictiveQuery({self.text!r}, {self.schema!r}{via})'
+        return f'PredictiveQuery({self.text!r}, {self.schema!r})'
 
 
 #: `PREDICT <table>.<column>` is the plain column target, which is the only

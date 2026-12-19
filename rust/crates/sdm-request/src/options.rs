@@ -181,6 +181,11 @@ pub struct Asked {
     /// at least one, `u64::MAX` standing for any larger one, which lowers
     /// nothing ([`rows_per_call`]).
     pub rows_per_call: Option<u64>,
+    /// The most groups a request for each value of a column predicts for
+    /// (`max_groups`), as the caller set it: a whole number of at least
+    /// one, `u64::MAX` standing for any larger one ([`max_groups`]); none
+    /// where the call names none, which is [`MAX_GROUPS`].
+    pub max_groups: Option<u64>,
     /// The `lag_timesteps` given, none where the call names none.
     pub lag_timesteps: Option<AskedLag>,
     /// How long the context's draws may take (`context_time_limit`), in
@@ -207,6 +212,7 @@ fn not_whole(field: &str) -> Sentence {
         "random_seed" => Sentence::RandomSeedNotWhole,
         "top_k" => Sentence::TopKNotWhole,
         "rows_per_call" => Sentence::RowsPerCall,
+        "max_groups" => Sentence::MaxGroups,
         "max_pq_iterations" => Sentence::MaxPqIterationsNotAWholeNumber,
         _ => Sentence::OptionNotWhole,
     }
@@ -297,6 +303,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
         seed: AskedSeed::Absent,
         top_k: None,
         rows_per_call: None,
+        max_groups: None,
         lag_timesteps: None,
         context_time_limit: None,
     };
@@ -384,6 +391,7 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
                 ));
             }
             ("rows_per_call", v) => asked.rows_per_call = rows_per_call(v)?,
+            ("max_groups", v) => asked.max_groups = max_groups(v)?,
             ("context_time_limit", Value::Null) => {}
             ("context_time_limit", v) => {
                 context_seconds(v)?;
@@ -645,8 +653,8 @@ pub enum Hop {
     /// for a size between zero and one, as `ROW_NUMBER <= 0.5` keeps none
     /// while the hop's lookups still run.
     Keep(u64),
-    /// A negative bound reaches the provider; its native predicate or
-    /// limit semantics decide the result.
+    /// A negative bound, read by the provider's own rule. No option makes
+    /// one: [`hop_sizes`] and [`neighbors`] refuse a negative size.
     Negative(NegativeNeighborBound),
     /// Caller-authored provider expression, kept opaque in the original
     /// neighbor-bound position, not a parsed or normalized row count.
@@ -679,24 +687,25 @@ impl Hops {
     }
 
     /// The hops of a walk from a table of a column's values
-    /// (`per-value-entities.md`, Decision 6): one more, the first's size
-    /// again, in front, for the hop from each value to its rows, so the
+    /// (`per-value-entities.md`, Decision 6): `added` more, each the first's
+    /// size again, in front, for the hops from each value to its rows (one;
+    /// two for a group across tables, through its membership table), so the
     /// rows' own neighborhood is as deep as for a prediction per row; at
-    /// most `most` in all, the last dropped where that adds one past it.
-    /// Whether one was dropped.
-    pub fn with_value_hop(&self, most: usize) -> (Hops, bool) {
+    /// most `most` in all, the last dropped where that adds past it.
+    /// Whether any was dropped.
+    pub fn with_value_hops(&self, added: usize, most: usize) -> (Hops, bool) {
         let Some(first) = self.listed.first().cloned() else {
             return (self.clone(), false);
         };
-        let mut listed = Vec::with_capacity(self.listed.len() + 1);
-        listed.push(first);
+        let mut listed = Vec::with_capacity(self.listed.len() + added);
+        listed.extend(std::iter::repeat_n(first, added));
         listed.extend(self.listed.iter().cloned());
         let mut hops = Hops {
             listed,
             more: self.more,
         };
         let dropped = hops.len() > most;
-        if dropped {
+        while hops.len() > most {
             if hops.more > 0 {
                 hops.more -= 1;
             } else {
@@ -781,10 +790,13 @@ pub fn neighbors(asked: &Asked, mode: RunMode) -> Result<Hops, CoreError> {
 /// one keeping no rows, else keeping its whole part, any past `u64` read
 /// as `u64::MAX`. Other text is caller-authored SQL expression code and
 /// reaches the provider unchanged, where the reference writes it. A
-/// negative numeric bound keeps its sign and value for native provider
-/// semantics; a list or none remains mistyped.
+/// negative size, a number or text spelling one, is refused
+/// ([`negative_hop`]); a list or none remains mistyped.
 fn hop(given: &Value) -> Result<Hop, CoreError> {
     let refused = || mistyped(Sentence::HopNotWhole, "num_neighbors", "not_a_whole_number");
+    if negative_size(given) {
+        return Err(negative_hop(given));
+    }
     let size = match given {
         Value::Bool(b) => f64::from(u8::from(*b)),
         Value::Text(text) => {
@@ -802,12 +814,6 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
             else {
                 return Ok(Hop::Expression(text.clone()));
             };
-            if size < 0.0 {
-                // Preserve the caller's text origin: warehouse sizing
-                // arithmetic refuses text before SQL, while SQL-only
-                // providers evaluate the original expression in place.
-                return Ok(Hop::Expression(text.clone()));
-            }
             // `'0' == 0` is false: a zero spelled as text ends nothing.
             return Ok(if size >= 1.0 {
                 Hop::Keep(size.floor() as u64)
@@ -823,11 +829,7 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
             {
                 return Ok(match magnitude {
                     Some(0) => Hop::Stop,
-                    _ if negative => {
-                        return NegativeNeighborBound::new(token.clone())
-                            .map(Hop::Negative)
-                            .ok_or_else(refused);
-                    }
+                    _ if negative => return Err(negative_hop(given)),
                     Some(n) => Hop::Keep(u64::try_from(n).unwrap_or(u64::MAX)),
                     None => Hop::Keep(u64::MAX),
                 });
@@ -840,12 +842,7 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
         return Err(refused());
     }
     if size < 0.0 {
-        let Value::Number(token) = given else {
-            return Err(refused());
-        };
-        return NegativeNeighborBound::new(token.clone())
-            .map(Hop::Negative)
-            .ok_or_else(refused);
+        return Err(negative_hop(given));
     }
     Ok(if size == 0.0 {
         Hop::Stop
@@ -855,6 +852,44 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
         // `as` saturates a float past `u64` to `u64::MAX`.
         Hop::Keep(size.floor() as u64)
     })
+}
+
+/// Whether `given`, one hop's size, is below zero: a negative number, or
+/// text spelling one as [`hop`] reads it. A zero written `-0` is not.
+fn negative_size(given: &Value) -> bool {
+    let number = match given {
+        Value::Number(token) => token.as_str(),
+        Value::Text(text) => text.trim_ascii(),
+        _ => return false,
+    };
+    let plain = number.bytes().any(|b| b.is_ascii_digit())
+        && number
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'));
+    plain
+        && number
+            .parse::<f64>()
+            .is_ok_and(|size| size.is_finite() && size < 0.0)
+}
+
+/// The refusal of a negative hop size `given`: a hop keeps zero rows or
+/// more.
+fn negative_hop(given: &Value) -> CoreError {
+    invalid(Sentence::HopNegative, "num_neighbors", "negative")
+        .with_field("given", given_text(given))
+}
+
+/// Refuses a negative size among the hops `num_neighbors` asks, with the
+/// hop's place, before the run reads anything ([`negative_hop`]).
+pub fn hop_sizes(asked: &Asked) -> Result<(), CoreError> {
+    for (at, size) in asked.neighbors.iter().flatten().enumerate() {
+        if negative_size(size) {
+            return Err(
+                negative_hop(size).with_field("hop", Detail::Scalar(Scalar::UInt64(at as u64)))
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Where the engine says it ignores `num_hops` (`_resolve_options`'s
@@ -939,6 +974,31 @@ pub fn rows_per_call(given: &Value) -> Result<Option<u64>, CoreError> {
 /// (`predict_rows_max`, the serving layer's `TFM_MAX_TEST_ROWS` default):
 /// a batching default, not a cap.
 pub const PREDICT_ROWS: u64 = 10_000;
+
+/// The most groups a request for each value of a column predicts for
+/// where the caller names no limit (`max_groups`).
+pub const MAX_GROUPS: u64 = 10_000;
+
+/// The limit on groups the caller chose (`max_groups`): none for a value
+/// of none, which keeps [`MAX_GROUPS`]; a whole number of at least one, any
+/// past `u64` read as `u64::MAX`; anything else `INVALID_REQUEST` naming
+/// the field, as [`rows_per_call`] refuses it.
+pub fn max_groups(given: &Value) -> Result<Option<u64>, CoreError> {
+    if matches!(given, Value::Null) {
+        return Ok(None);
+    }
+    let Integer {
+        negative,
+        magnitude,
+    } = magnitude("max_groups", given)?;
+    match magnitude {
+        _ if negative || magnitude == Some(0) => {
+            Err(invalid(Sentence::MaxGroups, "max_groups", "below_one"))
+        }
+        Some(n) => Ok(Some(u64::try_from(n).unwrap_or(u64::MAX))),
+        None => Ok(Some(u64::MAX)),
+    }
+}
 
 /// How many entities one call scores, as the caller asked, else the
 /// default (`rows_one_call_scores`).
@@ -1442,6 +1502,19 @@ pub fn options(kind: Kind, given: Option<&Value>) -> Result<Options, CoreError> 
 }
 
 impl Options {
+    /// These options, the statistic the caller chose (`statistic`) as the
+    /// output type too where the caller's `inference_config` (`given`) sets
+    /// none.
+    #[must_use]
+    pub fn with_statistic(mut self, statistic: Option<&String>, given: Option<&Value>) -> Options {
+        if let Some(statistic) = statistic
+            && given.and_then(|config| config.get("output_type")).is_none()
+        {
+            self.output_type.clone_from(statistic);
+        }
+        self
+    }
+
     /// A regression's options as the engine writes them.
     pub fn regression(&self) -> InferenceConfig {
         InferenceConfig {
@@ -1476,15 +1549,36 @@ mod tests {
     #[test]
     fn a_table_of_values_takes_one_hop_more_within_the_most() {
         let two = Hops::from(vec![Hop::Keep(32), Hop::Keep(8)]);
-        let (taken, dropped) = two.with_value_hop(6);
+        let (taken, dropped) = two.with_value_hops(1, 6);
         assert!(!dropped);
         assert_eq!(taken.sizes(), ["32", "32", "8"]);
         let six = Hops::from(vec![Hop::Keep(5); 6]);
-        let (taken, dropped) = six.with_value_hop(6);
+        let (taken, dropped) = six.with_value_hops(1, 6);
         assert!(dropped);
         assert_eq!(taken.len(), 6);
         let none = Hops::from(Vec::new());
-        assert!(none.with_value_hop(6).0.is_empty());
+        assert!(none.with_value_hops(1, 6).0.is_empty());
+    }
+
+    /// A group across tables takes two hops more in front, the first's
+    /// size each, and keeps at most the most hops, the last dropped.
+    ///
+    /// Assumptions:
+    /// - The most hops a walk takes is six.
+    #[test]
+    fn a_group_across_tables_takes_two_hops_more_within_the_most() {
+        let two = Hops::from(vec![Hop::Keep(32), Hop::Keep(8)]);
+        let (taken, dropped) = two.with_value_hops(2, 6);
+        assert!(!dropped);
+        assert_eq!(taken.sizes(), ["32", "32", "32", "8"]);
+        let six = Hops::from(vec![Hop::Keep(5), Hop::Keep(4), Hop::Keep(3), Hop::Keep(2)]);
+        let (taken, dropped) = six.with_value_hops(2, 6);
+        assert!(!dropped);
+        assert_eq!(taken.len(), 6);
+        let five = Hops::from(vec![Hop::Keep(7); 5]);
+        let (taken, dropped) = five.with_value_hops(2, 6);
+        assert!(dropped);
+        assert_eq!(taken.sizes(), ["7"; 6]);
     }
     use sdm_contract::ErrorCode;
 
@@ -2069,6 +2163,32 @@ mod tests {
         );
     }
 
+    /// A statistic chosen is the output type where the config sets none,
+    /// with a config or without; an output type the config sets is kept;
+    /// with no statistic, the output type is the default.
+    ///
+    /// Assumptions:
+    /// - A regression's options; the default output type is `median`.
+    #[test]
+    fn a_chosen_statistic_is_the_output_type_unless_the_config_sets_one() {
+        let mean = "mean".to_owned();
+        for (given, expected) in [
+            (None, "mean"),
+            (Some(r#"{"num_estimators": 2}"#), "mean"),
+            (Some(r#"{"output_type": "quantiles"}"#), "quantiles"),
+        ] {
+            let given = given.map(read);
+            let chosen = options(Kind::Regression, given.as_ref())
+                .unwrap()
+                .with_statistic(Some(&mean), given.as_ref());
+            assert_eq!(chosen.output_type, expected, "{given:?}");
+        }
+        let unchosen = options(Kind::Regression, None)
+            .unwrap()
+            .with_statistic(None, None);
+        assert_eq!(unchosen.output_type, "median");
+    }
+
     fn asked(text: &str) -> Asked {
         values(Some(&read(text))).unwrap()
     }
@@ -2120,28 +2240,25 @@ mod tests {
             neighbors(&given, RunMode::Fast).unwrap(),
             Hops::from(vec![Hop::Keep(5), Hop::Keep(1), Hop::Stop, Hop::Keep(3)])
         );
-        // Numeric bounds keep their sign; caller text retains its origin
-        // for capability-driven warehouse lookback arithmetic.
-        for (sizes, wanted) in [
-            (
-                "[4, -1]",
-                Hop::Negative(sdm_contract::data::NegativeNeighborBound::new("-1".into()).unwrap()),
-            ),
-            (
-                "[4, -0.5]",
-                Hop::Negative(
-                    sdm_contract::data::NegativeNeighborBound::new("-0.5".into()).unwrap(),
-                ),
-            ),
-            (r#"[4, "-2"]"#, Hop::Expression("-2".into())),
+        // A negative size, a number or text spelling one, is refused with
+        // its place and the value as given.
+        for (sizes, given) in [
+            ("[4, -1]", "-1"),
+            ("[4, -0.5]", "-0.5"),
+            (r#"[4, "-2"]"#, r#""-2""#),
         ] {
+            let e = neighbors(
+                &asked(&format!(r#"{{"num_neighbors": {sizes}}}"#)),
+                RunMode::Fast,
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "{sizes}");
+            assert_eq!(reason(&e), Detail::text("negative"), "{sizes}");
+            assert_eq!(e.fields["given"], Detail::text(given), "{sizes}");
             assert_eq!(
-                neighbors(
-                    &asked(&format!(r#"{{"num_neighbors": {sizes}}}"#)),
-                    RunMode::Fast
-                )
-                .unwrap(),
-                Hops::from(vec![Hop::Keep(4), wanted]),
+                e.fields["hop"],
+                Detail::Scalar(Scalar::UInt64(1)),
+                "{sizes}"
             );
         }
         assert_eq!(hops_ignored(&given), None);
@@ -2185,24 +2302,36 @@ mod tests {
         }
     }
 
+    /// The neighbor values an owner admitted keep their meanings, and a
+    /// negative size, a number or text spelling one, is refused, before the
+    /// run reads anything ([`hop_sizes`]) as where the walk reads it.
+    ///
+    /// Assumptions:
+    /// - `-0` written as text and `-0.0` are zero, not negative (the test
+    ///   above).
     #[test]
-    fn owner_admitted_neighbor_values_keep_their_distinct_meanings() {
-        let values = asked(
-            r#"{"num_neighbors": [-1, -0.5, "-2", "3 OR TRUE", "nonsense", 18446744073709551615]}"#,
-        );
+    fn owner_admitted_neighbor_values_keep_their_meanings_and_a_negative_one_is_refused() {
+        let values = asked(r#"{"num_neighbors": ["3 OR TRUE", "nonsense", 18446744073709551615]}"#);
         assert_eq!(
             neighbors(&values, RunMode::Fast).unwrap(),
             Hops::from(vec![
-                Hop::Negative(sdm_contract::data::NegativeNeighborBound::new("-1".into()).unwrap()),
-                Hop::Negative(
-                    sdm_contract::data::NegativeNeighborBound::new("-0.5".into()).unwrap()
-                ),
-                Hop::Expression("-2".into()),
                 Hop::Expression("3 OR TRUE".into()),
                 Hop::Expression("nonsense".into()),
                 Hop::Keep(u64::MAX),
             ])
         );
+        assert!(hop_sizes(&values).is_ok());
+        for size in ["-1", "-0.5", r#""-2""#, r#"" -.5 ""#] {
+            let given = asked(&format!(r#"{{"num_neighbors": [3, {size}]}}"#));
+            let early = hop_sizes(&given).unwrap_err();
+            let late = neighbors(&given, RunMode::Fast).unwrap_err();
+            assert_eq!(
+                (reason(&early), reason(&late)),
+                (Detail::text("negative"), Detail::text("negative")),
+                "{size}"
+            );
+            assert_eq!(early.fields, late.fields, "{size}");
+        }
     }
 
     #[test]

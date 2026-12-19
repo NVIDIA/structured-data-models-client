@@ -313,7 +313,7 @@
   ]
  ],
  "name": "d1_up_role_text_entity-link_time-timestamp_star1_hub_orphan-rank-float-numerical-nulls-10..40-where-entity-frames-s0",
- "query": "PREDICT LIST_DISTINCT(facts.d0_id, 10, 40, days) RANK TOP 2 FOR EACH facts.ship_p1_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "query": "PREDICT LIST_DISTINCT(facts.ship_p1_id -> facts.d0_id, 10, 40, days) RANK TOP 2 FOR EACH p1.p1_id WHERE COUNT(facts.ship_p1_id -> facts.*, -INF, 0, days) > 0",
  "settings": {
   "depth": "1",
   "diamond": "False",

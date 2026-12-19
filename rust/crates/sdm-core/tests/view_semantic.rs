@@ -272,6 +272,7 @@ fn source_spec() -> SourceSpec {
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     }
 }

@@ -63,20 +63,20 @@ mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
 pub(crate) mod frames;
+mod groups;
 mod identity;
 pub(crate) mod label_query;
 mod lookups;
 mod nested;
 mod path;
 mod pushdown;
-mod reach;
 mod relationships;
 mod routes;
 pub(crate) mod static_range;
-mod target_integrity;
 mod values;
 
 use sdm_contract::question::Question;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -104,7 +104,7 @@ use sdm_contract::ops::{
 };
 use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
-use sdm_contract::plan::{JoinPath, PathKey, Plan, Use};
+use sdm_contract::plan::{JoinPath, PathKey, Plan};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, NodeKind, NodeType, PqlLiteral, PqlNode,
 };
@@ -125,9 +125,10 @@ use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
 
 use crate::describe::{ask, describe};
-use crate::pql::exists;
 use crate::profiles::{Profile, Rule};
 use crate::run::{ArrowData, Asker, Attachment, Budget, internal};
+
+pub(crate) use groups::Calls;
 
 /// The warning that indices the sampler's reads would use are missing.
 pub const MISSING_INDICES: &str = WarningCode::MissingIndices.as_str();
@@ -305,6 +306,16 @@ pub(crate) fn in_step(error: CoreError, step: u32, steps: u32) -> CoreError {
         })
 }
 
+/// Whether `error` is a limit on a whole forecast that its first step
+/// checks once the entities are known: the groups (`max_groups`) and the
+/// entities one call scores. Nothing has run, so no step is named.
+fn of_the_whole_forecast(error: &CoreError) -> bool {
+    matches!(
+        error.sentence,
+        Sentence::TooManyGroups | Sentence::TooManyGroupsOne | Sentence::BatchedPartForecast
+    )
+}
+
 fn invalid(sentence: Sentence, message: &str, field: &str) -> CoreError {
     CoreError::new(sentence, message).with_field("field", Detail::text(field))
 }
@@ -377,6 +388,9 @@ struct Windowed {
     /// plan holds it (`routes-in-any-direction.md`).
     path: JoinPath,
     column: Option<String>,
+    /// The date of `table` the window counts by, as `ON` names it; none
+    /// for one read through links, the table's own time for the run.
+    time: Option<String>,
     /// The condition choosing the rows aggregated (`WHERE`), over the
     /// table's columns: a [`Shape`] whose columns are the table's.
     filter: Option<Box<Shape>>,
@@ -384,21 +398,6 @@ struct Windowed {
     /// for a window open to the past (`-INF`).
     start: Option<Offset>,
     end: Offset,
-    /// Each "some row" test its filter holds: a column of the aggregated
-    /// rows read as whether some row of another table, many of whose rows
-    /// one aggregated row reaches, meets a condition (`one-row-links.md`).
-    exists: Vec<Exists>,
-}
-
-/// One "some row" test of an aggregation's filter: the hidden column of
-/// the aggregated rows it is read into, the reference whose path reaches
-/// the other table, and the condition some reached row meets, over that
-/// table's own columns.
-#[derive(Debug, Clone)]
-struct Exists {
-    name: String,
-    reference: usize,
-    met: Shape,
 }
 
 /// What a condition tests its operand against.
@@ -434,24 +433,6 @@ enum Shape {
 }
 
 impl Shape {
-    /// Visit every path, including paths inside nested filters.
-    fn visit_windows_mut(&mut self, visit: &mut impl FnMut(&mut Windowed)) {
-        match self {
-            Shape::Column(_) => {}
-            Shape::Aggregated(windowed) | Shape::Links(windowed) => {
-                visit(windowed);
-                if let Some(filter) = &mut windowed.filter {
-                    filter.visit_windows_mut(visit);
-                }
-            }
-            Shape::Condition { target, .. } | Shape::Not(target) => target.visit_windows_mut(visit),
-            Shape::Both { left, right, .. } => {
-                left.visit_windows_mut(visit);
-                right.visit_windows_mut(visit);
-            }
-        }
-    }
-
     /// Windows in this row scope; nested filters are read in their own scope.
     fn windowed<'a>(&'a self, into: &mut Vec<&'a Windowed>) {
         match self {
@@ -536,10 +517,18 @@ struct Asked {
     entity_table: String,
     entity_column: String,
     target: Shape,
-    /// The window the target's aggregations span together, merged as the
-    /// query's validation merges them (`target_ast.date_offset_range`);
-    /// none for a static target.
+    /// The window the target's own aggregations span together, merged as
+    /// the query's validation merges windows, the windows nested in their
+    /// filters left out ([`crate::pql::own_window`]): the window a label
+    /// counts, whose length steps the context's dates back. None for a
+    /// static target.
     range: Option<sdm_contract::pql::Window>,
+    /// How far after its anchor an example's label reads rows: the end of
+    /// the target's window merged with every window nested in its filters
+    /// (`target_ast.date_offset_range`). The context's latest date and the
+    /// lags keep this far before the predictions' anchor, so no label reads
+    /// a row past it.
+    reach: Option<Offset>,
     task: Task,
     /// The conditions that choose the examples, each over the entity's row
     /// and its windowed aggregations: the entity filter (`WHERE`), then
@@ -599,7 +588,7 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     let (entity, filter) = entity_selection(query)?;
     let operand = |node: &PqlNode| shape(node, &entity.table, plan);
     let choosing = filter
-        .map(|condition| entity_filter_shape(condition, &entity.table, plan))
+        .map(|condition| condition_shape(condition, &|node| shape(node, &entity.table, plan)))
         .into_iter()
         .chain(
             query
@@ -617,13 +606,8 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
             Some(Stype::Numerical) => Task::Regression,
             _ => return Err(not_yet("target_stype")),
         },
-        // `MIN` or `MAX` of an ID stored as numbers is one of its values;
-        // of a category stored as numbers, still a number (Q7,
-        // `aggregation-types.md`).
-        Shape::Aggregated(Windowed {
-            aggregation: Some(labels::Aggregation::Min | labels::Aggregation::Max),
-            ..
-        }) if query.target.stype == Some(Stype::Id) => Task::Multiclass,
+        // Any other aggregation is a number, as on main: `MIN` and `MAX`
+        // of numbers stored as an ID or a category too.
         Shape::Aggregated(_) | Shape::Links(_) => Task::Regression,
         Shape::Column(_) => match query.target.stype {
             Some(Stype::Id | Stype::Categorical) => Task::Multiclass,
@@ -634,16 +618,23 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     };
     let mut windows = Vec::new();
     target.windowed(&mut windows);
-    let range = match (windows.is_empty(), query.target.range) {
-        (true, _) => None,
-        (false, Some(range)) => Some(range),
-        (false, None) => return Err(internal("a windowed target spans no window")),
+    let (range, reach) = match (
+        windows.is_empty(),
+        crate::pql::own_window(&query.target)?,
+        query.target.range,
+    ) {
+        (true, ..) => (None, None),
+        (false, Some(range), Some(merged)) => {
+            (Some(range), Some(Offset::of(merged.end, merged.unit)))
+        }
+        (false, ..) => return Err(internal("a windowed target spans no window")),
     };
     Ok(Asked {
         entity_table: entity.table.clone(),
         entity_column: entity.column.clone(),
         target,
         range,
+        reach,
         task,
         choosing,
     })
@@ -860,19 +851,46 @@ fn assumed(rule: Rule) -> CoreError {
 /// `NOT`, `AND` and `OR` of those.
 fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreError> {
     match &node.kind {
-        // A join holds an aggregation (`execute_join`).
-        NodeKind::Join { target, .. } => match &target.kind {
-            NodeKind::Aggregation { .. } => shape(target, entity_table, plan),
+        // A join holds an aggregation (`execute_join`), read along the
+        // join's own hops.
+        NodeKind::Join { target, hops, .. } => match &target.kind {
+            NodeKind::Aggregation { .. } => {
+                aggregation_shape(target, routed(plan, hops)?, entity_table, plan)
+            }
+            // A column of another table, read along the join's own hops.
+            NodeKind::Column { .. } => operand(node, entity_table, plan),
             _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
         },
         // A column of the entity's row, or of a table it reaches up links
         // alone, one value for each entity.
         NodeKind::Column { .. } => operand(node, entity_table, plan),
+        // Every aggregation is joined: none is read without its hops.
+        NodeKind::Aggregation { .. } => Err(invariant(Invariant::PathReachesEntity)),
+        NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
+            condition_shape(node, &|node| shape(node, entity_table, plan))
+        }
+        NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
+        NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
+        // The entity's key is read as its column ([`crate::pql::HiddenKeys`]).
+        NodeKind::Key { .. } => Err(invariant(Invariant::EntityIsColumn)),
+    }
+}
+
+/// The aggregation `node` as a [`Shape`], its rows reaching
+/// `entity_table` along `path`.
+fn aggregation_shape(
+    node: &PqlNode,
+    path: JoinPath,
+    entity_table: &str,
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
+    match &node.kind {
         NodeKind::Aggregation {
             aggregation,
             target,
             window,
-            ..
+            time_column,
+            dated,
         } => {
             // `MIN` and `MAX` of a column that is not a number pick one
             // row's value in the column's own order, as `FIRST` and `LAST`
@@ -913,12 +931,11 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
-            let mut exists = Vec::new();
-            let (column, filter) = aggregation_target(target, plan, &mut exists)?;
+            let (column, filter) = aggregation_target(target, plan)?;
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
-            // A window counting the rows of a table the path reaches going
-            // down, by its clock (`window-clock.md`): each of the
-            // aggregated table's rows read up from them, counted once.
+            // A window counting the rows of a table on its route, by the
+            // date its `ON` names there: each of the aggregated table's rows
+            // read up from them, counted once.
             if let Some(clock) = counted_clock(plan, &column.table) {
                 let read = |name: &str| read_up(plan, clock, name);
                 let (aggregation, column) = match (aggregation, column.column.as_str()) {
@@ -935,47 +952,44 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
                     table: clock.counted.clone(),
                     path: planned(plan, &clock.counted, entity_table)?,
                     column,
+                    time: window_date(time_column.as_ref(), dated),
                     filter,
                     start: window.start.map(|start| Offset::of(start, window.unit)),
                     end: Offset::of(window.end, window.unit),
-                    exists,
                 }));
             }
-            let path = planned(plan, &column.table, entity_table)?;
             Ok(Shape::Aggregated(Windowed {
                 aggregation,
                 pick,
                 table: column.table.clone(),
                 path,
                 column: (column.column != "*").then(|| column.column.clone()),
+                time: window_date(time_column.as_ref(), dated),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
-                exists,
             }))
         }
-        NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
-            condition_shape(node, &|node| shape(node, entity_table, plan))
-        }
-        NodeKind::Filter { .. } => Err(invariant(Invariant::FilterInAnAggregation)),
-        NodeKind::Constant { .. } => Err(invariant(Invariant::TargetNotConstant)),
+        _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
     }
 }
 
 /// Select scalar or list-valued target semantics independently of the data source.
 fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, CoreError> {
-    if let NodeKind::Join { target, .. } = &node.kind {
-        return target_shape(target, entity, plan);
-    }
-    if let NodeKind::Aggregation {
-        aggregation: Aggregation::ListDistinct,
-        target,
-        window,
+    if let NodeKind::Join {
+        target: joined,
+        hops,
         ..
     } = &node.kind
+        && let NodeKind::Aggregation {
+            aggregation: Aggregation::ListDistinct,
+            target,
+            window,
+            time_column,
+            dated,
+        } = &joined.kind
     {
-        let mut exists = Vec::new();
-        let (column, filter) = aggregation_target(target, plan, &mut exists)?;
+        let (column, filter) = aggregation_target(target, plan)?;
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
         if let Some(clock) = counted_clock(plan, &column.table) {
             return Ok(Shape::Links(Windowed {
@@ -984,23 +998,23 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
                 table: clock.counted.clone(),
                 path: planned(plan, &clock.counted, entity)?,
                 column: Some(read_up(plan, clock, &column.column)?),
+                time: window_date(time_column.as_ref(), dated),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
                 end: Offset::of(window.end, window.unit),
-                exists,
             }));
         }
-        let path = planned(plan, &column.table, entity)?;
+        let path = routed(plan, hops)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             pick: None,
             table: column.table.clone(),
             path,
             column: Some(column.column.clone()),
+            time: window_date(time_column.as_ref(), dated),
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
             end: Offset::of(window.end, window.unit),
-            exists,
         }));
     }
     shape(node, entity, plan)
@@ -1011,7 +1025,6 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
 fn aggregation_target<'a>(
     target: &'a PqlNode,
     plan: &Plan,
-    exists: &mut Vec<Exists>,
 ) -> Result<(&'a ColumnRef, Option<Box<Shape>>), CoreError> {
     let (target, condition) = match &target.kind {
         NodeKind::Filter { target, condition } => (target.as_ref(), Some(condition)),
@@ -1020,13 +1033,24 @@ fn aggregation_target<'a>(
     let column = column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
     let home = counted_clock(plan, &column.table).map_or(&column.table, |clock| &clock.counted);
     let filter = condition
-        .map(|condition| filter_shape(condition, home, plan, exists).map(Box::new))
+        .map(|condition| filter_shape(condition, home, plan).map(Box::new))
         .transpose()?;
     Ok((column, filter))
 }
 
-/// The clock of a target window over `table` that counts the rows of
-/// another table (`window-clock.md`); none where it counts `table`'s own.
+/// The date a window counts by, of the table whose rows it counts, as `ON`
+/// names it; none for a date read through links, which the run makes the
+/// counted table's time ([`clock::timed`]).
+fn window_date(date: Option<&ColumnRef>, dated: &sdm_contract::pql::Dated) -> Option<String> {
+    match dated {
+        sdm_contract::pql::Dated::Row(_) => None,
+        sdm_contract::pql::Dated::Route(_, hops) if !hops.is_empty() => None,
+        _ => date.map(|date| date.column.clone()),
+    }
+}
+
+/// The clock of a window over `table` that counts the rows of another
+/// table on its route; none where it counts `table`'s own.
 fn counted_clock<'p>(plan: &'p Plan, table: &str) -> Option<&'p sdm_contract::plan::Clock> {
     plan.clocks
         .iter()
@@ -1039,11 +1063,9 @@ fn read_up(
     clock: &sdm_contract::plan::Clock,
     column: &str,
 ) -> Result<String, CoreError> {
-    match plan.reference(&clock.counted, &clock.table) {
-        Some((index, reference)) if reference.uses == Use::Read => {
-            Ok(names::reference_column(index, column))
-        }
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    match plan.reference(&clock.counted, &clock.table, &[]) {
+        Some((index, _)) => Ok(names::reference_column(index, column)),
+        None => Err(invariant(Invariant::FilterOperandOnItsTable)),
     }
 }
 
@@ -1056,6 +1078,13 @@ fn aggregated_key(plan: &Plan, clock: &sdm_contract::plan::Clock) -> Result<Stri
     }
 }
 
+/// The path the plan holds for a join's `hops`.
+fn routed(plan: &Plan, hops: &[sdm_contract::pql::JoinHop]) -> Result<JoinPath, CoreError> {
+    plan.route(hops)
+        .cloned()
+        .ok_or_else(|| invariant(Invariant::PathReachesEntity))
+}
+
 /// The path the plan holds from `table`, the aggregated table, to
 /// `entity_table`.
 fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, CoreError> {
@@ -1064,226 +1093,39 @@ fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, Cor
         .ok_or_else(|| invariant(Invariant::PathReachesEntity))
 }
 
-/// A filter's column, which validation guarantees is one of `table`'s own.
-fn own_column(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
-    match column_of(node) {
-        Some(column) if column.table == table && column.column != "*" => {
-            Ok(Shape::Column(column.column.clone()))
-        }
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
-    }
-}
-
-/// A condition of `table`'s own columns as a [`Shape`] (a member filter).
-fn own_condition(node: &PqlNode, table: &str) -> Result<Shape, CoreError> {
-    condition_shape(node, &|node| own_column(node, table))
-}
-
 /// A condition's column read on the rows of `home`: one of its own; or a
-/// column of another table its rows reach up links alone, one value for
-/// each row, read along the plan's reference to it ([`Plan::reference`],
-/// [`names::reference_column`]). Validation refuses any other.
+/// column of another table, one value for each row, read along the plan's
+/// reference to it by its join's hops ([`Plan::reference`],
+/// [`names::reference_column`]); an aggregated table's own column read from
+/// the rows its clock counts by none. Validation refuses any other.
 fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
-    let column = column_of(node)
+    let (column, hops) = match &node.kind {
+        NodeKind::Join { target, hops, .. } => (column_of(target), hops.as_slice()),
+        _ => (column_of(node), &[][..]),
+    };
+    let column = column
         .filter(|c| c.column != "*")
         .ok_or_else(|| invariant(Invariant::FilterOperandOnItsTable))?;
-    if column.table == home {
+    if hops.is_empty() && column.table == home {
         return Ok(Shape::Column(column.column.clone()));
     }
-    match plan.reference(home, &column.table) {
-        Some((index, reference)) if reference.uses == Use::Read => Ok(Shape::Column(
-            names::reference_column(index, &column.column),
-        )),
-        _ => Err(invariant(Invariant::FilterOperandOnItsTable)),
+    match plan.reference(home, &column.table, hops) {
+        Some((index, _)) => Ok(Shape::Column(names::reference_column(
+            index,
+            &column.column,
+        ))),
+        None => Err(invariant(Invariant::FilterOperandOnItsTable)),
     }
 }
 
-/// The entity filter `node` as a [`Shape`], as [`condition_shape`] reads
-/// it, except the comparisons of a table many of whose rows one entity
-/// reaches: read as whether some one such row, up to the example's anchor
-/// time, meets the boolean expression they make together, the count
-/// `COUNT(t.* WHERE <expression>, -INF, 0, days) > 0` the validation warns
-/// it means (owner decision D5, 3 Dec; [`exists::scope`]).
-fn entity_filter_shape(
-    node: &PqlNode,
-    entity_table: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    let key = |leaf: &&PqlNode| counted_on(leaf, entity_table, plan);
-    scoped_shape(&exists::scope(&formula(node), &key), entity_table, plan)
-}
-
-/// `node`, a condition, `NOT`, `AND` or `OR`, as a [`exists::Formula`] of
-/// its conditions.
-fn formula(node: &PqlNode) -> exists::Formula<&PqlNode> {
-    use exists::{Formula, Op};
-    match &node.kind {
-        NodeKind::Logical {
-            op: sdm_contract::pql::LogicalOp::Not,
-            left,
-            right: None,
-        } => Formula::Not(Box::new(formula(left))),
-        NodeKind::Logical {
-            op,
-            left,
-            right: Some(right),
-        } if *op != sdm_contract::pql::LogicalOp::Not => Formula::Both(
-            if *op == sdm_contract::pql::LogicalOp::And {
-                Op::And
-            } else {
-                Op::Or
-            },
-            Box::new(formula(left)),
-            Box::new(formula(right)),
-        ),
-        _ => Formula::Leaf(node),
-    }
-}
-
-/// Where `node` is a condition of the entity filter on a column of a
-/// table many of whose rows one entity of `entity_table` reaches: the
-/// table whose rows it is counted on. That of the table the route turns
-/// at where the plan counts there (a table of no time of its own), the
-/// column read up their links; else the column's own.
-fn counted_on(node: &PqlNode, entity_table: &str, plan: &Plan) -> Option<String> {
-    let NodeKind::Condition { target, .. } = &node.kind else {
-        return None;
-    };
-    let column = column_of(target)?;
-    let (_, reference) = plan
-        .reference(entity_table, &column.table)
-        .filter(|(_, r)| column.table != entity_table && r.uses == Use::Exists)?;
-    let turn = reference.path.turn().filter(|turn| {
-        plan.path(&column.table, entity_table).is_none() && plan.path(turn, entity_table).is_some()
-    });
-    Some(turn.unwrap_or(&column.table).to_owned())
-}
-
-/// `scoped` as a [`Shape`]: each existence a count of the rows meeting
-/// its expression, each operand read on them ([`operand`]), up to the
-/// anchor, above zero.
-fn scoped_shape(
-    scoped: &exists::Scoped<&PqlNode, String>,
-    entity_table: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    use exists::Scoped;
-    Ok(match scoped {
-        Scoped::Leaf(node) => condition_shape(node, &|node| shape(node, entity_table, plan))?,
-        Scoped::Some(counted, met) => Shape::Condition {
-            target: Box::new(Shape::Aggregated(Windowed {
-                aggregation: Some(labels::Aggregation::Count),
-                pick: None,
-                table: counted.clone(),
-                path: planned(plan, counted, entity_table)?,
-                column: None,
-                filter: Some(Box::new(met_shape(met, counted, plan)?)),
-                start: None,
-                end: Offset::of(0, sdm_contract::pql::TimeUnit::Days),
-                exists: Vec::new(),
-            })),
-            test: Test::Compare(labels::RelOp::Gt, Some(labels::Constant::Int(0))),
-        },
-        Scoped::Not(inner) => Shape::Not(Box::new(scoped_shape(inner, entity_table, plan)?)),
-        Scoped::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(scoped_shape(left, entity_table, plan)?),
-            right: Box::new(scoped_shape(right, entity_table, plan)?),
-        },
+/// An aggregation's filter `node` over the rows of `home` as a [`Shape`],
+/// each operand a column of `home`'s rows ([`operand`]) or an aggregation
+/// of its own.
+fn filter_shape(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
+    condition_shape(node, &|node| match &node.kind {
+        NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
+        _ => operand(node, home, plan),
     })
-}
-
-/// `met`, the expression some row of `counted` meets, as a filter of
-/// those rows.
-fn met_shape(
-    met: &exists::Formula<&PqlNode>,
-    counted: &str,
-    plan: &Plan,
-) -> Result<Shape, CoreError> {
-    use exists::Formula;
-    Ok(match met {
-        Formula::Leaf(node) => condition_shape(node, &|target| operand(target, counted, plan))?,
-        Formula::Not(inner) => Shape::Not(Box::new(met_shape(inner, counted, plan)?)),
-        Formula::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(met_shape(left, counted, plan)?),
-            right: Box::new(met_shape(right, counted, plan)?),
-        },
-    })
-}
-
-/// An aggregation's filter `node` over the rows of `home` as a [`Shape`]:
-/// each comparison of a table many of whose rows one row of `home`
-/// reaches read as whether some reached row meets it, the comparisons of
-/// one such table side by side in one `AND` met by one row together
-/// ([`exists::scope`], as the entity filter reads them); each such test
-/// a hidden column of `home`'s rows, recorded in `found`
-/// (`one-row-links.md`).
-fn filter_shape(
-    node: &PqlNode,
-    home: &str,
-    plan: &Plan,
-    found: &mut Vec<Exists>,
-) -> Result<Shape, CoreError> {
-    let key = |leaf: &&PqlNode| -> Option<usize> {
-        let NodeKind::Condition { target, .. } = &leaf.kind else {
-            return None;
-        };
-        let column = column_of(target)?;
-        if column.table == home {
-            return None;
-        }
-        plan.reference(home, &column.table)
-            .filter(|(_, r)| r.uses == Use::Exists)
-            .map(|(index, _)| index)
-    };
-    let scoped = exists::scope(&formula(node), &key);
-    filter_scoped(&scoped, home, plan, found)
-}
-
-fn filter_scoped(
-    scoped: &exists::Scoped<&PqlNode, usize>,
-    home: &str,
-    plan: &Plan,
-    found: &mut Vec<Exists>,
-) -> Result<Shape, CoreError> {
-    use exists::Scoped;
-    Ok(match scoped {
-        Scoped::Leaf(node) => condition_shape(node, &|node| match &node.kind {
-            NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
-            _ => operand(node, home, plan),
-        })?,
-        Scoped::Some(reference, met) => {
-            let table = &plan
-                .references
-                .get(*reference)
-                .ok_or_else(|| internal("a filter's test names no reference"))?
-                .table;
-            let name = names::reference_column(*reference, &format!("some{}", found.len()));
-            found.push(Exists {
-                name: name.clone(),
-                reference: *reference,
-                met: met_shape(met, table, plan)?,
-            });
-            Shape::Condition {
-                target: Box::new(Shape::Column(name)),
-                test: Test::Compare(labels::RelOp::Eq, Some(labels::Constant::Bool(true))),
-            }
-        }
-        Scoped::Not(inner) => Shape::Not(Box::new(filter_scoped(inner, home, plan, found)?)),
-        Scoped::Both(op, left, right) => Shape::Both {
-            op: bool_op(*op),
-            left: Box::new(filter_scoped(left, home, plan, found)?),
-            right: Box::new(filter_scoped(right, home, plan, found)?),
-        },
-    })
-}
-
-fn bool_op(op: exists::Op) -> labels::BoolOp {
-    match op {
-        exists::Op::And => labels::BoolOp::And,
-        exists::Op::Or => labels::BoolOp::Or,
-    }
 }
 
 /// A condition, `NOT`, `AND` or `OR` as a [`Shape`], each condition's
@@ -1477,73 +1319,118 @@ pub(crate) fn aliased<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Arra
     })
 }
 
-/// Hide future end dates only in owned model-input columns, per sampled copy.
+/// Hide future end dates and later times only in owned model-input
+/// columns, per sampled copy.
 pub(crate) fn mask_future_end_times(
     graph: &Graph,
     walked: &mut crate::subgraph::Walked,
     anchors: &[i64],
 ) -> Result<(), CoreError> {
     for table in &mut walked.tables {
-        let Some(end) = graph
-            .table(&table.name)
-            .and_then(|t| t.end_time_column.as_ref())
-        else {
+        let Some(described) = graph.table(&table.name) else {
             continue;
         };
-        let Some((_, sdm_request::payload::SampledColumn::Arrow(values))) =
-            table.columns.iter_mut().find(|(name, _)| name == end)
-        else {
-            continue;
-        };
-        let times = times_ns(values, end)?;
-        let indices = times
+        for end in described
+            .end_time_column
             .iter()
-            .enumerate()
-            .map(|(row, value)| {
-                let batch = table
-                    .batch
-                    .get(row)
-                    .ok_or_else(|| internal("end-time rows misaligned"))?;
-                let anchor = anchors
-                    .get(*batch)
-                    .ok_or_else(|| internal("end-time anchor absent"))?;
-                Ok::<_, CoreError>(if value.is_some_and(|value| value > *anchor) {
-                    None
-                } else {
-                    Some(row as u64)
+            .chain(&described.later_time_columns)
+        {
+            let Some((_, sdm_request::payload::SampledColumn::Arrow(values))) =
+                table.columns.iter_mut().find(|(name, _)| name == end)
+            else {
+                continue;
+            };
+            let times = times_ns(values, end)?;
+            let indices = times
+                .iter()
+                .enumerate()
+                .map(|(row, value)| {
+                    let batch = table
+                        .batch
+                        .get(row)
+                        .ok_or_else(|| internal("end-time rows misaligned"))?;
+                    let anchor = anchors
+                        .get(*batch)
+                        .ok_or_else(|| internal("end-time anchor absent"))?;
+                    Ok::<_, CoreError>(if value.is_some_and(|value| value > *anchor) {
+                        None
+                    } else {
+                        Some(row as u64)
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if indices.iter().any(Option::is_none) {
-            *values =
-                arrow_select::take::take(values, &arrow_array::UInt64Array::from(indices), None)
-                    .map_err(|_| internal("end-time mask failed"))?;
+                .collect::<Result<Vec<_>, _>>()?;
+            if indices.iter().any(Option::is_none) {
+                *values = arrow_select::take::take(
+                    values,
+                    &arrow_array::UInt64Array::from(indices),
+                    None,
+                )
+                .map_err(|_| internal("end-time mask failed"))?;
+            }
         }
     }
     Ok(())
 }
 
-/// A time column's values in nanoseconds, a zone-less timestamp's only.
+/// A time column's values in nanoseconds, a zone-less timestamp's only; a
+/// time past what they hold is refused (DT-14).
 fn times_ns(array: &ArrayRef, column: &str) -> Result<Vec<Option<i64>>, CoreError> {
-    times_ns_from(array, column, false)
+    held_times(array)?
+        .into_iter()
+        .map(|time| match time {
+            TimeRead::None => Ok(None),
+            TimeRead::At(at) => Ok(Some(at)),
+            TimeRead::Far => Err(sample::out_of_range(column)),
+        })
+        .collect()
 }
 
-/// DuckDB's `'-infinity'` in a timestamp of any unit: `-(2^63 - 1)`.
-const NEGATIVE_INFINITY: i64 = -i64::MAX;
+/// A time as read: none, nanoseconds since the epoch, or a real time past
+/// what they hold, the years 1677 to 2262 (DuckDB's `'infinity'` and
+/// `'-infinity'` in a coarser unit among them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeRead {
+    None,
+    At(i64),
+    Far,
+}
 
-/// A time column's values in nanoseconds, as [`times_ns`]; with
-/// `earliest`, for the smallest times of the time bounds, [`NEGATIVE_INFINITY`] in a coarser unit read as
-/// [`TIME_MIN`], `pd.Timestamp.min`: the reference reads that bound (the
-/// time bounds' cast to `TIMESTAMP` turns a `TIMESTAMP_NS`, `_S` or `_MS`
-/// `'-infinity'` into the microsecond one) as `datetime.min`, 0001-01-01,
-/// which is before every anchor a nanosecond count holds, as `TIME_MIN`
-/// is, and goes on. Any other time past what nanoseconds
-/// hold, a finite one or `'infinity'`, is refused as before (DT-14).
-fn times_ns_from(
-    array: &ArrayRef,
-    column: &str,
-    earliest: bool,
-) -> Result<Vec<Option<i64>>, CoreError> {
+impl TimeRead {
+    /// `at` in nanoseconds, or [`TimeRead::Far`] where they do not hold it.
+    fn of(at: Instant, column: &str) -> TimeRead {
+        at.to_count(ArrowUnit::Nanosecond, column)
+            .map_or(TimeRead::Far, TimeRead::At)
+    }
+
+    /// The time held, if any.
+    fn at(self) -> Option<i64> {
+        match self {
+            TimeRead::At(at) => Some(at),
+            TimeRead::None | TimeRead::Far => None,
+        }
+    }
+}
+
+/// `array`, a zone-less timestamp, with each time too far to hold given
+/// none and its row pushed to `far`; none where it holds no such time.
+fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>, CoreError> {
+    let read = held_times(array)?;
+    if !read.contains(&TimeRead::Far) {
+        return Ok(None);
+    }
+    far.extend((0..read.len()).filter(|&row| read[row] == TimeRead::Far));
+    let mask = arrow_array::BooleanArray::from(
+        read.iter()
+            .map(|time| *time == TimeRead::Far)
+            .collect::<Vec<_>>(),
+    );
+    arrow_select::nullif::nullif(array.as_ref(), &mask)
+        .map(Some)
+        .map_err(|_| internal("times too far could not be left with none"))
+}
+
+/// A zone-less timestamp's values as [`TimeRead`]s.
+fn held_times(array: &ArrayRef) -> Result<Vec<TimeRead>, CoreError> {
     let DataType::Timestamp(unit, None) = array.data_type() else {
         return Err(not_yet("time_type"));
     };
@@ -1568,16 +1455,13 @@ fn times_ns_from(
             .iter()
             .collect(),
     };
-    raw.into_iter()
-        .map(|v| {
-            v.map(|v| match v.checked_mul(per) {
-                Some(nanos) => Ok(nanos),
-                None if earliest && v == NEGATIVE_INFINITY => Ok(TIME_MIN),
-                None => Err(sample::out_of_range(column)),
-            })
-            .transpose()
+    Ok(raw
+        .into_iter()
+        .map(|v| match v {
+            None => TimeRead::None,
+            Some(v) => v.checked_mul(per).map_or(TimeRead::Far, TimeRead::At),
         })
-        .collect()
+        .collect())
 }
 
 /// How `materialize` reads the times a source returns as anything but a
@@ -1612,6 +1496,105 @@ pub(crate) struct Times {
     /// Each windowed table's stored value, by the schema's name of the
     /// table: the text read, or none where its column held no text.
     stored: Mutex<BTreeMap<String, Option<String>>>,
+    /// The rows met whose time is too far to hold, shared with each reading
+    /// made from this one.
+    far: Arc<FarTimes>,
+    /// Each table whose time is read through links, by the path a query
+    /// writes ([`derived::routes`]), which its time is named by.
+    routes: BTreeMap<String, String>,
+}
+
+/// The rows whose time column holds a real date past what nanoseconds
+/// hold (the years 1677 to 2262): left out where the run meets them,
+/// counted per column, and said once ([`Times::warn_far`]).
+#[derive(Default)]
+struct FarTimes {
+    /// Such rows keep no time, which the frame graph leaves out, in place
+    /// of being taken out of each batch read.
+    blank: bool,
+    /// By table and the column as said.
+    met: Mutex<BTreeMap<(String, String), FarColumn>>,
+}
+
+/// A column a far time was met in: its table, its name there, and how many
+/// of the table's rows hold one, once counted. A frame's rows are each read
+/// once, so counted as read; a source's rows may be read many times, so
+/// counted by one scan of the column ([`in_range_bounds`]).
+struct FarColumn {
+    table: Table,
+    column: String,
+    rows: Option<u64>,
+    /// Every far time read, a row read twice twice.
+    read: u64,
+    /// Said already ([`Times::warn_far`]).
+    said: bool,
+}
+
+impl FarTimes {
+    /// Records `rows` rows of `table` read holding a far time in `column`
+    /// (`said` as a message names it).
+    fn record(&self, table: &Table, column: &str, said: &str, rows: usize) {
+        let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
+        let far = met
+            .entry((table.name.clone(), said.to_owned()))
+            .or_insert_with(|| FarColumn {
+                table: table.clone(),
+                column: column.to_owned(),
+                rows: None,
+                read: 0,
+                said: false,
+            });
+        far.read += rows as u64;
+        if self.blank {
+            far.rows = Some(far.read);
+        }
+    }
+
+    /// Records that `table` holds `rows` rows with a far time in `column`
+    /// (as said), every row of it counted.
+    fn counted(&self, table: &Table, column: &str, said: &str, rows: u64) {
+        let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
+        met.entry((table.name.clone(), said.to_owned()))
+            .or_insert_with(|| FarColumn {
+                table: table.clone(),
+                column: column.to_owned(),
+                rows: None,
+                read: 0,
+                said: false,
+            })
+            .rows = Some(rows);
+    }
+
+    /// How many far times of `table` were read in `column` (as said), a
+    /// row read twice twice.
+    fn times_read(&self, table: &str, column: &str) -> u64 {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(table.to_owned(), column.to_owned()))
+            .map_or(0, |far| far.read)
+    }
+
+    /// How many far rows of `table` were counted in `column` (as said).
+    fn count(&self, table: &str, column: &str) -> u64 {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(table.to_owned(), column.to_owned()))
+            .and_then(|far| far.rows)
+            .unwrap_or(0)
+    }
+
+    /// The columns met whose rows are not counted yet.
+    fn uncounted(&self) -> Vec<(Table, String)> {
+        self.met
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|far| far.rows.is_none())
+            .map(|far| (far.table.clone(), far.column.clone()))
+            .collect()
+    }
 }
 
 impl Times {
@@ -1632,12 +1615,23 @@ impl Times {
             }
             _ => Sentence::FrameTimeUnread,
         };
-        CoreError::new(sentence, "the frame time column cannot be read")
+        let error = CoreError::new(sentence, "the frame time column cannot be read")
             .with_field("column", Detail::text(column))
             .with_field(
                 "rows",
                 count(values.iter().filter(|value| value.is_some()).count()),
-            )
+            );
+        if sentence != Sentence::FrameTimeUnread {
+            return error;
+        }
+        // Offsets mixed are refused in these words too: the first value
+        // written stands for them.
+        let example = self
+            .reader
+            .unread(values)
+            .or_else(|| values.iter().flatten().next().copied())
+            .unwrap_or_default();
+        error.with_field("example", Detail::text(example))
     }
 
     /// The same reading of times, of no frames and no stored values: what a
@@ -1650,6 +1644,8 @@ impl Times {
             text_utc: self.text_utc,
             linked_path,
             stored: Mutex::new(BTreeMap::new()),
+            far: Arc::clone(&self.far),
+            routes: BTreeMap::new(),
         }
     }
 
@@ -1668,15 +1664,81 @@ impl Times {
                     .map(|s| (s.table.clone(), s.value.clone()))
                     .collect(),
             ),
+            far: Arc::new(FarTimes::default()),
+            routes: BTreeMap::new(),
         }
     }
 
     pub(super) fn for_frames(reader: Reader) -> Self {
-        Self::new(
-            reader,
-            Some(TextTimes::ClientRules),
-            &SamplerMemo::default(),
-        )
+        Times {
+            far: Arc::new(FarTimes {
+                blank: true,
+                ..FarTimes::default()
+            }),
+            ..Self::new(
+                reader,
+                Some(TextTimes::ClientRules),
+                &SamplerMemo::default(),
+            )
+        }
+    }
+
+    /// Says, once for each column counted, how many rows the run left out
+    /// for a time too far to hold ([`FarTimes`]).
+    pub(crate) fn warn_far(&self, asker: &Asker) {
+        let mut met = self.far.met.lock().unwrap_or_else(PoisonError::into_inner);
+        for ((table, column), far) in met.iter_mut() {
+            let Some(rows) = far.rows.filter(|rows| *rows > 0 && !far.said) else {
+                continue;
+            };
+            far.said = true;
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::TimeValuesFar,
+                    "rows whose time is past what nanoseconds hold were left out",
+                )
+                .with_field("table", Detail::text(table))
+                .with_field("column", Detail::text(column))
+                .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
+            );
+        }
+    }
+
+    /// Counts the rows of each column a far time was read in but not
+    /// counted yet, by one scan of it ([`in_range_bounds`]), then says
+    /// each ([`Times::warn_far`]). A scan past the source's limits does not
+    /// stop the run: the column is said with the far times it read.
+    pub(crate) async fn warn_far_counted(&self, asker: &Asker) {
+        for (table, column) in self.far.uncounted() {
+            if in_range_bounds(asker, self, &table, &column).await.is_err() {
+                let said = self.said(&table, &column);
+                let read = self.far.times_read(&table.name, &said);
+                self.far.counted(&table, &column, &said, read);
+            }
+        }
+        self.warn_far(asker);
+    }
+
+    /// Names each of `graph`'s times read through links by its path.
+    pub(crate) fn name_routes(&mut self, graph: &Graph) {
+        self.routes = derived::routes(graph);
+    }
+
+    /// How many far rows of `table` this run met in `column` (as said).
+    pub(crate) fn far_count(&self, table: &str, column: &str) -> u64 {
+        self.far.count(table, column)
+    }
+
+    /// How many far times of `table` this run read in `column` (as said),
+    /// a row read twice twice.
+    pub(crate) fn far_read(&self, table: &str, column: &str) -> u64 {
+        self.far.times_read(table, column)
+    }
+
+    /// Whether a row whose time is too far keeps no time, for the frame
+    /// graph to leave out, in place of being taken out of the batch read.
+    fn blanks_far(&self) -> bool {
+        self.far.blank || self.frames.is_some()
     }
 
     /// Each table's stored value read so far, for the memo the run leaves.
@@ -1734,8 +1796,9 @@ impl Times {
         let stored = match known {
             Some(stored) => stored,
             None => {
+                // Any row spells it, one the run leaves out too.
                 let read = ask(
-                    asker,
+                    &asker.whole(),
                     DataRequest::Scan {
                         table: table.source.clone(),
                         columns: vec![window.column.clone()],
@@ -1782,8 +1845,7 @@ impl Times {
         Ok(request)
     }
 
-    /// A bound of the time bounds in nanoseconds (`earliest` for the
-    /// smallest, [`times_ns_from`]), read as the reference reads each bound
+    /// A bound of the time bounds, read as the reference reads each bound
     /// its source returns (`Timestamp(value)`), whatever the column's type:
     /// a zone-less timestamp as it is; a timestamp with a zone at its UTC
     /// instant, the zone dropped, as the reference's engine reads an aware
@@ -1791,13 +1853,9 @@ impl Times {
     /// type the source's driver gave it, as none; text, as a source with no
     /// time type answers its stored values (SQLite's) or a text column's
     /// (Postgres's), read by the reading the provider declares, a value no
-    /// reading takes refused by name ([`text_unread`]).
-    fn bounds(
-        &self,
-        array: &ArrayRef,
-        column: &str,
-        earliest: bool,
-    ) -> Result<Vec<Option<i64>>, CoreError> {
+    /// reading takes refused by name ([`text_unread`]). A time past what
+    /// nanoseconds hold is [`TimeRead::Far`], which the bounds leave out.
+    fn bounds(&self, array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
         macro_rules! unzoned {
             ($t:ty) => {
                 Arc::new(
@@ -1809,7 +1867,7 @@ impl Times {
             };
         }
         match array.data_type() {
-            DataType::Timestamp(_, None) => times_ns_from(array, column, earliest),
+            DataType::Timestamp(_, None) => held_times(array),
             DataType::Timestamp(unit, Some(_)) => {
                 let unzoned = match unit {
                     ArrowUnit::Second => unzoned!(TimestampSecondType),
@@ -1817,17 +1875,18 @@ impl Times {
                     ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
                     ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
                 };
-                times_ns_from(&unzoned, column, earliest)
+                held_times(&unzoned)
             }
-            DataType::Date32 => array
+            DataType::Date32 => Ok(array
                 .as_primitive::<Date32Type>()
                 .iter()
                 .map(|d| {
-                    d.map(|d| Instant::from_days(d).to_count(ArrowUnit::Nanosecond, column))
-                        .transpose()
+                    d.map_or(TimeRead::None, |d| {
+                        TimeRead::of(Instant::from_days(d), column)
+                    })
                 })
-                .collect(),
-            _ if array.null_count() == array.len() => Ok(vec![None; array.len()]),
+                .collect()),
+            _ if array.null_count() == array.len() => Ok(vec![TimeRead::None; array.len()]),
             DataType::Utf8 => {
                 let values: Vec<Option<&str>> = array.as_string::<i32>().iter().collect();
                 let read = match self.text {
@@ -1841,8 +1900,8 @@ impl Times {
                     .iter()
                     .zip(read)
                     .map(|(value, at)| match (value, at) {
-                        (_, Some(at)) => at.to_count(ArrowUnit::Nanosecond, column).map(Some),
-                        (None, None) => Ok(None),
+                        (_, Some(at)) => Ok(TimeRead::of(at, column)),
+                        (None, None) => Ok(TimeRead::None),
                         (Some(_), None) => Err(not_yet("time_type")),
                     })
                     .collect()
@@ -1852,16 +1911,70 @@ impl Times {
     }
 
     /// `batch`, fetched from `table`, with each column whose meaning is a
-    /// timestamp read so.
+    /// timestamp read so. A row whose time is too far to hold is left out:
+    /// taken out of the batch, or, where the frame graph leaves out a row
+    /// with no time, kept with none ([`FarTimes`]).
     pub(crate) fn read(
         &self,
         asker: &Asker,
         table: &Table,
         batch: RecordBatch,
     ) -> Result<RecordBatch, CoreError> {
-        self.read_ordered(asker, table, batch, None)
+        let (read, far) = self.read_marking(asker, table, batch, None)?;
+        if far.is_empty() || self.blanks_far() {
+            return Ok(read);
+        }
+        let kept = arrow_array::BooleanArray::from(
+            (0..read.num_rows())
+                .map(|row| far.binary_search(&row).is_err())
+                .collect::<Vec<_>>(),
+        );
+        arrow_select::filter::filter_record_batch(&read, &kept)
+            .map_err(|_| internal("rows whose time is too far could not be left out"))
     }
 
+    /// A source lookup's `batch`, of `seeds` asked, read as [`Times::read`]
+    /// reads it, and the seeds whose row it left out for a time too far to
+    /// hold: entities asked for that have no usable time, as frames say.
+    fn read_lookup(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+        seeds: usize,
+    ) -> Result<(RecordBatch, BTreeSet<usize>), CoreError> {
+        let (read, far) = self.read_marking(asker, table, batch, None)?;
+        if far.is_empty() || self.blanks_far() {
+            return Ok((read, BTreeSet::new()));
+        }
+        let positions = batches(&read, seeds)?;
+        let far_seeds = far.iter().map(|&row| positions[row]).collect();
+        let kept: Vec<usize> = (0..read.num_rows())
+            .filter(|row| far.binary_search(row).is_err())
+            .collect();
+        Ok((take_batch(&read, &kept)?, far_seeds))
+    }
+
+    /// A frame's `batch` read as [`Times::read`] reads it, and its rows
+    /// whose time is too far to hold as given, where it has any: what a
+    /// time read through links to them is read from
+    /// ([`frames::FrameGraph::read_far_linked`]).
+    fn read_frame(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+    ) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
+        let (read, far) = self.read_marking(asker, table, batch.clone(), None)?;
+        let given = (!far.is_empty())
+            .then(|| take_batch(&batch, &far))
+            .transpose()?;
+        Ok((read, given))
+    }
+
+    /// `batch` read as [`Times::read`] reads it, but every row kept, one
+    /// whose time is too far with none: for a caller holding the batch's
+    /// row positions. `order` is a text column's reading, where known.
     fn read_ordered(
         &self,
         asker: &Asker,
@@ -1869,16 +1982,29 @@ impl Times {
         batch: RecordBatch,
         order: Option<sdm_engine::time::text::Order>,
     ) -> Result<RecordBatch, CoreError> {
+        Ok(self.read_marking(asker, table, batch, order)?.0)
+    }
+
+    /// `batch` with its times read, and the rows whose time column holds a
+    /// time too far to hold, recorded and given none.
+    fn read_marking(
+        &self,
+        asker: &Asker,
+        table: &Table,
+        batch: RecordBatch,
+        order: Option<sdm_engine::time::text::Order>,
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
         // Its big integers in their columns' tiers first (big_integers).
         let (batch, mut read_any) = big_integers(table, batch)?;
         let (schema, mut fields) = (batch.schema(), Vec::new());
         let mut columns = Vec::with_capacity(schema.fields().len());
+        let mut far = Vec::new();
         for (field, array) in schema.fields().iter().zip(batch.columns()) {
             let timestamp = table
                 .column(field.name())
                 .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp);
             match timestamp
-                .then(|| self.column(asker, table, field.name(), array, order))
+                .then(|| self.column(asker, table, field.name(), array, order, &mut far))
                 .transpose()?
                 .flatten()
             {
@@ -1897,15 +2023,46 @@ impl Times {
                 }
             }
         }
-        if !read_any {
-            return Ok(batch);
+        // A row is far once, where its time and the column it is derived
+        // from both are.
+        far.sort_unstable();
+        far.dedup();
+        if let Some(time) = table.time_column.as_deref()
+            && !far.is_empty()
+        {
+            self.far
+                .record(table, time, &self.said(table, time), far.len());
         }
-        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
-            .map_err(|_| internal("a fetch's times do not read back into its rows"))
+        if !read_any {
+            return Ok((batch, far));
+        }
+        let read = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+            .map_err(|_| internal("a fetch's times do not read back into its rows"))?;
+        Ok((read, far))
+    }
+
+    /// Column `name` of `table` as a message names it: the path its time is
+    /// read through where it is one, else `table.column`, a derived time by
+    /// the column it is read from.
+    fn said(&self, table: &Table, name: &str) -> String {
+        if let Some(path) = &self.linked_path {
+            return path.clone();
+        }
+        if table.time_column.as_deref() == Some(name)
+            && let Some(route) = self.routes.get(&table.name)
+        {
+            return route.clone();
+        }
+        let original = sdm_contract::names::derived_time_written(name);
+        format!("{}.{}", table.name, original.as_deref().unwrap_or(name))
     }
 
     /// Column `name` of `table` read to a zone-less timestamp, or `None`
-    /// when it is one already or of a type no reading takes.
+    /// when it is one already or of a type no reading takes. A time too far
+    /// to hold in the table's time column, or in the column of its own that
+    /// time is derived from, is given none and its row pushed to `far`; in
+    /// any other column it is refused, in a column that is none of the
+    /// table's times as the payload refuses one it sends.
     fn column(
         &self,
         asker: &Asker,
@@ -1913,7 +2070,27 @@ impl Times {
         name: &str,
         array: &ArrayRef,
         order: Option<sdm_engine::time::text::Order>,
+        far: &mut Vec<usize>,
     ) -> Result<Option<ArrayRef>, CoreError> {
+        let timed = table.time_column.as_deref().is_some_and(|time| {
+            time == name || names::derived_time_written(time).as_deref() == Some(name)
+        });
+        let ordinary = !timed
+            && !table.later_time_columns.iter().any(|c| c == name)
+            && table.end_time_column.as_deref() != Some(name);
+        let mut beyond = |row: usize, refused: CoreError| -> Result<Option<i64>, CoreError> {
+            if timed {
+                far.push(row);
+                Ok(None)
+            } else if ordinary {
+                Err(sdm_request::payload::table_past_nanoseconds(
+                    &table.name,
+                    name,
+                ))
+            } else {
+                Err(refused)
+            }
+        };
         if let Some(format) = table
             .column(name)
             .and_then(|c| c.timestamp_format.as_deref())
@@ -1925,10 +2102,7 @@ impl Times {
             let epoch = matches!(format, "s" | "ms" | "us" | "ns");
             let text = matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8);
             let mut nanos = Vec::with_capacity(array.len());
-            let column = self.linked_path.clone().unwrap_or_else(|| {
-                let original = sdm_contract::names::derived_time_written(name);
-                format!("{}.{}", table.name, original.as_deref().unwrap_or(name))
-            });
+            let column = self.said(table, name);
             for row in 0..array.len() {
                 if array.is_null(row) {
                     nanos.push(None);
@@ -1937,13 +2111,13 @@ impl Times {
                 let value = arrow_cast::display::array_value_to_string(array, row)
                     .map_err(|_| internal("a timestamp value could not be shown"))?;
                 let parsed = if epoch && array.data_type().is_numeric() {
-                    sdm_engine::time::text::epoch_nanos(&value, format)
+                    sdm_engine::time::text::epoch_instant(&value, format)
                 } else if !epoch && text {
-                    sdm_engine::time::text::formatted(&value, format, asker)
+                    sdm_engine::time::text::formatted_instant(&value, format, asker)
                 } else {
                     None
                 };
-                let at = parsed.ok_or_else(|| {
+                let unread = || {
                     CoreError::new(
                         Sentence::TimestampFormatUnread,
                         "value does not match the configured timestamp format",
@@ -1951,8 +2125,12 @@ impl Times {
                     .with_field("column", Detail::text(&column))
                     .with_field("example", Detail::text(&value))
                     .with_field("format", Detail::text(format))
-                })?;
-                nanos.push(Some(at));
+                };
+                let at = parsed.ok_or_else(unread)?;
+                nanos.push(match TimeRead::of(at, &column) {
+                    TimeRead::At(at) => Some(at),
+                    _ => beyond(row, unread())?,
+                });
             }
             return Ok(Some(Arc::new(TimestampNanosecondArray::from(nanos))));
         }
@@ -1967,18 +2145,22 @@ impl Times {
             };
         }
         Ok(Some(match array.data_type() {
+            DataType::Timestamp(_, None) if timed => return blank_far(array, far),
             DataType::Timestamp(_, None) => return Ok(None),
             // A zoned column keeps its unit, empty or not, so each of a
             // table's answers reads it alike.
-            DataType::Timestamp(ArrowUnit::Second, Some(_)) => unzoned!(TimestampSecondType),
-            DataType::Timestamp(ArrowUnit::Millisecond, Some(_)) => {
-                unzoned!(TimestampMillisecondType)
-            }
-            DataType::Timestamp(ArrowUnit::Microsecond, Some(_)) => {
-                unzoned!(TimestampMicrosecondType)
-            }
-            DataType::Timestamp(ArrowUnit::Nanosecond, Some(_)) => {
-                unzoned!(TimestampNanosecondType)
+            DataType::Timestamp(unit, Some(_)) => {
+                let unzoned = match unit {
+                    ArrowUnit::Second => unzoned!(TimestampSecondType),
+                    ArrowUnit::Millisecond => unzoned!(TimestampMillisecondType),
+                    ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
+                    ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
+                };
+                if timed {
+                    blank_far(&unzoned, far)?.unwrap_or(unzoned)
+                } else {
+                    unzoned
+                }
             }
             // A column holding no value says nothing of its type: a source
             // whose driver types a column by its values (SQLite's) gives an
@@ -1988,13 +2170,18 @@ impl Times {
             }
             DataType::Date32 => {
                 let days = array.as_primitive::<Date32Type>();
-                let nanos = days
-                    .iter()
-                    .map(|d| {
-                        d.map(|d| Instant::from_days(d).to_count(ArrowUnit::Nanosecond, name))
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut nanos = Vec::with_capacity(days.len());
+                for (row, day) in days.iter().enumerate() {
+                    nanos.push(match day {
+                        None => None,
+                        Some(day) => {
+                            match Instant::from_days(day).to_count(ArrowUnit::Nanosecond, name) {
+                                Ok(at) => Some(at),
+                                Err(refused) => beyond(row, refused)?,
+                            }
+                        }
+                    });
+                }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             DataType::Utf8 => {
@@ -2037,13 +2224,16 @@ impl Times {
                         )
                     });
                 }
-                let nanos = read
-                    .iter()
-                    .map(|at| {
-                        at.map(|at| at.to_count(ArrowUnit::Nanosecond, name))
-                            .transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut nanos = Vec::with_capacity(read.len());
+                for (row, at) in read.iter().enumerate() {
+                    nanos.push(match at {
+                        None => None,
+                        Some(at) => match at.to_count(ArrowUnit::Nanosecond, name) {
+                            Ok(at) => Some(at),
+                            Err(refused) => beyond(row, refused)?,
+                        },
+                    });
+                }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             DataType::Time64(_) => {
@@ -2051,8 +2241,9 @@ impl Times {
                 return Ok(None);
             }
             // Whole numbers written `YYYYMMDD`, each its date's midnight; one
-            // naming no date is no time, dropped and said as text is. A
-            // decimal of no fraction holds whole numbers too.
+            // naming no date is refused by name, a number past what an int64
+            // holds among them. A decimal of no fraction holds whole numbers
+            // too.
             DataType::Int8
             | DataType::Int16
             | DataType::Int32
@@ -2065,58 +2256,41 @@ impl Times {
             | DataType::Decimal256(_, 0) => {
                 let wide = arrow_cast::cast(array, &DataType::Int64)
                     .map_err(|_| internal("whole numbers could not be read as int64"))?;
-                let mut unread = 0;
-                let mut examples: Vec<Scalar> = Vec::new();
                 let mut nanos = Vec::with_capacity(wide.len());
                 for (row, value) in wide.as_primitive::<Int64Type>().iter().enumerate() {
                     let at = match value {
-                        // A number past what an int64 holds names no date.
                         None if array.is_valid(row) => {
-                            unread += 1;
-                            let example = Scalar::Utf8(
-                                arrow_cast::display::array_value_to_string(array, row)
-                                    .map_err(|_| internal("a whole number could not be shown"))?,
-                            );
-                            if examples.len() < 3 && !examples.contains(&example) {
-                                examples.push(example);
-                            }
-                            None
+                            let shown = arrow_cast::display::array_value_to_string(array, row)
+                                .map_err(|_| internal("a whole number could not be shown"))?;
+                            return Err(self.no_date(table, name, &shown));
                         }
                         None => None,
                         Some(value) => match sdm_engine::time::yyyymmdd(value) {
-                            Some(at) => Some(at.to_count(ArrowUnit::Nanosecond, name)?),
-                            None => {
-                                unread += 1;
-                                let example = Scalar::Utf8(value.to_string());
-                                if examples.len() < 3 && !examples.contains(&example) {
-                                    examples.push(example);
-                                }
-                                None
-                            }
+                            Some(at) => match at.to_count(ArrowUnit::Nanosecond, name) {
+                                Ok(at) => Some(at),
+                                Err(refused) => beyond(row, refused)?,
+                            },
+                            None => return Err(self.no_date(table, name, &value.to_string())),
                         },
                     };
                     nanos.push(at);
-                }
-                if unread > 0 {
-                    asker.warn(CoreWarning {
-                        fields: [
-                            ("table".to_owned(), Detail::text(&table.name)),
-                            ("column".to_owned(), Detail::text(name)),
-                            ("unread".to_owned(), count(unread)),
-                            ("rows".to_owned(), count(nanos.len())),
-                            ("examples".to_owned(), Detail::List(examples)),
-                        ]
-                        .into(),
-                        ..CoreWarning::new(
-                            Sentence::TimeValuesUnread,
-                            "a time column's values were read as no time and dropped",
-                        )
-                    });
                 }
                 Arc::new(TimestampNanosecondArray::from(nanos))
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// The refusal of `example`, a whole number of column `name` of `table`
+    /// read as a date written `YYYYMMDD`, which names no date.
+    fn no_date(&self, table: &Table, name: &str, example: &str) -> CoreError {
+        CoreError::new(
+            Sentence::TimeNumberNoDate,
+            "a whole number read as a date names no date",
+        )
+        .with_field("column", Detail::text(self.said(table, name)))
+        .with_field("format", Detail::text("YYYYMMDD"))
+        .with_field("example", Detail::text(example))
     }
 }
 
@@ -2587,11 +2761,10 @@ async fn read_bounds(
             ));
         }
     };
-    let mins = times.bounds(aliased(&batch, BOUNDS_MIN)?, BOUNDS_MIN, true)?;
-    let maxs = times.bounds(aliased(&batch, BOUNDS_MAX)?, BOUNDS_MAX, false)?;
+    let (mins, maxs) = (aliased(&batch, BOUNDS_MIN)?, aliased(&batch, BOUNDS_MAX)?);
     let mut out = vec![None; tables.len()];
-    for row in 0..batch.num_rows() {
-        let at = positions[row]
+    for (row, position) in positions.iter().enumerate() {
+        let at = position
             .and_then(|p| usize::try_from(p).ok())
             .filter(|at| *at < tables.len() && out[*at].is_none())
             .ok_or_else(|| {
@@ -2601,9 +2774,81 @@ async fn read_bounds(
                     "a row names no column asked for",
                 )
             })?;
-        out[at] = Some((mins[row], maxs[row]));
+        let (table, column) = &tables[at];
+        // A column's two bounds read together, named by the column.
+        let pair = arrow_select::concat::concat(&[
+            mins.slice(row, 1).as_ref(),
+            maxs.slice(row, 1).as_ref(),
+        ])
+        .map_err(|_| internal("a column's time bounds do not read together"))?;
+        let said = times.said(table, column);
+        let read = times.bounds(&pair, &said)?;
+        out[at] = Some(match (read[0], read[1]) {
+            // Bounds held only past the source's limits are refused naming
+            // the column holding the far time.
+            (TimeRead::Far, _) | (_, TimeRead::Far) => in_range_bounds(asker, times, table, column)
+                .await
+                .map_err(|error| sample::out_of_range(&said).caused_by(error))?,
+            (min, max) => (min.at(), max.at()),
+        });
     }
+    // Said now, the count read, so a run refused later says it too.
+    times.warn_far(asker);
     Ok(out.into_iter().map(|b| b.unwrap_or((None, None))).collect())
+}
+
+/// The smallest and largest time of `table`'s `column` that nanoseconds
+/// hold, for a source whose own bounds lie past them: one scan of the
+/// column, read a page at a time under the limits of reads that derive an
+/// in-memory time. It reads every row once, so it also counts the rows
+/// whose time is too far ([`FarTimes::counted`]), those a time the run
+/// derives read as none among them.
+async fn in_range_bounds(
+    asker: &Asker,
+    times: &Times,
+    table: &Table,
+    column: &str,
+) -> Result<(Option<i64>, Option<i64>), CoreError> {
+    let request = DataRequest::Scan {
+        table: table.source.clone(),
+        columns: vec![column.to_owned()],
+        filters: vec![Filter::NotNull {
+            column: column.to_owned(),
+        }],
+        limit: None,
+    };
+    let limits = asker.fallback_limits()?;
+    let budget = |rows: u64| Budget {
+        rows: limits.max_rows.saturating_sub(rows),
+        bytes: limits.max_bytes,
+        copies: 1,
+        per_row: 0,
+        past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let said = times.said(table, column);
+    let derived_before = times.far.times_read(&table.name, &said);
+    let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+    let (mut rows, mut far, mut low, mut high) = (0u64, 0u64, None::<i64>, None::<i64>);
+    while let Some(reply) = scan.next_page(budget(rows)).await {
+        for batch in crate::describe::data(reply, "scan")?.batches {
+            rows = rows.saturating_add(batch.num_rows() as u64);
+            for time in times.bounds(batch.column(0), &said)? {
+                match time {
+                    TimeRead::At(at) => {
+                        low = Some(low.map_or(at, |low| low.min(at)));
+                        high = Some(high.map_or(at, |high| high.max(at)));
+                    }
+                    TimeRead::Far => far += 1,
+                    TimeRead::None => {}
+                }
+            }
+        }
+    }
+    // A time the run derives reads a far one as none, recorded as read.
+    let derived = times.far.times_read(&table.name, &said) - derived_before;
+    times.far.counted(table, column, &said, far + derived);
+    Ok((low, high))
 }
 
 /// The requests and policies the sampler needs of its provider, each
@@ -2761,7 +3006,7 @@ async fn drawn(
         entity,
         one_batch(
             &ask(
-                asker,
+                &asker.with_undated(),
                 DataRequest::SampleEntities {
                     table: entity.source.clone(),
                     key: vec![key.to_owned()],
@@ -2963,7 +3208,11 @@ async fn check_leading_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreE
         }
     }
     for edge in &graph.edges {
-        let Some(table) = graph.table(&edge.child) else {
+        // A table the run makes, a group's membership table, is no source's.
+        let Some(table) = graph
+            .table(&edge.child)
+            .filter(|t| !names::is_core_table(&t.name))
+        else {
             continue;
         };
         let joined = edge.column()?;
@@ -3074,7 +3323,11 @@ async fn check_single_columns(asker: &Asker, graph: &Graph) -> Result<(), CoreEr
     }
     for edge in &graph.edges {
         let joined = edge.column()?;
-        if let Some(column) = graph.table(&edge.child).and_then(|t| t.column(joined))
+        // A table the run makes, a group's membership table, is no source's.
+        if let Some(column) = graph
+            .table(&edge.child)
+            .filter(|t| !names::is_core_table(&t.name))
+            .and_then(|t| t.column(joined))
             && !column.unique
         {
             add(&edge.child, joined);
@@ -3521,12 +3774,41 @@ pub const MOST_PARTS: u32 = crate::pql::MAX_TIMEFRAMES as u32;
 pub(crate) type Call = (Vec<u8>, u64);
 
 /// What one question's run gathered: each call's payload, in order (one
-/// for a request of no more rows than one call scores), and its query's
-/// text; or, for the test-only `labels` operation, its result.
+/// for a request of no more rows than one call scores), its query's text,
+/// how its context was drawn, and the time its predictions are made at,
+/// in nanoseconds since the epoch (none for a query with no time and for
+/// an anchor at each entity's own time); or, for the test-only `labels`
+/// operation, its result.
 pub(crate) enum Gathered {
-    Request(Vec<Call>, String, ContextReport),
+    Request(Vec<Call>, String, ContextReport, Option<i64>),
     #[cfg_attr(not(feature = "test-ops"), allow(dead_code))]
     Done(OperationResult),
+}
+
+/// `facts` with the time the predictions are made at, `anchor`, written
+/// as a result gives it ([`iso_time`]).
+pub(crate) fn anchored(facts: Option<QueryFacts>, anchor: Option<i64>) -> Option<QueryFacts> {
+    facts.map(|mut facts| {
+        facts.result_query.anchor_time = anchor.map(iso_time);
+        facts
+    })
+}
+
+/// `nanos` since the epoch as ISO text in UTC, as pandas'
+/// `Timestamp.isoformat` writes it: `2024-03-01T00:00:00`, then six
+/// digits where it has microseconds and nine where it has nanoseconds.
+fn iso_time(nanos: i64) -> String {
+    let at = sdm_engine::time::Instant::from_nanos(i128::from(nanos)).civil(0);
+    let mut text = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        at.year, at.month, at.day, at.hour, at.minute, at.second
+    );
+    match at.nanosecond {
+        0 => {}
+        n if n % 1_000 == 0 => text.push_str(&format!(".{:06}", n / 1_000)),
+        n => text.push_str(&format!(".{n:09}")),
+    }
+    text
 }
 
 /// Source lookup seeds contain any training prefix followed by the scored
@@ -3564,12 +3846,19 @@ impl LookupKeys<'_> {
 
 /// Validate one-row entity lookup identities before labels or overlap filtering.
 /// `start` leaves the already checked training prefix outside scoring diagnostics.
+/// `counted`: whether the schema counts the table's repeated keys; a key
+/// several rows hold in a table it does not count is read as the row the
+/// source gives.
+/// A seed of `far` whose row is not found had its row left out for a time too
+/// far to hold, and is recorded as having no usable time.
 fn checked_lookup(
     entity: &Table,
     key: &str,
     looked_up: &RecordBatch,
     requested: &LookupKeys,
     missing: &mut keys::MissingEntities,
+    counted: bool,
+    far: &BTreeSet<usize>,
 ) -> Result<Vec<usize>, CoreError> {
     let start = requested.prefix();
     let examples_total = requested.seeds.len();
@@ -3595,7 +3884,7 @@ fn checked_lookup(
     let mut repeated: Vec<usize> = positions
         .iter()
         .enumerate()
-        .filter(|&(row, &at)| at >= start && matches.is_some_and(|m| m.value(row) > 1))
+        .filter(|&(row, &at)| counted && at >= start && matches.is_some_and(|m| m.value(row) > 1))
         .map(|(_, &at)| at)
         .collect();
     if !repeated.is_empty() {
@@ -3643,7 +3932,7 @@ fn checked_lookup(
         .collect();
     if found.len() != examples_total {
         for at in (0..examples_total).filter(|at| !found.contains(at)) {
-            requested.record(&entity.name, missing, at, false)?;
+            requested.record(&entity.name, missing, at, far.contains(&at))?;
         }
     }
     Ok(positions)
@@ -3757,9 +4046,9 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         return Err(sdm_request::predict::temporal_link_unserved());
     }
     let Some(steps) = steps else {
-        return match one(&asker, inputs, None).await? {
+        return match one(&asker, inputs, None, Calls::Batched).await? {
             Gathered::Done(result) => Ok(result),
-            Gathered::Request(calls, query, report) => {
+            Gathered::Request(calls, query, report, anchor) => {
                 // The first call's payload is the state's, and each later
                 // call's a batch of it, in order (`main`'s multi-call
                 // `predict`): `predict` sends them one after another.
@@ -3786,7 +4075,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
                         batches: (!batches.is_empty()).then_some(batches),
                         ranking: None,
                     },
-                    query: facts,
+                    query: anchored(facts, anchor),
                     context: vec![report],
                 }))
             }
@@ -3838,22 +4127,39 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     // Within the checked bound, a `u32` (the limit's type).
     let bound = u32::try_from(steps.count).map_err(|_| internal("a forecast's steps past u32"))?;
     let mut gathered = Vec::with_capacity(bound as usize);
+    // A forecast's anchor is its first step's.
+    let mut first_anchor = None;
     for step in 1..=bound {
         let mut asked = inputs.clone();
-        // Each step is asked with the query's `via` (`path-choice.md`).
+        // Each step's text writes the paths and the `ON`.
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
-        let tagged = |e: CoreError| in_step(e, step, bound);
-        let done = one(&asker, asked, after_intersection).await;
+        let tagged = |e: CoreError| {
+            if of_the_whole_forecast(&e) {
+                e
+            } else {
+                in_step(e, step, bound)
+            }
+        };
+        let calls = Calls::Parts {
+            parts: steps.count,
+            first: step == 1,
+        };
+        let done = one(&asker, asked, after_intersection, calls).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),
             // A step scores no more rows than one call (refused above), so
             // it is gathered as one call.
-            Gathered::Request(calls, query, report) => match <[Call; 1]>::try_from(calls) {
-                Ok([(payload, _)]) => gathered.push((step, payload, query, report)),
-                Err(_) => return Err(internal("a forecast's step gathered as several calls")),
-            },
+            Gathered::Request(calls, query, report, anchor) => {
+                if step == 1 {
+                    first_anchor = anchor;
+                }
+                match <[Call; 1]>::try_from(calls) {
+                    Ok([(payload, _)]) => gathered.push((step, payload, query, report)),
+                    Err(_) => return Err(internal("a forecast's step gathered as several calls")),
+                }
+            }
         }
     }
     let mut attached = Vec::with_capacity(gathered.len());
@@ -3888,7 +4194,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
             batches: None,
             ranking: None,
         },
-        query: facts,
+        query: anchored(facts, first_anchor),
         context,
     }))
 }
@@ -3966,6 +4272,16 @@ impl PartRowLimit {
     }
 }
 
+/// The batch an entity of `target`'s question is asked in: a link
+/// target's, or an ordinary question's.
+fn batch_task(target: &Shape) -> options::BatchTask {
+    if matches!(target, Shape::Links(_)) {
+        options::BatchTask::TemporalLink
+    } else {
+        options::BatchTask::Ordinary
+    }
+}
+
 /// The batch size the call's values ask for (`rows_per_call`), read alone,
 /// as the client's `_in_parts` reads it before a part is gathered: none
 /// where the values name none.
@@ -4014,7 +4330,13 @@ fn resolved(
     }
     // Use the same effective clocks as materialization and labels. A counted
     // table can acquire a clock through a linked table for this query alone.
-    match clock::timed(&description, &inputs.query, &inputs.facts, &*inputs.zones) {
+    match clock::timed(
+        &description,
+        inputs.frames.as_ref(),
+        &inputs.query,
+        &inputs.facts,
+        &*inputs.zones,
+    ) {
         Ok(Some(timed)) => description = timed,
         Ok(None) => {}
         Err(_) => return (None, None, None, false),
@@ -4022,18 +4344,24 @@ fn resolved(
     // Resolved as the run resolves it, each key of several columns folded
     // (`composite-keys.md`); a frame graph's description was folded as the
     // graph was prepared.
-    if inputs.frames.is_none() {
-        description = sdm_schema::fold::operational(&description).description;
-    }
+    let folds = match &inputs.frames {
+        Some(frames) => frames.folds().to_vec(),
+        None => {
+            let folded = sdm_schema::fold::operational(&description);
+            description = folded.description;
+            folded.folds
+        }
+    };
     description = sdm_schema::derive::operational(&description).0;
     let profile = Profile::resolve(&ProfileSpec {
         name: ProfileName::Relational,
         model: None,
         capabilities: Default::default(),
     });
-    let Ok(schema) = sdm_schema::graph::from_description(&description) else {
+    let Ok(mut schema) = sdm_schema::graph::from_description(&description) else {
         return (None, None, None, false);
     };
+    schema.folds = folds;
     match crate::pql::resolve(
         &inputs.query,
         &schema,
@@ -4043,6 +4371,7 @@ fn resolved(
     ) {
         Ok(validation) => {
             let facts = validation.facts(&schema);
+            let validation = validation.for_engine(&schema);
             let links = match (&validation.query, &validation.plan, &facts) {
                 (Some(query), Some(plan), Some(facts)) => matches!(
                     target_shape(&query.target, &facts.entity_table, plan),
@@ -4067,6 +4396,7 @@ pub(crate) async fn one(
     asker: &Asker,
     inputs: Inputs,
     limit_after_intersection: Option<PartRowLimit>,
+    calls: Calls,
 ) -> Result<Gathered, CoreError> {
     let mut frames = inputs.frames.clone();
     // The memo the run leaves the host: the one handed back, or a new one
@@ -4093,8 +4423,10 @@ pub(crate) async fn one(
         asked_values.num_context_samples_given.as_deref(),
     )?;
     // The hops the sampling options ask, bounded as the client bounds them,
-    // before the options this core does not take are refused by name.
+    // before the options this core does not take are refused by name; a
+    // negative size refused before anything is read.
     options::hops(asked_values.num_hops, asked_values.num_neighbors)?;
+    options::hop_sizes(&asked_values)?;
     // The seed the call names, in place of the host's `seed` and
     // `unseeded` where it names one.
     let (seed, unseeded) = match &asked_values.seed {
@@ -4159,6 +4491,7 @@ pub(crate) async fn one(
         inference_config,
         top_k,
         rows_per_call,
+        max_groups,
         lag_timesteps,
         ..
     } = asked_values;
@@ -4281,17 +4614,18 @@ pub(crate) async fn one(
     }
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
-    composite::warn_unlinked(asker, &description, frames.as_ref()).await?;
-    relationships::validate(asker, &description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&facts)?;
+    composite::warn_unlinked(asker, &description, frames.as_ref(), &reader).await?;
     let lookup_frames = frames.clone();
-    // Each target window's clock, the time of the table it counts
-    // (`window-clock.md`).
-    if let Some(timed) = clock::timed(&description, &query, &facts, &*zones)? {
+    // Each table with no date of its own, dated for this query by the row
+    // its windows' `ON` reads through links.
+    if let Some(timed) = clock::timed(&description, frames.as_ref(), &query, &facts, &*zones)? {
         match &frames {
             None => description = timed,
             Some(graph) => {
                 let times = Times::for_frames(crate::describe::text_reader(&facts)?);
                 let (graph, timed) = graph.timed(asker, &times, &timed)?;
+                times.warn_far(asker);
                 frames = Some(graph);
                 description = timed;
             }
@@ -4300,17 +4634,28 @@ pub(crate) async fn one(
     // Each key of several columns, and each foreign key of several, folded
     // into one hidden column of its table, which the graph, the query and
     // the labels read as any other key; a source's rows are read with the
-    // key's columns and folded alike (`composite-keys.md`).
-    // A frame graph's description was folded as the graph was prepared.
-    let folds = if let Some(frames) = &frames {
+    // key's columns and folded alike (`composite-keys.md`). A part the
+    // source stores as text, and the run reads as a time, is folded as that
+    // time. A key of one column holding a declared time as text is read by
+    // key sets of times. A frame graph's description was folded as the
+    // graph was prepared.
+    let mut folds = if let Some(frames) = &frames {
         frames.folds().to_vec()
     } else {
         derived::validate_paths(asker, &description).await?;
         let folded = sdm_schema::fold::operational(&description);
-        asker.fold(crate::folding::Folds::new(
-            &folded.folds,
-            &folded.description,
-        ));
+        let reader = crate::describe::text_reader(&facts)?;
+        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+        asker.fold(
+            crate::folding::Folds::new(&folded.folds, &folded.description)
+                .times_of(
+                    &folded.description,
+                    &crate::folding::timed_keys(&folded.folds, &folded.description),
+                    reader,
+                    utc,
+                )
+                .with_time_keys(&folded.description, reader, utc),
+        );
         description = folded.description;
         folded.folds
     };
@@ -4324,6 +4669,13 @@ pub(crate) async fn one(
     } else {
         Vec::new()
     };
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
+    if frames.is_none() {
+        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
+        crate::kept::keep_first_of(asker, &description, &folds, &derived);
+        crate::kept::drop_undated(asker, &description, &derived_times);
+    }
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -4353,30 +4705,84 @@ pub(crate) async fn one(
     let mut query_schema = sdm_schema::graph::from_description(&description)?;
     query_schema.folds = folds.clone();
     let validation = crate::pql::resolve(&query, &query_schema, &profile, &facts, &*zones)?;
+    // A key of several columns the entity names, in declared order.
+    let composite_parts = validation.entity_parts();
+    // The tables of a column's values the query was resolved with, each
+    // added to the graph with its links (`per-value-entities.md`).
+    let mut value_tables =
+        values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables), &folds);
+    // A group whose membership rows the source serves is read through them.
+    if frames.is_none() {
+        values::serve(
+            &mut value_tables,
+            &graph,
+            asker.capabilities()?,
+            &description,
+        )?;
+    }
+    let served = value_tables.iter().any(|t| t.served);
+    // A table of several columns' combinations is keyed, and linked to the
+    // columns, by the column they fold into: read as a key of several
+    // columns is, by the engine and from a source.
+    let value_folds = values::folds(&value_tables);
+    // The parts read as times from a source's text: of each key of several
+    // columns, then of each group's.
+    let mut timed = crate::folding::timed_keys(&folds, &description);
+    timed.extend(values::timed_parts(&value_tables, &graph, &folds));
+    let combined = !value_folds.is_empty();
+    if combined {
+        folds.extend(value_folds.iter().cloned());
+        query_schema.folds.extend(value_folds);
+    }
+    let validation = validation.for_engine(&query_schema);
     // Literal warnings belong to validate_query: a public call validates its query
     // before it materializes it (`PredictiveQuery._resolve`), so this run,
     // which reads the same literals, does not give it again.
-    let (Some(validated), Some(source_query), Some(mut plan)) =
+    let (Some(validated), Some(source_query), Some(plan)) =
         (validation.query, validation.text, validation.plan)
     else {
         return Err(unresolved(&query.text, &validation.diagnostics));
     };
-    // The tables of a column's values the query was resolved with, each
-    // added to the graph with its links (`per-value-entities.md`).
-    let value_tables = values::tables(&plan.tables, validated.value_entity.as_ref());
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
-    let pushdown = frames.is_none() && asker.capabilities()?.grouped_relations;
-    let grouped = values::add(&mut graph, &value_tables, pushdown)?;
+    let pushdown = frames.is_none()
+        && asker.capabilities()?.grouped_relations
+        && !values_drop_rows(asker, &graph, &value_tables);
+    let parts = pushdown && asker.capabilities()?.grouped_parts;
+    let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
+    // Each key of several columns' combinations read from a source: the
+    // table holding the columns', its parts the source stores as text read
+    // as times, and the table of combinations' own where the source builds
+    // it. Each key's parts read as times are registered again with them.
+    if (combined || served) && frames.is_none() {
+        let reader = crate::describe::text_reader(&facts)?;
+        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+        let mut read = crate::folding::Folds::new(&folds, &description)
+            .times_of(&description, &timed, reader, utc)
+            .with_time_keys(&description, reader, utc);
+        for pushed in values::pushed_folds(&value_tables, &grouped, &graph) {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        for pushed in values::member_folds(&value_tables, &graph)? {
+            read = read.with_column(
+                &pushed.source,
+                &pushed.column,
+                &pushed.parts,
+                &pushed.exact,
+                &pushed.types,
+            );
+        }
+        asker.fold(read);
+    }
     // The tables of values the run added, by name: the graph's tables the
     // caller never named.
     let value_names: BTreeSet<String> = value_tables.iter().map(|t| t.name.clone()).collect();
-    // The member filter of the link the entity names, written as a mask
-    // the provider reads, where it can be.
-    let link_pushed = match &validated.link {
-        Some(named) => values::push_link_mask(&mut graph, named, pushdown)?,
-        None => false,
-    };
     let graph = graph;
     let data_coverage = coverage::Coverage::read(deferred.data_coverage.as_ref(), &graph)?;
     // An entity filter chooses the labelled examples, never the entities
@@ -4418,11 +4824,10 @@ pub(crate) async fn one(
     // task (`_get_task_table`).
     let (context_anchor, max_pq_iterations) = options::task_table(&deferred)?;
     if keys::missing(&indices) {
-        let entity = validated
-            .value_entity
-            .as_ref()
-            .map(|value| &value.entity)
-            .unwrap_or(entity_selection(&validated)?.0);
+        let table = match &validated.value_entity {
+            Some(value) => &value.entity.table,
+            None => &entity_selection(&validated)?.0.table,
+        };
         let nan = nan_rows(&indices);
         let positions = (0..indices.len())
             .filter(|&at| {
@@ -4435,7 +4840,7 @@ pub(crate) async fn one(
             "an entity to predict for is missing",
             "indices",
         )
-        .with_field("table", Detail::text(&entity.table))
+        .with_field("table", Detail::text(table))
         .with_field(
             "shown",
             Detail::List(positions.iter().take(5).cloned().collect()),
@@ -4460,20 +4865,33 @@ pub(crate) async fn one(
         }
         Err(err) => return Err(err),
     };
-    let mut asked = asked(&validated, &plan)?;
+    let asked = asked(&validated, &plan)?;
+    if let Some(entity) = graph.table(&asked.entity_table) {
+        asker.scores_entities_of(&entity.source);
+    }
+    // The group the query asks for, as it writes it, which a refused ID of
+    // it is said against.
+    let group_written = validated
+        .value_entity
+        .as_ref()
+        .map(composite::group_written);
     let mut original_indices = indices.clone();
-    let indices = if validation.composite_parts.is_empty() {
+    let indices = if composite_parts.is_empty() {
         indices
     } else {
         let table = graph
             .table(&asked.entity_table)
             .ok_or_else(|| internal("tuple entity absent"))?;
-        composite::validate(asker, table, frames.as_ref(), &validation.composite_parts).await?;
+        // A table of combinations holds none with a missing part.
+        if validated.value_entity.is_none() {
+            composite::validate(asker, table, frames.as_ref(), &composite_parts).await?;
+        }
         composite::indices(
             &indices,
             table,
             frames.as_ref(),
-            &validation.composite_parts,
+            &composite_parts,
+            group_written.as_deref(),
         )?
     };
     // A column of the entity's row in a windowed target is read as it is
@@ -4545,23 +4963,36 @@ pub(crate) async fn one(
     };
     if let Some(limit) = limit_after_intersection {
         limit.check(u64::try_from(indices.len()).unwrap_or(u64::MAX))?;
-        if frames.is_none() {
-            sampler_metadata(&mut memo, &graph).await?;
-        }
     }
-    // An aggregation that does not follow the link the entity names.
-    for warning in std::mem::take(&mut plan.link_warnings) {
+    // A request for groups, each the entity `indices` names once `FOR ...
+    // IN` narrowed them: said, or refused past `max_groups`, before
+    // anything is read for it.
+    if validated.value_entity.is_some() {
+        groups::Groups::new(
+            names::shown(&format!("{}.{}", asked.entity_table, asked.entity_column)),
+            indices.len(),
+            calls,
+            options::rows_one_task_call_scores(rows_per_call, batch_task(&asked.target)),
+            max_groups.unwrap_or(options::MAX_GROUPS),
+        )
+        .check(asker)?;
+    }
+    if limit_after_intersection.is_some() && frames.is_none() {
+        sampler_metadata(&mut memo, &graph).await?;
+    }
+    for warning in routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
     }
-    // The path an aggregated table follows, where it reaches the entity's
-    // by more than one.
-    let shared_warnings =
-        routes::choose(asker, frames.as_ref(), &graph, &mut asked, &mut plan).await?;
-    lookups::validate(asker, lookup_frames.as_ref(), &graph, &plan).await?;
-    // For each route through a shared parent, how many of the entities the
-    // last draw labelled reach no parent.
-    let mut unreached_entities: BTreeMap<PathKey, usize> = BTreeMap::new();
-    let nested_unreached = NestedUnreached::default();
+    lookups::validate(
+        asker,
+        lookup_frames.as_ref(),
+        &graph,
+        &description,
+        &plan.references,
+        &routed_links(&plan),
+        &climbed(&asked.target),
+    )
+    .await?;
     // A static target read along a reference is its table's column.
     let two_whole = match (&frames, &asked.target) {
         (Some(frame), Shape::Column(column)) if asked.task == Task::Regression => {
@@ -4599,6 +5030,12 @@ pub(crate) async fn one(
         .clone()
         .filter(|k| *k == asked.entity_column)
         .ok_or_else(|| not_yet("entity_key"))?;
+    // Whether the schema counts the entity table's repeated keys.
+    let counted = description
+        .tables
+        .iter()
+        .find(|t| t.name == entity.name)
+        .is_none_or(|t| t.duplicate_keys.is_some());
     // A temporal query's aggregated tables, each with the foreign key by
     // which it refers to the entity table and the window its rows are read
     // over (`_get_query_time_offset_dict`).
@@ -4624,24 +5061,9 @@ pub(crate) async fn one(
     );
     read_times.frames = frames.clone();
     read_times.text_utc |= frames.is_some();
+    read_times.name_routes(&graph);
     derived::register(asker, &graph, &read_times, &derived_times)?;
-    derived::warn_unread(asker, &graph, frames.is_none()).await?;
-    // The link the entity names, read through its member filter: before
-    // the tables of values, which read the same rows.
-    if let Some(named) = &validated.link
-        && let Some(masked) = values::mask_link(
-            asker,
-            frames.as_ref(),
-            &graph,
-            &read_times,
-            named,
-            link_pushed,
-        )
-        .await?
-    {
-        frames = Some(masked);
-        read_times.frames = frames.clone();
-    }
+    derived::warn_unread(asker, &graph, &read_times, frames.is_none()).await?;
     // Each table of values built once, over the rows of the columns linked
     // to it, and the graph read through it from here on.
     let values = if value_tables.is_empty() {
@@ -4660,15 +5082,17 @@ pub(crate) async fn one(
             frames.clone_from(&built.frames);
             read_times.frames = frames.clone();
         }
+        let counted: Vec<String> = windows.iter().map(|w| w.table.clone()).collect();
         for table in &built.built {
-            table.warn(asker, &graph);
+            table.warn(asker, &graph, &counted);
         }
         Some(built)
     };
-    // The entity's table of values, and that table where the run built it
-    // itself and draws from it in memory.
+    // The entity's table of values, which the run draws from in memory
+    // whoever built it: a source building it is never asked to draw from
+    // it, so every source draws as frames draw.
     let values_entity = values.as_ref().and_then(|v| v.of(&entity.name));
-    let value_entity = values_entity.filter(|b| b.drawn_here());
+    let value_entity = values_entity;
 
     // The tables whose times bound the anchor: a temporal query's
     // aggregated tables; for a static query, every table with a time
@@ -4682,11 +5106,14 @@ pub(crate) async fn one(
             .filter(|t| t.time_column.is_some())
             .collect()
     } else {
-        fetches.iter().map(|f| f.table).collect()
+        // Bounded by each table's own time: `ON` sets only the window.
+        fetches
+            .iter()
+            .filter_map(|f| graph.table(&f.table.name))
+            .collect()
     };
-    // The window the target spans (`target_ast.date_offset_range`), whose
-    // end steps the context's anchor back and whose length steps the
-    // examples back.
+    // The target's own window, whose length steps the examples back; its
+    // reach (`Asked::reach`) steps the context's anchor back.
     let span = target_span(asked.range.as_ref())?;
     let confirmed_coverage = data_coverage.known(&asked);
     let explicit_context_anchor = matches!(context_anchor, AskedAnchor::At(_));
@@ -4724,7 +5151,7 @@ pub(crate) async fn one(
             &mut memo,
             &read_times,
             &bounded,
-            span.map(|(_, end)| end),
+            asked.reach,
             anchor_time,
             &context_anchor,
             confirmed_coverage,
@@ -4919,16 +5346,19 @@ pub(crate) async fn one(
                 for at in missing_rows {
                     missing.record(&indices, at, false);
                 }
-                if let Some(error) = missing.error(&entity.name, "context_indices", || None) {
+                if let Some(error) =
+                    missing.error(&entity.name, Some(&key), "context_indices", || None)
+                {
                     return Err(error);
                 }
             }
-            if !validation.composite_parts.is_empty() {
+            if !composite_parts.is_empty() {
                 return composite::indices(
                     &indices,
                     entity,
                     frames.as_ref(),
-                    &validation.composite_parts,
+                    &composite_parts,
+                    group_written.as_deref(),
                 );
             }
             let held = match &frames {
@@ -4973,7 +5403,10 @@ pub(crate) async fn one(
     let mut answering: usize;
     let mut selected_context: Option<RecordBatch> = None;
     let mut skipped_coverage_windows = 0;
-    let mut target_checks = target_integrity::Checked::default();
+    // When each value of a table of values first has a member row, read
+    // for the values drawn: a value is an example at an anchor only where
+    // one of its member rows exists by then.
+    let firsts = values_entity.map(|built| values::Firsts::new(built, &graph, context_anchor));
     let (kept, entity_key, indices, examples, labelled, labelled_rows, mut report) = loop {
         let mut context_timed_out = false;
         // Seeds are optional. An unseeded provider warns only of a seed the
@@ -5000,7 +5433,9 @@ pub(crate) async fn one(
                         })?
                         .ok_or_else(|| {
                             missing
-                                .error(&entity.name, requested.field, || frames.dropped_summary())
+                                .error(&entity.name, Some(&key), requested.field, || {
+                                    frames.dropped_summary()
+                                })
                                 .expect("missing frame rows")
                         })?
                 } else if let Some(built) = value_entity {
@@ -5012,12 +5447,12 @@ pub(crate) async fn one(
                             .ok_or_else(|| internal("a values seed exceeds u128"))?,
                     )?
                 } else {
-                    let rows = read_times.read(
+                    let (rows, far) = read_times.read_lookup(
                         asker,
                         entity,
                         one_batch(
                             &ask(
-                                asker,
+                                &asker.with_undated(),
                                 sample::by_pkey(
                                     entity,
                                     columns.clone(),
@@ -5027,9 +5462,14 @@ pub(crate) async fn one(
                             )
                             .await?,
                         )?,
+                        context.len(),
                     )?;
-                    checked_lookup(entity, &key, &rows, &requested, &mut missing)?;
-                    if let Some(error) = missing.error(&entity.name, requested.field, || None) {
+                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted, &far)?;
+                    if let Some(error) =
+                        missing.error(&entity.name, Some(&key), requested.field, || None)
+                    {
+                        // A row left out for a date too far to hold is said.
+                        read_times.warn_far_counted(asker).await;
                         return Err(error);
                     }
                     rows
@@ -5118,6 +5558,12 @@ pub(crate) async fn one(
                         .with_field("reason", Detail::text("no_label")),
                 );
             }
+            // An entity table none of whose rows holds a usable time is
+            // refused as frames refuse it, as the target's table is.
+            if entity.time_column.is_some() {
+                let bounds = time_bounds(&mut memo, &read_times, &[entity]).await?;
+                dated(asker, &read_times, &[entity], bounds).await?;
+            }
             return Err(invalid(
                 Sentence::EntityTableEmpty,
                 "the entity table holds no row to sample",
@@ -5139,8 +5585,8 @@ pub(crate) async fn one(
             })
             .collect();
         let entity_key = take(named(&sampled, &key)?, &kept)?;
-        let entity_time = match &entity.time_column {
-            Some(time) => {
+        let entity_time = match (&entity.time_column, firsts.as_ref()) {
+            (Some(time), _) => {
                 let column = named(&sampled, time)?;
                 // A time of day holds no instant: the reference's engine reads
                 // each as none (`to_datetime`, see `times_of_day_unread`), so no
@@ -5158,7 +5604,9 @@ pub(crate) async fn one(
                 };
                 Some(kept.iter().map(|&r| all[r]).collect::<Vec<_>>())
             }
-            None => None,
+            // A value's time is when its first member row exists.
+            (None, Some(firsts)) => firsts.of(&entity_key)?,
+            (None, None) => None,
         };
         // The entities, cast to the sampled key's type under the core's rule
         // table, where the reference casts them, after its sample
@@ -5271,21 +5719,9 @@ pub(crate) async fn one(
         // Their labels, as the reference's executor computes them over the
         // rows read for them.
         let entity_rows: Vec<usize> = examples.index.iter().map(|&i| kept[i]).collect();
-        target_integrity::validate(
-            asker,
-            &read_times,
-            &description,
-            &graph,
-            &asked.target,
-            &examples.anchors,
-            &mut target_checks,
-        )
-        .await?;
         let labelling = Labelling {
             graph: &graph,
             plan: &plan,
-            nested_unreached: Some(&nested_unreached),
-            nested_unreached_reserved: 0,
             asker,
             times: &read_times,
             sampled: &sampled,
@@ -5296,7 +5732,6 @@ pub(crate) async fn one(
         let fetched = labelling
             .read(&labelled_fetches, &asked.every_windowed())
             .await?;
-        unreached_entities.extend(routes::unreached(&fetched, &examples, &entity_key)?);
 
         let mut labelled = label_examples(&asked, &labelling, fetched, &examples, &nan_key)?;
         answering = 0;
@@ -5386,15 +5821,6 @@ pub(crate) async fn one(
         }
     };
     coverage::shortage(asker, skipped_coverage_windows);
-    // Each route through a shared parent said, with how many of the
-    // entities labelled reach no parent.
-    routes::warn_shared(
-        asker,
-        shared_warnings,
-        &nested_unreached,
-        &unreached_entities,
-    );
-    drop(nested_unreached);
     let gathered = labelled_rows.len().min(context_examples);
     if gathered == 0 && (answering > 0 || context_indices.is_some()) {
         return Err(
@@ -5421,29 +5847,34 @@ pub(crate) async fn one(
             ),
         }
         .with_field("reason", Detail::text("no_label"));
-        return Err(values::members_named(refused, &graph, &entity.name));
+        return Err(refused);
     }
     if gathered == 0 {
         let ends: Vec<Offset> = windows.iter().map(|w| w.end).collect();
         let mut aggregated: Vec<&Table> = Vec::new();
         for fetch in &fetches {
-            if !aggregated.iter().any(|t| t.name == fetch.table.name) {
-                aggregated.push(fetch.table);
+            if !aggregated.iter().any(|t| t.name == fetch.table.name)
+                && let Some(table) = graph.table(&fetch.table.name)
+            {
+                aggregated.push(table);
             }
         }
         aggregated.sort_by(|a, b| a.name.cmp(&b.name));
-        let refused = empty_sample(
+        // A value exists once a member row does: its members' table is
+        // dated in its place.
+        let dated = values_entity
+            .and_then(|built| built.members(&graph))
+            .unwrap_or(entity);
+        return Err(empty_sample(
             &mut memo,
             &read_times,
-            entity,
+            dated,
             &aggregated,
             &ends,
             (!anchor_entity).then_some(context_anchor),
             validation.entity_filter.as_deref(),
         )
-        .await;
-        // A table of values' rows are its members' values.
-        return Err(values::members_named(refused, &graph, &entity.name));
+        .await);
     }
     // A first draw as large as asked for (the table holds more), which
     // still gave too few: drawn again or not.
@@ -5516,8 +5947,11 @@ pub(crate) async fn one(
         0 => None,
         steps => {
             // Each step moves by the target's window's end
-            // (`target_timeframe.end_date_offset`).
-            let (_, end) = span.ok_or_else(|| internal("a lag without its target's window"))?;
+            // (`target_timeframe.end_date_offset`), its nested windows' too:
+            // no lag reads a row past its example's anchor.
+            let end = asked
+                .reach
+                .ok_or_else(|| internal("a lag without its target's window"))?;
             let context: Vec<usize> = labelled_rows[..gathered]
                 .iter()
                 .map(|&row| examples.index[row])
@@ -5549,19 +5983,28 @@ pub(crate) async fn one(
                     Arc::clone(&keys),
                     Some(starts),
                     ends,
-                    &lag_anchors,
                 )
                 .await
                 .map_err(|error| match &frames {
                     Some(frames) => {
-                        frames.lag_error(error, &entity.name, &indices, &original_indices)
+                        frames.lag_error(error, &entity.name, &key, &indices, &original_indices)
                     }
                     None => error,
                 })?;
                 fetched.insert(fetch.key(), rows);
             }
-            keep_stored_times(&mut memo, &read_times);
             let shape = autoregressive(&asked.target);
+            // Each nested filter's rows at every step's anchors, read now:
+            // the lags are labelled later, and each lag's anchor is its
+            // cutoff.
+            let inner = nested::Inner {
+                graph: &graph,
+                plan: &plan,
+                asker,
+                times: &read_times,
+            };
+            let masks = inner.lagged(&shape, &fetched, steps, end, &back).await?;
+            keep_stored_times(&mut memo, &read_times);
             // Each column of the entity's row the target reads, for each
             // lagged example's entity, as it is now.
             let mut read = BTreeSet::new();
@@ -5569,8 +6012,13 @@ pub(crate) async fn one(
             let mut statics = BTreeMap::new();
             for column in read {
                 let (distinct, which) = distinct_keys(&keys)?;
+                let by_key = HopRead {
+                    table: entity,
+                    by: None,
+                    from: graph_key(entity)?,
+                };
                 let (found, of) =
-                    step_rows(asker, &read_times, entity, None, &distinct, &column).await?;
+                    step_rows(asker, &read_times, &by_key, &distinct, &column).await?;
                 let mut row_of_key: Vec<Option<u32>> = vec![None; distinct.len()];
                 for (row, key) in of.iter().enumerate() {
                     if let Some(key) = key {
@@ -5593,7 +6041,15 @@ pub(crate) async fn one(
                 end,
                 shifted: back,
                 target: Box::new(move |anchors: &[i64]| {
-                    temporal_target(&shape, &fetched, &statics, anchors, lagged, "lag_timesteps")
+                    temporal_target(
+                        &shape,
+                        &fetched,
+                        &masks,
+                        &statics,
+                        anchors,
+                        lagged,
+                        "lag_timesteps",
+                    )
                 }),
             })
         }
@@ -5666,14 +6122,9 @@ pub(crate) async fn one(
     // many as the host's limit, 100 where it names none, refused once the
     // context is gathered, as the client refuses it after its engine's task
     // table (`_refuse_more_entities_than_fit_in_memory`, `main`'s 1fc5a686).
-    let batch_task = if matches!(asked.target, Shape::Links(_)) {
-        options::BatchTask::TemporalLink
-    } else {
-        options::BatchTask::Ordinary
-    };
     let per_call = usize::try_from(options::rows_one_task_call_scores(
         rows_per_call,
-        batch_task,
+        batch_task(&asked.target),
     ))
     .map_err(|_| internal("a call's rows past usize"))?;
     let num_test = indices.len();
@@ -5686,6 +6137,7 @@ pub(crate) async fn one(
         options::frame_link_options(inference_config.as_ref())?
     } else {
         options::options(asked.task, inference_config.as_ref())?
+            .with_statistic(statistic.as_ref(), inference_config.as_ref())
     };
     // A static target's columns, kept out of what the request reads and
     // sends (`get_exclude_cols_dict`); each must be one of its table's
@@ -5700,6 +6152,8 @@ pub(crate) async fn one(
             excluded.push(held);
         }
     }
+    // The answer's own columns, before the folded keys that hold them.
+    let predicted = excluded.len();
     for fold in &folds {
         if excluded
             .iter()
@@ -5709,16 +6163,33 @@ pub(crate) async fn one(
             excluded.push((fold.table.clone(), fold.column.clone()));
         }
     }
-    // Remove the answer's links before either direction of the graph is sampled.
+    // Remove the answer's links before either direction of the graph is
+    // sampled, each said once.
     let original_linked = linked_tables(&graph, &asked.entity_table);
     let mut graph = graph.clone();
+    let mut hidden = Vec::new();
     graph.edges.retain(|edge| {
-        !excluded.iter().any(|(table, column)| {
+        let kept = !excluded.iter().any(|(table, column)| {
             (edge.child == *table && edge.child_columns.contains(column))
                 || (edge.parent == *table && edge.parent_columns.contains(column))
-        })
+        });
+        if !kept {
+            hidden.push(edge.clone());
+        }
+        kept
     });
+    for link in &hidden {
+        if let Some(warning) = target_hidden(link, &excluded[..predicted], &folds) {
+            asker.warn(warning);
+        }
+    }
     let mut notice_values = value_names.clone();
+    notice_values.extend(
+        value_tables
+            .iter()
+            .filter_map(|t| t.group.as_ref())
+            .map(|group| group.members.clone()),
+    );
     notice_values.extend(
         original_linked
             .difference(&linked_tables(&graph, &asked.entity_table))
@@ -5753,6 +6224,19 @@ pub(crate) async fn one(
         Some(built) => values::hops(asker, built, walk_hops, deferred.neighbors.is_some()),
         None => walk_hops,
     };
+    // Each column declared unique that a link the walk may follow points
+    // at holds each value once.
+    let walked = walkable(&graph, &entity.name, walk_hops.len());
+    lookups::validate(
+        asker,
+        lookup_frames.as_ref(),
+        &graph,
+        &description,
+        &[],
+        &walked,
+        &[],
+    )
+    .await?;
     let lookback = if frames.is_none() {
         lookbacks(&mut memo, &read_times, &graph).await?
     } else {
@@ -5849,7 +6333,7 @@ pub(crate) async fn one(
             original: &original,
             field: "indices",
         };
-        let looked_up = if let Some(frames) = &frames {
+        let (looked_up, far) = if let Some(frames) = &frames {
             let Some(rows) =
                 frames.lookup_requested(entity, &all_keys, &entity_read, |at, time| {
                     requested.record(&entity.name, &mut missing, at, time)
@@ -5857,14 +6341,14 @@ pub(crate) async fn one(
             else {
                 continue;
             };
-            rows
+            (rows, BTreeSet::new())
         } else {
-            read_times.read(
+            read_times.read_lookup(
                 asker,
                 entity,
                 one_batch(
                     &ask(
-                        asker,
+                        &asker.with_undated(),
                         sample::by_pkey(
                             entity,
                             entity_read.clone(),
@@ -5874,9 +6358,18 @@ pub(crate) async fn one(
                     )
                     .await?,
                 )?,
+                all_keys.len(),
             )?
         };
-        let positions = checked_lookup(entity, &key, &looked_up, &requested, &mut missing)?;
+        let positions = checked_lookup(
+            entity,
+            &key,
+            &looked_up,
+            &requested,
+            &mut missing,
+            counted,
+            &far,
+        )?;
         if !missing.is_empty() {
             // Finish checking subsequent batches, but the request can no longer be sent.
             continue;
@@ -5942,13 +6435,11 @@ pub(crate) async fn one(
         )
         .await?;
         let mut walked = walked;
-        if !validation.composite_parts.is_empty() {
+        if !composite_parts.is_empty() {
             composite::wire_parts(&mut walked.tables, &folds)?;
         }
-        if let (Some(values), Some(&earliest)) = (&values, anchors.iter().min()) {
-            values
-                .sized(asker, &graph, &read_times, &mut walked.tables, earliest)
-                .await?;
+        if let Some(values) = &values {
+            values.attributed(&graph, &mut walked.tables)?;
         }
         keep_stored_times(&mut memo, &read_times);
         sent.extend(walked.tables.iter().map(|t| t.name.clone()));
@@ -6045,22 +6536,29 @@ pub(crate) async fn one(
         };
         answering += built.answering;
         gathered.push((
-            identity::retain(
-                built.bytes,
-                entity,
-                frames.as_ref(),
-                &validation.composite_parts,
-            )?,
+            identity::retain(built.bytes, entity, frames.as_ref(), &composite_parts)?,
             u64::try_from(num_test).map_err(|_| internal("a call's rows past u64"))?,
         ));
     }
-    if let Some(error) = missing.error(&entity.name, "indices", || {
+    if let Some(error) = missing.error(&entity.name, Some(&key), "indices", || {
         frames
             .as_ref()
             .and_then(frames::FrameGraph::dropped_summary)
     }) {
+        // A row left out for a date too far to hold is said.
+        read_times.warn_far_counted(asker).await;
         return Err(error);
     }
+    // The rows each link of the routes leaves unlinked, said once the run
+    // has its answer.
+    relationships::warn_unlinked(
+        asker,
+        &description,
+        lookup_frames.as_ref(),
+        &routed_links(&plan),
+        &reader,
+    )
+    .await?;
     // What the request leaves out, said once as the client says it of all
     // its calls, in its order: the tables no call carries, the columns the
     // model does not read, and the context that answers the question,
@@ -6075,7 +6573,62 @@ pub(crate) async fn one(
         answering,
         asked.range.is_some(),
     );
-    Ok(Gathered::Request(gathered, source_query, report))
+    read_times.warn_far_counted(asker).await;
+    // No time, or each entity's own: no one anchor to say.
+    let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
+    Ok(Gathered::Request(gathered, source_query, report, anchor))
+}
+
+/// Whether a table of values reads a table whose rows the run leaves out
+/// in part (a repeated key's later rows, or rows with no date,
+/// [`crate::kept`]): such values are grouped from the run's own reads, not
+/// by the source, which counts every row.
+fn values_drop_rows(asker: &Asker, graph: &Graph, tables: &[values::ValueTable]) -> bool {
+    tables
+        .iter()
+        .flat_map(|table| &table.columns)
+        .any(|column| {
+            graph
+                .table(&column.table)
+                .is_some_and(|table| asker.drops_rows(&table.source))
+        })
+}
+
+/// `bounds`, read of the tables `bounded`. Where none of them holds a
+/// time the engine can hold, the refusal frames give a table with no
+/// usable time, naming the first table and counting its rows; the rows
+/// `times` met with a time too far to hold are said first.
+async fn dated(
+    asker: &Asker,
+    times: &Times,
+    bounded: &[&Table],
+    bounds: Bounds,
+) -> Result<Bounds, CoreError> {
+    let Some(table) = bounded.first().filter(|_| bounds.min == TIME_MAX) else {
+        return Ok(bounds);
+    };
+    times.warn_far_counted(asker).await;
+    let counted = DataRequest::CountRows {
+        table: table.source.clone(),
+        filters: Vec::new(),
+    };
+    // Every row the source holds, those repeating a key too.
+    let rows = row_count(&ask(&asker.whole(), counted).await?)?;
+    let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
+    Err(CoreError::new(
+        Sentence::FrameNoValidRows,
+        "no table bounding the data holds a time the engine can hold",
+    )
+    .with_field("table", Detail::text(&table.name))
+    .with_field("input_rows", count(rows))
+    .with_field("output_rows", count(0))
+    .with_field("null_primary_key_rows", count(0))
+    .with_field("duplicate_primary_key_rows", count(0))
+    .with_field("null_time_rows", count(rows))
+    .with_field(
+        "requirements",
+        Detail::text("primary key and time column pairs"),
+    ))
 }
 
 /// The refusal of a query that does not resolve against the schema, with
@@ -6100,6 +6653,7 @@ fn unresolved(query: &str, diagnostics: &[sdm_contract::ops::PqlDiagnostic]) -> 
         "the query does not resolve against the schema",
         "query",
     )
+    .with_refusal_reason(errors.iter().find_map(|d| d.refusal_reason))
     .with_field(
         "reason",
         Detail::text(errors.first().map_or("unresolved", |d| d.code.as_str())),
@@ -6177,6 +6731,7 @@ async fn anchors_checked(
         None if bounded.is_empty() => TIME_MIN,
         None => {
             let read = time_bounds(memo, read_times, bounded).await?;
+            let read = dated(asker, read_times, bounded, read).await?;
             let max = read.max;
             bounds = Some(read);
             max
@@ -6210,7 +6765,10 @@ async fn anchors_checked(
         Some(bounds) => Some(bounds),
         None if confirmed_coverage => None,
         None if bounded.is_empty() => None,
-        None => Some(time_bounds(memo, read_times, bounded).await?),
+        None => {
+            let read = time_bounds(memo, read_times, bounded).await?;
+            Some(dated(asker, read_times, bounded, read).await?)
+        }
     };
     if let Some(bounds) = &bounds
         && !confirmed_coverage
@@ -6223,6 +6781,8 @@ async fn anchors_checked(
                 value,
             })
         };
+        // The tables whose times bound the data, which both refusals name.
+        let tables = || names(bounded.iter().map(|t| t.name.as_str()));
         if anchor < bounds.min {
             return Err(invalid(
                 Sentence::AnchorBeforeData,
@@ -6231,7 +6791,8 @@ async fn anchors_checked(
             )
             .with_field("reason", Detail::text("anchor_before_data"))
             .with_field("anchor", at(anchor))
-            .with_field("earliest", at(bounds.min)));
+            .with_field("earliest", at(bounds.min))
+            .with_field("tables", tables()));
         }
         if context_anchor < bounds.min {
             return Err(invalid(
@@ -6242,6 +6803,7 @@ async fn anchors_checked(
             .with_field("reason", Detail::text("context_before_data"))
             .with_field("context_anchor", at(context_anchor))
             .with_field("earliest", at(bounds.min))
+            .with_field("tables", tables())
             // As the reference's client marks this refusal
             // (`window_outran_the_data`), so a forecast's step says its
             // window is that step's.
@@ -6619,7 +7181,10 @@ async fn empty_sample(
 /// from each example's anchor, pooled over those aggregations; and the
 /// columns they and their filters read, with the table's time column.
 pub(crate) struct Fetch<'g> {
-    table: &'g Table,
+    /// The aggregated table, the date its windows count by as its time.
+    table: Cow<'g, Table>,
+    /// That date, as `ON` names it ([`Windowed::time`]).
+    time: Option<String>,
     path: JoinPath,
     tables: Vec<&'g Table>,
     /// The pooled window; no start where one of its windows has none.
@@ -6644,12 +7209,6 @@ pub(crate) struct Extension<'g> {
     tables: Vec<&'g Table>,
     /// The column read where the path ends.
     column: String,
-    /// For a "some row" test ([`Exists`]): the condition some row reached
-    /// meets, read into a boolean column named `name`.
-    met: Option<Shape>,
-    /// For a "some row" test: the table each step reaches, none for a
-    /// table of values, which no source holds.
-    reached: Vec<Option<&'g Table>>,
 }
 
 impl Extension<'_> {
@@ -6680,6 +7239,43 @@ fn held_by(plan: &Plan, home: &str, column: &str) -> Result<(String, String), Co
     })
 }
 
+/// The notice that `link` is hidden from the model with a column of the
+/// answer, `predicted`, that one of its ends holds, itself or folded into
+/// a key: that column, its table, and the table at the link's other end.
+fn target_hidden(
+    link: &GraphLink,
+    predicted: &[(String, String)],
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Option<CoreWarning> {
+    let holding = |table: &str, columns: &[String]| {
+        predicted.iter().find(|(owner, column)| {
+            owner == table
+                && columns.iter().any(|end| {
+                    end == column
+                        || folds.iter().any(|fold| {
+                            fold.table == table
+                                && fold.column == *end
+                                && fold.parts.contains(column)
+                        })
+                })
+        })
+    };
+    let ((table, column), linked) = holding(&link.child, &link.child_columns)
+        .map(|held| (held, &link.parent))
+        .or_else(|| holding(&link.parent, &link.parent_columns).map(|held| (held, &link.child)))?;
+    Some(
+        CoreWarning::new(
+            Sentence::TargetHidden,
+            "the predicted column and a link it holds are hidden from the model",
+        )
+        .with_fields([
+            ("column", Detail::text(format!("{table}.{column}"))),
+            ("table", Detail::text(table.as_str())),
+            ("linked", Detail::text(linked.as_str())),
+        ]),
+    )
+}
+
 /// The column of the table a step leaves from that the step joins on, a
 /// link of one column: walked up, the child's link column; walked down to
 /// a child keyed by the link ([`PathStep::keyed`]), the parent's key the
@@ -6692,6 +7288,88 @@ fn link_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError>
         .single()
         .ok_or_else(|| internal("a link of several columns was read as a link of one"))?;
     Ok(if step.up { child } else { parent }.to_owned())
+}
+
+/// The column `step` joins on at the table it reaches: the column its link
+/// points at, walked up; the link's own column, walked down.
+fn reached_column(step: &sdm_contract::plan::PathStep) -> Result<String, CoreError> {
+    let (child, parent) = step
+        .link
+        .single()
+        .ok_or_else(|| internal("a link of several columns was read as a link of one"))?;
+    Ok(if step.up { parent } else { child }.to_owned())
+}
+
+/// The links `plan`'s routes follow: each step of its paths, of its
+/// references' paths and of a group's parts' paths, once.
+fn routed_links(plan: &Plan) -> Vec<&GraphLink> {
+    let mut links: Vec<&GraphLink> = Vec::new();
+    let parts = plan
+        .tables
+        .iter()
+        .filter_map(|t| t.group.as_ref())
+        .flat_map(|group| &group.paths);
+    let paths = plan
+        .paths
+        .iter()
+        .chain(plan.references.iter().map(|r| &r.path))
+        .chain(parts);
+    for step in paths.flat_map(|path| &path.steps) {
+        if !links.contains(&&step.link) {
+            links.push(&step.link);
+        }
+    }
+    links
+}
+
+/// The links the target's routes of three source tables or more walk up
+/// from the aggregated side: each parent's column must name one row, as a
+/// lookup's must ([`lookups::validate`]).
+fn climbed(target: &Shape) -> Vec<GraphLink> {
+    let mut windows = Vec::new();
+    target.windowed(&mut windows);
+    let mut links: Vec<GraphLink> = Vec::new();
+    for window in windows {
+        let tables = window.path.tables();
+        if tables.iter().filter(|t| !names::is_core_table(t)).count() < 3 {
+            continue;
+        }
+        for step in window.path.steps.iter().filter(|s| s.up) {
+            if !names::is_core_table(&step.link.parent) && !links.contains(&step.link) {
+                links.push(step.link.clone());
+            }
+        }
+    }
+    links
+}
+
+/// The links a walk of `hops` hops from `entity` may follow: each with an
+/// end fewer than `hops` links from `entity`.
+fn walkable<'g>(graph: &'g Graph, entity: &str, hops: usize) -> Vec<&'g GraphLink> {
+    let mut reached: BTreeSet<&str> = BTreeSet::from([entity]);
+    let mut frontier: Vec<&str> = vec![entity];
+    let mut links: Vec<&GraphLink> = Vec::new();
+    for _ in 0..hops {
+        let mut next = Vec::new();
+        for edge in &graph.edges {
+            for (at, other) in [(&edge.child, &edge.parent), (&edge.parent, &edge.child)] {
+                if !frontier.contains(&at.as_str()) {
+                    continue;
+                }
+                if !links.contains(&edge) {
+                    links.push(edge);
+                }
+                if reached.insert(other.as_str()) {
+                    next.push(other.as_str());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    links
 }
 
 /// The read along a reference of `plan` that the column `name` of its
@@ -6730,42 +7408,7 @@ fn extension<'g>(
         tables,
         path,
         column,
-        met: None,
-        reached: Vec::new(),
     }))
-}
-
-/// The read of `test`, a "some row" test of an aggregation's filter,
-/// along its reference's path.
-fn exists_extension<'g>(
-    graph: &'g Graph,
-    plan: &Plan,
-    test: &Exists,
-) -> Result<Extension<'g>, CoreError> {
-    let reference = plan
-        .references
-        .get(test.reference)
-        .ok_or_else(|| internal("a filter's test names no reference"))?;
-    let path = reference.path.clone();
-    let first = path
-        .steps
-        .first()
-        .ok_or_else(|| internal("a reference follows no link"))?;
-    let reached = path
-        .tables()
-        .into_iter()
-        .skip(1)
-        .map(|table| graph.table(table))
-        .collect();
-    Ok(Extension {
-        name: test.name.clone(),
-        start: link_column(first)?,
-        tables: Vec::new(),
-        path,
-        column: test.name.clone(),
-        met: Some(test.met.clone()),
-        reached,
-    })
 }
 
 /// The reads along references of `plan` that `columns`, the columns
@@ -6789,19 +7432,22 @@ fn extensions<'g>(
     Ok(reads)
 }
 
+/// What a window's rows are read and kept by: the path they follow, and
+/// the date they are counted by ([`Windowed::time`]).
+type ReadKey = (PathKey, Option<String>);
+
 impl Windowed {
-    fn key(&self) -> PathKey {
-        self.path.key()
+    fn key(&self) -> ReadKey {
+        (self.path.key(), self.time.clone())
     }
 }
 
 /// One hop of a route walked from the entity's table toward the
 /// aggregated one ([`Fetch::hops`]): the column `to` of the rows `read`
-/// reaches from each key held, or, for a pass through a table of values,
-/// the key itself; and whether it is on the climb, where a key reaching
-/// nothing leaves its entity unlabelled.
+/// reaches from each key held; and whether it is on the climb, where a key
+/// reaching nothing leaves its entity unlabelled.
 pub(crate) struct Hop<'a> {
-    pub(crate) read: Option<HopRead<'a>>,
+    pub(crate) read: HopRead<'a>,
     pub(crate) to: String,
     pub(crate) climbing: bool,
 }
@@ -6816,18 +7462,8 @@ pub(crate) struct HopRead<'a> {
 }
 
 impl Fetch<'_> {
-    /// Intermediate dated relations must be read as of each example's
-    /// cutoff. The target table has its own window and the entity its own
-    /// admission rules; neither is an intermediate relation.
-    fn timed_hops(&self) -> bool {
-        self.tables
-            .iter()
-            .skip(1)
-            .take(self.tables.len().saturating_sub(2))
-            .any(|table| table.time_column.is_some())
-    }
-    fn key(&self) -> PathKey {
-        self.path.key()
+    fn key(&self) -> ReadKey {
+        (self.path.key(), self.time.clone())
     }
 
     /// The route's hops from the entity's table to the keys of the column
@@ -6850,32 +7486,25 @@ impl Fetch<'_> {
         let entity_key = graph_key(entity_table)?;
         if at_entity != entity_key {
             hops.push(Hop {
-                read: Some(HopRead {
+                read: HopRead {
                     table: entity_table,
                     by: None,
                     from: entity_key,
-                }),
+                },
                 to: at_entity,
                 climbing: true,
             });
         }
         for step in (1..=last).rev() {
-            let read = if self.path.steps[step - 1].through_values {
-                None
-            } else {
-                let table = self.tables[step];
-                // From the entity's side, a step walked up from the
-                // aggregated side goes down to its child, one walked down
-                // goes up to its parent.
-                let by = self.path.steps[step]
-                    .up
-                    .then_some(&self.path.steps[step].link);
-                let from = match by {
-                    Some(link) => link.column()?.to_owned(),
-                    None => graph_key(table)?,
-                };
-                Some(HopRead { table, by, from })
-            };
+            let table = self.tables[step];
+            // From the entity's side, a step walked up from the aggregated
+            // side goes down to its child, one walked down goes up to its
+            // parent.
+            let by = self.path.steps[step]
+                .up
+                .then_some(&self.path.steps[step].link);
+            let from = link_column(&self.path.steps[step])?;
+            let read = HopRead { table, by, from };
             hops.push(Hop {
                 read,
                 to: self.joined(step - 1, false)?,
@@ -6885,11 +7514,11 @@ impl Fetch<'_> {
         if climb == self.path.len() {
             let table = self.tables[0];
             hops.push(Hop {
-                read: Some(HopRead {
+                read: HopRead {
                     table,
                     by: None,
-                    from: graph_key(table)?,
-                }),
+                    from: link_column(&self.path.steps[0])?,
+                },
                 to: self.joined(0, true)?,
                 climbing: true,
             });
@@ -6899,13 +7528,13 @@ impl Fetch<'_> {
 
     /// The column a step of the route joins on at the table on its
     /// aggregated side (`near`) or on its entity's side: a link's own
-    /// column at its child, the key it points at at its parent.
+    /// column at its child, the column it points at at its parent.
     fn joined(&self, step: usize, near: bool) -> Result<String, CoreError> {
-        let child_side = self.path.steps[step].up == near;
-        if child_side {
-            Ok(self.path.steps[step].link.column()?.to_owned())
+        let step = &self.path.steps[step];
+        if near {
+            link_column(step)
         } else {
-            graph_key(self.tables[if near { step } else { step + 1 }])
+            reached_column(step)
         }
     }
 }
@@ -6958,10 +7587,7 @@ fn fetches<'g>(
         if let Some(filter) = &windowed.filter {
             filter.entity_columns(&mut columns);
         }
-        for test in &windowed.exists {
-            columns.remove(&test.name);
-        }
-        if nested::has_counts(windowed) {
+        if nested::nests(windowed) {
             let table = graph
                 .table(&windowed.table)
                 .ok_or_else(|| internal("nested home absent"))?;
@@ -6972,12 +7598,7 @@ fn fetches<'g>(
         // which the aggregated table's read holds. Each aggregation's in
         // its order, after those of the aggregations before it on the same
         // path.
-        let mut references = extensions(graph, plan, &mut columns)?;
-        for test in &windowed.exists {
-            let read = exists_extension(graph, plan, test)?;
-            columns.insert(read.start.clone());
-            references.push(read);
-        }
+        let references = extensions(graph, plan, &mut columns)?;
         match out.iter_mut().find(|f| f.key() == key) {
             Some(fetch) => {
                 fetch.start = earliest(fetch.start, windowed.start);
@@ -6990,9 +7611,12 @@ fn fetches<'g>(
                 }
             }
             None => {
-                let table = graph
-                    .table(&windowed.table)
-                    .ok_or_else(|| internal("the aggregated table is not in the graph"))?;
+                let table = window_table(
+                    graph
+                        .table(&windowed.table)
+                        .ok_or_else(|| internal("the aggregated table is not in the graph"))?,
+                    windowed.time.as_deref(),
+                );
                 columns.insert(
                     table
                         .time_column
@@ -7009,6 +7633,7 @@ fn fetches<'g>(
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push(Fetch {
                     table,
+                    time: windowed.time.clone(),
                     path: windowed.path.clone(),
                     tables,
                     start: windowed.start,
@@ -7020,6 +7645,18 @@ fn fetches<'g>(
         }
     }
     Ok(out)
+}
+
+/// `table` as a window counting by `time` reads it: that date its time.
+fn window_table<'g>(table: &'g Table, time: Option<&str>) -> Cow<'g, Table> {
+    match time {
+        Some(time) if table.time_column.as_deref() != Some(time) => {
+            let mut dated = table.clone();
+            dated.time_column = Some(time.to_owned());
+            Cow::Owned(dated)
+        }
+        _ => Cow::Borrowed(table),
+    }
 }
 
 /// The most and the fewest seconds `offset` can span, as the reference's
@@ -7089,23 +7726,12 @@ fn earliest(first: Option<Offset>, second: Option<Offset>) -> Option<Offset> {
     Some(pooled(first?, second?, true))
 }
 
-#[derive(Default)]
-struct NestedMissing {
-    keys: BTreeMap<PathKey, BTreeSet<keys::Key>>,
-    bytes: u64,
-}
-
-type NestedUnreached = Mutex<NestedMissing>;
-
 /// What a run's labels are read from: the entity rows sampled and, for
 /// each table the target aggregates, its rows each example's windows hold
 /// (`_sample_query_data`).
 struct Labelling<'a> {
     graph: &'a Graph,
     plan: &'a Plan,
-    nested_unreached: Option<&'a NestedUnreached>,
-    /// Diagnostic bytes already reserved by this scope's asker.
-    nested_unreached_reserved: u64,
     asker: &'a Asker,
     times: &'a Times,
     /// The entity sample, and each example's row of it.
@@ -7200,47 +7826,21 @@ impl Labelling<'_> {
         &self,
         fetches: &[Fetch<'_>],
         wanted: &[&Windowed],
-    ) -> Result<BTreeMap<PathKey, Folded>, CoreError> {
+    ) -> Result<BTreeMap<ReadKey, Folded>, CoreError> {
         let keys = take(self.entity_key, &self.examples.index)?;
         let anchors = &self.examples.anchors;
         let mut folded = BTreeMap::new();
-        let mut reads = Vec::new();
         for fetch in fetches {
-            let ends = if fetch.timed_hops() {
-                wanted
-                    .iter()
-                    .filter(|w| w.key() == fetch.key())
-                    .map(|w| w.end)
-                    .fold(Vec::new(), |mut ends, end| {
-                        if !ends.contains(&end) {
-                            ends.push(end);
-                        }
-                        ends
-                    })
-            } else {
-                vec![fetch.end]
-            };
-            for end in ends {
-                reads.push((fetch, end));
-            }
-        }
-        for (fetch, end) in reads {
-            let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
-            let scoped = Labelling {
-                asker: &asker,
-                nested_unreached_reserved: reserved,
-                ..*self
-            };
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
-            let ends = shifted(anchors, end, "anchor_time")?;
+            let ends = shifted(anchors, fetch.end, "anchor_time")?;
             let mut mine: Vec<&Windowed> = wanted
                 .iter()
                 .copied()
-                .filter(|w| w.key() == fetch.key() && (!fetch.timed_hops() || w.end == end))
+                .filter(|w| w.key() == fetch.key())
                 .collect();
             // The exact aggregations the source sums itself, where it reads
             // the route in one statement; the rest read as rows and folded.
-            let (summed, broken) = scoped.path_totals(fetch, &mine, &keys).await?;
+            let (summed, broken) = self.path_totals(fetch, &mine, &keys).await?;
             mine.retain(|w| !summed.contains_key(&format!("{w:?}")));
             if let (true, Some(unreached)) = (mine.is_empty(), broken) {
                 folded.insert(
@@ -7254,19 +7854,13 @@ impl Labelling<'_> {
                 );
                 continue;
             }
-            let seeded = seeded(scoped.asker, self.times, fetch, &keys, &ends).await?;
+            let windows = Some((starts.as_deref(), ends.as_slice()));
+            let seeded = seeded(self.asker, self.times, fetch, &keys, windows).await?;
             let mut pending = vec![(0..seeded.walked.groups).collect::<Vec<usize>>()];
             let mut whole: Option<Folded> = None;
             while let Some(chosen) = pending.pop() {
-                // A prior chunk can have recorded more missing keys.
-                let (asker, reserved) = nested::diagnostics(self, &fetch.table.name)?;
-                let scoped = Labelling {
-                    asker: &asker,
-                    nested_unreached_reserved: reserved,
-                    ..*self
-                };
                 let read = chunk_rows(
-                    scoped.asker,
+                    self.asker,
                     self.times,
                     fetch,
                     &seeded,
@@ -7277,14 +7871,14 @@ impl Labelling<'_> {
                 .await?;
                 let Some(rows) = read else {
                     if chosen.len() < 2 {
-                        return Err(too_large(scoped.asker, fetch));
+                        return Err(too_large(self.asker, fetch));
                     }
                     let (first, second) = chosen.split_at(chosen.len() / 2);
                     pending.push(second.to_vec());
                     pending.push(first.to_vec());
                     continue;
                 };
-                let part = scoped.fold(&mine, &rows).await?;
+                let part = self.fold(&mine, &rows).await?;
                 match &mut whole {
                     None => whole = Some(part),
                     Some(whole) => whole.merge(part, &rows.groups),
@@ -7322,13 +7916,22 @@ impl Labelling<'_> {
     ) -> Result<(BTreeMap<String, labels::Aggregated>, Option<Vec<usize>>), CoreError> {
         let mut summed = BTreeMap::new();
         let mut unreached = None;
-        if !path::in_one(self.asker, self.times, fetch)? {
+        // Frames are summed here, never by a source.
+        if self.times.frames.is_some() {
+            return Ok((summed, unreached));
+        }
+        let exact = wanted
+            .iter()
+            .map(|windowed| path::exact(self.asker, fetch, windowed))
+            .collect::<Result<Vec<_>, _>>()?;
+        if exact.iter().all(Option::is_none) || !path::in_one(self.asker, self.times, fetch).await?
+        {
             return Ok((summed, unreached));
         }
         // Each answer once, however many aggregations share its key.
         let mut totals: Vec<(path::TotalKey, labels::Aggregated)> = Vec::new();
-        for windowed in wanted {
-            let Some(key) = path::exact(self.asker, fetch, windowed)? else {
+        for (windowed, key) in wanted.iter().zip(exact) {
+            let Some(key) = key else {
                 continue;
             };
             let answer = match totals.iter().find(|(total, _)| *total == key) {
@@ -7354,16 +7957,20 @@ impl Labelling<'_> {
     }
 
     /// Each of `wanted`, aggregations of one fetch's rows and its link
-    /// target, over `fetched`.
+    /// target, over `fetched`: a filter nesting an aggregation read for
+    /// each example's anchor first ([`nested::Masks`]).
     async fn fold(&self, wanted: &[&Windowed], fetched: &Fetched) -> Result<Folded, CoreError> {
         let mut aggregated = BTreeMap::new();
         let mut picked = BTreeMap::new();
         let mut links = None;
+        let anchors = self.examples.anchors.as_slice();
+        let inner = nested::Inner::of(self);
         for windowed in wanted {
             if windowed.pick.is_some() {
+                let masks = inner.masks(windowed, fetched, &[anchors]).await?;
                 picked.insert(
                     format!("{windowed:?}"),
-                    edge_values(windowed, fetched, &self.examples.anchors, "anchor_time")?,
+                    edge_values(windowed, fetched, anchors, "anchor_time", masks.as_ref())?,
                 );
                 continue;
             }
@@ -7386,22 +7993,23 @@ impl Labelling<'_> {
                             }
                         }
                     }
+                    let masks = inner.masks(windowed, fetched, &[anchors]).await?;
                     aggregated.insert(
                         format!("{windowed:?}"),
-                        if nested::has_counts(windowed) {
-                            nested::aggregate(self, windowed, fetched).await?
-                        } else {
-                            aggregate(
-                                windowed,
-                                fetched,
-                                &self.examples.anchors,
-                                self.examples.index.len(),
-                                "anchor_time",
-                            )?
-                        },
+                        aggregate(
+                            windowed,
+                            fetched,
+                            anchors,
+                            self.examples.index.len(),
+                            "anchor_time",
+                            masks.as_ref(),
+                        )?,
                     );
                 }
-                None => links = Some(link_labels(windowed, fetched, &self.examples.anchors)?),
+                None => {
+                    let masks = inner.masks(windowed, fetched, &[anchors]).await?;
+                    links = Some(link_labels(windowed, fetched, anchors, masks.as_ref())?);
+                }
             }
         }
         Ok(Folded {
@@ -7417,7 +8025,7 @@ impl Labelling<'_> {
     fn build(
         &self,
         shape: &Shape,
-        fetched: &BTreeMap<PathKey, Folded>,
+        fetched: &BTreeMap<ReadKey, Folded>,
         whole: bool,
     ) -> Result<labels::Target, CoreError> {
         Ok(match shape {
@@ -7477,18 +8085,22 @@ fn autoregressive(target: &Shape) -> Shape {
 /// `anchors`, from each aggregated table's rows read for them (`fetched`):
 /// each aggregation over its own window from the example's anchor, its
 /// conditions and logical operations over those (`execute`, as the
-/// reference's executor puts the target together). The reference's
-/// validation lets no static column into a temporal target. A time
-/// outside what nanoseconds hold is refused naming `field`.
+/// reference's executor puts the target together); an aggregation whose
+/// filter nests one by its masks (`masks`, by its form), read at those
+/// anchors. The reference's validation lets no static column into a
+/// temporal target. A time outside what nanoseconds hold is refused naming
+/// `field`.
 fn temporal_target(
     shape: &Shape,
-    fetched: &BTreeMap<PathKey, Fetched>,
+    fetched: &BTreeMap<ReadKey, Fetched>,
+    masks: &BTreeMap<String, nested::Masks>,
     statics: &BTreeMap<String, ArrayRef>,
     anchors: &[i64],
     examples: usize,
     field: &str,
 ) -> Result<labels::Target, CoreError> {
-    let part = |inner: &Shape| temporal_target(inner, fetched, statics, anchors, examples, field);
+    let part =
+        |inner: &Shape| temporal_target(inner, fetched, masks, statics, anchors, examples, field);
     Ok(match shape {
         Shape::Aggregated(windowed) if windowed.pick.is_some() => edge_target(
             &edge_values(
@@ -7498,6 +8110,7 @@ fn temporal_target(
                     .ok_or_else(|| internal("an aggregation's table was not read"))?,
                 anchors,
                 field,
+                masks.get(&format!("{windowed:?}")),
             )?,
             false,
         )?,
@@ -7509,6 +8122,7 @@ fn temporal_target(
             anchors,
             examples,
             field,
+            masks.get(&format!("{windowed:?}")),
         )?),
         Shape::Condition { target, test } => tested(part(target)?, test),
         Shape::Not(inner) => labels::Target::Not(Box::new(part(inner)?)),
@@ -7543,9 +8157,9 @@ async fn fetch_rows(
     keys: ArrayRef,
     starts: Option<Vec<i64>>,
     ends: Vec<i64>,
-    cutoffs: &[i64],
 ) -> Result<Fetched, CoreError> {
-    let seeded = seeded(asker, times, fetch, &keys, cutoffs).await?;
+    let windows = Some((starts.as_deref(), ends.as_slice()));
+    let seeded = seeded(asker, times, fetch, &keys, windows).await?;
     let all: Vec<usize> = (0..seeded.walked.groups).collect();
     chunk_rows(asker, times, fetch, &seeded, &all, starts.as_deref(), &ends)
         .await?
@@ -7562,31 +8176,28 @@ struct Seeded {
     unreached: Vec<usize>,
 }
 
+/// [`Seeded`] for the examples whose entities are `keys`, each example's
+/// window, where given, as `(starts, ends)`: a window open to the past has
+/// no starts.
 async fn seeded(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     keys: &ArrayRef,
-    cutoffs: &[i64],
+    windows: Option<(Option<&[i64]>, &[i64])>,
 ) -> Result<Seeded, CoreError> {
-    // The distinct entities, and which each example is.
+    // The distinct entities, and which each example is. Repeated examples
+    // of one entity share the entire walk, including its key budget.
     let (entities, of_example) = distinct_keys(keys)?;
-    // Without dated intermediates, repeated examples of one entity share
-    // the entire walk, including its key-association budget.
-    let timed = fetch.timed_hops();
-    let unique;
-    let origins = if timed {
-        &of_example
-    } else {
-        unique = (0..entities.len()).map(Some).collect::<Vec<_>>();
-        &unique
-    };
-    let walked = walk(asker, times, fetch, &entities, origins, cutoffs).await?;
+    let origins: Vec<Option<usize>> = (0..entities.len()).map(Some).collect();
+    let widest =
+        windows.map(|(starts, ends)| Widest::of(&of_example, entities.len(), starts, ends));
+    let walked = walk(asker, times, fetch, &entities, &origins, widest.as_ref()).await?;
     let mut examples_of_group: Vec<Vec<usize>> = vec![Vec::new(); walked.groups];
     let mut unreached: Vec<usize> = Vec::new();
     let mut group_of_example: Vec<Option<usize>> = vec![None; of_example.len()];
     for (example, entity) in of_example.iter().enumerate() {
-        let origin = if timed { Some(example) } else { *entity };
+        let origin = *entity;
         if entity.is_none() || origin.is_none_or(|origin| walked.unreached[origin]) {
             unreached.push(example);
         }
@@ -7698,10 +8309,10 @@ async fn chunk_rows(
         .map(|(&row, _)| row)
         .collect();
     let kept_seeds = seeds_of(&kept);
-    // A target row can belong to many dated route groups. Its sorted row
-    // index and timestamp repeat for each membership; counting Arrow rows
-    // alone does not bound this allocation. None invokes the caller's
-    // existing split into smaller groups, before Groups::new allocates.
+    // A target row can belong to many route groups. Its sorted row index
+    // and timestamp repeat for each membership; counting Arrow rows alone
+    // does not bound this allocation. None invokes the caller's existing
+    // split into smaller groups, before Groups::new allocates.
     if let Some(memory) = asker.memory()
         && label_read_bytes(
             &read.rows,
@@ -7774,16 +8385,6 @@ async fn extended(
     let mut fields: Vec<arrow_schema::FieldRef> = rows.schema().fields().iter().cloned().collect();
     let mut columns = rows.columns().to_vec();
     for read in reads {
-        if let Some(met) = &read.met {
-            let values = some_row(asker, times, read, met, named(&rows, &read.start)?).await?;
-            fields.push(Arc::new(arrow_schema::Field::new(
-                &read.name,
-                DataType::Boolean,
-                false,
-            )));
-            columns.push(values);
-            continue;
-        }
         let mut values = Arc::clone(named(&rows, &read.start)?);
         for (at, table) in read.tables.iter().enumerate() {
             let column = match read.path.steps.get(at + 1) {
@@ -7791,12 +8392,17 @@ async fn extended(
                 None => read.column.clone(),
             };
             let (keys, which) = distinct_keys(&values)?;
-            let (found, of) = step_rows(asker, times, table, None, &keys, &column).await?;
+            let hop = HopRead {
+                table,
+                by: None,
+                from: reached_column(&read.path.steps[at])?,
+            };
+            let (found, of) = step_rows(asker, times, &hop, &keys, &column).await?;
             let mut row_of_key: Vec<Option<u32>> = vec![None; keys.len()];
             for (row, key) in of.iter().enumerate() {
                 if let Some(key) = key {
                     if row_of_key[*key].is_some() {
-                        return Err(lookups::repeated(table, &graph_key(table)?, 1));
+                        return Err(lookups::repeated(table, &hop.from, 1));
                     }
                     row_of_key[*key] = u32::try_from(row).ok();
                 }
@@ -7821,81 +8427,9 @@ async fn extended(
         .map_err(|_| internal("rows with a column read along a path do not align"))
 }
 
-/// For each of the rows whose column `read.start` holds `start`, whether
-/// some row its reference's path reaches meets `met` (SQL `EXISTS`): one
-/// read for each step, by the keys held there, each (row, key) pair kept
-/// once; a table of values costs no read. Plain true or false: a row
-/// reaching no row, or none meeting `met`, is false. The rows reached are
-/// read as they are now (`one-row-links.md`).
-async fn some_row(
-    asker: &Asker,
-    times: &Times,
-    read: &Extension<'_>,
-    met: &Shape,
-    start: &ArrayRef,
-) -> Result<ArrayRef, CoreError> {
-    let rows = start.len();
-    let (mut keys, which) = distinct_keys(start)?;
-    let mut pairs: Vec<(usize, usize)> = which
-        .iter()
-        .enumerate()
-        .filter_map(|(row, key)| key.map(|key| (row, key)))
-        .collect();
-    let last = read.path.steps.len() - 1;
-    for (at, step) in read.path.steps.iter().enumerate() {
-        let by = (!step.up).then_some(&step.link);
-        if at < last && step.up && step.through_values {
-            // A table of values: the value held is its key.
-            continue;
-        }
-        let table = read.reached[at]
-            .ok_or_else(|| internal("a table of a reference is not in the graph"))?;
-        if at < last {
-            let column = link_column(&read.path.steps[at + 1])?;
-            let (batch, of) = step_batch(
-                asker,
-                times,
-                table,
-                by,
-                &keys,
-                std::slice::from_ref(&column),
-            )
-            .await?;
-            (keys, pairs) = paired_with_limit(
-                &pairs,
-                named(&batch, &column)?,
-                &of,
-                None,
-                Some((&table.name, &column, route_key_limit(asker)?)),
-            )?;
-            continue;
-        }
-        let mut wanted = BTreeSet::new();
-        met.entity_columns(&mut wanted);
-        let wanted: Vec<String> = wanted.into_iter().collect();
-        let (batch, of) = step_batch(asker, times, table, by, &keys, &wanted).await?;
-        let truth = labels::truth(&row_condition(met, &batch)?)?;
-        let mut key_holds = vec![false; keys.len()];
-        for (row, key) in of.iter().enumerate() {
-            if let Some(key) = key
-                && truth.values[row]
-                && truth.mask[row]
-            {
-                key_holds[*key] = true;
-            }
-        }
-        let mut held = vec![false; rows];
-        for (row, key) in pairs.iter() {
-            held[*row] |= key_holds[*key];
-        }
-        return Ok(Arc::new(arrow_array::BooleanArray::from(held)));
-    }
-    Err(internal("a reference follows no link"))
-}
-
 /// The keys of the aggregated table's joining column that `fetch`'s route
 /// reaches from each example, walked from the entity's table toward the
-/// aggregated one with each dated intermediate row limited to its cutoff.
+/// aggregated one.
 struct Walked {
     /// The distinct keys reached, of the column the aggregated table is
     /// read by.
@@ -7905,7 +8439,6 @@ struct Walked {
     /// ([`JoinPath::climb_len`]), which every entity climbing to it shares;
     /// the entity itself where the route does not climb, or where an
     /// entity climbs to more than one key (a repeated key on the way).
-    /// Dated routes keep one group per example, since cutoffs can differ.
     group_of: Vec<Option<usize>>,
     /// How many groups there are.
     groups: usize,
@@ -7925,15 +8458,15 @@ struct Walked {
 /// table of values costs no read: its key is the value held. A null at
 /// any step reaches nothing. Past the climb, the keys are walked from the
 /// key each climb ends at, not from each entity, so entities sharing a
-/// parent hold their keys once between them. Dated routes retain examples
-/// separately and check every intermediate row against their own cutoffs.
+/// parent hold their keys once between them. A middle table's time plays
+/// no part.
 async fn walk(
     asker: &Asker,
     times: &Times,
     fetch: &Fetch<'_>,
     entities: &ArrayRef,
     of_example: &[Option<usize>],
-    cutoffs: &[i64],
+    widest: Option<&Widest>,
 ) -> Result<Walked, CoreError> {
     // The keys held at the table each hop reaches, of the column the next
     // joins on there, and the pairs: (entity, key) on the climb, (group,
@@ -7946,43 +8479,29 @@ async fn walk(
         .filter_map(|(example, entity)| entity.map(|entity| (example, entity)))
         .collect();
     let mut unreached = vec![false; examples];
-    // A dated bridge can connect two examples of the same entity to
-    // different rows. Keep their groups separate through the full route.
-    let mut grouped = fetch
-        .timed_hops()
-        .then(|| ((0..examples).map(Some).collect(), examples));
-    for hop in fetch.hops()? {
+    let mut grouped = None;
+    let hops = fetch.hops()?;
+    // A group's membership rows are each dated by the summed row they link
+    // to. Where the window counts by that date, a row outside the widest
+    // window of the group's examples reaches no label, and is not read.
+    let bounded = widest
+        .filter(|_| hops.len() == 1 && fetch.table.time_column == fetch.tables[0].time_column);
+    for hop in hops {
         if !hop.climbing && grouped.is_none() {
             grouped = Some(turned(&mut pairs, examples, current.len()));
         }
-        let mut availability = None;
-        let (found, of) = match &hop.read {
-            // A table of values: the value held is its key, and the only
-            // column a step joins on there.
-            None => (Arc::clone(&current), (0..current.len()).map(Some).collect()),
-            Some(read)
-                if read.table.name != fetch.table.name
-                    && read.table.name != fetch.path.goal
-                    && read.table.time_column.is_some() =>
-            {
-                let time = read.table.time_column.as_ref().unwrap();
-                let columns = vec![hop.to.clone(), time.clone()];
-                let (batch, of) =
-                    step_batch(asker, times, read.table, read.by, &current, &columns).await?;
-                availability = Some(times_ns(named(&batch, time)?, time)?);
-                (Arc::clone(named(&batch, &hop.to)?), of)
+        let read = &hop.read;
+        let (found, of) = match bounded {
+            Some(widest) if is_membership(read) => {
+                member_rows(asker, times, read, &current, &hop.to, widest).await?
             }
-            Some(read) => step_rows(asker, times, read.table, read.by, &current, &hop.to).await?,
+            _ => step_rows(asker, times, read, &current, &hop.to).await?,
         };
-        let table = hop
-            .read
-            .as_ref()
-            .map_or(fetch.path.goal.as_str(), |read| read.table.name.as_str());
+        let table = read.table.name.as_str();
         (current, pairs) = paired_with_limit(
             &pairs,
             &found,
             &of,
-            availability.as_deref().map(|times| (times, cutoffs)),
             Some((table, &hop.to, route_key_limit(asker)?)),
         )?;
         // On the climb, a null or dangling link leaves the entity
@@ -8040,24 +8559,111 @@ fn unreach(pairs: &[(usize, usize)], unreached: &mut [bool]) {
     }
 }
 
-/// The value of `column` of each row of `table` the keys held reach, and,
-/// for each, the position of its key: the rows whose link `by` names one of
-/// `keys` (a step down to a child), or, with none, the rows keyed by them
-/// (a step up to a parent). A key naming no row reaches nothing.
+/// The widest window the examples of each entity ask of a route's
+/// aggregated table: the earliest start, none where the windows are open
+/// to the past, and the latest end.
+struct Widest {
+    starts: Option<Vec<i64>>,
+    ends: Vec<i64>,
+}
+
+impl Widest {
+    /// The widest window of each of `entities` entities, over the examples
+    /// `of_example` names, each asking `starts` (where given) and `ends`.
+    fn of(
+        of_example: &[Option<usize>],
+        entities: usize,
+        starts: Option<&[i64]>,
+        ends: &[i64],
+    ) -> Widest {
+        let mut widest = Widest {
+            starts: starts.map(|_| vec![i64::MAX; entities]),
+            ends: vec![i64::MIN; entities],
+        };
+        for (example, entity) in of_example.iter().enumerate() {
+            let Some(entity) = *entity else {
+                continue;
+            };
+            widest.ends[entity] = widest.ends[entity].max(ends[example]);
+            if let (Some(widest), Some(starts)) = (&mut widest.starts, starts) {
+                widest[entity] = widest[entity].min(starts[example]);
+            }
+        }
+        widest
+    }
+}
+
+/// Whether `read` reads a group's membership rows by the group's key: a
+/// table the run makes, dated by the rows it counts.
+fn is_membership(read: &HopRead<'_>) -> bool {
+    read.by.is_some()
+        && read.table.time_column.is_some()
+        && matches!(
+            names::decode(&read.table.name),
+            Some(names::Hidden::MemberTable(_))
+        )
+}
+
+/// [`step_rows`] of a group's membership rows ([`is_membership`]): only
+/// those dated within each key's widest window ([`Widest`]), by one
+/// windowed read.
+async fn member_rows(
+    asker: &Asker,
+    times: &Times,
+    read: &HopRead<'_>,
+    keys: &ArrayRef,
+    column: &str,
+    widest: &Widest,
+) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let table = read.table;
+    let (Some(edge), Some(time)) = (read.by, table.time_column.as_deref()) else {
+        return Err(internal("a membership read names no link or date"));
+    };
+    let columns = vec![column.to_owned()];
+    let starts = widest.starts.as_deref();
+    let (rows, batch) = match &times.frames {
+        Some(frames) => frames.linked_within(edge, time, keys, starts, &widest.ends, &columns)?,
+        None => {
+            let mut seed_times = vec![(SEED_END, widest.ends.clone())];
+            seed_times.extend(widest.starts.clone().map(|starts| (SEED_START, starts)));
+            let seeds = sample::seeds(Arc::clone(keys), seed_times)?;
+            let request = sample::by_time(
+                table,
+                &read.from,
+                columns,
+                key_set(asker, seeds)?,
+                starts.is_some(),
+            )?;
+            let request = times.windowed(asker, table, request).await?;
+            let rows = one_batch(&route_rows(asker, request).await?)?;
+            let batch = batches(&rows, keys.len())?;
+            (rows, batch)
+        }
+    };
+    let rows = times.read_ordered(asker, table, rows, None)?;
+    let found = Arc::clone(named(&rows, column)?);
+    Ok((found, batch.into_iter().map(Some).collect()))
+}
+
+/// The value of `column` of each row of `read`'s table the keys held reach,
+/// and, for each, the position of its key: the rows whose link `by` names
+/// one of `keys` (a step down to a child), or, with none, the rows whose
+/// column `from` holds them (a step up to a parent, by its key or a column
+/// declared unique). A key naming no row reaches nothing.
 async fn step_rows(
     asker: &Asker,
     times: &Times,
-    table: &Table,
-    by: Option<&GraphLink>,
+    read: &HopRead<'_>,
     keys: &ArrayRef,
     column: &str,
 ) -> Result<(ArrayRef, Vec<Option<usize>>), CoreError> {
+    let table = read.table;
     let columns = vec![column.to_owned()];
-    let (rows, batch) = match (&times.frames, by) {
+    let (rows, batch) = match (&times.frames, read.by) {
         (Some(frames), Some(edge)) => frames.linked(edge, keys, &columns)?,
-        (Some(frames), None) => frames.keyed(table, keys, &columns)?,
-        (None, Some(edge)) => {
-            let rows = keyed_rows(asker, table, edge.column()?, &[column], keys).await?;
+        (Some(frames), None) => frames.keyed(table, &read.from, keys, &columns)?,
+        (None, Some(_)) => {
+            let rows = keyed_rows(asker, table, &read.from, &[column], keys).await?;
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
         }
@@ -8065,141 +8671,25 @@ async fn step_rows(
             // A step up to a parent: one row per key, by a lookup of the
             // table's key; where a key the source does not enforce unique
             // is held by more than one row, every row holding it instead.
-            let rows = match looked_up_rows(asker, table, column, keys).await? {
+            // A column declared unique is read as a link's column is.
+            let looked_up = if table.primary_key.as_deref() == Some(read.from.as_str()) {
+                looked_up_rows(asker, table, column, keys).await?
+            } else {
+                None
+            };
+            let rows = match looked_up {
                 Some(rows) => rows,
-                None => keyed_rows(asker, table, &graph_key(table)?, &[column], keys).await?,
+                None => keyed_rows(asker, table, &read.from, &[column], keys).await?,
             };
             let batch = batches(&rows, keys.len())?;
             (rows, batch)
         }
     };
-    // Apply the same time, boolean and exact-number conversions as a direct read.
-    let rows = times.read(asker, table, rows)?;
+    // Apply the same time, boolean and exact-number conversions as a direct
+    // read, every row kept: `batch` holds their positions.
+    let rows = times.read_ordered(asker, table, rows, None)?;
     let found = Arc::clone(named(&rows, column)?);
     Ok((found, batch.into_iter().map(Some).collect()))
-}
-
-/// The `columns` of each row of `table` the keys held reach, and, for
-/// each, the position of its key, as [`step_rows`] reads one column.
-async fn step_batch(
-    asker: &Asker,
-    times: &Times,
-    table: &Table,
-    by: Option<&GraphLink>,
-    keys: &ArrayRef,
-    columns: &[String],
-) -> Result<(RecordBatch, Vec<Option<usize>>), CoreError> {
-    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
-    let (rows, batch) = match (&times.frames, by) {
-        // A step down from a table of values, which the frames do not
-        // hold: the child's rows whose link column holds a key.
-        (Some(frames), Some(edge)) if names::is_value_table(&edge.parent) => holding(
-            &frames.admitted(&table.name)?,
-            edge.column()?,
-            keys,
-            columns,
-        )?,
-        (Some(frames), Some(edge)) => frames.linked(edge, keys, columns)?,
-        (Some(frames), None) => frames.keyed(table, keys, columns)?,
-        (None, Some(edge)) => {
-            let rows = keyed_rows(asker, table, edge.column()?, &names, keys).await?;
-            let batch = batches(&rows, keys.len())?;
-            (rows, batch)
-        }
-        (None, None) => {
-            let rows = keyed_rows(asker, table, &graph_key(table)?, &names, keys).await?;
-            let batch = batches(&rows, keys.len())?;
-            (rows, batch)
-        }
-    };
-    let rows = times.read(asker, table, rows)?;
-    Ok((rows, batch.into_iter().map(Some).collect()))
-}
-
-/// The `columns` of the rows of `rows` whose `column` holds one of
-/// `keys`, each with its key's position; a null holds none.
-fn holding(
-    rows: &RecordBatch,
-    column: &str,
-    keys: &ArrayRef,
-    columns: &[String],
-) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-    let held = named(rows, column)?;
-    let field = arrow_row::SortField::new(keys.data_type().clone());
-    let converter = arrow_row::RowConverter::new(vec![field])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let held = arrow_cast::cast(held, keys.data_type())
-        .map_err(|_| internal("a link column could not be read as its keys"))?;
-    // Match the frame key index's numeric equality: either sign of zero
-    // names one value, and NaN payloads name one value. Keep nulls missing;
-    // these are join keys, not COUNT_DISTINCT inputs.
-    let canonical = |array: &ArrayRef| -> ArrayRef {
-        match array.data_type() {
-            DataType::Float64 => Arc::new(arrow_array::Float64Array::from_iter(
-                array.as_primitive::<Float64Type>().iter().map(|value| {
-                    value.map(|value| {
-                        if value.is_nan() {
-                            f64::NAN
-                        } else {
-                            value + 0.0
-                        }
-                    })
-                }),
-            )),
-            DataType::Float32 => Arc::new(arrow_array::Float32Array::from_iter(
-                array.as_primitive::<Float32Type>().iter().map(|value| {
-                    value.map(|value| {
-                        if value.is_nan() {
-                            f32::NAN
-                        } else {
-                            value + 0.0
-                        }
-                    })
-                }),
-            )),
-            _ => Arc::clone(array),
-        }
-    };
-    let wanted = converter
-        .convert_columns(&[canonical(keys)])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let have = converter
-        .convert_columns(&[canonical(&held)])
-        .map_err(|_| internal("keys could not be compared"))?;
-    let mut at: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-    for key in 0..keys.len() {
-        if keys.is_valid(key) {
-            at.entry(wanted.row(key).as_ref().to_vec()).or_insert(key);
-        }
-    }
-    let mut picked = Vec::new();
-    let mut batch = Vec::new();
-    for row in 0..held.len() {
-        if held.is_valid(row)
-            && let Some(&key) = at.get(have.row(row).as_ref())
-        {
-            picked.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
-            batch.push(key);
-        }
-    }
-    let indices = UInt32Array::from(picked);
-    let mut fields = Vec::with_capacity(columns.len());
-    let mut arrays = Vec::with_capacity(columns.len());
-    for name in columns {
-        let array = named(rows, name)?;
-        fields.push(arrow_schema::Field::new(
-            name,
-            array.data_type().clone(),
-            true,
-        ));
-        arrays.push(
-            arrow_select::take::take(array.as_ref(), &indices, None)
-                .map_err(|_| internal("rows could not be taken"))?,
-        );
-    }
-    let out = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
-        .map_err(|_| internal("rows taken do not align"))?;
-    Ok((out, batch))
 }
 
 /// The pairs `pairs` reach through a step: each (entity, key) to each value
@@ -8236,7 +8726,6 @@ fn paired_with_limit(
     pairs: &[(usize, usize)],
     found: &ArrayRef,
     of: &[Option<usize>],
-    availability: Option<(&[Option<i64>], &[i64])>,
     limit: Option<(&str, &str, usize)>,
 ) -> Result<(ArrayRef, Vec<(usize, usize)>), CoreError> {
     let (distinct, which) = distinct_keys(found)?;
@@ -8254,15 +8743,11 @@ fn paired_with_limit(
     let mut next = BTreeSet::new();
     for &(entity, key) in pairs {
         for &row in by_key.get(&key).into_iter().flatten() {
-            if availability.is_none_or(|(times, cutoffs)| {
-                times[row].is_some_and(|time| time <= cutoffs[entity])
-            }) {
-                next.insert((entity, which[row].unwrap()));
-                if let Some((table, column, limit)) = limit
-                    && next.len() > limit
-                {
-                    return Err(route_limit(table, column, next.len(), limit));
-                }
+            next.insert((entity, which[row].unwrap()));
+            if let Some((table, column, limit)) = limit
+                && next.len() > limit
+            {
+                return Err(route_limit(table, column, next.len(), limit));
             }
         }
     }
@@ -8383,7 +8868,7 @@ async fn windowed_rows(
         return Ok(Some(read));
     }
     let seeds_asked = keys.len();
-    let table = fetch.table;
+    let table = &*fetch.table;
     let time_column = table
         .time_column
         .clone()
@@ -8529,14 +9014,16 @@ fn shifted_start(
 }
 
 /// `windowed` over each of `examples` examples' rows of its table in
-/// `fetched`: those its filter keeps, after its own window's start and
-/// not after its end from the example's anchor (`execute_aggregation`).
+/// `fetched`: those its filter keeps (by `masks` where it nests an
+/// aggregation), after its own window's start and not after its end from
+/// the example's anchor (`execute_aggregation`).
 fn aggregate(
     windowed: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
     examples: usize,
     field: &str,
+    masks: Option<&nested::Masks>,
 ) -> Result<labels::Aggregated, CoreError> {
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
@@ -8586,10 +9073,7 @@ fn aggregate(
         (Some(column), _) => label_values(named(&fetched.rows, column)?)?,
         (None, _) => labels::Values::Ones(fetched.rows.num_rows()),
     };
-    let kept = match &windowed.filter {
-        None => None,
-        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
-    };
+    let filtered = Filtered::of(windowed, &fetched.rows, anchors, masks)?;
     if fetched.groups.examples() != examples {
         return Err(internal(
             "an aggregation's rows were read for other examples",
@@ -8605,7 +9089,7 @@ fn aggregate(
             starts: starts.as_deref(),
             ends: &ends,
         },
-        kept.as_deref(),
+        filtered.kept(),
     )?;
     // An entity that reaches no row of the shared parent has no label, not
     // a `SUM` or `COUNT` of 0.
@@ -8617,14 +9101,16 @@ fn aggregate(
 
 /// `windowed`, a `FIRST` or `LAST`, over each example's rows of its table in
 /// `fetched`: the value of its window's earliest or latest row its filter
-/// keeps and that holds a value (`execute_aggregation`'s rows), null where
-/// there is none. Of rows at one time, the least value is the first and
-/// the greatest the last ([`labels::Groups::edges`]).
+/// keeps (by `masks` where it nests an aggregation) and that holds a value
+/// (`execute_aggregation`'s rows), null where there is none. Of rows at one
+/// time, the least value is the first and the greatest the last
+/// ([`labels::Groups::edges`]).
 fn edge_values(
     windowed: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
     field: &str,
+    masks: Option<&nested::Masks>,
 ) -> Result<ArrayRef, CoreError> {
     let column = windowed
         .column
@@ -8633,13 +9119,10 @@ fn edge_values(
     let values = named(&fetched.rows, column)?;
     let ends = shifted(anchors, windowed.end, field)?;
     let starts = shifted_start(anchors, windowed.start, field)?;
-    let kept = match &windowed.filter {
-        None => None,
-        Some(filter) => Some(labels::truth(&row_condition(filter, &fetched.rows)?)?.values),
-    };
+    let filtered = Filtered::of(windowed, &fetched.rows, anchors, masks)?;
     let present = condition_column(values, &(0..values.len()).collect::<Vec<_>>())?;
     let taken: Vec<bool> = (0..values.len())
-        .map(|row| column_present(&present, row) && kept.as_ref().is_none_or(|kept| kept[row]))
+        .map(|row| column_present(&present, row))
         .collect();
     // Each row's place among the values in order, which breaks a tie.
     let converter =
@@ -8660,6 +9143,7 @@ fn edge_values(
             ends: &ends,
         },
         &taken,
+        filtered.kept(),
         &rank,
         windowed.pick.unwrap_or(labels::Pick::First),
     )?;
@@ -8704,23 +9188,20 @@ fn edge_target(picked: &ArrayRef, whole: bool) -> Result<labels::Target, CoreErr
 
 /// The link target `window`'s labels over `fetched`, one for each example
 /// anchored at `anchors`: the distinct values of its column in the rows
-/// its window holds and its filter keeps, in row order; none where there
-/// are none.
+/// its window holds and its filter keeps (by `masks` where it nests an
+/// aggregation), in row order; none where there are none.
 fn link_labels(
     window: &Windowed,
     fetched: &Fetched,
     anchors: &[i64],
+    masks: Option<&nested::Masks>,
 ) -> Result<Vec<Option<Vec<sdm_engine::frame_labels::LinkValue>>>, CoreError> {
     let column = window
         .column
         .as_ref()
         .ok_or_else(|| internal("link target has no column"))?;
     let values = named(&fetched.rows, column)?;
-    let kept = window
-        .filter
-        .as_ref()
-        .map(|filter| labels::truth(&row_condition(filter, &fetched.rows)?).map(|v| v.values))
-        .transpose()?;
+    let filtered = Filtered::of(window, &fetched.rows, anchors, masks)?;
     let starts = shifted_start(anchors, window.start, "anchor_time")?;
     let ends = shifted(anchors, window.end, "anchor_time")?;
     if fetched.groups.examples() != anchors.len() {
@@ -8733,7 +9214,7 @@ fn link_labels(
             starts: starts.as_deref(),
             ends: &ends,
         },
-        kept.as_deref(),
+        filtered.kept(),
     )?;
     let mut labels = linked.labels.into_iter();
     Ok(linked
@@ -8761,6 +9242,44 @@ fn tested(target: labels::Target, test: &Test) -> labels::Target {
             op: *op,
             value: value.clone(),
         },
+    }
+}
+
+/// The rows an aggregation's filter keeps, for each example.
+enum Filtered<'m> {
+    /// No filter.
+    Every,
+    /// A filter of the rows' own columns: one mask for every example.
+    Rows(Vec<bool>),
+    /// A filter nesting an aggregation: each example's anchor's mask.
+    Anchored(&'m nested::Masks, Vec<Option<usize>>),
+}
+
+impl<'m> Filtered<'m> {
+    /// `windowed`'s filter over `rows` for examples anchored at `anchors`,
+    /// by `masks` where it nests an aggregation.
+    fn of(
+        windowed: &Windowed,
+        rows: &RecordBatch,
+        anchors: &[i64],
+        masks: Option<&'m nested::Masks>,
+    ) -> Result<Self, CoreError> {
+        Ok(match (masks, &windowed.filter) {
+            (Some(masks), _) => Filtered::Anchored(masks, masks.of(anchors)),
+            (None, Some(filter)) => {
+                Filtered::Rows(labels::truth(&row_condition(filter, rows)?)?.values)
+            }
+            (None, None) => Filtered::Every,
+        })
+    }
+
+    /// The rows each example takes, as the engine reads them.
+    fn kept(&self) -> labels::Kept<'_> {
+        match self {
+            Filtered::Every => labels::Kept::Every,
+            Filtered::Rows(mask) => labels::Kept::Rows(mask),
+            Filtered::Anchored(masks, of) => masks.kept(of),
+        }
     }
 }
 
@@ -8909,7 +9428,7 @@ fn stored_booleans(
 fn label_examples(
     asked: &Asked,
     labelling: &Labelling<'_>,
-    fetched: BTreeMap<PathKey, Folded>,
+    fetched: BTreeMap<ReadKey, Folded>,
     examples: &sample::Examples,
     nan_key: &BTreeSet<usize>,
 ) -> Result<PreparedLabelled, CoreError> {
@@ -9052,38 +9571,6 @@ async fn walk_examples(
 mod tests {
 
     #[test]
-    fn dated_value_hops_match_both_signs_of_floating_zero() {
-        for values in [
-            Arc::new(arrow_array::Float64Array::from(vec![
-                Some(-0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(f64::NAN),
-                Some(f64::from_bits(f64::NAN.to_bits() + 1)),
-                None,
-                Some(1.0 + f64::EPSILON),
-            ])) as ArrayRef,
-            Arc::new(arrow_array::Float32Array::from(vec![
-                Some(-0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(f32::NAN),
-                Some(f32::from_bits(f32::NAN.to_bits() + 1)),
-                None,
-                Some(1.0 + f32::EPSILON),
-            ])) as ArrayRef,
-        ] {
-            let rows = RecordBatch::try_from_iter([("value", values.clone())]).unwrap();
-            for (key, expected) in [(0, 2), (1, 2), (2, 1), (3, 2), (5, 0), (6, 1)] {
-                let keys = values.slice(key, 1);
-                let (held, batches) = holding(&rows, "value", &keys, &["value".into()]).unwrap();
-                assert_eq!(held.num_rows(), expected);
-                assert_eq!(batches, vec![0; expected]);
-            }
-        }
-    }
-
-    #[test]
     fn label_chunks_bound_shared_memberships_before_building_groups() {
         use arrow_array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
         use sdm_contract::facts::{MemoryFact, MemoryReading};
@@ -9131,7 +9618,8 @@ mod tests {
                 BTreeMap::from([("users".into(), users), ("orders".into(), orders)]),
             )?);
             let fetch = Fetch {
-                table: graph.table("orders").unwrap(),
+                table: Cow::Borrowed(graph.table("orders").unwrap()),
+                time: None,
                 path: orders_to_users(),
                 tables: vec![
                     graph.table("orders").unwrap(),
@@ -9145,13 +9633,13 @@ mod tests {
             let examples = 1000;
             let keys: ArrayRef = Arc::new(Int64Array::from(vec![1; examples]));
             let ends = vec![2; examples];
-            let shared = seeded(&asker, &times, &fetch, &keys, &ends).await?;
-            // An undated route walks one identity, however many anchors
-            // reuse it, then maps that identity's group to every example.
+            let shared = seeded(&asker, &times, &fetch, &keys, None).await?;
+            // A route walks one identity, however many anchors reuse it,
+            // then maps that identity's group to every example.
             assert_eq!(shared.walked.group_of, [Some(0)]);
             assert_eq!(shared.group_of_example, vec![Some(0); examples]);
-            // Dated routes can keep separate groups which all reach one
-            // target key. Recreate that reached set at the chunk boundary.
+            // Separate groups can all reach one target key. Recreate that
+            // reached set at the chunk boundary.
             let separate = Seeded {
                 walked: Walked {
                     keys: shared.walked.keys,
@@ -9210,6 +9698,194 @@ mod tests {
         ));
     }
 
+    /// A group's membership rows are read only within the widest window of
+    /// the group's examples: walked from the groups, the route reaches the
+    /// sales those windows can hold; read with no windows, it reaches every
+    /// sale of each group.
+    ///
+    /// Assumptions:
+    /// - The shop of `group_across_tables.rs`, days counted from
+    ///   2024-03-01: (F, 1) holds sales 1 (-100), 3 (-10) and 5 (10);
+    ///   (M, 2) holds sale 2 (-20).
+    /// - Examples: (F, 1) at days -90, -60, -30 and 0, (M, 2) at day 0, each
+    ///   over the 30 days after it.
+    /// - Counted by hand: (F, 1)'s widest window, days -90 to 30, holds
+    ///   sales 3 and 5; (M, 2)'s, days 0 to 30, holds none.
+    #[test]
+    fn a_group_s_membership_rows_are_read_within_its_examples_widest_window() {
+        use arrow_array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
+        use sdm_contract::ops::DescribedColumn;
+        const DAY: i64 = 86_400 * 1_000_000_000;
+        const ANCHOR: i64 = 1_709_251_200 * 1_000_000_000;
+        let at = |days: i64| ANCHOR + days * DAY;
+        let time = ColumnType::Timestamp {
+            unit: Unit::Ns,
+            zone: None,
+        };
+        let table = |name: &str, key: &str, columns: &[(&str, ColumnType, Stype)]| Table {
+            name: name.into(),
+            source: sdm_contract::data::Relation::of(vec![name.into()]),
+            columns: columns
+                .iter()
+                .map(|(name, received, stype)| DescribedColumn {
+                    name: (*name).into(),
+                    received: received.clone(),
+                    dtype: Dtype::Unsupported,
+                    stype: *stype,
+                    timestamp_format: None,
+                    stype_before_key: None,
+                    nullable: true,
+                    unique: false,
+                    declared_type: None,
+                    catalog: None,
+                    exact_number: None,
+                })
+                .collect(),
+            primary_key: Some(key.into()),
+            time_column: columns
+                .iter()
+                .find(|(_, _, stype)| *stype == Stype::Timestamp)
+                .map(|(name, _, _)| (*name).to_owned()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
+            end_time_column: None,
+        };
+        let parts = [("customers", "gender"), ("promotions", "promotion_id")]
+            .map(|(table, column)| (table.to_owned(), column.to_owned()));
+        let (groups, members) = (names::group_table(&parts), names::member_table(&parts));
+        let to_sale = GraphLink::one(&members, names::MEMBER_ROW, "sales", "sale_id");
+        let to_group = GraphLink::one(&members, names::MEMBER_GROUP, &groups, "group");
+        let graph = Graph {
+            tables: vec![
+                table(
+                    "sales",
+                    "sale_id",
+                    &[
+                        ("sale_id", ColumnType::Int64, Stype::Id),
+                        ("amount", ColumnType::Float64, Stype::Numerical),
+                        ("sold_at", time.clone(), Stype::Timestamp),
+                    ],
+                ),
+                table(
+                    &members,
+                    names::MEMBER_KEY,
+                    &[
+                        (names::MEMBER_KEY, ColumnType::Int64, Stype::Id),
+                        (names::MEMBER_ROW, ColumnType::Int64, Stype::Id),
+                        (names::MEMBER_GROUP, ColumnType::Utf8, Stype::Id),
+                        ("sold_at", time, Stype::Timestamp),
+                    ],
+                ),
+                table(&groups, "group", &[("group", ColumnType::Utf8, Stype::Id)]),
+            ],
+            edges: vec![to_sale.clone(), to_group.clone()],
+        };
+        let sales = RecordBatch::try_from_iter([
+            (
+                "sale_id",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 5])) as ArrayRef,
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from(vec![10.0, 20.0, 40.0, 160.0])) as ArrayRef,
+            ),
+            (
+                "sold_at",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    at(-100),
+                    at(-20),
+                    at(-10),
+                    at(10),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let rows = RecordBatch::try_from_iter([
+            (
+                names::MEMBER_KEY,
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                names::MEMBER_ROW,
+                Arc::new(Int64Array::from(vec![1, 3, 5, 2])) as ArrayRef,
+            ),
+            (
+                names::MEMBER_GROUP,
+                Arc::new(StringArray::from(vec!["F 1", "F 1", "F 1", "M 2"])) as ArrayRef,
+            ),
+            (
+                "sold_at",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    at(-100),
+                    at(-10),
+                    at(10),
+                    at(-20),
+                ])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let named_groups = RecordBatch::try_from_iter([(
+            "group",
+            Arc::new(StringArray::from(vec!["F 1", "M 2"])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut run = crate::run::Run::new(|asker| async move {
+            let mut times = Times::for_frames(Reader::new(2024));
+            times.frames = Some(frames::FrameGraph::for_test(
+                &graph,
+                BTreeMap::from([
+                    ("sales".into(), sales),
+                    (members.clone(), rows),
+                    (groups.clone(), named_groups),
+                ]),
+            )?);
+            let fetch = Fetch {
+                table: Cow::Borrowed(graph.table("sales").unwrap()),
+                time: None,
+                path: JoinPath::new("sales", &groups, vec![to_sale, to_group], vec![false, true]),
+                tables: vec![
+                    graph.table("sales").unwrap(),
+                    graph.table(&members).unwrap(),
+                    graph.table(&groups).unwrap(),
+                ],
+                start: Some(Offset::of(0, TimeUnit::Days)),
+                end: Offset::of(30, TimeUnit::Days),
+                columns: BTreeSet::from(["amount".into(), "sold_at".into()]),
+                references: vec![],
+            };
+            let keys: ArrayRef =
+                Arc::new(StringArray::from(vec!["F 1", "F 1", "F 1", "F 1", "M 2"]));
+            let starts: Vec<i64> = [-90, -60, -30, 0, 0].map(at).to_vec();
+            let ends: Vec<i64> = [-60, -30, 0, 30, 30].map(at).to_vec();
+            let reached = |seeded: Seeded| {
+                let mut sales = seeded
+                    .walked
+                    .keys
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec();
+                sales.sort_unstable();
+                sales
+            };
+            let windows = Some((Some(starts.as_slice()), ends.as_slice()));
+            let bounded = seeded(&asker, &times, &fetch, &keys, windows).await?;
+            assert_eq!(reached(bounded), [3, 5]);
+            let every = seeded(&asker, &times, &fetch, &keys, None).await?;
+            assert_eq!(reached(every), [1, 2, 3, 5]);
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        });
+        assert!(matches!(
+            run.next().unwrap(),
+            sdm_contract::Step::Done { .. }
+        ));
+    }
+
     #[test]
     fn shared_target_rows_fit_only_when_group_memberships_are_chunked() {
         let rows = RecordBatch::try_from_iter([(
@@ -9238,29 +9914,15 @@ mod tests {
         let pairs = [(0, 0), (1, 0)];
         let of = [Some(0); 3];
         let error =
-            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 5))).unwrap_err();
+            paired_with_limit(&pairs, &found, &of, Some(("bridge", "next", 5))).unwrap_err();
         assert_eq!(error.sentence, Sentence::RouteKeyLimit);
         assert_eq!(error.fields["table"], Detail::text("bridge"));
         assert_eq!(error.fields["column"], Detail::text("next"));
         assert_eq!(error.fields["keys"], count(6));
         assert_eq!(error.fields["limit"], count(5));
         let (_, within) =
-            paired_with_limit(&pairs, &found, &of, None, Some(("bridge", "next", 6))).unwrap();
+            paired_with_limit(&pairs, &found, &of, Some(("bridge", "next", 6))).unwrap();
         assert_eq!(within, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]);
-    }
-
-    #[test]
-    fn repeated_entity_examples_use_separate_inclusive_bridge_cutoffs() {
-        let found: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30]));
-        let (_, pairs) = paired_with_limit(
-            &[(0, 0), (1, 0)],
-            &found,
-            &[Some(0); 3],
-            Some((&[Some(1), Some(2), None], &[1, 2])),
-            Some(("bridge", "next", 10)),
-        )
-        .unwrap();
-        assert_eq!(pairs, [(0, 0), (1, 0), (1, 1)]);
     }
 
     #[test]
@@ -9298,12 +9960,12 @@ mod tests {
                 table: "orders".into(),
                 path: orders_to_users(),
                 column: Some("value".into()),
+                time: None,
                 filter: None,
                 start: None,
                 end: Offset::of(0, TimeUnit::Days),
-                exists: vec![],
             };
-            let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time").unwrap();
+            let answer = aggregate(&window, &fetched, &[2], 1, "anchor_time", None).unwrap();
             assert_eq!(answer.values, vec![4.0]);
             assert_eq!(answer.present, vec![true]);
         }
@@ -9452,7 +10114,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", "user_id", "users", "user_id")],
             vec![true],
-            &|_| false,
         )
     }
 
@@ -9461,8 +10122,6 @@ mod tests {
         Plan {
             paths: vec![orders_to_users()],
             tables: vec![],
-            link_warnings: vec![],
-            choices: vec![],
             references: vec![],
             clocks: vec![],
         }
@@ -9477,10 +10136,10 @@ mod tests {
                 table: "orders".to_owned(),
                 path: orders_to_users(),
                 column: None,
+                time: None,
                 filter: None,
                 start: Some(Offset::of(0, TimeUnit::Days)),
                 end: Offset::of(30, TimeUnit::Days),
-                exists: Vec::new(),
             })),
             test: Test::Compare(op, Some(labels::Constant::Int(0))),
         }
@@ -9581,13 +10240,14 @@ mod tests {
         }
     }
 
-    /// `COUNT(orders.*, start, 0, days)` of `users`' orders.
+    /// `COUNT(orders.*, start, 0, days)` of `users`' orders, joined to
+    /// `users` by the hops of [`orders_to_users`].
     fn count_of_orders(start: Option<i32>) -> PqlNode {
         let column = |table: &str, column: &str| sdm_contract::ops::ColumnRef {
             table: table.to_owned(),
             column: column.to_owned(),
         };
-        node(NodeKind::Aggregation {
+        let count = node(NodeKind::Aggregation {
             aggregation: Aggregation::Count,
             target: Box::new(node(NodeKind::Column {
                 column: column("orders", "*"),
@@ -9598,6 +10258,17 @@ mod tests {
                 unit: TimeUnit::Days,
             }),
             time_column: Some(column("orders", "ts")),
+            dated: sdm_contract::pql::Dated::Own,
+        });
+        let key = |table: &str, column: &str| sdm_contract::pql::HopKey {
+            table: table.to_owned(),
+            columns: vec![column.to_owned()],
+        };
+        node(NodeKind::Join {
+            target: Box::new(count),
+            lhs_key: key("users", "user_id"),
+            rhs_key: key("orders", "user_id"),
+            hops: orders_to_users().hops(),
         })
     }
 
@@ -9737,8 +10408,10 @@ mod lifted {
             capabilities: Default::default(),
         });
         lift(&mut profile.capabilities);
-        let validation =
-            crate::pql::resolve(query, &schema(timed), &profile, &facts(), &NoZones).unwrap();
+        let schema = schema(timed);
+        let validation = crate::pql::resolve(query, &schema, &profile, &facts(), &NoZones)
+            .unwrap()
+            .for_engine(&schema);
         match (validation.query, validation.plan) {
             (Some(query), Some(plan)) => Ok((query, plan)),
             _ => Err(validation.diagnostics.into_iter().map(|d| d.code).collect()),
@@ -9815,6 +10488,7 @@ mod lifted {
         let statics = BTreeMap::from([("age".to_owned(), ages)]);
         let read = temporal_target(
             &column,
+            &BTreeMap::new(),
             &BTreeMap::new(),
             &statics,
             &[0, 0],

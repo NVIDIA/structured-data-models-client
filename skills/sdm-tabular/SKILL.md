@@ -239,6 +239,14 @@ A session pins the context into one process's memory on the endpoint, so a
 deployment behind several replicas needs requests for one session to reach the
 same one.
 
+## How well it answers
+
+`PredictiveQuery.accuracy_report(client, model=KumoTabular(), held_back=5)`
+holds back labelled rows, predicts them with their answers hidden, and
+compares. A class is scored by the share predicted right, and a number by the
+mean absolute error. Some labelled rows must stay as context: holding back
+every one is refused, and the refusal says how many fewer to hold back.
+
 ## When it refuses
 
 Every refusal is a `StructuredDataError` or one of its subclasses, and each

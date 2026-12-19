@@ -5,11 +5,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "required-links",
+  "refusal": "link-not-the-key",
   "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
+   "does not join to a primary key or a unique column",
+   "unique"
   ]
  },
  "indices": [
@@ -175,7 +174,7 @@
   ]
  ],
  "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-snow_diamond_hub_self-link_orphan-min-bool-categorical-whole-10..40-where-entity-sqlite-s0",
- "query": "PREDICT MIN(facts.value, 10, 40, days) FOR EACH facts_promos.promos_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "query": "PREDICT MIN(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value, 10, 40, days) FOR EACH promos.promos_id WHERE COUNT(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.*, -INF, 0, days) > 0",
  "settings": {
   "depth": "3",
   "diamond": "True",

@@ -54,6 +54,9 @@ class OptimizedSource(InMemorySource):
 
     def relation(self, relation):
         if relation.group is not None:
+            # The distinct non-null values across sides, each with its
+            # member rows' count and, where the members have a time, the
+            # earliest one.
             group = relation.group
             values, members = set(), []
             dtype = None
@@ -282,7 +285,10 @@ class OptimizedSource(InMemorySource):
         )
 
 
-def fixture(**capabilities):
+def fixture(joined=False, **capabilities):
+    """Six users in three segments and their events, on an
+    `OptimizedSource` declaring `capabilities`; where `joined`, each user
+    has a time column, `joined`, 100 days before ANCHOR."""
     users = pa.table(
         {
             'uid': range(6),
@@ -290,6 +296,10 @@ def fixture(**capabilities):
             'active': [1, 0, 1, 0, 1, 0],
         }
     )
+    if joined:
+        users = users.append_column(
+            'joined', pa.array([ANCHOR - pd.Timedelta(days=100)] * 6)
+        )
     events = pa.table(
         {
             'eid': range(42),
@@ -313,7 +323,7 @@ def fixture(**capabilities):
     schema = Schema.from_source(
         source,
         primary_keys={'users': 'uid', 'events': 'eid'},
-        time_columns={'events': 'day'},
+        time_columns={'events': 'day', 'users': 'joined' if joined else None},
         relationships=[Relationship('events', 'uid', 'users', 'uid')],
     )
     source.requests.clear()
@@ -340,14 +350,46 @@ def test_optional_path_totals_match_bounded_fallback(aggregation, expected):
     assert reads[1] < reads[0]
 
 
+def test_a_condition_on_another_user_column_after_for_each_is_refused():
+    """`FOR EACH users.segment WHERE users.active = 1` is refused, saying to
+    move the condition inside an aggregation.
+
+    Assumptions:
+    - Users have no date, so the refusal names no count to write.
+    """
+    _, schema = fixture()
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(
+            'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment '
+            'WHERE users.active = 1',
+            schema,
+        ).labels(20, anchor_time=ANCHOR)
+    said = str(refused.value)
+    reason = refused.value.details['reason']
+    assert reason == 'PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER', said
+    assert said.endswith('Move this condition inside an aggregation.'), said
+
+
 @pytest.mark.parametrize(
     'capabilities',
     [{}, {'paths': True}, {'groups': True}, {'paths': True, 'groups': True}],
 )
-def test_grouped_masked_paths_keep_duplicate_facts_and_filters(capabilities):
+def test_grouped_paths_keep_duplicate_facts_and_filters(capabilities):
+    """Each segment adds up its active users' events, duplicates kept,
+    whatever the source declares; only a source declaring grouped relations
+    is asked for the table of segments.
+
+    Assumptions:
+    - The condition on `users.active` sits inside the sum.
+    - Each segment has one active user, whose events in the window amount
+      to 2, -1 and 5 (counted by hand).
+    - A grouped answer holds each value with its member rows' count.
+    - Scans return extra rows (`extra`), so the core applies its filters.
+    """
     source, schema = fixture(extra=True, **capabilities)
     labels = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment WHERE users.active = 1',
+        'PREDICT SUM(events.amount WHERE users.active = 1, 0, 30, days) '
+        'FOR EACH users.segment',
         schema,
     ).labels(20, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {0: 6, 1: 6, 2: 6}
@@ -355,6 +397,50 @@ def test_grouped_masked_paths_keep_duplicate_facts_and_filters(capabilities):
         isinstance(r, p.Scan) and r.table.group is not None
         for r in source.requests
     ) == capabilities.get('groups', False)
+
+
+@pytest.mark.parametrize(
+    'joined, columns, side',
+    [
+        (False, ('segment', '__kumo_rows'), ('segment',)),
+        (
+            True,
+            ('segment', '__kumo_rows', '__kumo_first'),
+            ('segment', 'joined'),
+        ),
+    ],
+    ids=['untimed', 'timed'],
+)
+def test_a_source_building_the_table_of_groups_counts_each_group_s_members(
+    joined, columns, side
+):
+    """A source declaring grouped relations is asked for each segment with
+    its member rows' count and, where the members have a time, the first
+    one; the member side is marked, and no cutoff, stored time or mask is
+    sent. Each segment adds up its users' events.
+
+    Assumptions:
+    - Each user's events in the window amount to 2, -1 and 5, and each
+      segment holds two users: 12 a segment (counted by hand).
+    - Where `joined`, every user joined 100 days before ANCHOR.
+    """
+    source, schema = fixture(joined=joined, extra=True, groups=True)
+    labels = PredictiveQuery(
+        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.segment',
+        schema,
+    ).labels(20, anchor_time=ANCHOR)
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {0: 12, 1: 12, 2: 12}
+    grouped = [
+        r.table
+        for r in source.requests
+        if isinstance(r, p.Scan) and r.table.group is not None
+    ]
+    assert grouped, source.requests
+    for relation in grouped:
+        group = relation.group
+        assert group.columns == columns
+        assert [(s.columns, s.members) for s in group.sides] == [(side, True)]
+        assert (group.cutoff, group.stored, relation.mask) == (None, None, None)
 
 
 def test_filtered_aggregate_does_not_use_path_totals_and_limits_still_apply():
@@ -384,9 +470,10 @@ def test_derived_clocks_apply_exact_windows(enabled, linked):
     source.tables['events'] = events.drop(['day']).append_column(
         'date_id', pa.array(ids)
     )
-    times = {'events': 'date_id'}
+    times: dict[str, str | None] = {'events': 'date_id'}
     keys = {'users': 'uid', 'events': 'eid'}
     links = [Relationship('events', 'uid', 'users', 'uid')]
+    query = 'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid'
     if linked:
         source.tables['dates'] = pa.table(
             {
@@ -396,14 +483,15 @@ def test_derived_clocks_apply_exact_windows(enabled, linked):
         )
         keys['dates'] = 'date_id'
         links.append(Relationship('events', 'date_id', 'dates', 'date_id'))
-        times = {'events': 'date_id.day', 'dates': None}
+        times = {'events': None, 'dates': 'day'}
+        query = query.replace(
+            'days)', 'days ON events.date_id -> dates.date_id -> dates.day)'
+        )
     schema = Schema.from_source(
         source, primary_keys=keys, time_columns=times, relationships=links
     )
     source.requests.clear()
-    labels = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid', schema
-    ).labels(20, anchor_time=ANCHOR)
+    labels = PredictiveQuery(query, schema).labels(20, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
         i: 6 for i in range(6)
     }
@@ -442,6 +530,14 @@ def test_sql_and_non_sql_totals_agree(backend, tmp_path):
 def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
     enabled, broken
 ):
+    """Each user's total is its group's events, summed along the written
+    path that climbs twice; a source with path totals reads them in one
+    request.
+
+    Assumptions:
+    - `user_groups` is keyed by `uid`, so a user's first hop reaches one
+      row; user 5's group is null when `broken`.
+    """
     source, _ = fixture(paths=enabled, extra=True)
     source.tables['groups'] = pa.table({'gid': [0, 1, 2]})
     # These facts point directly to groups, whose keys are only 0..2.
@@ -452,21 +548,32 @@ def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
             events['uid'], value_set=source.tables['groups']['gid']
         )
     )
-    source.tables['users'] = source.tables['users'].append_column(
-        'gid', pa.array([0, 0, 1, 1, 2, None if broken else 2])
+    source.tables['user_groups'] = pa.table(
+        {
+            'uid': range(6),
+            'gid': pa.array([0, 0, 1, 1, 2, None if broken else 2]),
+        }
     )
     schema = Schema.from_source(
         source,
-        primary_keys={'users': 'uid', 'groups': 'gid', 'events': 'eid'},
+        primary_keys={
+            'users': 'uid',
+            'user_groups': 'uid',
+            'groups': 'gid',
+            'events': 'eid',
+        },
         time_columns={'events': 'day'},
         relationships=[
-            Relationship('users', 'gid', 'groups', 'gid'),
+            Relationship('users', 'uid', 'user_groups', 'uid'),
+            Relationship('user_groups', 'gid', 'groups', 'gid'),
             Relationship('events', 'uid', 'groups', 'gid'),
         ],
     )
     source.requests.clear()
     result = PredictiveQuery(
-        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid', schema
+        'PREDICT SUM(user_groups.uid -> user_groups.gid -> groups.gid -> '
+        'events.uid -> events.amount, 0, 30, days) FOR EACH users.uid',
+        schema,
     ).labels(20, anchor_time=ANCHOR)
     assert result.set_index('ENTITY').TARGET.to_dict() == {
         i: 6 for i in range(5 if broken else 6)
@@ -476,6 +583,6 @@ def test_whole_path_follows_climb_and_keeps_shared_parent_totals(
     if enabled:
         assert paths[0].climb == 2
         assert [(h.table.table, h.key, h.column) for h in paths[0].hops] == [
-            ('users', 'uid', 'gid'),
+            ('user_groups', 'uid', 'gid'),
             ('groups', 'gid', 'gid'),
         ]

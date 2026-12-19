@@ -696,7 +696,7 @@ def test_the_composite_key_the_warning_names_is_one_the_client_takes():
         part.strip().strip("'")
         for part in recommended.split(', which is')[0].split(',')
     ]
-    schema['acct'].primary_key = ['ACCOUNT_ID', *columns]
+    schema['acct'].primary_key = ('ACCOUNT_ID', *columns)
 
 
 def test_a_key_the_time_column_alone_distinguishes_is_not_told_to_use_it():

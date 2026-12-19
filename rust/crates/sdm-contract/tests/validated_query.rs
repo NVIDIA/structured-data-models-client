@@ -8,8 +8,9 @@
 use sdm_contract::CheckedQuery;
 use sdm_contract::ops::{ColumnRef, Dtype, Span, Stype};
 use sdm_contract::pql::{
-    Aggregation, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType, PqlLiteral,
-    PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
+    Aggregation, ConditionOp, Dated, EntityClause, HopKey, JoinHop, LogicalOp, NodeKind, NodeType,
+    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
+    read_validated_query,
 };
 
 fn span(start: u32, end: u32) -> Option<Span> {
@@ -104,6 +105,7 @@ fn sample() -> CheckedQuery {
                 table: "orders".into(),
                 column: "ts".into(),
             }),
+            dated: Dated::Own,
         },
     );
     let ids = node(
@@ -136,21 +138,39 @@ fn sample() -> CheckedQuery {
         },
     );
     CheckedQuery {
-        entity: column("users", "user_id"),
+        entity: node(
+            None,
+            NodeKind::Key {
+                key: HopKey {
+                    table: "users".into(),
+                    columns: vec!["user_id".into(), "region".into()],
+                },
+            },
+        ),
         target: PqlNode {
             range: Some(window),
             ..node(
                 Some(NodeType::Value(Dtype::Float)),
                 NodeKind::Join {
                     target: Box::new(aggregation),
-                    lhs_key: ColumnRef {
+                    lhs_key: HopKey {
                         table: "users".into(),
-                        column: "user_id".into(),
+                        columns: vec!["user_id".into()],
                     },
-                    rhs_key: ColumnRef {
+                    rhs_key: HopKey {
                         table: "orders".into(),
-                        column: "user_id".into(),
+                        columns: vec!["user_id".into()],
                     },
+                    hops: vec![JoinHop {
+                        start: HopKey {
+                            table: "users".into(),
+                            columns: vec!["user_id".into()],
+                        },
+                        end: HopKey {
+                            table: "orders".into(),
+                            columns: vec!["user_id".into()],
+                        },
+                    }],
                 },
             )
         },
@@ -165,27 +185,11 @@ fn sample() -> CheckedQuery {
         explain: true,
         value_entity: Some(ValueEntity {
             table: "values".into(),
-            entity: ColumnRef {
+            entity: HopKey {
                 table: "users".into(),
-                column: "city".into(),
+                columns: vec!["city".into(), "segment".into()],
             },
-            member: Some(column("users", "age")),
-            lifted: vec![],
-        }),
-        link: Some(NamedLink {
-            from: ColumnRef {
-                table: "orders".into(),
-                column: "user_id".into(),
-            },
-            to: ColumnRef {
-                table: "users".into(),
-                column: "user_id".into(),
-            },
-            member: Some(column("orders", "price")),
-            lifted: vec![ColumnRef {
-                table: "orders".into(),
-                column: "price".into(),
-            }],
+            parts: Vec::new(),
         }),
     }
 }
@@ -219,4 +223,15 @@ fn unknown_fields_and_tags_are_refused() {
             "{bad} was accepted"
         );
     }
+}
+
+/// A join node read without `hops` is refused, naming the field.
+/// Assumes `sample()`'s target is a join node.
+#[test]
+fn a_join_without_hops_is_refused() {
+    let mut query = serde_json::to_value(sample()).unwrap();
+    let join = query["target"]["kind"].as_object_mut().unwrap();
+    assert!(join.remove("hops").is_some());
+    let err = read_validated_query(&query.to_string()).unwrap_err();
+    assert!(err.to_string().contains("missing field `hops`"), "{err}");
 }

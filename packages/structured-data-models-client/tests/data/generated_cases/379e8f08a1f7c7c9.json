@@ -4,15 +4,12 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "can only operate on integers and floats",
-   "categorical columns are not supported",
-   "ID columns are not supported",
-   "not intended to operate on foreign keys and ID-type columns",
-   "which cannot be predicted"
-  ],
-  "refusal": "aggregate",
-  "says": []
+  "one_of": [],
+  "refusal": "link-not-the-key",
+  "says": [
+   "does not join to a primary key or a unique column",
+   "unique"
+  ]
  },
  "indices": [
   {
@@ -111,7 +108,7 @@
   ]
  ],
  "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-max-text-text-nulls-0..30-where-key-sqlite-s0",
- "query": "PREDICT MAX(facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH facts_promos.promos_id",
+ "query": "PREDICT MAX(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

@@ -34,11 +34,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "required-links",
+  "refusal": "link-composite-key",
   "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
+   "cannot be the target of a relationship",
+   "declare that column unique"
   ]
  },
  "indices": [
@@ -84,9 +83,11 @@
  "links": [
   [
    "facts",
-   "p1_id",
-   "p1",
-   "p1_id"
+   {
+    "p1_id": "p1_id",
+    "part": "part"
+   },
+   "p1"
   ],
   [
    "facts",

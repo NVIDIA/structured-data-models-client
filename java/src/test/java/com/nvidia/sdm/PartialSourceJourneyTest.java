@@ -26,7 +26,9 @@ class PartialSourceJourneyTest {
       new Relationship("Sales", "ProductCode", "Products", "ProductCode");
   static final Relationship PRODUCT_KEY =
       new Relationship("Sales", "ProductKey", "Products", "ProductKey");
-  static final String SUM = "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH ";
+  /** The date of a sale's order, read through its link to Dates; sales have no time of their own. */
+  static final String ORDER_DATE = "Sales.OrderDateKey -> Dates.DateKey -> Dates.Date";
+  static final String SUM = "PREDICT SUM(Sales.Amount, 0, 30, days ON " + ORDER_DATE + ") FOR EACH ";
 
   /**
    * Eight tables/eight single-column links, a fact table with no primary key, and a budget keyed
@@ -90,7 +92,7 @@ class PartialSourceJourneyTest {
       if (variant.equals("details"))
         links.add(new Relationship("CustomerDetails", "CustomerKey", "Customers", "CustomerKey"));
       schema = Schema.fromSource(source, options.build()).withoutPrimaryKey("Sales")
-          .withRelationships(links).withTimeColumn("Sales", "OrderDateKey.Date")
+          .withRelationships(links)
           .withStype("Products", "Size", "categorical").withStype("Budget", "Target", "numerical");
     }
 
@@ -110,6 +112,31 @@ class PartialSourceJourneyTest {
         assertNull(result.put(((Number) ids.getObject(i)).longValue(), targets.getObject(i)));
     }
     return result;
+  }
+
+  /** The labels of a query at {@link #ANCHOR}, and the run's reports of rows that reach no parent. */
+  record Labelled(Map<Long, Object> labels, List<String> reports) {
+    /** A report of rows that reach no parent, up to its counts, as {@link #reports} holds it. */
+    static final java.util.regex.Pattern REPORT = java.util.regex.Pattern.compile(
+        "\\[UNLINKED_ROWS\\] (.+?) (?:This row counts|These rows count) for no entity\\.");
+
+    static Labelled of(Schema schema, String query) throws Exception {
+      List<Map<Long, Object>> got = new ArrayList<>();
+      List<String> reports = new ArrayList<>();
+      for (String line : CompositeKeysTest.warnings(() -> got.add(PartialSourceJourneyTest.labels(schema, query)))) {
+        var found = REPORT.matcher(line);
+        while (found.find()) reports.add(found.group(1));
+      }
+      Collections.sort(reports);
+      return new Labelled(got.get(0), reports);
+    }
+
+    /** Each entity's label as a number. */
+    Map<Long, Double> numbers() {
+      Map<Long, Double> out = new TreeMap<>();
+      labels.forEach((entity, label) -> out.put(entity, ((Number) label).doubleValue()));
+      return out;
+    }
   }
 
   static void assertCustomerTotals(Schema schema, String entity) throws Exception {
@@ -133,12 +160,24 @@ class PartialSourceJourneyTest {
     }
   }
 
+  /** Sales reach a product by its code, a column of Products declared unique, in place of its key. */
+  static Schema byCode(Schema schema) {
+    return schema.withoutRelationship(PRODUCT_KEY).withUniqueColumns("Products", "ProductCode")
+        .withRelationship(PRODUCT_CODE);
+  }
+
+  /**
+   * Sums over a link to a column declared unique are each product's own sales; first and last resolve
+   * ties by the order date. A repeated code stops the run, naming the column; a code no product holds
+   * reaches no product, and the run reports those sales once, with their count.
+   *
+   * <p>Assumptions: product i holds code 'P' || i; the duplicate variant gives product 2 the code 'P1',
+   * and the unmatched variant gives customer 0's 37 sales a code no product holds.
+   */
   @ParameterizedTest @ValueSource(booleans = {false, true})
   void alternateKeysValidateAndFirstLastResolveTies(boolean partial) throws Exception {
     try (var fixture = new Fixture(partial, "")) {
-      var unique = fixture.schema.withoutRelationship(PRODUCT_KEY)
-          .withRelationship(PRODUCT_CODE).withUniqueRelationship(PRODUCT_CODE, true);
-      var totals = labels(unique, SUM + "Products.ProductKey");
+      var totals = labels(byCode(fixture.schema), SUM + "Products.ProductKey");
       assertEquals(42, totals.size());
       // The unassigned customer purchase still belongs to product 1, so it contributes 999.
       assertEquals(1155.0, ((Number) totals.get(1L)).doubleValue());
@@ -146,22 +185,22 @@ class PartialSourceJourneyTest {
       assertEquals(390.0, ((Number) totals.get(6L)).doubleValue());
       for (String operation : List.of("FIRST", "LAST")) {
         var found = labels(fixture.schema, "PREDICT " + operation
-            + "(Sales.ProductKey, 0, 30, days) FOR EACH Customers.CustomerKey");
+            + "(Sales.ProductKey, 0, 30, days ON " + ORDER_DATE + ") FOR EACH Customers.CustomerKey");
         assertEquals(12, found.size());
         for (Object value : found.values())
           assertEquals(operation.equals("FIRST") ? 1L : 6L, ((Number) value).longValue());
       }
     }
-    for (String variant : List.of("duplicate", "unmatched")) {
-      try (var fixture = new Fixture(partial, variant)) {
-        var unique = fixture.schema.withoutRelationship(PRODUCT_KEY)
-            .withRelationship(PRODUCT_CODE).withUniqueRelationship(PRODUCT_CODE);
-        var error = assertThrows(StructuredDataException.class,
-            () -> labels(unique, SUM + "Products.ProductKey"));
-        assertTrue(error.getMessage().contains(variant.equals("duplicate") ? "more than one row" : "unmatched"), error::getMessage);
-        if (variant.equals("unmatched")) assertEquals(42,
-            labels(unique.withUniqueRelationship(PRODUCT_CODE, true), SUM + "Products.ProductKey").size());
-      }
+    try (var fixture = new Fixture(partial, "duplicate")) {
+      var error = assertThrows(StructuredDataException.class,
+          () -> labels(byCode(fixture.schema), SUM + "Products.ProductKey"));
+      assertTrue(error.getMessage().contains("Products.ProductCode"), error::getMessage);
+    }
+    try (var fixture = new Fixture(partial, "unmatched")) {
+      var unmatched = Labelled.of(byCode(fixture.schema), SUM + "Products.ProductKey");
+      assertEquals(42, unmatched.labels().size());
+      assertEquals(List.of("Sales.ProductCode: 37 rows match no row of Products.ProductCode."),
+          unmatched.reports());
     }
   }
 

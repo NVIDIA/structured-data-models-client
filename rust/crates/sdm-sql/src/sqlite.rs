@@ -34,7 +34,8 @@
 //!
 //! SQLite stores dates and timestamps as text. Time comparisons normalize
 //! explicit offsets to UTC and preserve fractional seconds; key joins keep
-//! the original stored text.
+//! the original stored text, but for a key the run holds as a time (a
+//! table of times' value), compared as a time.
 //!
 //! The statements are built once, by the shared builder ([`crate::sql`]),
 //! through [`Sqlite`]'s hooks: only what is SQLite's own is here.
@@ -237,6 +238,9 @@ impl SqlDialect for Sqlite {
             reads_nan_as_missing: false,
             derived_relations: true,
             grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            grouped_parts: true,
             derived_times: false,
             join_paths: true,
             neighbor_lookback: false,
@@ -303,6 +307,32 @@ impl SqlDialect for Sqlite {
 
     fn window_bound(&self, _seeds: &KeySet, seed_column: &str) -> String {
         utc_time(&format!("s.{}", identifier(seed_column)))
+    }
+
+    /// A key the run holds as a time, a table of times' value, compared as
+    /// a time: SQLite stores it as text spelled as its source wrote it, and
+    /// the seed as ISO 8601 text, so both are read at UTC ([`utc_time`]).
+    /// Any other key keeps its stored text.
+    fn key_equals(
+        &self,
+        read: &SeedRead<'_>,
+        key: &str,
+        seed_column: &str,
+        seed: &str,
+        op: &str,
+    ) -> String {
+        let timed = read.seeds.columns.iter().any(|c| {
+            c.name == seed_column
+                && matches!(
+                    c.column_type,
+                    ColumnType::Timestamp { .. } | ColumnType::Date32
+                )
+        });
+        if timed {
+            format!("{} {op} {}", utc_time(key), utc_time(seed))
+        } else {
+            format!("{key} {op} {seed}")
+        }
     }
 
     /// The first rows in `rowid` order, as the reference reads them.
@@ -398,7 +428,7 @@ impl SqlDialect for Sqlite {
             ordered(""),
             identifier(BATCH_COLUMN),
             ordered("t."),
-            table = read.table,
+            table = numbered(read),
         )
     }
 
@@ -415,7 +445,7 @@ impl SqlDialect for Sqlite {
         if unique {
             return read.joined();
         }
-        let table = &read.table;
+        let table = &numbered(read);
         let matching = read.seed_join("", "==");
         let counted = if marked(read.seeds, SEED_BATCH, SEED_COUNT_UNREAD) {
             String::new()
@@ -571,6 +601,24 @@ fn draw_order(table: &Relation, key: &[String], key_dtype: Option<Dtype>) -> Dra
         text(one),
         u8::from(integer),
     ))
+}
+
+/// `read`'s table as a statement picking rows by `rowid` reads it: a
+/// membership relation, a subquery holding none, with its rows numbered by
+/// all its columns, so each read of it numbers them alike.
+fn numbered(read: &SeedRead<'_>) -> String {
+    match &read.relation.membership {
+        Some(membership) => {
+            let all: Vec<String> = membership.columns.iter().map(|c| identifier(c)).collect();
+            format!(
+                "(SELECT ROW_NUMBER() OVER (ORDER BY {}) AS rowid, * FROM {} AS {})",
+                all.join(", "),
+                read.table,
+                identifier("__kumo_n")
+            )
+        }
+        None => read.table.clone(),
+    }
 }
 
 /// Normalize the clock without letting SQLite round fractional seconds to milliseconds.

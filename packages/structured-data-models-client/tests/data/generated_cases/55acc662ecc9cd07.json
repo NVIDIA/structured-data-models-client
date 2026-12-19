@@ -5,9 +5,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "meaning",
+  "refusal": "link-not-the-key",
   "says": [
-   "which cannot mean"
+   "does not join to a primary key or a unique column",
+   "unique"
   ]
  },
  "indices": [
@@ -84,7 +85,7 @@
   ]
  ],
  "name": "d2_up_value_int_entity-link_time-yyyymmdd_star1_hub-count-bool-numerical-nulls-0..30-where-linked-number-frames-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.rank > 3, 0, 30, days) FOR EACH p1.p2_id",
+ "query": "PREDICT COUNT(facts.* WHERE d0.rank > 3, 0, 30, days) FOR EACH p2.p2_id",
  "settings": {
   "depth": "2",
   "diamond": "False",

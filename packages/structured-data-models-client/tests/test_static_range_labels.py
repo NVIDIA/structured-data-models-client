@@ -590,8 +590,8 @@ def test_exact_product_and_entity_keys_survive_range_extraction(
         )
     with described(source, data, tmp_path) as schema:
         if composite:
-            schema['Promotions'].primary_key = ['ProductKey', 'Revision']
-            schema['Sales'].primary_key = ['SaleKey', 'ProductKey']
+            schema['Promotions'].primary_key = ('ProductKey', 'Revision')
+            schema['Sales'].primary_key = ('SaleKey', 'ProductKey')
         with pytest.warns(UserWarning, match='(?i)incomplete'):
             labels = schema.static_range_labels(target())
     wanted = (

@@ -48,37 +48,6 @@ class Refusal:
 
 REGISTER: list[Refusal] = [
     Refusal(
-        reason='required-links',
-        sentence='target_path_incomplete',
-        why='A multi-hop target must not silently discard in-window facts '
-        'whose required parents or intermediate bridge entries are absent.',
-        remedy='Repair missing parents or bridge entries before calculating '
-        'complete totals.',
-        says=(
-            'required links',
-            'requested target windows',
-            'Repair missing parents or bridge entries',
-        ),
-        approved='2026-12-07',
-    ),
-    Refusal(
-        reason='required-links-or-no-context',
-        sentence='target_path_incomplete',
-        other_sentences=(
-            'context_too_restrictive',
-            'no_label',
-            'no_label_filtered',
-        ),
-        why='The independent graph check proves missing required links and '
-        'the independent label calculation proves no context examples. '
-        'Either existing refusal is valid; no total can be returned.',
-        remedy='Repair required links and supply rows or filters that yield '
-        'context examples.',
-        says=(),
-        one_of=('required links', 'Failed to collect any context examples'),
-        approved='2026-12-07',
-    ),
-    Refusal(
         reason='past',
         sentence='unresolved',
         why='A target window that ends at the prediction time reads rows '
@@ -142,15 +111,22 @@ REGISTER: list[Refusal] = [
     Refusal(
         reason='linked-target',
         sentence='unresolved',
-        why='A static target is a column of the entity table; a column of '
-        'another table is reached through a join no model answers.',
+        why='A static target is one value for each entity; a column of a '
+        'table many of whose rows one entity reaches has none.',
         remedy='Aggregate the other table inside a window, or filter on it.',
-        says=(),
-        one_of=(
-            'we have found multiple',
-            'by no route of foreign keys within',
-        ),
+        says=('we have found multiple',),
         approved='2026-12-02',
+    ),
+    Refusal(
+        reason='group-not-aggregated',
+        sentence='unresolved',
+        why='FOR EACH a value, or one column of a key of several, predicts '
+        'for each group of rows holding it; a plain column is one value for '
+        'each row, not one for the group.',
+        remedy='Aggregate the column over a window, such as COUNT, SUM or '
+        'LAST.',
+        says=('is a column, not an aggregation',),
+        approved='2026-12-17',
     ),
     Refusal(
         reason='event-column',
@@ -162,6 +138,64 @@ REGISTER: list[Refusal] = [
         says=('Move this condition inside an aggregation',),
         one_of=(),
         approved='2026-12-03',
+    ),
+    Refusal(
+        reason='missing-foreign-key',
+        sentence='unresolved',
+        why='With no path written, an aggregation follows the one foreign '
+        "key of its table that points at the entity's key, and a column of "
+        'another table the one link up to its key; there is none. No path '
+        "can be written that leaves the entity's table by a column other "
+        'than its key, or from the values of a column.',
+        remedy='Write the path the aggregation or the column follows, or '
+        'ask for the entities of a table the path starts from by its key.',
+        says=('No foreign key of table',),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='ambiguous-foreign-key',
+        sentence='unresolved',
+        why='Two foreign keys join the same two tables, and the query does '
+        'not say which one it follows.',
+        remedy='Write the path the aggregation or the column follows.',
+        says=('so the query must write the one it follows',),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='link-not-the-key',
+        sentence='link_not_the_key',
+        why="A link points at a column that is neither its table's key nor "
+        'declared unique, so one row may reach several. The schema is '
+        'refused as it is built, whatever the query asks.',
+        remedy='Declare the column unique, or remove the relationship.',
+        says=('does not join to a primary key or a unique column', 'unique'),
+        approved='2026-12-16',
+    ),
+    Refusal(
+        reason='link-composite-key',
+        sentence='link_composite_key',
+        why='A link of one column points at one column of a key of '
+        'several, whatever other columns its table holds. The schema is '
+        'refused as it is built, whatever the query asks.',
+        remedy='Give the link as pairs, each referring column with the key '
+        'column it refers to, or declare the foreign key in the source; to '
+        'link that one column, declare it unique.',
+        says=(
+            'cannot be the target of a relationship',
+            'declare that column unique',
+        ),
+        approved='2026-12-17',
+    ),
+    Refusal(
+        reason='many-rows',
+        sentence='unresolved',
+        why="A column in an aggregation's filter is one value for each row "
+        'aggregated; a column of a table many of whose rows one such row '
+        'reaches has none.',
+        remedy='Filter on a column one row holds, or aggregate the other '
+        'table instead.',
+        says=('holds many rows for one row of table',),
+        approved='2026-12-16',
     ),
 ]
 

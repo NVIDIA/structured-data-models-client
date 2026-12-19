@@ -12,10 +12,10 @@ which child worked: same tables, same rows, same query.
 
 A table two hops away was refused with the same "there is no foreign key"
 sentence, which sent the caller to add a key that already exists one hop away.
-It is now aggregated along a route of child-to-parent links, chosen by fewest
-links, then coverage, then plain link names, then link names in order. Parallel
-links between the same tables require a query choice; unrelated routes retain
-their automatic choice and warning.
+It is now aggregated along the path the query writes. Two links between the
+same tables, with no path written, are refused, and the refusal lists the
+paths to write. A route that would leave the entity's table by another
+column than its key cannot be written, and is refused.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ import warnings
 
 import pandas as pd
 import pytest
-from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -92,7 +91,7 @@ def build(tables, links) -> Schema:
 
 def materialize(query: str, tables, links):
     built = build(tables, links)
-    return PredictiveQuery(query, built, **own_clock(query, built)).materialize(
+    return PredictiveQuery(query, built).materialize(
         indices=[1, 2], model=KumoRelational()
     )
 
@@ -186,14 +185,16 @@ def test_two_keys_in_separate_groups_are_both_seen():
 
 
 def assert_each_key_can_be_selected(schema: Schema) -> None:
+    """With no path the query is refused, listing a path for each key; each
+    written path gives the sums along its key."""
     text = 'PREDICT SUM(messages.amt, 0, 30, days) FOR EACH users.user_id'
     with pytest.raises(StructuredDataError) as caught:
-        PredictiveQuery(text, schema).materialize(
-            indices=[1, 2], model=KumoRelational()
-        )
+        PredictiveQuery(text, schema).labels(120, anchor_time=DAYS[0])
+    assert caught.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
     for column in ('sender_id', 'recipient_id'):
-        assert f"via=['messages.{column}']" in str(caught.value)
-        query = PredictiveQuery(text, schema, via=[f'messages.{column}'])
+        path = f'messages.{column} -> messages.amt'
+        assert f"'{path}'" in str(caught.value)
+        query = PredictiveQuery(text.replace('messages.amt', path), schema)
         labels = (
             query.labels(120, anchor_time=DAYS[0]).set_index('ENTITY').TARGET
         )
@@ -250,11 +251,12 @@ def test_each_single_hop_of_a_chain_works():
 
 
 def test_two_hops_are_aggregated_along_the_route():
-    """Refused through 2.0 as "an aggregation joins on one key"; the one
-    route C -> B -> A is now followed."""
+    """Refused through 2.0 as "an aggregation joins on one key"; the route
+    C -> B -> A, written in the query, is now followed."""
     assert (
         materialize(
-            'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
+            'PREDICT SUM(B.a_id -> B.b_id -> C.b_id -> C.c_amt, 0, 30, days) '
+            'FOR EACH A.a_id',
             ['A', 'B', 'C'],
             CHAIN,
         ).predict_rows
@@ -274,8 +276,12 @@ def test_one_hop_from_the_route_still_works():
     )
 
 
-def test_a_table_with_no_route_keeps_the_original_message():
-    """When there really is no foreign key, that is the right thing to say."""
+def test_a_table_with_no_route_is_refused_as_having_no_key():
+    """When there really is no foreign key, that is the right thing to say.
+
+    Assumptions:
+    - Z is linked to nothing.
+    """
     unrelated = pd.DataFrame(
         {
             'z_id': range(200),
@@ -294,19 +300,18 @@ def test_a_table_with_no_route_keeps_the_original_message():
     with pytest.raises(StructuredDataError) as raised:
         PredictiveQuery(
             'PREDICT SUM(Z.z_amt, 0, 30, days) FOR EACH A.a_id', schema
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    message = str(raised.value)
-    assert "No configured relationship path connects 'Z' and 'A'." in message
-    assert 'reaches' not in message
+        ).labels(10, anchor_time=DAYS[0])
+    assert raised.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
+    assert 'reaches' not in str(raised.value)
 
 
-# --- a route that cannot be travelled is not offered ------------------------
+# --- a route that leaves the entity by another column is refused -----------
 
 
-def down_labels(query: str, tables: dict[str, pd.DataFrame], links) -> tuple:
-    """The context labels of `query`, and its warnings."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
+def refused_down(query: str, tables: dict[str, pd.DataFrame], links):
+    """The refusal of `query`, with A timed by `a_when`."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
         schema = Schema.from_data(
             tables,
             relationships=links,
@@ -316,104 +321,50 @@ def down_labels(query: str, tables: dict[str, pd.DataFrame], links) -> tuple:
                 **{k: v for k, v in TIMES.items() if k in tables},
             },
         )
-        request = PredictiveQuery(
-            query, schema, **own_clock(query, schema)
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    table = request.payloads[0]['context']['instance_table']
-    rows = pd.DataFrame(table['rows'], columns=table['columns'])
-    return rows, [str(w.message) for w in caught]
+    with pytest.raises(StructuredDataError) as raised:
+        PredictiveQuery(query, schema).labels(10, anchor_time=DAYS[0])
+    return raised.value
 
 
-def test_aggregating_a_parent_for_each_child_reads_its_one_parent_row():
-    """`SUM(A.a_val) FOR EACH B.b_id`, B a child of A: each B row's label is
-    its own A row's value where that row's time falls in the window, 0
-    otherwise; the route goes down a link, so it is said
-    (`routes-in-any-direction.md`)."""
+def test_aggregating_a_parent_for_each_child_is_refused():
+    """`SUM(A.a_val) FOR EACH B.b_id`, B a child of A: the path would leave
+    B by `B.a_id`, not by its key, so none can be written.
+
+    Assumptions:
+    - B points at A; nothing points at B.
+    """
     A = frames()['A'].assign(a_when=DAYS[:200])
-    rows, said = down_labels(
+    error = refused_down(
         'PREDICT SUM(A.a_val, 0, 30, days) FOR EACH B.b_id',
         {'A': A, 'B': frames()['B']},
         [ONE],
     )
-    assert [text for text in said if 'ROUTE_CHOSEN' in text], said
-    B = frames()['B'].set_index('b_id')
-    parents = A.set_index('a_id')
-    assert len(rows)
-    for entity, anchor, label in zip(
-        rows['__kumo_entity_ref_0'],
-        rows['__kumo_anchor_time'],
-        rows['TARGET'],
-        strict=True,
-    ):
-        at = pd.Timestamp(anchor)
-        at = at.tz_localize(None) if at.tzinfo else at
-        parent = parents.loc[B.loc[int(entity), 'a_id']]
-        inside = at < parent['a_when'] <= at + pd.Timedelta(days=30)
-        assert float(label) == (float(parent['a_val']) if inside else 0.0), (
-            entity,
-            at,
-        )
+    assert error.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
 
 
-def test_two_children_of_one_parent_meet_at_it():
-    """`B -> A <- D`: no route goes only upward from B to D, so each D row
-    counts the B rows of its A row, and a warning names A as the shared
-    parent."""
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        schema = Schema.from_data(
-            {name: frames()[name] for name in ('A', 'B', 'D')},
-            relationships=[ONE, TWO],
-            primary_keys={'A': 'a_id', 'B': 'b_id', 'D': 'd_id'},
-            time_columns={'B': 'b_when', 'D': 'd_when'},
-        )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        PredictiveQuery(
-            'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH D.d_id', schema
-        ).materialize(indices=[1, 2], model=KumoRelational())
-    said = [str(w.message) for w in caught]
-    routes = [text for text in said if text.startswith('[ROUTE_CHOSEN]')]
-    assert len(routes) == 1, said
-    assert "shared parent table 'A'" in routes[0], routes[0]
+def test_a_grandparent_is_refused_and_grandchildren_are_aggregated():
+    """`SUM(A.a_val) FOR EACH C.c_id`, C a child of B and B of A, has no
+    path to write and is refused. Children of a parent are still aggregated
+    up, two links along the written path.
 
-
-def test_a_grandparent_is_read_down_two_links():
-    """`SUM(A.a_val) FOR EACH C.c_id`, C a child of B and B of A: each C row
-    reads its grandparent's own row. Children of a parent are still
-    aggregated up as before."""
+    Assumptions:
+    - C points at B and B at A; D is a second child of A.
+    """
     tables = {name: frames()[name] for name in ('A', 'B', 'C', 'D')}
     tables['A'] = tables['A'].assign(a_when=DAYS[: len(tables['A'])])
     links = [ONE, TWO, Relationship('C', 'b_id', 'B', 'b_id')]
-    rows, said = down_labels(
+    error = refused_down(
         'PREDICT SUM(A.a_val, 0, 30, days) FOR EACH C.c_id', tables, links
     )
-    assert [text for text in said if 'ROUTE_CHOSEN' in text], said
-    B = tables['B'].set_index('b_id')
-    C = tables['C'].set_index('c_id')
-    parents = tables['A'].set_index('a_id')
-    assert len(rows)
-    for entity, anchor, label in zip(
-        rows['__kumo_entity_ref_0'],
-        rows['__kumo_anchor_time'],
-        rows['TARGET'],
-        strict=True,
-    ):
-        at = pd.Timestamp(anchor)
-        at = at.tz_localize(None) if at.tzinfo else at
-        parent = parents.loc[B.loc[C.loc[int(entity), 'b_id'], 'a_id']]
-        inside = at < parent['a_when'] <= at + pd.Timedelta(days=30)
-        assert float(label) == (float(parent['a_val']) if inside else 0.0), (
-            entity,
-            at,
-        )
+    assert error.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
     schema = build(['A', 'B', 'C', 'D'], links)
     for text in [
         'PREDICT SUM(B.b_amt, 0, 30, days) FOR EACH A.a_id',
-        'PREDICT SUM(C.c_amt, 0, 30, days) FOR EACH A.a_id',
+        'PREDICT SUM(B.a_id -> B.b_id -> C.b_id -> C.c_amt, 0, 30, days) '
+        'FOR EACH A.a_id',
     ]:
         assert (
-            PredictiveQuery(text, schema, **own_clock(text, schema))
+            PredictiveQuery(text, schema)
             .materialize(indices=[1, 2], model=KumoRelational())
             .predict_rows
             == 2
@@ -454,7 +405,8 @@ def test_a_one_to_one_link_follows_the_declared_direction():
             time_columns={'events': 'when'},
         )
         for text in [
-            'PREDICT SUM(events.amt, 0, 30, days) FOR EACH profiles.user_id',
+            'PREDICT SUM(users.user_id -> events.user_id -> events.amt, '
+            '0, 30, days) FOR EACH profiles.user_id',
             'PREDICT SUM(events.amt, 0, 30, days) FOR EACH users.user_id',
         ]:
             request = PredictiveQuery(text, schema).materialize(
@@ -465,7 +417,8 @@ def test_a_one_to_one_link_follows_the_declared_direction():
 
 def test_a_column_two_hops_up_is_read_along_the_route():
     """Reading a column is not aggregating rows: a column of a table two
-    links up is read on each entity's row along them, one value each."""
+    links up is read on each entity's row along the path written, one
+    value each."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         schema = Schema.from_data(
@@ -475,7 +428,9 @@ def test_a_column_two_hops_up_is_read_along_the_route():
             time_columns={'B': 'b_when', 'C': 'c_when'},
         )
         request = PredictiveQuery(
-            'PREDICT A.a_val FOR EACH C.c_id', schema
+            'PREDICT C.b_id -> B.b_id -> B.a_id -> A.a_id -> A.a_val '
+            'FOR EACH C.c_id',
+            schema,
         ).materialize(indices=[1, 2], model=KumoRelational())
     table = request.payloads[0]['context']['instance_table']
     rows = pd.DataFrame(table['rows'], columns=table['columns'])

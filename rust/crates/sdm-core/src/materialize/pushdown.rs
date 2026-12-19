@@ -26,9 +26,9 @@
 //! meet in the labels and not in SQL, or a negated membership, is not
 //! written.
 //!
-//! A column of a table the entity's row reaches up its links (a reference
-//! read, [`Use::Read`]) is written as the entity's row reaching a row of
-//! that table meeting the condition, nested along the links
+//! A column of a table the entity's row reaches along its join's hops (a
+//! reference read, one row each) is written as the entity's row reaching a
+//! row of that table meeting the condition, nested along the links
 //! ([`Filter::HasRows`]). It is not written negated: an entity whose link
 //! is null or names no row reads a null there, which meets the negation,
 //! and reaches no row to check.
@@ -62,7 +62,7 @@ impl Reach<'_> {
             return None;
         };
         let reference = self.plan.references.get(index)?;
-        if reference.home != home.name || reference.uses != Use::Read {
+        if reference.home != home.name {
             return None;
         }
         let reached = self.graph.table(&reference.table)?;
@@ -326,6 +326,15 @@ fn answered_by(windowed: &Windowed, graph: &Graph, at_least: u64) -> Option<Wind
         return None;
     }
     let table = graph.table(&windowed.table)?;
+    // A source is asked by the table's time; a window counting by another
+    // date is not checked there.
+    if windowed
+        .time
+        .as_ref()
+        .is_some_and(|time| table.time_column.as_ref() != Some(time))
+    {
+        return None;
+    }
     let mut filters = Vec::new();
     if let Some(column) = &windowed.column {
         filters.push(Filter::NotNull {
@@ -675,6 +684,7 @@ mod tests {
                 group: None,
                 mask: None,
                 derived_time: None,
+                membership: None,
                 source: vec![name.into()],
             },
             columns: columns
@@ -695,6 +705,8 @@ mod tests {
                 .collect(),
             primary_key: Some("id".into()),
             time_column: None,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
         }
     }
@@ -942,7 +954,6 @@ mod tests {
                 GraphLink::one("cards", "account_id", "accounts", "id"),
             ],
             vec![true, false],
-            &|_| false,
         );
         let cards = graph.table("cards").unwrap();
         let filter = has_rows(&check(path, 3), &graph, cards, &BTreeSet::new(), 0).unwrap();
@@ -972,7 +983,6 @@ mod tests {
                 GraphLink::one("order_promotions", "promotion_id", "promotions", "id"),
             ],
             vec![false, true],
-            &|_| false,
         );
         let promotions = graph.table("promotions").unwrap();
         let filter = has_rows(&check(path, 3), &graph, promotions, &BTreeSet::new(), 0).unwrap();
@@ -1003,7 +1013,6 @@ mod tests {
                 GraphLink::one("orders", "user_id", "users", "id"),
             ],
             vec![true, true],
-            &|_| false,
         );
         let users = graph.table("users").unwrap();
         let filter = has_rows(&check(down, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
@@ -1020,7 +1029,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", "user_id", "users", "id")],
             vec![true],
-            &|_| false,
         );
         let filter = has_rows(&check(one, 2), &graph, users, &BTreeSet::new(), 0).unwrap();
         assert_eq!(reads(&filter), [read("id", "orders", "user_id", 2)]);
@@ -1037,7 +1045,6 @@ mod tests {
                 GraphLink::one("users", "city", "cities", "id"),
             ],
             vec![true, false],
-            &|t| t == "cities",
         );
         let users = graph.table("users").unwrap();
         // Passed through by its value, the table of values is never read.
@@ -1050,7 +1057,6 @@ mod tests {
             "orders",
             vec![GraphLink::one("orders", "city", "cities", "id")],
             vec![false],
-            &|t| t == "cities",
         );
         let values = BTreeSet::from(["cities".to_owned()]);
         assert_eq!(has_rows(&check(other, 1), &graph, orders, &values, 0), None);
@@ -1065,7 +1071,6 @@ mod tests {
             "users",
             vec![GraphLink::one("orders", &folded, "users", &folded)],
             vec![true],
-            &|_| false,
         );
         let users = graph.table("users").unwrap();
         assert_eq!(

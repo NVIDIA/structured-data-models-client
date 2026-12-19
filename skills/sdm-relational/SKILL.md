@@ -154,19 +154,37 @@ A `Schema` says which tables exist, how they are keyed, which column carries
 each table's time, and how they link.
 
 ```
-Schema.from_data(frames, primary_keys=, time_columns=, relationships=)
+Schema.from_data(frames, primary_keys=, time_columns=, unique_columns=, relationships=)
 ```
 
 `Relationship(from_table, from_column, to_table, to_column)` points from the
 many side to the one side: an order names a user, so the relationship is
 `Relationship('orders', 'user_id', 'users', 'user_id')`.
 
+A relationship points at the other table's primary key, or at a column declared
+unique: with `unique_columns={'products': ['code']}`,
+`Relationship('orders', 'code', 'products', 'code')` holds. A link to any other
+column is refused as the schema is built. A value repeated in a unique column
+stops the run when a query uses that column. An order whose link is missing, or names
+no row, counts for no entity, and the run says so as `UNLINKED_ROWS`.
+
+A key of several columns is a tuple, `primary_keys={'budget': ('store',
+'month')}`; a list is refused. A link to it pairs each column with the one it
+names, `Relationship('sales', {'store': 'store', 'month': 'month'}, 'budget')`,
+and is never inferred from names. Name such an entity as `FOR EACH
+budget.(store, month)`, with one tuple per entity in `indices`, in the key's
+order.
+
 Leave `primary_keys` or `time_columns` out and they are inferred, with a
 warning naming anything doubtful and the override that settles it. The
 inference deliberately refuses some columns, among them a stamp recording when
 a row was last *edited* on a table other rows point at, since that moves after
 the fact and would leak the future into the past. Pass
-`time_columns={'t': None}` to say a table has no time column at all.
+`time_columns={'t': None}` to say a table has no time column at all, or a list,
+`time_columns={'orders': ['ordered_at', 'shipped_at']}`, for several: the
+first says when a row is known, and a window then names its date with `ON`
+([`pql.md`](pql.md)). `schema.print_metadata()` says which types and keys were
+inferred and which you declared.
 
 For tables that stay in a warehouse, `Schema.from_source` describes them in
 place and `materialize()` samples them with SQL, so what leaves is bounded
@@ -297,12 +315,40 @@ not the mean. Ask for the mean with
 `materialize(..., prediction_statistic='mean')` when predictions will be summed
 across entities, since medians do not add up.
 
+The result also says what it answered, under `result.metadata['query']`: the
+query's `text`, its `entity`, its `filters`, each aggregation's `window` and
+the date it counts by (`on`), and the `anchor_time` the predictions are made
+at.
+
+## How well it answers the past
+
+`accuracy_report` holds back entities of the query's past whose answer is
+known, predicts them with their answers hidden, and compares:
+
+```python
+with SDMClient(url='http://localhost:8000', timeout=600) as client:
+    report = PredictiveQuery(
+        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id', schema
+    ).accuracy_report(client, model=KumoRelational(), held_back=6)
+print(report.metric, report.held_back, report.anchor_time)
+```
+
+A number is scored by the mean absolute error, and a yes-or-no or class
+prediction by the share predicted right, in `report.score`. `report.rows` holds
+`id`, `actual` and `predicted` for each held-back entity. A query with a window
+is scored at the latest past date whose window is complete, or at
+`anchor_time=`. `held_back` is 100 by default, and `random_seed` 42; fewer
+come back where fewer answers are known. A forecast and a ranking are refused
+before anything is read.
+
 ## When it warns, and when it refuses
 
 A warning is this client answering, but not as asked: a context row that
 carried the answer, an entity filter that does not narrow what is scored, a
-candidate it could not score. They are all `SDMWarning`, so they can be caught
-or raised:
+candidate it could not score, rows whose link names no row (`UNLINKED_ROWS`),
+a predicted column the model is not shown (`TARGET_HIDDEN`), or how many
+groups a prediction per value of a column makes (`GROUP_CALLS`). They are all
+`SDMWarning`, so they can be caught or raised:
 
 ```python
 import warnings
@@ -312,7 +358,9 @@ warnings.simplefilter('error', SDMWarning)
 ```
 
 A refusal is a `StructuredDataError` or a subclass, and each names what to
-change. The ones worth knowing:
+change. Where one of four reasons fits, `error.reason` says which:
+`'unknown_value'`, `'too_many_combinations'`, `'not_enough_history'` or
+`'unsupported_theme'`; otherwise it is `None`. The ones worth knowing:
 
 | Refusal | Cause |
 |---|---|
@@ -321,5 +369,9 @@ change. The ones worth knowing:
 | more entities than one call scores, on a ranking or a forecast | each candidate or step is already a call, and batching one would send that many times as many; ask about fewer at a time |
 | an output this question cannot give | `rankings` on a regression, `explanation` on a client-assembled ranking |
 | `422 UNSUPPORTED_OUTPUT` | the client sent an output the deployment does not serve, such as `explanation` |
-| an aggregation the model does not answer | `SUM`, `AVG`, `MIN` or `MAX` of a category, or `COUNT_DISTINCT`, `FIRST` or `LAST` of free text or a time |
+| an aggregation the model does not answer | `SUM` or `AVG` of a category or of an ID (a number that is one part of a key of several columns, and no foreign key of its own, is summed), `MIN` or `MAX` of a text category, an ID held as text or a boolean, or `FIRST` or `LAST` of free text or a time |
+| a column or an aggregation that several routes reach | no path is written; write one of the paths the refusal lists, such as `orders.item -> items.item -> items.kind` |
+| a window over a table of several dates, or of none | no `ON` names the date it counts by; the refusal says so, and lists the dates where there are several |
+| a prediction for each value of a column that cannot be one | the column is numerical or declared unique, the target is not an aggregation, `WHERE` tests another column of the value's table, a value or combination in `indices` is in no row, or the groups pass `max_groups` |
+| a value repeated in a unique column | a relationship points at that column, and the value names more than one row |
 | a link prediction with no candidates | no released model serves `temporal_link_prediction`, so `materialize()` refuses it before reading anything; rank with `RANK TOP k` and `candidates=` |

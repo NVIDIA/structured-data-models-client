@@ -338,6 +338,9 @@ class Request:
     # the core did not materialize, which predict on the core predicts from
     # what it holds.
     _core: CoreRequest | None = None
+    # What a result of this request says of its query, as the core wrote it
+    # (its ``metadata['query']``); ``None`` where the core said nothing.
+    _result_query: Mapping[str, Any] | None = None
     _sanitization_report: SanitizationReport
     _context_report: ContextReport
 

@@ -14,12 +14,24 @@ from generated_sources import opened
 from test_source_optimized import OptimizedSource
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.errors import StructuredDataError
 
 
-@pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'partial'])
-def test_explicit_empty_relationships_do_not_infer_compound_links(
+@pytest.mark.parametrize(
+    'source', ['frames', 'duckdb', 'sqlite', 'custom', 'partner', 'partial']
+)
+def test_no_compound_link_is_inferred_with_or_without_relationships(
     source, tmp_path
 ):
+    """Building a schema finds no link of two columns by names, given
+    `relationships=[]` or none: `lines` holds both columns of the key of
+    `offers`, and neither schema links them. Given `[]`, it has no
+    relationship at all.
+
+    Assumptions:
+    - Frames are built by `from_data`, the others by `from_source`; no
+      source declares a foreign key.
+    """
     import test_composite_keys as fixture
 
     data = fixture.frames()
@@ -43,20 +55,29 @@ def test_explicit_empty_relationships_do_not_infer_compound_links(
         inferred = construct(input_, **options)
     assert explicit.relationships == []
     assert fixture.COMPOSITE_LINK not in fixture.links_printed(explicit)
-    assert fixture.COMPOSITE_LINK in fixture.links_printed(inferred)
+    assert fixture.pairs_listed(inferred) == []
+    assert fixture.COMPOSITE_LINK not in fixture.links_printed(inferred)
 
 
 @pytest.mark.parametrize('source', ['duckdb', 'postgres', 'partial'])
 @pytest.mark.parametrize('zoned', [False, True])
-def test_grouped_sizes_respect_utc_cutoffs_and_keep_unzoned_pushdown(
+def test_a_sql_source_groups_the_values_zoned_or_not(
     source, zoned, tmp_path, monkeypatch
 ):
+    """On a SQL source the table of cities is read as a grouped relation,
+    whether the members' times are zoned or not. Each part of the request
+    holds the table, on the partial source too.
+
+    Assumptions:
+    - The databases' sessions run in America/Los_Angeles, not UTC.
+    - Reads are recorded where the SQL kit answers them. The partial source
+      is not read through it, so it records none.
+    """
     import test_per_value_entities as fixture
 
     from sdm_client._rust.sql_kit import KitRun
 
     customers = fixture.customers()
-    customers.loc[5, 'joined'] = fixture.ANCHOR + pd.Timedelta(hours=2)
     if zoned:
         customers['joined'] = customers.joined.dt.tz_localize('UTC')
     data = {'customers': customers, 'transactions': fixture.transactions()}
@@ -99,27 +120,20 @@ def test_grouped_sizes_respect_utc_cutoffs_and_keep_unzoned_pushdown(
             fixture.SUM_PER_CITY + fixture.CITY, schema, fixture.ALL_CITIES
         )
     grouped = any(wire.get('table', {}).get('group') for wire in requests)
-    earliest = min(
-        pd.to_datetime(fixture.instances(request, part).__kumo_anchor_time)
-        .dt.tz_localize(None)
-        .min()
-        for part in ('context', 'predict')
-    )
-    times = customers.joined.dt.tz_localize(None) if zoned else customers.joined
-    counts = customers[times <= earliest].groupby('city').size()
-    name, key = fixture.value_table(request)
+    name, _ = fixture.value_table(request)
     for part in ('context', 'predict'):
-        rows = fixture.related(request, part, name)
-        assert len(rows)
-        for value, count in zip(rows[key], rows.__kumo_rows, strict=True):
-            assert count == counts.get(value, 0)
-    assert grouped == (source != 'partial' and not zoned)
+        assert len(fixture.related(request, part, name)), part
+    assert grouped == (source != 'partial')
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
-def test_static_history_clock_reads_predicate_through_parent_links(
-    source, tmp_path
-):
+def test_a_filter_count_by_another_table_s_date_is_refused(source, tmp_path):
+    """An entity filter counting timed products by their orders' date is
+    refused: rows with a date of their own count by it.
+
+    Assumptions:
+    - `products` and `orders` each have a time column.
+    """
     data = {
         'users': pd.DataFrame({'uid': [1, 2, 3], 'age': [30, 40, 50]}),
         'orders': pd.DataFrame(
@@ -174,16 +188,26 @@ def test_static_history_clock_reads_predicate_through_parent_links(
             else Schema.from_source(db, **given)
         )
         query = PredictiveQuery(
-            "PREDICT users.age FOR EACH users.uid WHERE COUNT(products.* WHERE brands.country = 'US', -INF, 0, days) > 0",
+            'PREDICT users.age FOR EACH users.uid WHERE COUNT(orders.uid -> '
+            'orders.pid -> products.pid -> products.* '
+            "WHERE brands.country = 'US', -INF, 0, days ON orders.at) > 0",
             schema,
-            window_on='orders',
         )
-        labels = query.labels(3, anchor_time=pd.Timestamp('2024-03-01'))
-    assert labels.set_index('ENTITY').TARGET.to_dict() == {1: 30.0}
+        with pytest.raises(StructuredDataError) as error:
+            query.labels(3, anchor_time=pd.Timestamp('2024-03-01'))
+    assert error.value.details['reason'] == (
+        'PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE'
+    )
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
+    """For each value of `score`, -0.0 and 0.0 are one value, whose label
+    adds up the amounts of both.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
     import test_per_value_entities as fixture
 
     data = {
@@ -213,6 +237,7 @@ def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
             if db is None
             else Schema.from_source(db, **given)
         )
+        schema['customers']['score'].stype = 'categorical'
         request, _ = fixture.materialize(
             fixture.SUM_PER_CITY + 'customers.score', schema, [1.5]
         )
@@ -221,10 +246,45 @@ def test_dated_value_routes_keep_both_signs_of_zero(source, tmp_path):
     assert labels.loc[labels.entity == 0.0, 'label'].tolist() == [148.0]
 
 
+def test_a_custom_source_s_score_is_refused_until_declared_to_name_groups():
+    """On a custom source, `FOR EACH customers.score` is refused while the
+    score is read as numerical, saying to declare its semantic type.
+
+    Assumptions:
+    - The source infers the float `score` numerical.
+    """
+    import test_per_value_entities as fixture
+
+    tables = {
+        'customers': pa.Table.from_pandas(fixture.customers()),
+        'transactions': pa.Table.from_pandas(fixture.transactions()),
+    }
+    schema = Schema.from_source(
+        PartialPartnerSource(tables),
+        primary_keys=fixture.KEYS,
+        time_columns=fixture.TIMES,
+        relationships=[fixture.LINK],
+    )
+    fixture.assert_no_groups(
+        fixture.SUM_PER_CITY + 'customers.score',
+        schema,
+        'customers.score',
+        'numerical',
+    )
+
+
 @pytest.mark.parametrize(
     'source', ['frames', 'duckdb', 'sqlite', 'partial', 'optimized']
 )
-def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
+def test_a_timed_bridge_does_not_gate_the_sales_it_links(source, tmp_path):
+    """Each example's label is the sales in its own window, whenever its
+    promotion's link to them is dated.
+
+    Assumptions:
+    - A middle table's time plays no part: the bridge's dates, February
+      15 and 20, gate no sale, so the window of February 1 counts the
+      sales of February 2 to 8 for both promotions.
+    """
     sales = pd.DataFrame(
         {
             'sale_id': range(90),
@@ -235,7 +295,7 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
     data = {
         'promotions': pd.DataFrame({'promotion_id': [1, 2]}),
         'sales': sales,
-        # Both promotions reach every sale, but only once the association exists.
+        # Both promotions reach every sale; each association has a date.
         'links': pd.DataFrame(
             {
                 'sale_id': list(range(90)) * 2,
@@ -268,10 +328,11 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             if db is None
             else Schema.from_source(db, **given)
         )
+        path = 'links.promotion_id -> links.sale_id -> sales.sale_id -> '
         query = PredictiveQuery(
-            'PREDICT SUM(sales.amount, 0, 7, days) FOR EACH promotions.promotion_id',
+            f'PREDICT SUM({path}sales.amount, 0, 7, days) '
+            'FOR EACH promotions.promotion_id',
             schema,
-            window_on='sales',
         )
         labels = pd.concat(
             [
@@ -285,17 +346,20 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             ]
         )
         filtered = PredictiveQuery(
-            query.text + ' WHERE COUNT(sales.*, -INF, 0, days) > 0',
+            query.text + f' WHERE COUNT({path}sales.*, -INF, 0, days) > 0',
             schema,
-            window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-16'))
-        assert filtered.set_index('ENTITY').TARGET.to_dict() == {1: 7.0}
+        assert filtered.set_index('ENTITY').TARGET.to_dict() == {
+            1: 7.0,
+            2: 7.0,
+        }
         horizons = PredictiveQuery(
-            'PREDICT SUM(sales.amount, 0, 7, days) > 0 AND SUM(sales.amount, 0, 30, days) > 0 FOR EACH promotions.promotion_id',
+            f'PREDICT SUM({path}sales.amount, 0, 7, days) > 0 '
+            f'AND SUM({path}sales.amount, 0, 30, days) > 0 '
+            'FOR EACH promotions.promotion_id',
             schema,
-            window_on='sales',
         ).labels(2, anchor_time=pd.Timestamp('2024-02-01'))
-        assert horizons.TARGET.tolist() == [False, False]
+        assert horizons.TARGET.tolist() == [True, True]
         request = query.materialize(
             indices=[1, 2],
             context_indices=[1, 2],
@@ -305,32 +369,28 @@ def test_timed_bridge_uses_each_examples_anchor(source, tmp_path):
             context_anchor_time=pd.Timestamp('2024-02-01'),
             lag_timesteps=2,
         )
-        for half, wanted in [('context', 0.0), ('predict', 7.0)]:
+        for half in ('context', 'predict'):
             table = request.payloads[0][half]['instance_table']
             frame = pd.DataFrame(table['rows'], columns=table['columns'])
             for lag in ['__kumo_arl0__', '__kumo_arl1__']:
-                assert frame[lag].tolist() == [wanted, wanted]
+                assert frame[lag].tolist() == [7.0, 7.0]
     assert len(labels) == 8
-    checked = set()
+    # Windows that end before a link's date and after it: both count.
+    sides = set()
     for entity, anchor, target in zip(
         labels.ENTITY, labels.ANCHOR_TIMESTAMP, labels.TARGET, strict=True
     ):
         anchor = pd.Timestamp(anchor).tz_localize(None)
         linked = pd.Timestamp('2024-02-15' if entity == 1 else '2024-02-20')
-        eligible = linked <= anchor + pd.Timedelta(days=7)
-        checked.add(eligible)
-        expected = (
-            int(
-                (
-                    (sales['at'] > anchor)
-                    & (sales['at'] <= anchor + pd.Timedelta(days=7))
-                ).sum()
-            )
-            if eligible
-            else 0
+        sides.add(linked <= anchor + pd.Timedelta(days=7))
+        expected = int(
+            (
+                (sales['at'] > anchor)
+                & (sales['at'] <= anchor + pd.Timedelta(days=7))
+            ).sum()
         )
         assert target == expected, (source, entity, anchor, target, expected)
-    assert checked == {False, True}
+    assert sides == {False, True}
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'partial'])

@@ -4,12 +4,12 @@
  "context_anchor_time": "2024-03-01",
  "expected": {
   "code": "INVALID_REQUEST",
-  "one_of": [
-   "required links",
-   "Failed to collect any context examples"
-  ],
-  "refusal": "required-links-or-no-context",
-  "says": []
+  "one_of": [],
+  "refusal": "link-not-the-key",
+  "says": [
+   "does not join to a primary key or a unique column",
+   "unique"
+  ]
  },
  "indices": [
   {
@@ -95,7 +95,7 @@
   ]
  ],
  "name": "d3_two-turn_value_int_entity-link_time-date_star1-avg-decimal-numerical-nulls-0..30-where-bool-postgres-s0",
- "query": "PREDICT AVG(facts.value WHERE facts.flag = true, 0, 30, days) FOR EACH listings.brands_id",
+ "query": "PREDICT AVG(facts.value WHERE facts.flag = true, 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

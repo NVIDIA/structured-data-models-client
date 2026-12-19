@@ -27,9 +27,10 @@ Their differences from DuckDB follow the fixture loader's explicit mappings in `
 | SQLite | Decimals are stored as text, so numeric operations or explicit numerical type edits are refused; nested values and intervals become readable text features |
 | SQLite / Postgres | Wide unsigned keys remain exact using text / numeric storage; nested map, struct and union fixtures are read in the backend's mapped representation |
 | SQLite / Postgres | Malformed text-time values are refused; the US-date fixture completes under these backends' existing read behavior |
-| Postgres | NaN-key fixtures refuse at materialize; a negative neighbor bound retains the existing `PROVIDER_ERROR` outcome |
+| Postgres | NaN-key fixtures refuse at materialize |
 
 `sample.num-hops.seven` and `sample.num-neighbors.seven-hops` refuse at materialize with `UNSUPPORTED_REQUEST`: sampling supports at most six hops.
+`sample.num-neighbors.minus-one` refuses at materialize with `INVALID_REQUEST` on every backend: a negative neighbor bound is refused before anything is read.
 The `multicall.body-30mib` cases reach predict on every backend: the client holds a call to no size of its own.
 `multicall.entities.100001` and `multicall.calls.101` are gathered: the client sets no most on the entities or the calls of one `materialize()`.
 `rank.entities-by-candidates.over` is refused at materialize only for the entities that name no user, as `rank.entities-by-candidates.at` is, since the client sets no entity ceiling over a ranking.

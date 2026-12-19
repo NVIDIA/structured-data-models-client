@@ -127,7 +127,6 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
         ],
     )
     asked = [1, 0]
-    clock = None
     expected = None
     if scenario == 'saved-ids':
         data['Sales'] = prepare['fixed_snapshot_ids'](
@@ -185,12 +184,13 @@ def test_prepared_events_return_predictions_for_the_requested_ids(
             ],
         )
         text = (
-            'PREDICT COUNT(Items.*, 0, 30, days) FOR EACH Customers.CustomerKey'
+            'PREDICT COUNT(Orders.CustomerKey -> Orders.OrderKey -> '
+            'Items.OrderKey -> Items.*, 0, 30, days) '
+            'FOR EACH Customers.CustomerKey'
         )
-        clock = 'Items'
         expected = {customer: 12 for customer in range(24)}
     with described(source, data, options, tmp_path) as schema:
-        request = PredictiveQuery(text, schema, window_on=clock).materialize(
+        request = PredictiveQuery(text, schema).materialize(
             indices=asked,
             model=KumoRelational(),
             anchor_time=PREDICT_AT,

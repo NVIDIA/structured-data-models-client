@@ -63,7 +63,10 @@ final class RelationalSessions {
       int id = attachments.size() + 1;
       attachments.put(id, pinned); op.put("pinned", id);
     }
-    return Host.run(op, attachments, new Host.Call(null, client.tabularTransport(), Map.of()));
+    // A fit's session creation is explained by its model's adapter, as in Python's frame sessions.
+    boolean fit = action.equals("fit");
+    Host.Model model = client.modelCalls(fit ? (String) input.get("model") : null, fit);
+    return Host.run(op, attachments, new Host.Call(null, model, Map.of()));
   }
 
   static FittedModel fit(SdmClient client, Request request, String model, List<?> holdout, List<String> outputs) {

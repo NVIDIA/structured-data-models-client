@@ -299,6 +299,79 @@ class HostProviderVectorsTest {
         read.table().columns().get(1));
   }
 
+  /**
+   * A scan of a group's membership rows, read and written again, is the request sent: the summed
+   * relation, its key, its time where given, each part's steps, left out for a part of the summed
+   * table's own column, and the columns. The shared vectors hold no such request yet.
+   *
+   * <p>Assumptions: the wire is the contract's {@code Relation.membership}, as the schema of
+   * version 103 writes it: one part of the summed table's own column, one through a link.
+   */
+  @org.junit.jupiter.api.Test
+  void aMembershipScanReadAndWrittenAgainIsTheRequestSent() throws Exception {
+    for (boolean timed : List.of(true, false)) {
+      Map<String, Object> membership = new LinkedHashMap<>();
+      membership.put("summed", Map.of("source", List.of("sales")));
+      membership.put("key", "sale_id");
+      if (timed) membership.put("time", "sold_at");
+      membership.put("parts", List.of(
+          Map.of("steps", List.of(Map.of("from", "customer_id", "table", Map.of("source", List.of("customers")),
+              "to", "customer_id")), "column", "gender"),
+          Map.of("column", "promotion_id")));
+      membership.put("columns", timed ? List.of("sale_id", "gender", "promotion_id", "sold_at")
+          : List.of("sale_id", "gender", "promotion_id"));
+      Map<String, Object> wire = new LinkedHashMap<>();
+      wire.put("request", "scan");
+      wire.put("table", Map.of("source", List.of("__kumo_members"), "membership", membership));
+      wire.put("columns", membership.get("columns"));
+      wire.put("filters", List.of());
+      wire.put("limit", null);
+      DataRequest.Scan read = (DataRequest.Scan) HostProviders.Requests.read(wire, this::keySet);
+      DataRequest.Membership got = read.table().membership().orElseThrow();
+      assertEquals("sale_id", got.key());
+      assertEquals(timed ? Optional.of("sold_at") : Optional.empty(), got.time());
+      assertEquals(List.of(1, 0), got.parts().stream().map(part -> part.steps().size()).toList());
+      assertEquals(wire, Json.read(Json.write(HostProviders.Requests.write(read, new LinkedHashMap<>()))),
+          "timed " + timed);
+    }
+  }
+
+  /**
+   * A source's {@code groupMemberships} is written as {@code group_memberships} and read back.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMembershipsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberships(true).build())));
+    assertEquals(true, wire.get("group_memberships"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberships());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberships());
+  }
+
+  /**
+   * A source's {@code groupMemberReads} is written as {@code group_member_reads} and read back; left
+   * out where it is false.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMemberReadsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberReads(true).build())));
+    assertEquals(true, wire.get("group_member_reads"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberReads());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, defaults.containsKey("group_member_reads"));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberReads());
+  }
+
   // --- the vectors' key sets ---------------------------------------------------------------------
 
   @SuppressWarnings("unchecked")

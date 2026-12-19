@@ -231,7 +231,7 @@ def test_a_composite_key_over_decimals_materializes():
     outright on warehouse data."""
 
     schema = warehouse_schema(
-        primary_keys={'users': 'USERID', 'ratings': ['USERID', 'RID']}
+        primary_keys={'users': 'USERID', 'ratings': ('USERID', 'RID')}
     )
     request = PredictiveQuery(
         'PREDICT users.AGE FOR EACH users.USERID', schema

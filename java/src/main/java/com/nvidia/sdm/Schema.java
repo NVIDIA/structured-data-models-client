@@ -11,6 +11,7 @@ import com.nvidia.sdm.internal.Results;
 import com.nvidia.sdm.internal.Wording;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -216,56 +217,62 @@ public final class Schema {
 
   // --- what a schema holds ---------------------------------------------------------------
 
-  /** Snapshot existing descriptors without inference or source access. */
+  /**
+   * Snapshot existing descriptors without inference or source access, each marked with where its
+   * type and key came from where the schema recorded it; a schema built by hand records nothing.
+   */
   public MetadataReport metadataReport() {
     return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
   }
 
   /**
-   * Snapshot existing directed relationships. A link between keys of several columns, which
-   * {@link #relationships()} does not list, follows them, each end's columns written {@code (a, b)}.
+   * {@code table} marked with where its types and key came from, as this schema recorded it, so its
+   * own {@link Table#metadataReport} says so, as a table of a schema does in Python.
+   */
+  private Table marked(Table table) {
+    Map<String, Object> record = inference == null ? Map.of() : inference;
+    boolean keyInferred = record.get("key_inferred") instanceof List<?> names && names.contains(table.name());
+    java.util.Set<String> declared = null;
+    if (record.get("stype_declared") instanceof List<?> columns) {
+      declared = new java.util.HashSet<>();
+      for (Object column : columns) {
+        Map<?, ?> at = (Map<?, ?>) column;
+        if (table.name().equals(at.get("table"))) declared.add((String) at.get("column"));
+      }
+    }
+    return table.marked(keyInferred, declared);
+  }
+
+  /**
+   * Snapshot existing directed relationships. A link of several columns writes each end's columns
+   * {@code (a, b)}.
    */
   public LinkReport linkReport() {
-    List<LinkMetadata> links = new ArrayList<>(relationships().stream()
-        .map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
-    for (List<Map<String, Object>> link : compositeLinks()) {
-      int half = link.size() / 2;
-      links.add(new LinkMetadata((String) link.get(0).get("table"), columnsText(link.subList(0, half)),
-          (String) link.get(half).get("table"), columnsText(link.subList(half, link.size()))));
-    }
-    return new LinkReport(links);
+    return new LinkReport(relationships.stream().map(r -> r.columns().size() == 1
+        ? new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())
+        : new LinkMetadata(r.sourceTable(), columnsText(r.columns().keySet()), r.targetTable(),
+            columnsText(r.columns().values()))).toList());
   }
 
-  /**
-   * The links between keys of several columns the schema keeps privately, each the foreign key's
-   * columns then the referenced key's ({@code composite-keys.md}); never among its relationships.
-   */
-  @SuppressWarnings("unchecked")
-  List<List<Map<String, Object>>> compositeLinks() {
-    if (inference == null || !(inference.get("composite_links") instanceof List<?> links)) return List.of();
-    List<List<Map<String, Object>>> out = new ArrayList<>();
-    for (Object link : links) out.add((List<Map<String, Object>>) link);
-    return out;
+  /** A key of several columns as a person reads it: {@code (a, b)}. */
+  static String columnsText(java.util.Collection<String> columns) {
+    return "(" + String.join(", ", columns) + ")";
   }
 
-  private static String columnsText(List<Map<String, Object>> ends) {
-    return "(" + String.join(", ", ends.stream().map(e -> (String) e.get("column")).toList()) + ")";
-  }
-
-  /** Its tables, in order. */
+  /** Its tables, in order, each reporting where its types and key came from. */
   public List<Table> tables() {
-    return tables;
+    return tables.stream().map(this::marked).toList();
   }
 
   /**
-   * The table named {@code name}.
+   * The table named {@code name}, reporting where its types and key came from.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the schema has no such table
    */
   public Table table(String name) {
     for (Table table : tables) {
       if (table.name().equals(name)) {
-        return table;
+        return marked(table);
       }
     }
     throw new StructuredDataException(
@@ -275,7 +282,10 @@ public final class Schema {
         null);
   }
 
-  /** The relationships between its tables, in order. */
+  /**
+   * The relationships between its tables: the links of one column, in order, then the links of
+   * several columns, each as its pairs in the order of the key it points at.
+   */
   public List<Relationship> relationships() {
     return relationships;
   }
@@ -337,7 +347,7 @@ public final class Schema {
       String origin = "unknown";
       if (inference != null) for (Object entry : (List<?>) inference.get("links")) {
         Map<String, Object> record = (Map<String, Object>) entry;
-        if (relationships(List.of(record.get("link"))).get(0).equals(relationship)) origin = (String) record.get("origin");
+        if (relationship(record.get("link")).equals(relationship)) origin = (String) record.get("origin");
       }
       result.add(new RelationshipOrigin(relationship, origin));
     }
@@ -385,7 +395,8 @@ public final class Schema {
     List<Table> changed = new ArrayList<>(tables);
     changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
         table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
-        table.duplicateKeysOrNull(), table.calculatedColumns()));
+        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns(), table.laterTimeColumns(),
+        table.nullTimeRowsOrNull()));
     Schema result = new Schema(changed, relationships, source, conversionNotes);
     result.data = data;
     result.inference = inference;
@@ -410,12 +421,41 @@ public final class Schema {
     return edited(edit);
   }
 
-  /** This schema with {@code table}'s time column set to {@code column}. */
+  /**
+   * This schema with {@code columns} of {@code table} declared unique, in place of those declared
+   * before; none clears them. A relationship may point at a unique column, as at the key.
+   *
+   * @throws StructuredDataException {@code INVALID_REQUEST} when clearing a column a relationship
+   *     points at, or naming a column the table does not hold
+   */
+  public Schema withUniqueColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "unique_columns");
+    edit.put("table", table);
+    edit.put("columns", FromSourceOptions.given(List.of(columns)));
+    return edited(edit);
+  }
+
+  /** This schema with {@code table}'s one time column set to {@code column}; later ones are cleared. */
   public Schema withTimeColumn(String table, String column) {
     Map<String, Object> edit = new LinkedHashMap<>();
     edit.put("edit", "time_column");
     edit.put("table", table);
     edit.put("column", FromSourceOptions.given(Objects.requireNonNull(column, "column")));
+    return edited(edit);
+  }
+
+  /**
+   * This schema with {@code table}'s time columns set to {@code columns}, in order. The first says
+   * when a row is known: the anchor cuts by it, and a query that needs a date and names none uses
+   * it. A query's {@code ON} can name a later one, and its values after an example's date are
+   * blanked in the model input.
+   */
+  public Schema withTimeColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "time_column");
+    edit.put("table", table);
+    edit.put("column", FromSourceOptions.given(List.copyOf(Arrays.asList(columns))));
     return edited(edit);
   }
 
@@ -551,22 +591,6 @@ public final class Schema {
     return edited(Map.of("edit", "add_link", "link", links(List.of(relationship)).get(0)));
   }
 
-  /** Add a link with unique target values and no missing or unmatched source keys. */
-  public Schema withUniqueRelationship(Relationship relationship) {
-    return withUniqueRelationship(relationship, false);
-  }
-
-  /** Add a link whose non-missing target values must be unique.
-   * Labels and materialization validate current data before sampling.
-   * Allowed unlinked rows are reported and contribute to no linked total.
-   */
-  public Schema withUniqueRelationship(Relationship relationship, boolean allowUnlinked) {
-    if (relationship == null) throw new StructuredDataException(
-        "relationship is required", "INVALID_REQUEST", Map.of(), null);
-    return edited(Map.of("edit", "add_unique_link", "link", links(List.of(relationship)).get(0),
-        "allow_unlinked", FromSourceOptions.given(allowUnlinked)));
-  }
-
   /**
    * This schema as it stands, which a later edit cannot reach: the schema itself, since a schema
    * never changes; as Python's {@code snapshot()}.
@@ -623,7 +647,8 @@ public final class Schema {
    * This schema as the contract's {@code HeldSchema} (the structure design's fix A): each table by
    * its name, its source's relation, its columns' data types, meanings and what each meant before
    * the schema joined on it, with what the source said of each, its key, time column and repeated
-   * keys, and the links. Nothing the core answered earlier is merged in.
+   * keys and rows with no date where counted, and the links. Nothing the core answered earlier is
+   * merged in.
    */
   Map<String, Object> toHeld() {
     List<Object> written = new ArrayList<>();
@@ -647,7 +672,9 @@ public final class Schema {
       held.put("columns", columns);
       held.put("calculated_columns", table.calculatedColumns());
       held.put("primary_key", table.primaryKey());
+      if (!table.uniqueColumns().isEmpty()) held.put("unique_columns", table.uniqueColumns());
       held.put("time_column", table.timeColumn().orElse(null));
+      if (!table.laterTimeColumns().isEmpty()) held.put("later_time_columns", table.laterTimeColumns());
       held.put("end_time_column", table.endTimeColumn().orElse(null));
       if (table.duplicateKeysOrNull() != null) {
         Map<String, Object> count = new LinkedHashMap<>();
@@ -655,28 +682,42 @@ public final class Schema {
         count.put("v", Long.toUnsignedString(table.duplicateKeysOrNull()));
         held.put("duplicate_keys", count);
       }
+      if (table.nullTimeRowsOrNull() != null) {
+        Map<String, Object> count = new LinkedHashMap<>();
+        count.put("t", "u64");
+        count.put("v", Long.toUnsignedString(table.nullTimeRowsOrNull()));
+        held.put("null_time_rows", count);
+      }
       written.add(held);
     }
     Map<String, Object> schema = new LinkedHashMap<>();
     schema.put("tables", written);
-    schema.put("links", links(relationships));
+    // A link of several columns is held in the inference.
+    schema.put("links", links(relationships.stream().filter(r -> r.columns().size() == 1).toList()));
     if (inference != null) schema.put("inference", inference);
     return schema;
   }
 
-  /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */
+  /**
+   * Relationships as the contract writes links: the foreign key's columns, then the columns each
+   * names, pair by pair; {@code [foreign key, referenced key]} for one column.
+   */
   static List<List<Object>> links(List<Relationship> relationships) {
     List<List<Object>> links = new ArrayList<>();
     for (Relationship link : relationships) {
-      Map<String, Object> foreign = new LinkedHashMap<>();
-      foreign.put("table", link.sourceTable());
-      foreign.put("column", link.sourceColumn());
-      Map<String, Object> referenced = new LinkedHashMap<>();
-      referenced.put("table", link.targetTable());
-      referenced.put("column", link.targetColumn());
-      links.add(List.of(foreign, referenced));
+      List<Object> ends = new ArrayList<>();
+      for (String column : link.columns().keySet()) ends.add(end(link.sourceTable(), column));
+      for (String column : link.columns().values()) ends.add(end(link.targetTable(), column));
+      links.add(ends);
     }
     return links;
+  }
+
+  private static Map<String, Object> end(String table, String column) {
+    Map<String, Object> end = new LinkedHashMap<>();
+    end.put("table", table);
+    end.put("column", column);
+    return end;
   }
 
   private static Object read(byte[] json) {
@@ -735,8 +776,9 @@ public final class Schema {
       }
       tables.add(table(table, columns));
     }
-    Schema result = new Schema(tables, relationships(description.get("links")), source);
-    result.inference = (Map<String, Object>) description.get("inference");
+    Map<String, Object> inference = (Map<String, Object>) description.get("inference");
+    Schema result = new Schema(tables, relationships(description.get("links"), inference), source);
+    result.inference = inference;
     return result;
   }
 
@@ -761,8 +803,9 @@ public final class Schema {
       }
       tables.add(table(table, columns));
     }
-    Schema result = new Schema(tables, relationships(answer.get("links")), source);
-    result.inference = (Map<String, Object>) answer.get("inference");
+    Map<String, Object> inference = (Map<String, Object>) answer.get("inference");
+    Schema result = new Schema(tables, relationships(answer.get("links"), inference), source);
+    result.inference = inference;
     return result;
   }
 
@@ -781,6 +824,11 @@ public final class Schema {
     if (table.get("duplicate_keys") instanceof Map<?, ?> count) {
       duplicates = Long.parseUnsignedLong(String.valueOf(count.get("v")));
     }
+    // Rows with no date, where the core counted them; it forgets the count when the time column moves.
+    Long undated = null;
+    if (table.get("null_time_rows") instanceof Map<?, ?> count) {
+      undated = Long.parseUnsignedLong(String.valueOf(count.get("v")));
+    }
     return new Table(
         (String) table.get("name"),
         sourceName,
@@ -789,54 +837,67 @@ public final class Schema {
         (String) table.get("time_column"),
         (String) table.get("end_time_column"),
         duplicates,
-        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()));
+        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()),
+        (List<String>) table.getOrDefault("unique_columns", List.of()),
+        (List<String>) table.getOrDefault("later_time_columns", List.of()),
+        undated);
   }
 
+  /**
+   * The relationships of {@code links}, then those of several columns the core keeps in its
+   * {@code inference} ({@code composite-keys.md}).
+   */
   @SuppressWarnings("unchecked")
-  private static List<Relationship> relationships(Object links) {
+  private static List<Relationship> relationships(Object links, Map<String, Object> inference) {
     List<Relationship> read = new ArrayList<>();
-    for (Object item : (List<Object>) links) {
-      List<Object> link = (List<Object>) item;
-      Map<String, Object> foreign = (Map<String, Object>) link.get(0);
-      Map<String, Object> referenced = (Map<String, Object>) link.get(1);
-      read.add(
-          new Relationship(
-              (String) foreign.get("table"),
-              (String) foreign.get("column"),
-              (String) referenced.get("table"),
-              (String) referenced.get("column")));
+    for (Object link : (List<Object>) links) read.add(relationship(link));
+    if (inference != null && inference.get("composite_links") instanceof List<?> several) {
+      for (Object link : several) read.add(relationship(link));
     }
     return read;
   }
 
+  /** A link as the contract writes it: the foreign key's columns, then those each names, in order. */
+  @SuppressWarnings("unchecked")
+  private static Relationship relationship(Object link) {
+    List<Map<String, Object>> ends = (List<Map<String, Object>>) link;
+    int half = ends.size() / 2;
+    Map<String, String> pairs = new LinkedHashMap<>();
+    for (int at = 0; at < half; at++) {
+      pairs.put((String) ends.get(at).get("column"), (String) ends.get(half + at).get("column"));
+    }
+    return new Relationship((String) ends.get(0).get("table"), pairs, (String) ends.get(half).get("table"));
+  }
+
   /**
-   * Two schemas are equal when their tables, relationships, source and links between keys of
-   * several columns are; the rest of what the core recorded of their inference is not compared.
+   * Two schemas are equal when their tables, relationships and source are; the rest of what the
+   * core recorded of their inference is not compared.
    */
   @Override
   public boolean equals(Object other) {
     return other instanceof Schema schema
         && tables.equals(schema.tables)
         && relationships.equals(schema.relationships)
-        && compositeLinks().equals(schema.compositeLinks())
         && source == schema.source;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(tables, relationships, compositeLinks(), System.identityHashCode(source));
+    return Objects.hash(tables, relationships, System.identityHashCode(source));
   }
 
+  /** Its tables, its links of one column, then those of several columns written by their columns. */
   @Override
   public String toString() {
-    List<String> composite = new ArrayList<>();
-    for (List<Map<String, Object>> link : compositeLinks()) {
-      int half = link.size() / 2;
-      composite.add(link.get(0).get("table") + " " + columnsText(link.subList(0, half)) + " -> "
-          + link.get(half).get("table") + " " + columnsText(link.subList(half, link.size())));
+    List<Relationship> one = new ArrayList<>();
+    List<String> several = new ArrayList<>();
+    for (Relationship r : relationships) {
+      if (r.columns().size() == 1) one.add(r);
+      else several.add(r.sourceTable() + " " + columnsText(r.columns().keySet()) + " -> "
+          + r.targetTable() + " " + columnsText(r.columns().values()));
     }
-    return "Schema(" + tables + ", relationships=" + relationships
-        + (composite.isEmpty() ? "" : ", composite links=" + composite) + ")";
+    return "Schema(" + tables + ", relationships=" + one
+        + (several.isEmpty() ? "" : ", composite links=" + several) + ")";
   }
 
   static String text(byte[] bytes) {

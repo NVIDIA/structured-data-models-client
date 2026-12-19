@@ -289,12 +289,32 @@ def _schema(
                     definition['time_column'], definition['time_column']
                 ),
             ),
+            (
+                '_later_time_columns',
+                tuple(
+                    native_names.get(name, name)
+                    for name in definition.get('later_time_columns', ())
+                ),
+            ),
+            (
+                '_unique_columns',
+                tuple(
+                    native_names.get(name, name)
+                    for name in definition.get('unique_columns', ())
+                ),
+            ),
             ('end_time_column', definition.get('end_time_column')),
             (
                 'duplicate_keys',
                 0
                 if definition.get('duplicate_keys') is None
                 else int(codec.decode_scalar(definition['duplicate_keys'])),
+            ),
+            (
+                '_null_time_rows',
+                None
+                if definition.get('null_time_rows') is None
+                else int(codec.decode_scalar(definition['null_time_rows'])),
             ),
             ('_schema', made),
         ):

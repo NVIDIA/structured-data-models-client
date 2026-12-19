@@ -35,17 +35,19 @@ class BindingTest {
         "s0.boundary.escapes", "s0.boundary.start-past-64kb",
         // FIRST of a foreign key is answered since step 8, a class of its keys.
         "s0.refuse.target-foreign-key");
-    private static final Map<String, String> REFUSED = Map.ofEntries(
-        Map.entry("s0.boundary.digits-4301", "PQL_VALUE_INVALID_LITERAL"),
-        Map.entry("s0.boundary.escape-truncated", "PQL_VALUE_INVALID_LITERAL"),
-        Map.entry("s0.refuse.date-impossible", "PQL_VALUE_INVALID_LITERAL"),
-        Map.entry("s0.refuse.join-repeated-table", "PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT"),
-        Map.entry("s0.refuse.parse-syntax", "PQL_PARSE_SYNTAX"),
-        Map.entry("s0.refuse.task-forecast-zero", "PQL_TASK_FORECAST_NOT_POSITIVE"),
-        Map.entry("s0.refuse.time-past-window", "PQL_TIME_PAST_NOT_ALLOWED"),
-        Map.entry("s0.refuse.type-constant", "PQL_TYPE_CONSTANT_MISMATCH"),
-        Map.entry("s0.refuse.unknown-column", "PQL_SCHEMA_UNKNOWN_COLUMN"),
-        Map.entry("s0.refuse.value-int64", "PQL_VALUE_INT_OUT_OF_RANGE"));
+    private static final Map<String, List<String>> REFUSED = Map.ofEntries(
+        Map.entry("s0.boundary.digits-4301", List.of("PQL_VALUE_INVALID_LITERAL")),
+        Map.entry("s0.boundary.escape-truncated", List.of("PQL_VALUE_INVALID_LITERAL")),
+        Map.entry("s0.refuse.date-impossible", List.of("PQL_VALUE_INVALID_LITERAL")),
+        // Each comparison of the bare column is refused on its own.
+        Map.entry("s0.refuse.join-repeated-table", List.of(
+            "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER", "PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER")),
+        Map.entry("s0.refuse.parse-syntax", List.of("PQL_PARSE_SYNTAX")),
+        Map.entry("s0.refuse.task-forecast-zero", List.of("PQL_TASK_FORECAST_NOT_POSITIVE")),
+        Map.entry("s0.refuse.time-past-window", List.of("PQL_TIME_PAST_NOT_ALLOWED")),
+        Map.entry("s0.refuse.type-constant", List.of("PQL_TYPE_CONSTANT_MISMATCH")),
+        Map.entry("s0.refuse.unknown-column", List.of("PQL_SCHEMA_UNKNOWN_COLUMN")),
+        Map.entry("s0.refuse.value-int64", List.of("PQL_VALUE_INT_OUT_OF_RANGE")));
     private static final Set<String> DATE_ERRORS = Set.of(
         "s0.boundary.date-long-field", "s0.boundary.date-packed");
 
@@ -81,10 +83,6 @@ class BindingTest {
     }
 
     private static void assertWarnings(Object run, boolean expected) throws Exception {
-        assertWarnings(run, expected, false);
-    }
-
-    private static void assertWarnings(Object run, boolean expected, boolean counted) throws Exception {
         Object taken = Names.call(run, "takeWarnings");
         if (!expected) {
             assertNull(taken);
@@ -102,30 +100,21 @@ class BindingTest {
             List<?> warnings = (List<?>) message.get("warnings");
             assertEquals(1, warnings.size());
             Map<String, Object> warning = Json.object(warnings.get(0));
-            if (counted) {
-                // An entity filter on a column many orders hold for one user,
-                // read as a count of them, says which.
-                assertEquals("FILTER_CHOSE_EXAMPLES", warning.get("code"));
-                assertEquals("filter_read_as_count", warning.get("sentence"));
-                assertEquals("COUNT(orders.* WHERE orders.price > 1, -INF, 0, days) > 0",
-                    Json.object(Json.object(warning.get("fields")).get("counted")).get("v"));
-            } else {
-                assertEquals("INVALID_STRING_ESCAPE", warning.get("code"));
-                assertEquals("invalid_string_escape", warning.get("sentence"));
-                assertEquals("a string literal uses a deprecated escape", warning.get("message"));
-                Map<String, Object> fields = Json.object(warning.get("fields"));
-                assertEquals("\\/", Json.object(fields.get("escape")).get("v"));
-                for (String field : List.of("start_row", "end_row"))
-                    assertEquals("1", Json.object(fields.get(field)).get("v"));
-                for (String field : List.of("start_col", "end_col"))
-                    assertEquals("24", Json.object(fields.get(field)).get("v"));
-            }
+            assertEquals("INVALID_STRING_ESCAPE", warning.get("code"));
+            assertEquals("invalid_string_escape", warning.get("sentence"));
+            assertEquals("a string literal uses a deprecated escape", warning.get("message"));
+            Map<String, Object> fields = Json.object(warning.get("fields"));
+            assertEquals("\\/", Json.object(fields.get("escape")).get("v"));
+            for (String field : List.of("start_row", "end_row"))
+                assertEquals("1", Json.object(fields.get(field)).get("v"));
+            for (String field : List.of("start_col", "end_col"))
+                assertEquals("24", Json.object(fields.get(field)).get("v"));
         } finally { Names.call(taken, "close"); }
         assertNull(Names.call(run, "takeWarnings"), "warnings must drain exactly once");
     }
 
     private static void validate(String name, Map<String, Object> spec, String text,
-                                 String diagnostic, boolean dateError) throws Exception {
+                                 List<String> diagnostics, boolean dateError) throws Exception {
         Object run = Names.validation(spec, text);
         try {
             if (dateError) {
@@ -141,22 +130,20 @@ class BindingTest {
                 assertEquals("done", message.get("step"));
                 Map<String, Object> result = Json.object(message.get("result"));
                 assertEquals("validate_query", result.get("op"));
-                assertEquals(diagnostic == null, result.get("accepted"));
+                assertEquals(diagnostics.isEmpty(), result.get("accepted"));
                 if (name.equals("text.nul") || name.equals("text.non-bmp") || name.equals("text.non-ascii")) {
                     // These queries already use canonical spelling. Inspect the text
                     // returned through JNI, not only the Java constructor's local copy.
                     Map<String, Object> query = Json.object(result.get("query"));
                     assertArrayEquals(text.toCharArray(), ((String) query.get("text")).toCharArray());
                 }
-                List<?> diagnostics = (List<?>) result.get("diagnostics");
-                List<String> expectedCodes = diagnostic == null ? List.of() : List.of(diagnostic);
-                List<String> severities = diagnostic == null ? List.of() : List.of("error");
-                assertEquals(expectedCodes, diagnostics.stream().map(d -> Json.object(d).get("code")).toList());
-                assertEquals(severities, diagnostics.stream().map(d -> Json.object(d).get("severity")).toList());
+                List<?> reported = (List<?>) result.get("diagnostics");
+                assertEquals(diagnostics, reported.stream().map(d -> Json.object(d).get("code")).toList());
+                assertEquals(diagnostics.stream().map(d -> "error").toList(),
+                    reported.stream().map(d -> Json.object(d).get("severity")).toList());
             }
         } finally {
-            boolean counted = name.equals("s0.answer.entity-filter-exists");
-            try { assertWarnings(run, counted || name.equals("s0.boundary.escapes") || name.equals("text.escape-warning"), counted); }
+            try { assertWarnings(run, name.equals("s0.boundary.escapes") || name.equals("text.escape-warning")); }
             finally { Names.close(run); }
         }
     }
@@ -170,9 +157,9 @@ class BindingTest {
         List<DynamicTest> tests = new ArrayList<>();
         cases.forEach((name, spec) -> tests.add(DynamicTest.dynamicTest(name,
             () -> validate(name, spec, (String) Json.object(spec.get("input")).get("pql"),
-                           REFUSED.get(name), DATE_ERRORS.contains(name)))));
+                           REFUSED.getOrDefault(name, List.of()), DATE_ERRORS.contains(name)))));
         extraTexts().forEach((name, text) -> tests.add(DynamicTest.dynamicTest(name,
-            () -> validate(name, cases.get(BASE), text, null, false))));
+            () -> validate(name, cases.get(BASE), text, List.of(), false))));
         return tests.stream();
     }
 

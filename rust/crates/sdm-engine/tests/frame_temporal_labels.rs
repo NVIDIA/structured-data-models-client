@@ -29,6 +29,8 @@ fn snapshot() -> (GraphLink, Snapshot) {
                 columns: vec![],
                 primary_key: Some("id".into()),
                 time_column: None,
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -38,6 +40,8 @@ fn snapshot() -> (GraphLink, Snapshot) {
                 columns: vec![],
                 primary_key: Some("id".into()),
                 time_column: Some("time".into()),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -93,6 +97,7 @@ fn local_labels_keep_coarse_second_order_and_original_rows_without_resampling() 
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2, 1, 3]),
             &[TemporalWindow {
                 lower: Some(0),
@@ -145,6 +150,7 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 1]),
             &[
                 TemporalWindow {
@@ -187,8 +193,15 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
     );
 }
 
+/// Through a link of a table to itself, each key reaches the rows whose
+/// link names it, as a source's join does: node 1, its own parent, once
+/// for key 1, with node 2; node 3 for key 2; never node 2's own row.
+///
+/// Assumptions:
+/// - Nodes 1, 2 and 3 name parents 1, 1 and 2; every time is within the
+///   window.
 #[test]
-fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
+fn a_temporal_self_edge_reaches_the_rows_naming_each_key() {
     let edge = GraphLink::one("nodes", "parent", "nodes", "id");
     let graph = Graph {
         tables: vec![Table {
@@ -197,6 +210,8 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             columns: vec![],
             primary_key: Some("id".into()),
             time_column: Some("time".into()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],
@@ -219,6 +234,7 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2]),
             &[TemporalWindow {
                 lower: None,
@@ -227,10 +243,8 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             &["id".into()],
         )
         .unwrap();
-    // Native mapper starts with every seed and deduplicates only within
-    // its example. Row 1 remains separately present in examples 0 and 1.
-    assert_eq!(selected.source_rows, [0, 1, 1, 2]);
-    assert_eq!(selected.batch, [0, 1, 0, 1]);
+    assert_eq!(selected.source_rows, [0, 1, 2]);
+    assert_eq!(selected.batch, [0, 0, 1]);
 }
 
 #[test]
@@ -238,7 +252,7 @@ fn malformed_window_alignment_or_edge_is_rejected() {
     let (edge, snapshot) = snapshot();
     assert!(
         snapshot
-            .temporal_rows(&edge, &integers(vec![1]), &[], &[])
+            .temporal_rows(&edge, "time", &integers(vec![1]), &[], &[])
             .is_err()
     );
     let missing = GraphLink {
@@ -249,6 +263,7 @@ fn malformed_window_alignment_or_edge_is_rejected() {
         snapshot
             .temporal_rows(
                 &missing,
+                "time",
                 &integers(vec![1]),
                 &[TemporalWindow {
                     lower: None,
@@ -266,6 +281,7 @@ fn temporal_link_labels_use_the_same_rows_exact_window_and_first_seen_order() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2, 3]),
             &[TemporalWindow {
                 lower: Some(0),
@@ -341,6 +357,8 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
             columns: vec![],
             primary_key: None,
             time_column: Some("time".into()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],

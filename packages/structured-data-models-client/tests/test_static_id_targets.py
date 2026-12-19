@@ -199,10 +199,14 @@ def test_category_target_removes_combined_links(source, category, tmp_path):
         options = dict(
             primary_keys={
                 'Products': 'ProductKey',
-                'Categories': [category, 'Region'],
+                'Categories': (category, 'Region'),
             },
             relationships=[
-                Relationship('Products', category, 'Categories', category)
+                Relationship(
+                    'Products',
+                    {category: category, 'Region': 'Region'},
+                    'Categories',
+                )
             ],
         )
         schema = (
@@ -242,7 +246,7 @@ def test_a_primary_key_component_cannot_be_its_own_answer():
     )
     schema = Schema.from_data(
         {'Products': products},
-        primary_keys={'Products': ['ProductKey', 'CategoryKey']},
+        primary_keys={'Products': ('ProductKey', 'CategoryKey')},
     )
     with pytest.raises(StructuredDataError, match='primary key|primary-key'):
         PredictiveQuery(
@@ -257,12 +261,24 @@ def test_a_primary_key_component_cannot_be_its_own_answer():
 def test_reverse_links_and_cycles_cannot_reintroduce_the_category_answer(
     source, tmp_path
 ):
+    """No link brings the target back into the model's input: a link into
+    `Products.CategoryKey` is refused, as it is neither a key nor declared
+    unique, and a cycle of suppliers leaves the answer out.
+
+    Assumptions:
+    - `Suppliers.OtherSupplierKey` points each supplier at the other.
+    """
     tables = catalog()
     tables['Suppliers']['OtherSupplierKey'] = [2, 1]
     with described(source, tables, tmp_path) as schema:
+        with pytest.raises(StructuredDataError) as refused:
+            schema.with_relationship(
+                Relationship(
+                    'Categories', 'CategoryKey', 'Products', 'CategoryKey'
+                )
+            )
+        assert refused.value.details['reason'] == 'not_the_key'
         schema = schema.with_relationship(
-            Relationship('Categories', 'CategoryKey', 'Products', 'CategoryKey')
-        ).with_relationship(
             Relationship(
                 'Suppliers', 'OtherSupplierKey', 'Suppliers', 'SupplierKey'
             )

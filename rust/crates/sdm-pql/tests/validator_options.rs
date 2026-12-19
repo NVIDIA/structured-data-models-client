@@ -4,27 +4,14 @@
 
 //! Array and timestamp options preserve mode-specific validation contracts.
 use sdm_pql::dates::Reader;
-use sdm_pql::schema::{Column, ColumnKey, Link, SchemaDefinition, TableDefinition};
-use sdm_pql::types::{Dtype, Stype};
+use sdm_pql::schema::SchemaDefinition;
 use sdm_pql::validator::predictive_query::PredictiveQueryValidator;
-use sdm_pql::{Followed, Reached, Routes};
 use sdm_pql::{Mode, Permits, parse};
 
+mod fixtures;
+use fixtures::{Stated, link, table};
+
 fn schema() -> SchemaDefinition {
-    let table = |key: &str, time: Option<&str>, cols: &[(&str, &str, &str)]| TableDefinition {
-        cols: cols
-            .iter()
-            .map(|(name, dtype, stype)| Column {
-                name: (*name).into(),
-                dtype: Dtype::parse(dtype).unwrap(),
-                stype: Stype::parse(stype).unwrap(),
-            })
-            .collect(),
-        pkey: Some(key.into()),
-        time_col: time.map(str::to_owned),
-        end_time_col: None,
-        values_of: None,
-    };
     SchemaDefinition {
         tables: [
             (
@@ -89,54 +76,12 @@ fn schema() -> SchemaDefinition {
         .into_iter()
         .collect(),
         links: vec![
-            Link {
-                from: ColumnKey::new("orders", "user_id"),
-                to: ColumnKey::new("users", "user_id"),
-            },
-            Link {
-                from: ColumnKey::new("reviews", "user_id"),
-                to: ColumnKey::new("users", "user_id"),
-            },
-            Link {
-                from: ColumnKey::new("orders", "product_id"),
-                to: ColumnKey::new("products", "product_id"),
-            },
-            Link {
-                from: ColumnKey::new("reviews", "product_id"),
-                to: ColumnKey::new("products", "product_id"),
-            },
+            link("orders.user_id", "users.user_id"),
+            link("reviews.user_id", "users.user_id"),
+            link("orders.product_id", "products.product_id"),
+            link("reviews.product_id", "products.product_id"),
         ],
         left_out: vec![],
-    }
-}
-
-/// Routes of one link each, child to parent, as the schema holds them:
-/// all these queries need.
-struct OneLink<'a>(&'a SchemaDefinition);
-
-impl Routes for OneLink<'_> {
-    fn first(&self, start: &str, goal: &str) -> (Option<Link>, Followed) {
-        let link = self
-            .0
-            .links
-            .iter()
-            .find(|l| l.from.table_name == start && l.to.table_name == goal);
-        (link.cloned(), Followed::Unnamed)
-    }
-
-    fn up_path(&self, _: &str, _: &str) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn most_links(&self) -> usize {
-        1
-    }
-
-    fn reference(&self, home: &str, table: &str) -> Reached {
-        match self.first(home, table) {
-            (Some(_), _) => Reached::Read,
-            (None, _) => Reached::Missing,
-        }
     }
 }
 
@@ -191,7 +136,7 @@ fn expected(kind: &str, training: bool, arrays: bool) -> Vec<Diagnostic> {
 #[test]
 fn array_options_preserve_all_query_and_mode_combinations() {
     let schema = schema();
-    let routes = OneLink(&schema);
+    let routes = Stated::new();
     let queries = [
         ("timestamps", "orders.ordered_at", ""),
         ("timestamps-ranked", "orders.ordered_at", " RANK TOP 3"),

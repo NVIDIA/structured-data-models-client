@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import errors, results
@@ -40,14 +39,15 @@ def validate(
     text: str,
     schema: dict[str, Any],
     profile: str,
-    via: Sequence[str] = (),
-    window_on: str | None = None,
     *,
     defer_refusal_warnings: bool = False,
-) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None, str]:
+) -> tuple[
+    bool, list[str], list[dict[str, Any]], QueryFacts | None, str, str | None
+]:
     """Return validity, diagnostics, deferred warnings, resolved query facts,
-    and the core's remedy of a refusal in this client's words (`` <words>``,
-    or empty where it gives none).
+    the core's remedy of a refusal in this client's words (`` <words>``,
+    or empty where it gives none), and the refusal's reason (``None``
+    where none fits).
 
     Query text and schema travel as attachments rather than control messages.
     Internal profile selection can defer refusal warnings until it settles
@@ -62,7 +62,7 @@ def validate(
         'profile': _profile(profile),
     }
     attachments = {
-        1: codec.attachment(codec.question(text, via, window_on)),
+        1: codec.attachment(codec.question(text)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []
@@ -94,10 +94,19 @@ def validate(
         ),
         '',
     )
+    reason = next(
+        (
+            diagnostic.refusal_reason
+            for diagnostic in refusals
+            if diagnostic.refusal_reason is not None
+        ),
+        None,
+    )
     return (
         result.accepted,
         [diagnostic.message for diagnostic in refusals],
         kept,
         result.query,
         remedy,
+        reason,
     )

@@ -258,12 +258,21 @@ pub struct InferredTable {
     /// The key's columns, in order: none, one, or several a caller named
     /// (`crate::assemble::apply_keys_and_times`).
     pub primary_key: Vec<String>,
+    /// Whether the client picked the key itself: the one column the catalog
+    /// declares unique, a column chosen by its name and values, or the
+    /// column declared links point at; never the catalog's primary key, nor
+    /// a key the caller names.
+    pub key_inferred: bool,
     /// How inference chose the time column, before the links settle a
     /// lone edit stamp (`crate::assemble`).
     pub time: TimeChoice,
     /// The table's time column: inference's choice until the caller names
     /// one (`crate::assemble::apply_keys_and_times`).
     pub time_column: Option<String>,
+    /// The table's other time columns the caller names, in order.
+    pub later_time_columns: Vec<String>,
+    /// The columns the caller declares unique, in order.
+    pub unique_columns: Vec<String>,
     /// The column sets the catalog declares a primary or unique key over
     /// that the source enforces, refusing to repeat them
     /// ([`CatalogKey::enforced`]).
@@ -971,6 +980,8 @@ fn preview_with(
             column.stype = Stype::Id;
         }
     }
+    // Any key but the catalog's own primary key is the client's pick.
+    let key_inferred = !key.is_empty() && key != primary;
 
     Ok(Previewed {
         table: InferredTable {
@@ -982,8 +993,11 @@ fn preview_with(
             day_first,
             tied_keys,
             primary_key: key,
+            key_inferred,
             time: TimeChoice::default(),
             time_column: None,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             unique,
             declared: keyed.declared.clone(),
         },

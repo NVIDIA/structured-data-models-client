@@ -151,13 +151,7 @@ def predict(
         try:
             finished = gather_run(
                 materializer,
-                results.CoreQuery(
-                    query.text,
-                    None,
-                    None,
-                    via=query.via,
-                    window_on=query.window_on,
-                ),
+                results.CoreQuery(query.text, None, None),
                 indices,
                 num_context_samples,
                 options,

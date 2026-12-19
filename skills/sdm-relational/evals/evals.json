@@ -18,7 +18,7 @@
     {
       "id": "r02",
       "prompt": "My kumo-relational schema has `Relationship('users', 'user_id', 'orders', 'user_id')` because each user has many orders. Predictions look wrong. Is that relationship right?",
-      "expected_output": "No. Relationship(from_table, from_column, to_table, to_column) points from the many side to the one side: an order names a user, so it should be Relationship('orders', 'user_id', 'users', 'user_id').",
+      "expected_output": "No. Relationship(from_table, from_column, to_table, to_column) points from the many side to the one side: an order names a user, so it should be Relationship('orders', 'user_id', 'users', 'user_id'). A relationship points at a primary key or a column declared unique, so the reversed one is refused as the schema is built: orders.user_id is neither.",
       "assertions": [
         "Says the relationship is reversed",
         "Explains a Relationship points from the many side to the one side",

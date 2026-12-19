@@ -282,6 +282,53 @@ fn part(text: &str) -> Result<Part, CoreError> {
     })
 }
 
+impl Part {
+    /// This part against `other`, a part of the same place, by value:
+    /// numbers whatever their kind, times by their instant, text by its
+    /// bytes, `false` before `true`.
+    fn order(&self, other: &Part) -> std::cmp::Ordering {
+        match (self, other) {
+            (Part::Int(a), Part::Int(b)) | (Part::Time(a), Part::Time(b)) => a.cmp(b),
+            (Part::Text(a), Part::Text(b)) => a.cmp(b),
+            (Part::Bool(a), Part::Bool(b)) => a.cmp(b),
+            (a, b) => match (a.number(), b.number()) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                _ => std::cmp::Ordering::Equal,
+            },
+        }
+    }
+
+    /// A number's value, as a double.
+    fn number(&self) -> Option<f64> {
+        match self {
+            Part::Int(value) => Some(*value as f64),
+            Part::Decimal(value, scale) => Some(*value as f64 / 10f64.powi(i32::from(*scale))),
+            Part::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+/// Two folded keys ([`encode_arrays`]) in the order a source sorts a key of
+/// several columns: part by part, each by its value. A value that does not
+/// read back comes after every one that does.
+pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
+    let read = |value: &str| -> Option<Vec<Part>> {
+        split(value).ok()?.iter().map(|p| part(p).ok()).collect()
+    };
+    match (read(a), read(b)) {
+        (Some(a), Some(b)) => a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.order(y))
+            .find(|order| order.is_ne())
+            .unwrap_or_else(|| a.len().cmp(&b.len())),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 /// The `width` parts of each of `values`, folded keys ([`encode_arrays`]),
 /// read back as one array per part, each of the one type that holds every
 /// value of it exactly: whole numbers as `int64` (a `decimal128(38, 0)`
@@ -464,6 +511,26 @@ mod tests {
     fn fold(arrays: Vec<ArrayRef>) -> StringArray {
         let names: Vec<String> = (0..arrays.len()).map(|i| format!("c{i}")).collect();
         encode_arrays(&arrays, &names, &[]).unwrap()
+    }
+
+    /// Folded keys sort part by part by value, as a source sorts a key of
+    /// several columns, not by their text.
+    ///
+    /// Assumptions:
+    /// - Keys (10, a), (2, b), (2, a) and (1.5, c): the text of (10, a)
+    ///   sorts before (2, a)'s, as `1` comes before `2`.
+    /// - Counted by hand by value: (1.5, c), (2, a), (2, b), (10, a).
+    #[test]
+    fn folded_keys_sort_part_by_part_by_value() {
+        let folded = fold(vec![
+            Arc::new(Float64Array::from(vec![10.0, 2.0, 2.0, 1.5])),
+            Arc::new(StringArray::from(vec!["a", "b", "a", "c"])),
+        ]);
+        let mut at: Vec<usize> = (0..folded.len()).collect();
+
+        at.sort_by(|&x, &y| order(folded.value(x), folded.value(y)));
+
+        assert_eq!(at, [3, 2, 1, 0]);
     }
 
     #[test]

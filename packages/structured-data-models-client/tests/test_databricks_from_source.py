@@ -2116,26 +2116,32 @@ def test_a_repeated_declared_key_left_unchecked_is_read_once_in_the_context(
     assert request.payloads
 
 
-def test_a_repeated_declared_key_scored_is_refused_by_name(
+def test_a_repeated_declared_key_left_unchecked_is_scored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     r"""With the key check off, an entity scored by a key Databricks
-    declares and does not enforce, which two rows hold, is refused by name,
-    as the old route refuses guessing which row is meant."""
+    declares and does not enforce, which two rows hold, is scored once,
+    as the row the warehouse gives.
+
+    Assumptions:
+    - ``users`` holds user 2 in two identical rows; nothing is counted.
+    """
     import pandas as pd
 
     from sdm_client import PredictiveQuery
-    from sdm_client.errors import StructuredDataError
 
     connection = _RepeatedKeyConnection()
     schema = Schema.from_source(
         DatabricksSource(connection, catalog='main'), check_keys=False
     )
-    with pytest.raises(StructuredDataError) as refused:
+    predict = (
         PredictiveQuery(
             'PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.user_id',
             schema,
-        ).materialize(indices=[2, 3], anchor_time=pd.Timestamp('2024-03-01'))
-    assert str(refused.value).startswith(
-        "[INVALID_REQUEST] Cannot score 2: more than one row of table 'users'"
-    ), str(refused.value)
+        )
+        .materialize(indices=[2, 3], anchor_time=pd.Timestamp('2024-03-01'))
+        .payloads[0]['predict']
+    )
+    users = predict['related_tables']['users']
+    at = users['columns'].index('user_id')
+    assert sorted(row[at] for row in users['rows']) == [2, 3]

@@ -6,7 +6,6 @@
 //! (`predictive_query.validator`), and what they share.
 
 pub mod join;
-pub mod links;
 pub mod model;
 pub mod predictive_query;
 pub mod problem_type;
@@ -41,7 +40,7 @@ pub fn get_rhs_lp_table(
         for col in &group.columns {
             if schema
                 .table(&col.table_name)
-                .is_some_and(|t| t.pkey.as_deref() == Some(col.col_name.as_str()))
+                .is_some_and(|t| t.key_column() == Some(col.col_name.as_str()))
             {
                 return Ok(col.table_name.clone());
             }

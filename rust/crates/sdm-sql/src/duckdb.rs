@@ -120,6 +120,11 @@ const MOST_PARTS: usize = 3;
 /// reading it, before the sample is planned.
 const MAX_SEED: u64 = (1 << 31) - 1;
 
+/// The microsecond times whose nanosecond count an `int64` holds, first
+/// and last: a `BETWEEN`'s bounds.
+const NS_HELD: &str =
+    "TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775'";
+
 /// The catalog's own tables of the database and schema an unquoted name
 /// resolves in, which is where each table is read from.
 const IN_CURRENT_SCHEMA: &str =
@@ -325,6 +330,9 @@ impl SqlDialect for Duckdb {
             samples_by_key_dtype: false,
             derived_relations: true,
             grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            grouped_parts: true,
             derived_times: true,
             join_paths: true,
             neighbor_lookback: false,
@@ -409,9 +417,14 @@ impl SqlDialect for Duckdb {
     }
 
     /// Zoned values compare at UTC; casting them directly uses the session zone.
+    /// A time past what nanoseconds hold compares as none, so a window
+    /// leaves its row out where the cast would fail the read: its
+    /// microsecond wall time is held to their range first ([`NS_HELD`]).
+    /// Text that reads as no time still fails it.
     fn as_time(&self, value: &str) -> String {
         format!(
-            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END"
+            "CASE WHEN {} BETWEEN {NS_HELD} THEN CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END END",
+            self.time_bounds_value(value)
         )
     }
 

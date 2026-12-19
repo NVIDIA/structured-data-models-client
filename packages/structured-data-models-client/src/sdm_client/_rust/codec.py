@@ -32,7 +32,7 @@ import numbers
 import re
 import struct
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from decimal import Decimal
@@ -349,21 +349,10 @@ def encode(message: dict[str, Any]) -> bytes:
     return data
 
 
-def question(
-    text: str, via: Sequence[str] = (), window_on: str | None = None
-) -> Any:
-    r"""A query as the shared contract reads it: its text alone where it
-    gives neither, else its text, the link columns its paths must use
-    (``docs/development/designs/path-choice.md``) and the table whose time
-    its target's windows count by (``docs/development/designs/window-clock.md``)."""
-    if not via and window_on is None:
-        return text
-    asked: dict[str, Any] = {'text': text}
-    if via:
-        asked['via'] = list(via)
-    if window_on is not None:
-        asked['window_on'] = window_on
-    return asked
+def question(text: str) -> Any:
+    r"""A query as the shared contract reads it: its text; ``ON`` in the
+    text names the date a window counts by."""
+    return text
 
 
 def attachment(
@@ -477,21 +466,110 @@ def given_name_or_none(value: Any) -> Any:
     return given_text(value)
 
 
-def given_key(value: Any) -> tuple[Any, Any]:
+def given_time_columns(value: Any) -> Any:
+    r"""A table's time columns as the contract writes them: a name, a list
+    of names (the first says when a row is known), or ``None``; any other
+    value:func:`spelled`. A list is read once."""
+    if value is None or isinstance(value, str):
+        return given_name_or_none(value)
+    if isinstance(value, (bytes, Mapping, AbstractSet)) or not isinstance(
+        value, Iterable
+    ):
+        return spelled(value)
+    names = tuple(value)
+    if not all(isinstance(name, str) for name in names):
+        return spelled(value)
+    return given([str.__str__(name) for name in names])
+
+
+def given_names(value: Any) -> Any:
+    r"""A table's unique columns as the contract writes them: a list of
+    names, or ``None``; any other value, a single name included,
+    :func:`spelled`. A list is read once."""
+    if value is None:
+        return given(None)
+    if isinstance(value, (str, bytes, Mapping, AbstractSet)) or not isinstance(
+        value, Iterable
+    ):
+        return spelled(value)
+    names = tuple(value)
+    if not all(isinstance(name, str) for name in names):
+        return spelled(value)
+    return given([str.__str__(name) for name in names])
+
+
+def key_not_a_tuple(
+    value: Any, table: str | None = None, field: str = 'primary_key'
+) -> Any:
+    r"""The refusal of a key given as a list or another collection: a key
+    of several columns is a tuple, and a list names separate things. The
+    example is the value's own names where they can be read again, so a
+    generator is never read."""
+    from sdm_client.errors import StructuredDataError
+
+    try:
+        names = (
+            [str(name) for name in value]
+            if isinstance(value, Collection) and not isinstance(value, Iterator)
+            else None
+        )
+    except Exception:  # noqa: BLE001 - a caller's value's own iteration
+        names = None
+    example = (
+        repr(names[0])
+        if names and len(names) == 1
+        else repr(tuple(names))
+        if names
+        else "('StoreKey', 'Month')"
+    )
+    where = f' of {table!r}' if table else ''
+    return StructuredDataError(
+        f'the primary key{where} is {value!r}: a key of several columns is '
+        f'written as a tuple, and a key of one column as its name, such as '
+        f'{example}. A list names several separate things, so it is not a '
+        'key',
+        code='INVALID_REQUEST',
+        details={
+            'field': field,
+            'reason': 'key_not_a_tuple',
+            **({'table': table} if table else {}),
+        },
+    )
+
+
+def id_not_a_tuple(value: Any, field: str) -> Any:
+    r"""The refusal of an entity given as a list: an entity of a key of
+    several columns is a tuple, and a list names separate things."""
+    from sdm_client.errors import StructuredDataError
+
+    return StructuredDataError(
+        f'{field} holds {value!r}: an entity of a key of several columns is '
+        f'written as a tuple, such as {tuple(value)!r}. A list names several '
+        'separate things, so it is not one entity',
+        code='INVALID_REQUEST',
+        details={'field': field, 'reason': 'id_not_a_tuple'},
+    )
+
+
+def given_key(
+    value: Any, table: str | None = None, field: str = 'primary_key'
+) -> tuple[Any, Any]:
     r"""A key as the contract writes it, and the form the reference keeps
-    it in (``_as_key_tuple``: a name, or a tuple of the names, read once)."""
+    it in (``_as_key_tuple``: a name, or a tuple of the names). A list, or
+    a collection other than a tuple, is refused saying to write a tuple."""
     if value is None:
         return given(None), None
     if isinstance(value, str):
         return given([str.__str__(value)]), value
-    if isinstance(value, (bytes, Mapping, AbstractSet)) or not isinstance(
-        value, Iterable
-    ):
+    if isinstance(value, tuple):
+        if not all(isinstance(name, str) for name in value):
+            return spelled(value), None
+        return given([str.__str__(name) for name in value]), value
+    if isinstance(
+        value, (bytes, bytearray, Mapping, AbstractSet)
+    ) or not isinstance(value, Iterable):
         return spelled(value), None
-    names = tuple(value)
-    if not all(isinstance(name, str) for name in names):
-        return spelled(value), None
-    return given([str.__str__(name) for name in names]), names
+    raise key_not_a_tuple(value, table, field)
 
 
 def relation(name: Any) -> dict[str, Any]:
@@ -550,63 +628,100 @@ def read(control: bytes, attachments: dict[int, Any]) -> dict[str, Any]:
 
 
 def given_link(link: Any) -> list[dict[str, str]]:
-    r"""A ``Relationship`` as the contract writes a link: its two ends,
-    each a table and a column. Refused, saying how to write one, where it is
-    not a ``Relationship`` or holds anything but four names; a column given
-    as several names is a link of several columns, which a ``Relationship``
-    declares by one of them."""
+    r"""A ``Relationship`` as the contract writes a link: one column a side
+    is its two ends; pairs of columns are the source's columns, then the
+    target's, pair by pair. Refused, saying how to write one, where it is
+    not a ``Relationship`` or holds anything else."""
     from sdm_client.errors import StructuredDataError
-    from sdm_client.schema import Relationship
+    from sdm_client.schema import ColumnPairs, Relationship
+
+    def refused(message: str) -> StructuredDataError:
+        return StructuredDataError(
+            message, code='INVALID_REQUEST', details={'field': 'relationships'}
+        )
 
     if not isinstance(link, Relationship):
-        raise StructuredDataError(
+        raise refused(
             f'a relationship must be a Relationship, got '
             f'{type(link).__name__}: {link!r}. Build one with '
             f'Relationship(source_table, source_column, target_table, '
-            f'target_column)',
-            code='INVALID_REQUEST',
-            details={'field': 'relationships'},
+            f'target_column), or for several columns '
+            f'Relationship(source_table, {{source_column: target_column, '
+            f'...}}, target_table)'
         )
-    named = {
-        'source_table': link.source_table,
-        'source_column': link.source_column,
-        'target_table': link.target_table,
-        'target_column': link.target_column,
-    }
-    several = {
-        field: value
-        for field, value in named.items()
-        if isinstance(value, (list, tuple)) and field.endswith('_column')
-    }
-    if several:
-        column = next(iter(several.values()))
-        first = column[0] if len(column) else '<column>'
-        raise StructuredDataError(
-            f'{link!r} gives several columns a side; a Relationship names '
-            f'one. For a link of several columns, name one column of the '
-            f"target's key of several columns, such as "
-            f'Relationship({link.source_table!r}, {first!r}, '
-            f'{link.target_table!r}, {first!r}): where '
-            f'{link.source_table!r} holds every column of that key, the link '
-            f'is read as the whole key, and a warning says so',
-            code='INVALID_REQUEST',
-            details={'field': 'relationships'},
+    source, target = link.source_column, link.target_column
+    if isinstance(source, (list, tuple)) or isinstance(target, (list, tuple)):
+        sources = (
+            list(source) if isinstance(source, (list, tuple)) else [source]
         )
-    for field, value in named.items():
-        if not isinstance(value, str):
-            raise StructuredDataError(
-                f'a Relationship names its tables and columns as text; its '
-                f'{field} is {type(value).__name__}: {value!r}',
-                code='INVALID_REQUEST',
-                details={'field': 'relationships'},
+        targets = (
+            list(target) if isinstance(target, (list, tuple)) else [target]
+        )
+        shown = (
+            '{'
+            + ', '.join(
+                f'{s!r}: {t!r}' for s, t in zip(sources, targets, strict=False)
             )
+            + '}'
+        )
+        raise refused(
+            f'{link!r} gives several columns a side by their order; a link of '
+            f'several columns pairs each column with the one it names, such '
+            f'as Relationship({link.source_table!r}, {shown}, '
+            f'{link.target_table!r})'
+        )
+    if isinstance(source, ColumnPairs):
+        if target is not None:
+            raise refused(
+                f'{link!r} gives column pairs and a target column; the pairs '
+                'name every target column'
+            )
+        if not source:
+            raise refused(
+                f'{link!r} gives no column pairs; a link pairs each source '
+                'column with the target column it names'
+            )
+        named: list[tuple[str, Any]] = [('source_table', link.source_table)]
+        named += [('source_column', column) for column in source]
+        named += [('target_column', column) for column in source.values()]
+        named += [('target_table', link.target_table)]
+    else:
+        named = [
+            ('source_table', link.source_table),
+            ('source_column', source),
+            ('target_table', link.target_table),
+            ('target_column', target),
+        ]
+    for field, value in named:
+        if not isinstance(value, str):
+            raise refused(
+                f'a Relationship names its tables and columns as text; its '
+                f'{field} is {type(value).__name__}: {value!r}'
+            )
+    if isinstance(source, ColumnPairs):
+        return [
+            *(
+                {
+                    'table': str.__str__(link.source_table),
+                    'column': str.__str__(c),
+                }
+                for c in source
+            ),
+            *(
+                {
+                    'table': str.__str__(link.target_table),
+                    'column': str.__str__(c),
+                }
+                for c in source.values()
+            ),
+        ]
     return [
         {
             'table': str.__str__(link.source_table),
-            'column': str.__str__(link.source_column),
+            'column': str.__str__(source),
         },
         {
             'table': str.__str__(link.target_table),
-            'column': str.__str__(link.target_column),
+            'column': str.__str__(target),
         },
     ]

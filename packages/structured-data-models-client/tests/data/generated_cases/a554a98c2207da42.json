@@ -3,14 +3,47 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 2.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "002cde1a-2aef-a42c-0000-000000000005"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "22cac079-e877-1fef-0000-000000000002"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "26d31edc-603b-6c9f-0000-000000000000"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "2eb01257-fe20-a691-0000-000000000001"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3436f1d3-51c0-0dd3-0000-000000000004"}, {"type": "float", "value": 1.0}],
+     [{"type": "str", "value": "36dfb62f-d939-bd7c-0000-000000000006"}, {"type": "float", "value": 0.0}],
+     [{"type": "str", "value": "3bd83a01-e3d5-affb-0000-000000000003"}, {"type": "float", "value": 1.0}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {
@@ -107,7 +140,7 @@
   ]
  ],
  "name": "d2_up_plain_uuid_entity-key_time-timestamp_star1_diamond_hub_self-link-count-float-numerical-whole-10..40-where-linked-text-sqlite-s0",
- "query": "PREDICT COUNT(facts.* WHERE d0.city = 'Paris', 10, 40, days) FOR EACH p2.p2_id",
+ "query": "PREDICT COUNT(p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.* WHERE d0.city = 'Paris', 10, 40, days) FOR EACH p2.p2_id",
  "settings": {
   "depth": "2",
   "diamond": "True",

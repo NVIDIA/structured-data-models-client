@@ -17,9 +17,20 @@ import warnings
 
 import pandas as pd
 
-from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client import (
+    KumoRelational,
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    SDMWarning,
+)
+from sdm_client._rust import errors
 
 ANCHOR = pd.Timestamp('2024-03-01')
+
+#: The classes this client gives its warnings as: its own, and the
+#: reference's classes it owns for the sampler's notices.
+OWN = (SDMWarning, errors.UserWarning, errors.RuntimeWarning)
 
 
 def described() -> Schema:
@@ -58,6 +69,16 @@ def described() -> Schema:
 
 
 def test_a_ranking_says_what_its_candidates_notice_once():
+    """A ranking asked one question per candidate says each of its
+    notices once: the table no relationship connects is said once, and no
+    notice twice.
+
+    Assumptions:
+    - `notes` is in the schema, linked to nothing.
+    - Only this client's warnings count (`OWN`). Another library's, such
+      as a driver's `ResourceWarning` for a connection left to the garbage
+      collector by an earlier test, is not this call's.
+    """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         PredictiveQuery(
@@ -71,7 +92,7 @@ def test_a_ranking_says_what_its_candidates_notice_once():
             anchor_time=ANCHOR,
             context_anchor_time=ANCHOR - pd.Timedelta(days=10),
         )
-    said = [str(w.message) for w in caught]
+    said = [str(w.message) for w in caught if issubclass(w.category, OWN)]
     unlinked = [text for text in said if 'notes' in text]
     assert len(unlinked) == 1, said
     assert len(said) == len(set(said)), said

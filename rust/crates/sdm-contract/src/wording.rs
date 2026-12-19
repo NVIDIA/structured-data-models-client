@@ -210,6 +210,7 @@ advice! {
     Nothing = "nothing", [];
     OptimizeIndices = "optimize_indices", [];
     PredictCall = "predict_call", [];
+    RaiseMaxGroups = "raise_max_groups", ["groups"];
     RaiseMostParts = "raise_most_parts", [];
     SemanticModel = "semantic_model", ["metric_view"];
     ResultFrame = "result_frame", [];
@@ -519,10 +520,10 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::NoTable => said(r#"no table {table!r} in this schema; it has {tables!r}"#),
         S::KeyNotNames => said(
-            r#"a primary key of {table!r} names a column or a sequence of them, and the one given is neither"#,
+            r#"a primary key of {table!r} names one column or several columns together, and the one given is neither"#,
         ),
         S::KeyNotNamesGiven => {
-            said(r#"a primary key names a column or a sequence of them, got {given}"#)
+            said(r#"a primary key names one column or several columns together, got {given}"#)
         }
         S::TimeColumnNotAName => said(
             r#"table {table!r} has no column of the name given: a time column is named by its name, as text"#,
@@ -570,16 +571,25 @@ pub fn template(sentence: Sentence) -> Template {
             said(r#"a relationship given names a table or column the schema does not hold"#)
         }
         S::LinkNotTheKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has {key[0]!r}. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key or a unique column: table {target_table!r} has {key[0]!r}. Declare {target_column!r} unique, or remove the relationship"#,
         ),
         S::LinkNoKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key: table {target_table!r} has no primary key. A relationship points at the key that identifies a row, so set that key first if it is not the one inference found"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} does not join to a primary key or a unique column: table {target_table!r} has no primary key. Declare {target_column!r} unique, or remove the relationship"#,
         ),
         S::LinkCompositeKey => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at {target_table!r}, whose primary key is {key!r}. An edge joins one column to one key, so a table with a composite key cannot be the target of a relationship. To link a key of several columns, name the referring columns as the key's columns are named, or declare the foreign key in the source"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} points at one column of the primary key of {target_table!r}, which is {key!r}. One column of a key of several columns cannot be the target of a relationship. To link the key, give the relationship as pairs, each referring column with the key column it refers to, or declare the foreign key in the source; to link that one column, declare that column unique"#,
         ),
         S::LinkTypes => said(
             r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
+        ),
+        S::LinkSeveralNotTheKey => said(
+            r#"{link} does not join: it points at {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns points at the whole primary key of its target, so name the key's columns or remove the relationship"#,
+        ),
+        S::LinkSeveralNoKey => said(
+            r#"{link} does not join: {target_table!r} has no primary key. A link of several columns points at the whole primary key of its target, so give {target_table!r} that key or remove the relationship"#,
+        ),
+        S::LinkSeveralTypes => said(
+            r#"{link} does not join: {source_table}.{source_column} holds {source_dtype!r} and {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
         ),
         S::PrimaryKeyAsForeignKey => said(
             r#"Cannot treat the primary key of table '{source_table}' as a foreign key. Remove either the primary key or the link before proceeding."#,
@@ -722,6 +732,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::LinkedTimeValuesMissing => said(
             r#"Linked time '{table}.{column}' is missing or invalid for {unread:,} of {rows:,} source row(s); those rows were dropped as {advice:missing_time()}"#,
         ),
+        S::TimeValuesFar => said(
+            r#"{column} holds a date outside the years 1677 to 2262 in {rows:,} row(s) of {table}. The engine cannot hold such a date, so it left those rows out of this run and carried on. Correct those dates to use the rows."#,
+        ),
         S::DatesReadDayFirst => owned(
             r#"text in {table}.{column} was read as dates in {format} format, which puts the day first"#,
             Owner::HostDates,
@@ -735,6 +748,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::LinkCannotJoinNoKey => said(
             r#"{source_table}.{source_column} refers to {target_table}.{target_column}, but {target_table!r} has no primary key. A relationship joins to a primary key, so none was made from it. Pass {advice:set_primary_key(target_table, target_column)} if {target_column!r} identifies a row of {target_table!r}."#,
         ),
+        S::LinkCannotJoinCompositeKey => said(
+            r#"The source declares {source_table}.{source_column} -> {target_table}.{target_column}. It points at one column of the primary key of {target_table!r}, which is {key!l}. One column of a key of several columns cannot be the target of a relationship, so no relationship was made from it. To link the key, give the relationship as pairs, each referring column with the key column it refers to; to link that one column, declare that column unique."#,
+        ),
         S::LinkCannotJoinTypes => said(
             r#"{source_table}.{source_column} names the key of {target_table!r} and holds {source_dtype!r} where that key holds {target_dtype!r}, which cannot match, so no relationship was made from it. Store the two as one type if they are the same identifier."#,
         ),
@@ -742,7 +758,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table!r} and {target_table!r} name each other, and a relationship is crossed in both directions, so this is two ways over one pair and an aggregation between them is refused for not having a single one. Declare whichever of the two a question is about and leave the other out."#,
         ),
         S::TwoWaysToATable => said(
-            r#"{source_table!r} reaches {target_table!r} through {columns!l}. They are all kept because they are all real. A query crossing this pair must choose a relationship with via or name its link in FOR EACH. To keep only {kept!r} in the schema, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
+            r#"{source_table!r} reaches {target_table!r} through {columns!l}. They are all kept because they are all real. To keep only {kept!r} in the schema, drop the others: {advice:keep_one_link(source_table, target_table, others)}."#,
         ),
         S::NoTables => said(r#"{host.source!r} holds no table to describe"#),
         S::SourceNoPart => said(r#"table {table!r} is read from a source named by no part"#),
@@ -782,7 +798,7 @@ pub fn template(sentence: Sentence) -> Template {
             said(r#"a test-only operation was given an input it does not take"#)
         }
         S::StepTooLarge => said(
-            r#"The rows of {table} that one {entity} reaches through {column} need more memory than this process has: {available:,} bytes, as {read_from} reads it. Name a narrower link with FOR EACH, filter the entities with WHERE, shorten the window, or run with more memory."#,
+            r#"The rows of {table} that one {entity} reaches through {column} need more memory than this process has: {available:,} bytes, as {read_from} reads it. Filter the entities with WHERE, shorten the window, or run with more memory."#,
         ),
         S::RouteKeyLimit => said(
             r#"The route step through {table}.{column} needs {keys:,} keys or key associations, exceeding its limit of {limit:,} from the source's row budget and the run's memory allowance. Filter the entities, narrow the relationship, or increase the source's fallback budget."#,
@@ -803,7 +819,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the in-memory fallback of this data source cannot count the rows of a table with no column"#,
         ),
         S::FallbackSeedTypes => said(
-            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, or numbers to numbers"#,
+            r#"the in-memory fallback of this data source joins a key only to seeds of its own type, numbers to numbers or times to times"#,
         ),
         S::FallbackExpression => said(
             r#"the in-memory fallback does not execute caller-authored SQL expressions in {field} of a {request} request"#,
@@ -863,6 +879,21 @@ pub fn template(sentence: Sentence) -> Template {
         S::RankingCalls => {
             said(r#"This ranking needs {calls:,} model calls, one for each scored candidate."#)
         }
+        S::GroupCallsOne => said(
+            r#"You are predicting for each value of {column}. This request predicts for {groups:,} of these groups in one model call; the limit is {limit:,}."#,
+        ),
+        S::GroupCalls => said(
+            r#"You are predicting for each value of {column}. This request predicts for {groups:,} of these groups in {calls:,} model calls; the limit is {limit:,}."#,
+        ),
+        S::TooManyGroupsOne => said(
+            r#"You are predicting for each value of {column}. This request would predict for {groups:,} of these groups in one model call, more than the limit of {limit:,}, so it was refused before any model call. Raise the limit with {advice:raise_max_groups(groups)}, or pass fewer indices."#,
+        ),
+        S::TooManyGroups => said(
+            r#"You are predicting for each value of {column}. This request would predict for {groups:,} of these groups in {calls:,} model calls, more than the limit of {limit:,}, so it was refused before any model call. Raise the limit with {advice:raise_max_groups(groups)}, or pass fewer indices."#,
+        ),
+        S::MaxGroups => said(
+            r#"max_groups is the most groups one request may predict for, so it is a whole number of at least one, and the value given is not."#,
+        ),
         S::TooManySteps => said(
             r#"{steps} forecast steps means {steps} calls, one for each, because the model has no task that answers them together. That is past the {limit} this will do without being told to; ask about fewer, or {advice:raise_most_parts()} if the wait is what you want."#,
         ),
@@ -993,6 +1024,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"Column '{table}.{column}' row {row}: a value is outside the range {dtype} represents (-9223372036854775808 to 9223372036854775807); send the column as strings"#,
         ),
         S::ColumnTimePastNanoseconds => said(
+            r#"column '{table}.{column}' holds a time past what nanoseconds since the epoch hold, the years 1677 to 2262"#,
+        ),
+        S::PayloadTimePastNanoseconds => said(
             r#"column {column!r} holds a time past what nanoseconds since the epoch hold, the years 1677 to 2262"#,
         ),
         S::LagNegative => said(
@@ -1048,9 +1082,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::HopNotWhole => said(
             r#"each hop of num_neighbors is a whole number of neighbors, and one given is not"#,
         ),
-        S::HopNegative => {
-            said(r#"each hop of num_neighbors is a number of neighbors, and one given is negative"#)
-        }
+        S::HopNegative => said(
+            r#"each hop of num_neighbors is a number of neighbors, zero or more, and one given is {given!G}"#,
+        ),
         S::NeighborLookbackRange => {
             said(r#"a neighbor lookback is outside the supported time range"#)
         }
@@ -1114,11 +1148,17 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the query compares with a time past what a timestamp of nanoseconds holds, the years 1677 to 2262"#,
         ),
         S::FrameRowsDropped => said(r#"The graph was built without some of the rows: {summary}"#),
+        S::UndatedRowsUncounted => said(
+            "{table}: the rows with no {column} were left out and not counted, because the source cannot count rows with no value. Such rows count for no entity.",
+        ),
         S::TimestampFormatUnread => {
             said(r#"{column} cannot read {example!r} using timestamp format {format!r}."#)
         }
+        S::TimeNumberNoDate => said(
+            r#"{column} holds {example}, a whole number read as a date written {format}, but it names no date, so the run stopped. Correct the value, or leave it empty if the row has no date."#,
+        ),
         S::FrameTimeUnread => said(
-            r#"{column} contains values that do not read as a date. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
+            r#"{column} contains values that do not read as a date, such as {example!r}. Convert the column to timestamps using an explicit format; to discard invalid values, use the date parser's errors='coerce' option."#,
         ),
         S::FrameTimeEmpty => said(
             r#"{column}: none of its {rows} values read as a date. Supply timestamps or convert valid dates using an explicit format and timezone."#,
@@ -1151,14 +1191,43 @@ pub fn template(sentence: Sentence) -> Template {
         S::RelationshipTargetRepeated => said(
             "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
         ),
-        S::RelationshipUnlinked => said(
-            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. Fix these rows or explicitly allow them to remain unlinked. Unlinked rows contribute to no linked total.",
+        // One sentence for each count of one row, of several, or of none,
+        // so each reads in the right number.
+        S::UnlinkedRowsMissingOne => {
+            said("{source}: {missing:,} row has no value. This row counts for no entity.")
+        }
+        S::UnlinkedRowsMissingSeveral => {
+            said("{source}: {missing:,} rows have no value. These rows count for no entity.")
+        }
+        S::UnlinkedRowsUnmatchedOne => said(
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no entity.",
         ),
-        S::TargetPathIncomplete => said(
-            "The selected path from {table} to {entity} has {missing:,} missing or unmatched required links from {source} to {target} in the requested target windows. These links do not reach the entity. Repair missing parents or bridge entries before calculating complete totals.",
+        S::UnlinkedRowsUnmatchedSeveral => said(
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no entity.",
         ),
-        S::RelationshipUnlinkedAllowed => said(
-            "{source} has {missing:,} missing and {unmatched:,} unmatched keys for {target}. These rows remain unlinked and contribute to no linked total.",
+        S::UnlinkedRowsMissingOneUnmatchedOne => said(
+            "{source}: {missing:,} row has no value and {unmatched:,} row matches no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingOneUnmatchedSeveral => said(
+            "{source}: {missing:,} row has no value and {unmatched:,} rows match no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingSeveralUnmatchedOne => said(
+            "{source}: {missing:,} rows have no value and {unmatched:,} row matches no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsMissingSeveralUnmatchedSeveral => said(
+            "{source}: {missing:,} rows have no value and {unmatched:,} rows match no row of {target}. These rows count for no entity.",
+        ),
+        S::UnlinkedRowsUncounted => said(
+            "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no entity.",
+        ),
+        S::UnlinkedRowsUnmatchedOneGroup => said(
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no group.",
+        ),
+        S::UnlinkedRowsUnmatchedSeveralGroup => said(
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no group.",
+        ),
+        S::UnlinkedRowsUncountedGroup => said(
+            "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no group.",
         ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
@@ -1246,50 +1315,11 @@ pub fn template(sentence: Sentence) -> Template {
         S::NoUniqueForeignKey => said(
             r#"no single foreign key leads from a table the query aggregates to the entity table, so the query cannot be gathered"#,
         ),
-        S::RouteChosen => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
-        ),
-        S::RouteChosenMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To follow another, give the query via: {picks!R}. Naming a link as the entity, such as FOR EACH {last_link}, also chooses its last link."#,
-        ),
-        S::RouteSharedParent => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}."#,
-        ),
-        S::RouteSharedParentChosen => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}. To follow another, give the query via: {picks!R}."#,
-        ),
-        S::RouteBothWays => said(
-            r#"Table '{aggregated}' reaches table '{entity}' only by following links both ways, so the expression follows {chosen}, since {decided_by}: each '{entity}' row counts every '{aggregated}' row this route joins to it, once, so one '{aggregated}' row may count toward several '{entity}' rows. To keep this route however the schema grows, name its last link as the entity: FOR EACH {last_link}. Routes found: {routes!R}."#,
-        ),
-        S::RouteSharedParentMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by no route of foreign keys going only upward, so the expression follows {chosen}, which meets it at the shared parent table '{parent}', since {decided_by}: each '{entity}' row uses the '{aggregated}' rows of its '{parent}' row within the expression's window. Rows with the same parent and window use the same related rows. The entity's own dates do not define that window. {unlabelled:,} '{entity}' rows reach no '{parent}' row. Routes found: {routes!R}; and {more:,} more."#,
-        ),
-        S::RouteChosenSameLastLink => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
-        ),
-        S::RouteChosenSameLastLinkMany => said(
-            r#"Table '{aggregated}' reaches table '{entity}' by more than one route of foreign keys, and the expression follows {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. The routes differ only before their last link, {last_link}; to follow another, give the query via: {picks!R}."#,
-        ),
-        S::RouteLinkNotUsed => said(
-            r#"The entity names the link {link}, which points to table '{entity}', and the query reads nothing through it, so the link does not apply: the query is answered as FOR EACH {entity}.{key}."#,
-        ),
-        S::RouteLinkNotFollowed => said(
-            r#"The entity names the link {link}, from table '{linking}' to table '{entity}', and table '{aggregated}' reaches no row of '{linking}' by a route of foreign keys, so the link is not followed: the labels follow a route from '{aggregated}' to '{entity}', as for FOR EACH {entity}.{key}."#,
-        ),
-        S::ReferenceRouteChosen => said(
-            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}. To read it along another, give the query via: {picks!R}."#,
-        ),
-        S::ReferenceRouteChosenMany => said(
-            r#"Table '{home}' reaches table '{table}' by more than one route of foreign keys, and {column} is read along {chosen}, since {decided_by}. Routes found: {routes!R}; and {more:,} more. To read it along another, give the query via: {picks!R}."#,
-        ),
         S::ReferenceReadAsNow => said(
             r#"{column} is read on each '{home}' row as the '{table}' row it reaches is now, whatever the anchor time, so a value changed after it is seen. To read the value as it was, keep it on '{home}' itself."#,
         ),
         S::CompositeLinksRead => said(
-            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together; the schema's relationships list links of one column only, so these are not among them."#,
-        ),
-        S::CompositeLinkWhole => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} names one column of the primary key of {target_table!r}, which is {key!l}. {source_table!r} holds every column of that key by name, so the link is read as the whole key: {link}."#,
+            r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together."#,
         ),
         S::CompositeLinkTypes => said(
             r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier."#,
@@ -1304,7 +1334,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{column} is read as it is now, so a row whose value changed counts toward its new value at every past date; use a column of {child!r} to keep each of its rows' own value."#,
         ),
         S::ValuesNullsLeftOut => said(
-            r#"{rows:,} rows of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
+            r#"{rows:,} row(s) of {table!r} hold null in {column}, so they belong to no value of it and reach no entity."#,
         ),
         S::ValuesNearDuplicates => said(
             r#"Values of {column} that differ only by case or surrounding spaces are kept apart, each an entity of its own: {values!l}."#,
@@ -1312,20 +1342,17 @@ pub fn template(sentence: Sentence) -> Template {
         S::ValuesNearUnique => said(
             r#"Most values of {column} are held by one row of {table!r} each, so a prediction per value is nearly one per row; FOR EACH {table}.{key} predicts for each row."#,
         ),
-        S::ValuesMixedCondition => said(
-            r#"The entity filter tests {columns!a} with the value of {column} in one OR or NOT, so it is read at the value's level: a value is kept where some member row holds each condition on {columns!a} by the anchor time, and every member of a kept value counts. Join the conditions with AND to count only the members that hold them."#,
-        ),
-        S::ValuesListElements => {
-            said(r#"{column} holds lists, so each row counts toward each of its elements."#)
-        }
-        S::ValuesLinkToAValue => said(
-            r#"The link from {source} to {target} refers to a column that is not the key of {target_table!r}, so it goes through a table of the values the two hold: each {source_table!r} row reaches every {target_table!r} row holding its value, and one whose value no {target_table!r} row holds reaches none."#,
-        ),
         S::ValuesHopTaken => said(
             r#"The hop from each value of {column} to its rows is one of the {hops} hops the model is shown, so the neighborhood of {table!r} is one hop shallower than for a prediction per row."#,
         ),
         S::ValuesNeighborDropped => said(
             r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the hop from each value of {column} to its rows, and its last dropped to keep {hops} hops."#,
+        ),
+        S::GroupHopsTaken => said(
+            r#"The two hops from each group of {column} to the rows of {table!r} it counts are two of the {hops} hops the model is shown, so the neighborhood of those rows is shallower than for a prediction per row of {table!r}."#,
+        ),
+        S::GroupNeighborsDropped => said(
+            r#"num_neighbors {given!j} is read as {read!j}: its first entry is repeated for the two hops from each group of {column} to the rows of {table!r} it counts, and entries at its end are dropped to keep {hops} hops."#,
         ),
         S::ValuesAbsent => said(
             r#"The values {shown!l}{more} are not values of {column}: no row holds them. Replace or remove these values from {field}."#,
@@ -1392,6 +1419,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::AnchorAfterData => said(
             r#"Anchor timestamp '{anchor!t}' is after the latest timestamp '{latest!t}' in the data. Please make sure this is intended."#,
+        ),
+        S::LabelWindowAfterData => said(
+            r#"Labels at anchor timestamp '{anchor!t}' read a window that ends at '{end!t}', after the latest timestamp '{latest!t}' in the data. They count only the data up to then. Please make sure this is intended."#,
         ),
         S::BinaryTargetAsQuantity => said(
             r#"{table}.{column} holds two whole numbers, which is how a binary label is usually written, and this is being asked as a regression because that is what the column says it holds. If they are labels, say so on the column: schema[{table!r}][{column!r}].stype = 'categorical'."#,
@@ -1465,14 +1495,14 @@ pub fn template(sentence: Sentence) -> Template {
         S::FilterChoseExamples => said(
             r#"the entity filter {condition!r} selects the labelled examples the model learns from, and does not narrow the {entities} rows named for scoring. Those are scored as given, whether or not they satisfy it. Pass only indices that satisfy the condition if that is what you meant."#,
         ),
-        S::FilterReadAsCount => said(
-            r#"Table '{table}' can hold many rows for each '{home}'. Within the entity filter, {condition} is evaluated as {counted}, counting matching rows up to the anchor time."#,
-        ),
         S::ContextAnswersWindowed => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at the same moment, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
         ),
         S::ContextAnswersStatic => said(
             r#"{examples} of the rows sampled as context are the rows being scored, at one moment or another, carrying the value being asked for. Rows that carry the answer to the question being asked are not sent as context, so these do not go into it."#,
+        ),
+        S::TargetHidden => said(
+            r#"You are predicting {column}. The model is not shown that column, because it holds the answer. For the same reason it cannot follow the link from {table} to {linked}, so these predictions do not use data from {linked} through that link."#,
         ),
         S::NullKeysLeftOut => said(
             r#"{table}.{column} has no value in {rows:,} of the rows sampled, beside rows that do, so those rows were left out of the request: a row with no key cannot be told apart. Fill or drop them, or name a different primary key."#,
@@ -1733,7 +1763,7 @@ pub fn template(sentence: Sentence) -> Template {
             said(r#"this request carries a value that cannot be sent as JSON: {reason}"#)
         }
         S::ServingPastLimit => said(
-            r#"this request is {bytes:,} bytes once wrapped for serving endpoint {endpoint!r}, above the {limit:,} byte limit it accepts. Send fewer rows per call: a smaller num_context_samples, or fewer entities to score"#,
+            r#"this request is {bytes:,} bytes once wrapped for serving endpoint {endpoint!r}, above the {limit:,} byte limit it accepts, so it was not sent. Before wrapping, its tables take: {table_shares!R}. Send fewer rows per call: a smaller num_context_samples, or fewer entities to score"#,
         ),
         S::ServingNotJson => {
             said(r#"serving endpoint {endpoint!r} answered with a response that is not JSON"#)

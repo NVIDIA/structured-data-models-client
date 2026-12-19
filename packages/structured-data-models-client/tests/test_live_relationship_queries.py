@@ -135,7 +135,10 @@ def test_relationship_request_returns_each_scored_id(
         asked = [23, 0, 12]
         with described(source, data, options, tmp_path) as schema:
             request = PredictiveQuery(
-                DATES, schema, via=[f'Sales.{scenario}']
+                DATES.replace(
+                    'Sales.Amount', f'Sales.{scenario} -> Sales.Amount'
+                ),
+                schema,
             ).materialize(
                 indices=asked,
                 model=KumoRelational(),

@@ -79,18 +79,21 @@ fn unhex(hex: &str) -> Option<String> {
 
 /// The columns a folded name was made of, where it was made of their
 /// names ([`folded_key`]); none for a digest or any other name.
-fn folded_columns(name: &str) -> Option<Vec<String>> {
+fn folded_parts(name: &str) -> Option<Vec<String>> {
     let rest = name.strip_prefix(FOLDED_PREFIX)?;
-    let parts: Option<Vec<String>> = rest
-        .split('_')
+    rest.split('_')
         .map(|part| {
             if part.is_empty() || part.len() % 2 != 0 {
                 return None;
             }
             unhex(part)
         })
-        .collect();
-    parts.filter(|p| p.len() > 1)
+        .collect()
+}
+
+/// [`folded_parts`] of a key of several columns.
+fn folded_columns(name: &str) -> Option<Vec<String>> {
+    folded_parts(name).filter(|p| p.len() > 1)
 }
 
 /// The prefix of a table of values' name.
@@ -115,6 +118,104 @@ pub fn value_table_parts(name: &str) -> Option<(String, String)> {
     let hex = name.strip_prefix(VALUE_TABLE_PREFIX)?;
     let (table, column) = hex.split_once('_')?;
     Some((unhex(table)?, unhex(column)?))
+}
+
+/// The prefix of the table of a group across tables: one row for each
+/// combination of its parts' values some row of the summed table reaches.
+const GROUP_TABLE_PREFIX: &str = "__kumo_groups_";
+/// The prefix of a group's membership table: one row for each row of the
+/// summed table and group it counts for.
+const MEMBER_TABLE_PREFIX: &str = "__kumo_members_";
+
+/// The membership table's key: each row's number.
+pub const MEMBER_KEY: &str = "__kumo_member";
+/// The membership table's column holding the summed row's key.
+pub const MEMBER_ROW: &str = "__kumo_member_row";
+/// The membership table's column holding the group's key.
+pub const MEMBER_GROUP: &str = "__kumo_member_group";
+
+/// `parts`, each `(table, column)`, written as a group table's name ends.
+fn group_name(prefix: &str, parts: &[(String, String)]) -> String {
+    let written: Vec<String> = parts
+        .iter()
+        .map(|(table, column)| format!("{}_{}", hex(table), hex(column)))
+        .collect();
+    format!("{prefix}{}", written.join("_"))
+}
+
+/// The table of the group whose parts are `parts`, each `(table, column)`,
+/// in the order the query writes them: the prefix, then the hexadecimal of
+/// each name's UTF-8, joined by `_`.
+pub fn group_table(parts: &[(String, String)]) -> String {
+    group_name(GROUP_TABLE_PREFIX, parts)
+}
+
+/// The membership table of the group whose parts are `parts`.
+pub fn member_table(parts: &[(String, String)]) -> String {
+    group_name(MEMBER_TABLE_PREFIX, parts)
+}
+
+/// The parts a name made by [`group_name`] with `prefix` was made of.
+fn group_name_parts(name: &str, prefix: &str) -> Option<Vec<(String, String)>> {
+    let hex: Vec<&str> = name.strip_prefix(prefix)?.split('_').collect();
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.chunks(2)
+        .map(|pair| Some((unhex(pair[0])?, unhex(pair[1])?)))
+        .collect()
+}
+
+/// The parts of the group whose table is `name` ([`group_table`]).
+pub fn group_table_parts(name: &str) -> Option<Vec<(String, String)>> {
+    group_name_parts(name, GROUP_TABLE_PREFIX)
+}
+
+/// Whether `name` names a table the core makes for a query: a table of
+/// values, a group's table or its membership table.
+pub fn is_core_table(name: &str) -> bool {
+    is_value_table(name)
+        || group_table_parts(name).is_some()
+        || group_name_parts(name, MEMBER_TABLE_PREFIX).is_some()
+}
+
+/// The names a group's table gives its parts' columns: each column's
+/// name, followed by `_` and its place in the group, from 1, where two
+/// parts share it.
+pub fn group_key_parts(parts: &[(String, String)]) -> Vec<String> {
+    parts
+        .iter()
+        .enumerate()
+        .map(|(at, (_, column))| {
+            if parts.iter().filter(|(_, c)| c == column).count() > 1 {
+                format!("{column}_{}", at + 1)
+            } else {
+                column.clone()
+            }
+        })
+        .collect()
+}
+
+/// The key of a group's table: its one part's column, or its parts'
+/// columns folded as a key of several columns is.
+pub fn group_key(parts: &[(String, String)]) -> String {
+    match group_key_parts(parts).as_slice() {
+        [one] => one.clone(),
+        several => folded_key(several),
+    }
+}
+
+/// A group as a message names it: `t.c` for one part, `(t.c, u.d)` for
+/// several, in the order the query writes them.
+pub fn group_shown(parts: &[(String, String)]) -> String {
+    let written: Vec<String> = parts
+        .iter()
+        .map(|(table, column)| format!("{table}.{column}"))
+        .collect();
+    match written.as_slice() {
+        [one] => one.clone(),
+        several => columns_text(several),
+    }
 }
 
 /// The prefix of a table's hidden time column.
@@ -198,6 +299,9 @@ const ENTITY_REFERENCE: &str = "__kumo_entity_ref";
 /// The prefix of the copy of a table's key a request writes where that key
 /// is also the table's link to another (a one-to-one extension table).
 const LINK_COPY: &str = "__kumo_link_";
+/// The prefix of the column a request writes on a table of values holding
+/// a grouping column's values as a feature ([`group_attribute`]).
+const GROUP_ATTRIBUTE: &str = "__kumo_group_";
 /// The names the wire gives its own columns, which a column of the data
 /// may not take (the client's `_RESERVED`).
 pub const WIRE_RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
@@ -217,6 +321,13 @@ pub fn is_entity_reference(name: &str) -> bool {
 /// its table's link to another.
 pub fn link_copy(column: &str) -> String {
     format!("{LINK_COPY}{column}")
+}
+
+/// The column a request writes on a table of values for its grouping
+/// column `column`: the same values as the table's key, which is sent as an
+/// identifier only, as a feature of the column's own semantic type.
+pub fn group_attribute(column: &str) -> String {
+    format!("{GROUP_ATTRIBUTE}{column}")
 }
 
 // --- Read: the provider protocol -------------------------------------------
@@ -241,6 +352,10 @@ pub enum Hidden {
     FoldedKey(Vec<String>),
     /// A table of the values of `table.column` ([`value_table`]).
     ValueTable { table: String, column: String },
+    /// The table of a group across tables, by its parts ([`group_table`]).
+    GroupTable(Vec<(String, String)>),
+    /// A group's membership table, by the group's parts ([`member_table`]).
+    MemberTable(Vec<(String, String)>),
     /// A column read along a reference's path ([`reference_column`]).
     Reference { index: usize, column: String },
     /// A lagged target ([`lag`]).
@@ -261,6 +376,12 @@ pub fn decode(name: &str) -> Option<Hidden> {
     }
     if let Some((table, column)) = value_table_parts(name) {
         return Some(Hidden::ValueTable { table, column });
+    }
+    if let Some(parts) = group_table_parts(name) {
+        return Some(Hidden::GroupTable(parts));
+    }
+    if let Some(parts) = group_name_parts(name, MEMBER_TABLE_PREFIX) {
+        return Some(Hidden::MemberTable(parts));
     }
     if let Some(written) = derived_time_parts(name) {
         return Some(Hidden::DerivedTime(written));
@@ -289,9 +410,13 @@ pub fn decode(name: &str) -> Option<Hidden> {
 /// A table as a message names it: a table of values as the values of the
 /// column it holds, never by its internal name; any other as itself.
 pub fn shown_table(name: &str) -> String {
-    match value_table_parts(name) {
-        Some((table, column)) => format!("values of {table}.{column}"),
-        None => name.to_owned(),
+    match decode(name) {
+        Some(Hidden::ValueTable { table, column }) => format!("values of {table}.{column}"),
+        Some(Hidden::GroupTable(parts)) => format!("groups of {}", group_shown(&parts)),
+        Some(Hidden::MemberTable(parts)) => {
+            format!("members of the groups of {}", group_shown(&parts))
+        }
+        _ => name.to_owned(),
     }
 }
 
@@ -308,14 +433,54 @@ pub fn columns_text<S: AsRef<str>>(columns: &[S]) -> String {
 }
 
 /// `text` with every hidden name it holds written as the caller's, so no
-/// message shows one: each table of values as [`shown_table`] writes it,
-/// and its key column (`<table of values>.<column>`) as the column it
-/// holds the values of; then each folded key as its columns, `(a, b)`
+/// message shows one: each table of values, and each group's two tables,
+/// as [`shown_table`] writes it, and its key column (`<table of
+/// values>.<column>`) as the column it holds the values of, a group's as
+/// the group; then each folded key as its columns, `(a, b)`
 /// (`composite-keys.md`, point 10), so a table of values over a folded
-/// key reads `t.(a, b)`. A folded key named by its digest is shown as it
-/// is.
+/// key reads `t.(a, b)`, and a key of one column as that column
+/// (`date-keys.md`). A folded key named by its digest is shown as it is.
 pub fn shown(text: &str) -> String {
-    folded_keys_shown(&value_tables_shown(&derived_times_shown(text)))
+    folded_keys_shown(&value_tables_shown(&group_tables_shown(
+        &derived_times_shown(text),
+    )))
+}
+
+/// `text` with each group's table and membership table written as
+/// [`shown_table`] writes them, and a group's key (`<table>.<key>`) as
+/// the group ([`group_shown`]).
+fn group_tables_shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, prefix)) = [GROUP_TABLE_PREFIX, MEMBER_TABLE_PREFIX]
+        .iter()
+        .filter_map(|prefix| rest.find(prefix).map(|at| (at, prefix.len())))
+        .min()
+    {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = prefix
+            + tail[prefix..]
+                .find(|c: char| !(c.is_ascii_hexdigit() || c == '_'))
+                .unwrap_or(tail.len() - prefix);
+        let name = &tail[..end];
+        rest = &tail[end..];
+        match decode(name) {
+            Some(Hidden::GroupTable(parts)) => {
+                match rest.strip_prefix(&format!(".{}", group_key(&parts))) {
+                    Some(after) => {
+                        out.push_str(&group_shown(&parts));
+                        rest = after;
+                    }
+                    None => out.push_str(&shown_table(name)),
+                }
+            }
+            Some(Hidden::MemberTable(_)) => out.push_str(&shown_table(name)),
+            _ => out.push_str(name),
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `text` with each hidden time column ([`derived_time`]) written as the
@@ -382,9 +547,13 @@ fn folded_keys_shown(text: &str) -> String {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .map_or(after.len(), |e| e + FOLDED_PREFIX.len());
         let name = after[..end].trim_end_matches('_');
-        match folded_columns(name) {
+        match folded_parts(name) {
             Some(columns) => {
-                out.push_str(&columns_text(&columns));
+                // A key folded alone reads as its column (`date-keys.md`).
+                match columns.as_slice() {
+                    [column] => out.push_str(column),
+                    _ => out.push_str(&columns_text(&columns)),
+                }
                 rest = &after[name.len()..];
             }
             None => {
@@ -493,6 +662,22 @@ mod tests {
         assert_eq!(shown(&digest), digest);
     }
 
+    /// A message shows a key of one column, folded alone as a date key is,
+    /// as that column.
+    ///
+    /// Assumptions:
+    /// - The folded name is made of the column's own name, not a digest.
+    #[test]
+    fn a_message_shows_a_folded_key_of_one_column_as_that_column() {
+        let name = folded_key(&["snapshot".into()]);
+        assert_eq!(
+            shown(&format!(
+                "No link of the schema joins balances.{name} and events.event_id."
+            )),
+            "No link of the schema joins balances.snapshot and events.event_id."
+        );
+    }
+
     #[test]
     fn a_refusal_of_the_callers_reserved_name_shows_it_as_written() {
         let name = folded_key(&["a".into(), "b".into()]);
@@ -509,6 +694,61 @@ mod tests {
         let table = value_table("lines", &key);
         assert_eq!(shown(&format!("'{table}'")), "'values of lines.(a, b)'");
         assert_eq!(shown(&format!("'{table}.{key}'")), "'lines.(a, b)'");
+    }
+
+    /// The two tables of a group across tables read back as the group's
+    /// parts; a message shows the group's table and its key as the group,
+    /// its membership table by the group.
+    ///
+    /// Assumptions:
+    /// - Two parts, the customer's gender and the promotion's ID, whose
+    ///   key is their columns folded.
+    #[test]
+    fn a_group_s_tables_read_back_as_its_parts() {
+        let parts = vec![
+            ("customers".to_owned(), "gender".to_owned()),
+            ("promotions".to_owned(), "promotion_id".to_owned()),
+        ];
+        let (table, members) = (group_table(&parts), member_table(&parts));
+        assert_eq!(decode(&table), Some(Hidden::GroupTable(parts.clone())));
+        assert_eq!(decode(&members), Some(Hidden::MemberTable(parts.clone())));
+        assert!(is_core_table(&table) && is_core_table(&members));
+        assert!(!is_core_table("customers"));
+        let key = group_key(&parts);
+        assert_eq!(key, folded_key(&texts(&["gender", "promotion_id"])));
+        assert_eq!(
+            shown(&format!(
+                "You are predicting for each value of {table}.{key}."
+            )),
+            "You are predicting for each value of (customers.gender, promotions.promotion_id)."
+        );
+        assert_eq!(
+            shown(&format!("'{table}' and '{members}'")),
+            "'groups of (customers.gender, promotions.promotion_id)' and 'members of the \
+             groups of (customers.gender, promotions.promotion_id)'"
+        );
+    }
+
+    /// A group's parts are held under their columns' names, each followed
+    /// by its place where two parts share a name; a group of one part is
+    /// keyed by its column and shown as it.
+    ///
+    /// Assumptions:
+    /// - Customers and stores each have a `name`.
+    #[test]
+    fn a_group_s_parts_sharing_a_name_take_their_places() {
+        let parts = vec![
+            ("customers".to_owned(), "name".to_owned()),
+            ("stores".to_owned(), "name".to_owned()),
+            ("stores".to_owned(), "city".to_owned()),
+        ];
+        assert_eq!(group_key_parts(&parts), ["name_1", "name_2", "city"]);
+        let one = vec![("customers".to_owned(), "gender".to_owned())];
+        assert_eq!(group_key(&one), "gender");
+        assert_eq!(
+            shown(&format!("{}.gender", group_table(&one))),
+            "customers.gender"
+        );
     }
 
     #[test]

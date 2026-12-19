@@ -44,22 +44,51 @@ pub(super) type TotalKey = (labels::Aggregation, Option<String>, Option<Offset>,
 /// Whether `fetch`'s route is read in one statement: the run's source
 /// declares join path reads, the run reads no frames, and no table of the
 /// route is one the run holds (answered in memory, a step at a time), one
-/// whose time the run derives (a column no source holds), or one whose
-/// key of several columns the run folds.
-pub(super) fn in_one(asker: &Asker, times: &Times, fetch: &Fetch<'_>) -> Result<bool, CoreError> {
-    if times.frames.is_some() || fetch.timed_hops() || !asker.capabilities()?.join_paths {
+/// whose time the run derives (a column no source holds), or one whose rows
+/// the run leaves out in part (a repeated key's later rows, or rows with no
+/// date, a step at a time); nor where it joins on a column the run folds
+/// from several, or aggregates a table folding one. A table of the route
+/// whose schema did not count its rows with no date is counted first, once
+/// a run ([`Asker::count_undated`]); but the aggregated table windowed by
+/// its own time, which no such row enters.
+pub(super) async fn in_one(
+    asker: &Asker,
+    times: &Times,
+    fetch: &Fetch<'_>,
+) -> Result<bool, CoreError> {
+    if times.frames.is_some() || !asker.capabilities()?.join_paths {
         return Ok(false);
     }
     let hops = fetch.hops()?;
-    let mut tables = hops
+    let tables = hops
         .iter()
-        .filter_map(|hop| hop.read.as_ref())
-        .map(|read| &read.table.source)
+        .map(|hop| &hop.read.table.source)
         .chain([&fetch.table.source]);
-    Ok(!tables
+    let joins_folded = hops.iter().any(|hop| {
+        let table = &hop.read.table.source;
+        asker.folds_column(table, &hop.read.from) || asker.folds_column(table, &hop.to)
+    });
+    if tables
         .clone()
         .any(|table| asker.holds(table) || asker.derives(table))
-        && !asker.folds_any(&mut tables))
+        || joins_folded
+        || asker.folds_any(std::iter::once(&fetch.table.source))
+    {
+        return Ok(false);
+    }
+    let later = fetch.table.time_column != fetch.tables[0].time_column;
+    for table in hops
+        .iter()
+        .map(|hop| &hop.read.table.source)
+        .chain(later.then_some(&fetch.table.source))
+    {
+        // Rows with no date no declared filter could count may be left out:
+        // read a step at a time.
+        if asker.count_undated(table).await?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(!tables.clone().any(|table| asker.drops_rows(table)))
 }
 
 /// The key of `windowed`'s answer where the source sums it exactly
@@ -130,15 +159,12 @@ fn path_read(
     ends: Vec<i64>,
 ) -> Result<PathRead, CoreError> {
     let hops = fetch.hops()?;
-    let read: Vec<_> = hops
-        .iter()
-        .filter_map(|hop| hop.read.as_ref().map(|read| (hop, read)))
-        .collect();
+    let read: Vec<_> = hops.iter().map(|hop| (hop, &hop.read)).collect();
     let climb = read.iter().filter(|(hop, _)| hop.climbing).count();
     let key = fetch.joined(0, true)?;
     let (first, column) = match read.first() {
         Some((_, read)) => (read.table, read.from.as_str()),
-        None => (fetch.table, key.as_str()),
+        None => (&*fetch.table, key.as_str()),
     };
     let bounded = starts.is_some();
     let mut times = vec![(SEED_END, ends)];
@@ -157,7 +183,7 @@ fn path_read(
         climb: u32::try_from(climb).map_err(|_| internal("a route climbs past 32 bits"))?,
         table: fetch.table.source.clone(),
         key,
-        window: sample::window(fetch.table, bounded)?,
+        window: sample::window(&fetch.table, bounded)?,
     })
 }
 
@@ -194,7 +220,7 @@ pub(super) async fn total(
             column: windowed.column.clone(),
         },
     };
-    let request = times.windowed(asker, fetch.table, request).await?;
+    let request = times.windowed(asker, &fetch.table, request).await?;
     let answer = one_batch(&ask(asker, request).await?)?;
     let [batch, group, count, high, low, value] = [
         BATCH_COLUMN,

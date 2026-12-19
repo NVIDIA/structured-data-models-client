@@ -677,7 +677,13 @@ async fn run(
         ends: &right,
     };
     let values = label_values(named(&events, &call.amount_column)?)?;
-    let total = labels::fold(labels::Aggregation::Sum, &groups, &values, bounds, None)?;
+    let total = labels::fold(
+        labels::Aggregation::Sum,
+        &groups,
+        &values,
+        bounds,
+        labels::Kept::Every,
+    )?;
     let missing_values = labels::Values::Int(match &values {
         labels::Values::Float(values) => values
             .iter()
@@ -698,7 +704,7 @@ async fn run(
         &groups,
         &missing_values,
         bounds,
-        None,
+        labels::Kept::Every,
     )?;
     let mut kept = Vec::new();
     let mut incomplete = 0;

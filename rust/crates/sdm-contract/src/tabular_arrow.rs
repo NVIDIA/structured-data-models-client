@@ -125,19 +125,14 @@ mod tests {
 
     #[test]
     fn arrow_materialization_retains_query_selectors_and_accepts_plain_text() {
-        for query in [
-            json!("PREDICT data.y FOR EACH data.id"),
-            json!({"text": "PREDICT data.y FOR EACH data.id", "via": ["data.id"]}),
-            json!({"text": "PREDICT data.y FOR EACH data.id", "window_on": "typo"}),
-        ] {
-            let input = json!({
-                "schema": {"tables": [], "links": []},
-                "query": query,
-                "indices": [],
-                "num_context_samples": null,
-            });
-            let read: ArrowMaterialize = serde_json::from_value(input).unwrap();
-            assert_eq!(serde_json::to_value(read).unwrap()["query"], query);
-        }
+        let query = json!("PREDICT data.y FOR EACH data.id");
+        let input = json!({
+            "schema": {"tables": [], "links": []},
+            "query": query,
+            "indices": [],
+            "num_context_samples": null,
+        });
+        let read: ArrowMaterialize = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap()["query"], query);
     }
 }

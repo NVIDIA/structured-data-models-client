@@ -258,6 +258,17 @@ impl DataAccess {
                 "a grouped or masked relation was asked of a provider that reads none",
             ));
         }
+        // A group's membership relation, likewise.
+        if !self.capabilities.group_memberships
+            && request
+                .relations()
+                .iter()
+                .any(|(_, r)| r.membership.is_some())
+        {
+            return Err(crate::run::internal(
+                "a membership relation was asked of a provider that reads none",
+            ));
+        }
         // A derived relation only of a provider declaring it reads one,
         // whichever way the request is answered (contract v28).
         for (field, relation) in request.relations() {

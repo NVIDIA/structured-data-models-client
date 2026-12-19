@@ -27,8 +27,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -43,7 +44,7 @@ from generated_cases import ANCHOR, Case, cases
 from generated_refusals import entry
 from generated_sources import arrow, opened, stored
 
-from sdm_client import KumoRelational, PredictiveQuery, Schema
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 
 SAVED = Path(__file__).parent / 'data' / 'generated_cases'
@@ -85,6 +86,22 @@ class Known:
     applies: Callable[[Case], bool]
     why: str
     refused: Callable[[str], bool] = lambda reason: False
+
+
+#: A report of a link's rows that reach no parent: the child, its rows
+#: with no value, and its rows matching no row of the parent. Each count
+#: is said only where it is not 0; the parent only with the unmatched.
+UNLINKED = re.compile(
+    r'\[UNLINKED_ROWS\] (?P<child>.+?): '
+    r'(?:(?P<missing>[\d,]+) rows? (?:has|have) no value)?(?: and )?'
+    r'(?:(?P<unmatched>[\d,]+) rows? match(?:es)? no row of (?P<parent>.+?))?'
+    r'\. (?:This row counts|These rows count) for no entity\.'
+)
+
+
+def _count(said: str | None) -> int:
+    """A count as the report writes it, or 0 where it says none."""
+    return int(said.replace(',', '')) if said else 0
 
 
 #: What the generator found and is not fixed yet; the first entry that
@@ -145,9 +162,9 @@ def run(case: Case, scratch: Path, source: str | None = None) -> Outcome:
                 }
                 if grown.candidates is not None:
                     options['candidates'] = grown.candidates
-                request = PredictiveQuery(
-                    case.query, schema, via=case.via
-                ).materialize(**options)
+                request = PredictiveQuery(case.query, schema).materialize(
+                    **options
+                )
         except StructuredDataError as error:
             return Outcome(None, error, [str(w.message) for w in caught])
     return Outcome(request, None, [str(w.message) for w in caught])
@@ -213,6 +230,22 @@ def judge(case: Case, outcome: Outcome) -> list[str]:
         return problems
     if expected is None:
         return [*problems, f'answered where the oracle refuses: {reason}']
+    reported = {}
+    for said in outcome.said:
+        for found in UNLINKED.finditer(said):
+            reported[(found['child'], found['parent'])] = (
+                _count(found['missing']),
+                _count(found['unmatched']),
+            )
+    # The report names the parent only where some row matches none of it.
+    want_reports = {
+        (child, parent if unmatched else None): (missing, unmatched)
+        for (child, parent), (missing, unmatched) in oracle.unlinked(
+            looked, expected
+        ).items()
+    }
+    if reported != want_reports:
+        problems.append(f'reports {reported}, the oracle counts {want_reports}')
     request = outcome.request
     parts = request.parts or (request,)
     kinds = {part.task.kind for part in parts}
@@ -305,6 +338,12 @@ def _context(
 def test_a_generated_case_is_answered_as_the_oracle_says(
     case: Case, tmp_path: Path
 ):
+    """Each case is answered as the oracle says, its unlinked rows reported
+    as the oracle counts them, or refused as the register allows.
+
+    Assumptions:
+    - The case runs on the source it names.
+    """
     outcome = run(case, tmp_path)
     problems = judge(case, outcome)
     route = ''
@@ -334,7 +373,11 @@ def test_a_generated_case_is_answered_as_the_oracle_says(
 )
 def test_complete_and_incomplete_paths_on_a_partial_source(case, tmp_path):
     """Scan fallback with partial filter support, shuffled batches and
-    extra source rows: the same independent expected labels/refusals."""
+    extra source rows: the same independent expected labels/refusals.
+
+    Assumptions:
+    - The partner source declares `IN` and `COMPARE` and applies neither.
+    """
     case = replace(case, source='partner')
     problems = judge(case, run(case, tmp_path))
     assert not problems, f'{case.query}: ' + '; '.join(problems)
@@ -354,6 +397,20 @@ def _typed(value: Any) -> Any:
     return {'type': oracle._kind(value), 'value': value}
 
 
+def _saved_link(link: Relationship) -> list[Any]:
+    """A link as its file holds it: `[source_table, source_column,
+    target_table, target_column]`, or for a link of several columns
+    `[source_table, {source: target, ...}, target_table]`."""
+    if isinstance(link.source_column, Mapping):
+        return [link.source_table, dict(link.source_column), link.target_table]
+    return [
+        link.source_table,
+        link.source_column,
+        link.target_table,
+        link.target_column,
+    ]
+
+
 def _saved_input(case: Case) -> dict[str, Any]:
     grown = case.grown
     out: dict[str, Any] = {
@@ -362,13 +419,11 @@ def _saved_input(case: Case) -> dict[str, Any]:
         'settings': {k: str(v) for k, v in case.settings().items()},
         'tables': sorted(grown.tables),
         'keys': {
-            t: k if isinstance(k, list) else [k] for t, k in grown.keys.items()
+            t: list(k) if isinstance(k, tuple) else [k]
+            for t, k in grown.keys.items()
         },
         'times': grown.times,
-        'links': [
-            [r.source_table, r.source_column, r.target_table, r.target_column]
-            for r in grown.links
-        ],
+        'links': [_saved_link(r) for r in grown.links],
         'stypes': [[t, c, s] for (t, c), s in grown.stypes.items()],
         'indices': [_typed(i) for i in grown.indices],
         'candidates': None
@@ -377,8 +432,6 @@ def _saved_input(case: Case) -> dict[str, Any]:
         'anchor_time': str(PREDICT_AT.date()),
         'context_anchor_time': str(CONTEXT_AT.date()),
     }
-    if case.via:
-        out['via'] = case.via
     return out
 
 
@@ -514,7 +567,7 @@ def test_saved_cases_keep_distinct_inputs(changed):
         )
     else:
         options = {
-            'keys': {**grown.keys, 'facts': ['fid', 'flag']},
+            'keys': {**grown.keys, 'facts': ('fid', 'flag')},
             'times': {},
             'links': grown.links[:-1],
             'stypes': {('facts', 'value'): 'categorical'},
@@ -553,7 +606,11 @@ def test_a_saved_case_is_the_generated_one(case: Case, tmp_path: Path):
     Java replays the cases Python runs: `<stem>.json`, the case's name,
     what to ask and what the answer must be, and `<stem>.arrows`, its
     tables (`stem`: a case's name is too long for a file name on
-    Windows)."""
+    Windows).
+
+    Assumptions:
+    - The answer is read on frames, and judged as the generated case is.
+    """
     data, spans = tables_bytes(case)
     held = saved(case, tmp_path)
     held['spans'] = spans

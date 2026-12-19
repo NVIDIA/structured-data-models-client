@@ -10,36 +10,27 @@
 //! reads it to check what a model is asked and to gather. Like the graph, it
 //! never crosses the wire and carries no serialized form.
 
-use crate::CoreWarning;
 use crate::graph::GraphLink;
 use crate::ops::ColumnRef;
+use crate::pql::{HopKey, JoinHop};
 
-/// A checked query's plan: the path each aggregation follows, the tables of
-/// values it is answered with, and what a run that gathers labels says and
-/// chooses about the paths.
+/// A checked query's plan: the path each aggregation follows, and the
+/// tables of values it is answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// The path each aggregated table follows to the table it is aggregated
-    /// for, one for each pair of the two, in the order the query names the
-    /// aggregations, outer first: the first the rules that need no data
-    /// give, until a run that reads the data chooses another.
+    /// The path of each join node's hops, once for each distinct hops, in
+    /// the order the query names the aggregations, outer first; then each
+    /// segment a window counted on another table adds.
     pub paths: Vec<JoinPath>,
     /// The tables of a column's values the query is answered with.
     pub tables: Vec<QueryTable>,
-    /// Where the entity names a link that an aggregation does not follow,
-    /// the warning a run that gathers labels gives for each such
-    /// aggregation.
-    pub link_warnings: Vec<CoreWarning>,
-    /// For each pair whose aggregated table reaches the other by more than
-    /// one path, or by a path that walks a link down, every path found.
-    pub choices: Vec<Choice>,
     /// Each column of another table the query reads outside an
-    /// aggregation's own rows, one for each pair of the table it is read
-    /// on and the table holding it, in the order the query names them
+    /// aggregation's own rows, one for each table it is read on, table
+    /// holding it and join's hops, in the order the query names them
     /// (`data-model-design.md`, 2.5).
     pub references: Vec<Reference>,
-    /// The clock of each windowed aggregation of the target, in the order
-    /// the query names them (`window-clock.md`).
+    /// The clock of each windowed aggregation whose date is not its own
+    /// row's, as its `ON` names it, in the order the query names them.
     pub clocks: Vec<Clock>,
 }
 
@@ -51,9 +42,9 @@ pub struct Clock {
     /// The aggregated table the query names.
     pub table: String,
     /// The table whose rows the window counts: the aggregated table, or
-    /// the last table its path reaches going down from the entity.
+    /// the table on its route whose date `ON` names.
     pub counted: String,
-    /// The table holding the clock, as the caller names it.
+    /// The table holding the date.
     pub timed: String,
     /// The time `counted` is read by, written as a time column is
     /// (`order_id.order_date`); none where it is `counted`'s own.
@@ -61,27 +52,6 @@ pub struct Clock {
     /// The aggregated table's key, by which each of its rows counts once
     /// where the window counts another table's rows.
     pub key: Vec<String>,
-}
-
-/// Why a window has no clock (`window-clock.md`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoClock {
-    /// No table on the path has a time.
-    None,
-    /// Several do; `window_on` picks one.
-    Several { candidates: Vec<String> },
-    /// `window_on` names no table on the path with a time.
-    NotACandidate {
-        asked: String,
-        candidates: Vec<String>,
-    },
-    /// The clock picked is not reached going up from the counted rows.
-    NotUpward {
-        timed: String,
-        candidates: Vec<String>,
-    },
-    /// The counted rows have a time of their own, and another is picked.
-    OwnTimeElsewhere { counted: String, timed: String },
 }
 
 impl Plan {
@@ -92,29 +62,24 @@ impl Plan {
             .find(|p| p.start == start && p.goal == goal)
     }
 
-    /// The reference read on the rows of `home` for a column of `table`,
-    /// and its place among [`Plan::references`].
-    pub fn reference(&self, home: &str, table: &str) -> Option<(usize, &Reference)> {
+    /// The path a join node's `hops` make; none where the plan holds none.
+    pub fn route(&self, hops: &[JoinHop]) -> Option<&JoinPath> {
+        self.paths.iter().find(|p| p.hops() == hops)
+    }
+
+    /// The reference read on the rows of `home` for a column of `table`
+    /// along `hops`, and its place among [`Plan::references`].
+    pub fn reference(
+        &self,
+        home: &str,
+        table: &str,
+        hops: &[JoinHop],
+    ) -> Option<(usize, &Reference)> {
         self.references
             .iter()
             .enumerate()
-            .find(|(_, r)| r.home == home && r.table == table)
+            .find(|(_, r)| r.home == home && r.table == table && r.hops == hops)
     }
-}
-
-/// How a column of another table is read on the rows of the table it is
-/// asked of (`data-model-design.md`, 2.1 and 2.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Use {
-    /// Every step of the path reaches at most one row: up a link (not
-    /// through a table of values), or down a link to a child whose key it
-    /// is (a one-to-one table); so the column has one value, null where a
-    /// link on the way is null or dangling.
-    Read,
-    /// The path walks a link down to a child not keyed by it, or through
-    /// a table of values: a row may reach many, so the column has no one
-    /// value; read as whether some row reached meets a condition.
-    Exists,
 }
 
 /// A column of `table` read on the rows of `home`: the aggregated table,
@@ -123,54 +88,16 @@ pub enum Use {
 pub struct Reference {
     pub home: String,
     pub table: String,
-    /// The path from `home` to `table`, chosen by the rules that read the
-    /// schema alone; where the two are an aggregation's pair, the path
-    /// the aggregation follows.
+    /// The hops of the column's join, from the table it is read on; none
+    /// for an aggregated table's own column read from the rows its clock
+    /// counts.
+    pub hops: Vec<JoinHop>,
+    /// The path from `home` to `table`: the hops, read from `home`; where a
+    /// window counts another table's rows, its path from them first.
     pub path: JoinPath,
-    pub uses: Use,
     /// The columns of `table` the query reads through it, in the order it
     /// names them.
     pub columns: Vec<String>,
-    /// Every path of the kind chosen, in the order the rules put them,
-    /// which a warning lists where there is more than one.
-    pub found: Vec<JoinPath>,
-}
-
-impl Use {
-    /// How a column at the end of `path` is read: one value where every
-    /// step reaches at most one row, a step up a link (not into a table of
-    /// values) or down a link to a child keyed by it.
-    pub fn of(path: &JoinPath) -> Use {
-        if path
-            .steps
-            .iter()
-            .all(|s| (s.up && !s.through_values) || (!s.up && s.keyed))
-        {
-            Use::Read
-        } else {
-            Use::Exists
-        }
-    }
-}
-
-/// The paths between one pair of tables a run chooses among, in the order
-/// the rules that need no data put them: the first is the one the plan
-/// holds until a run chooses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    pub paths: Vec<JoinPath>,
-}
-
-/// What a run chose for one [`Choice`]: the path the plan held, the one it
-/// follows instead, and the warning that says so, given at once or, for a
-/// path through a shared parent, once the labels are read and how many
-/// entities reach no parent is known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Decision {
-    pub validated: PathKey,
-    pub chosen: JoinPath,
-    pub warning: CoreWarning,
-    pub after_labels: bool,
 }
 
 /// The path an aggregated table's rows follow to another table's: its
@@ -191,10 +118,6 @@ pub struct PathStep {
     /// Whether the step walks the link up, from the child to the parent;
     /// down otherwise.
     pub up: bool,
-    /// Whether the step goes up into a table of values and the next goes
-    /// straight down out of it: the two count as one step, as the link to a
-    /// repeated column they stand for is one link.
-    pub through_values: bool,
     /// Whether the step, walked down, reaches at most one child row: the
     /// link's child columns are the child table's whole key (a one-to-one
     /// table). Never set on a step walked up.
@@ -218,33 +141,17 @@ pub type PathKey = (Vec<GraphLink>, Vec<bool>);
 
 impl JoinPath {
     /// The path of `links` walked from `start` to `goal`, `up` saying how
-    /// each is walked and `values` which tables are tables of values.
-    pub fn new(
-        start: &str,
-        goal: &str,
-        links: Vec<GraphLink>,
-        up: Vec<bool>,
-        values: &dyn Fn(&str) -> bool,
-    ) -> JoinPath {
-        let through: Vec<bool> = (0..links.len())
-            .map(|at| {
-                up[at]
-                    && values(&links[at].parent)
-                    && up.get(at + 1) == Some(&false)
-                    && links[at + 1].parent == links[at].parent
-            })
-            .collect();
+    /// each is walked.
+    pub fn new(start: &str, goal: &str, links: Vec<GraphLink>, up: Vec<bool>) -> JoinPath {
         JoinPath {
             start: start.to_owned(),
             goal: goal.to_owned(),
             steps: links
                 .into_iter()
                 .zip(up)
-                .zip(through)
-                .map(|((link, up), through_values)| PathStep {
+                .map(|(link, up)| PathStep {
                     link,
                     up,
-                    through_values,
                     keyed: false,
                     estimate: None,
                 })
@@ -290,35 +197,14 @@ impl JoinPath {
         self.steps.iter().map(|s| s.up).collect()
     }
 
-    /// How many steps the path takes, a pass through a table of values, up
-    /// into it and straight down out of it, counted as one.
+    /// How many steps the path takes.
     pub fn steps_len(&self) -> usize {
-        self.step_directions().len()
+        self.steps.len()
     }
 
-    /// Whether each step of the path is walked up, a pass through a table
-    /// of values, up into it and straight down out of it, one step up.
+    /// Whether each step of the path is walked up.
     pub fn step_directions(&self) -> Vec<bool> {
-        let mut steps = Vec::with_capacity(self.steps.len());
-        let mut at = 0;
-        while at < self.steps.len() {
-            steps.push(self.steps[at].up);
-            at += if self.steps[at].through_values { 2 } else { 1 };
-        }
-        steps
-    }
-
-    /// Whether the path walks any link down.
-    pub fn turns(&self) -> bool {
-        self.steps.iter().any(|s| !s.up)
-    }
-
-    /// The parent the aggregated rows and the goal's share, for a path
-    /// going up then down; none otherwise.
-    pub fn shared_parent(&self) -> Option<&str> {
-        let turn = self.steps.iter().position(|s| !s.up)?;
-        let shaped = turn > 0 && self.steps[turn..].iter().all(|s| !s.up);
-        shaped.then(|| self.steps[turn].link.parent.as_str())
+        self.steps.iter().map(|step| step.up).collect()
     }
 
     /// The table a path going down and then up turns at: the last table it
@@ -346,38 +232,72 @@ impl JoinPath {
     pub fn key(&self) -> PathKey {
         (self.links().cloned().collect(), self.up())
     }
+
+    /// The path as a join node's hops: the goal's end first, each hop
+    /// from the side of its link nearer the goal.
+    pub fn hops(&self) -> Vec<JoinHop> {
+        self.steps
+            .iter()
+            .rev()
+            .map(|step| {
+                let child = HopKey {
+                    table: step.link.child.clone(),
+                    columns: step.link.child_columns.clone(),
+                };
+                let parent = HopKey {
+                    table: step.link.parent.clone(),
+                    columns: step.link.parent_columns.clone(),
+                };
+                if step.up {
+                    JoinHop {
+                        start: parent,
+                        end: child,
+                    }
+                } else {
+                    JoinHop {
+                        start: child,
+                        end: parent,
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
-/// How the link the entity names was used for one aggregation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Followed {
-    /// The entity names no link, or names one pointing elsewhere.
-    Unnamed,
-    /// Every path ends with the link.
-    Named,
-    /// The aggregated table is the one the link points to, so the link
-    /// does not apply.
-    NotUsed,
-    /// No path reaches the link's own table, so the paths reach the table
-    /// it points to without it.
-    NotFollowed,
-}
-
-/// A table of a column's values a query is answered with
-/// (`per-value-entities.md`): the distinct non-null values of the columns
-/// linked to it, keyed by the value.
+/// A table of a column's values, or of the combinations of several
+/// columns' values, a query is answered with (`per-value-entities.md`):
+/// one row for each distinct value or combination its columns hold, keyed
+/// by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTable {
     pub name: String,
-    /// The key: the values, under the name of the column holding them.
-    pub key: String,
-    /// The columns linked to the table, each of whose distinct values is a
-    /// row of it: the entity's column alone, or both ends of a link to a
-    /// column that is not unique, the referenced end last. The last
-    /// column's rows are the members its size feature counts.
+    /// The key: the values, under the names of the columns holding them,
+    /// in the order the query writes them.
+    pub key: Vec<String>,
+    /// The columns of one table whose values the rows are, in the order of
+    /// the key; their table's rows are the table's members.
     pub columns: Vec<ColumnRef>,
-    /// The entity's column, where the query predicts for each value.
-    pub entity: Option<ColumnRef>,
+    /// The entity's columns, where the query predicts for each value or
+    /// combination; for a group across tables, the summed table alone.
+    pub entity: Option<HopKey>,
+    /// Where the table is a group across tables: how its rows are made.
+    pub group: Option<GroupPlan>,
+}
+
+/// A group across tables (`FOR EACH (customers.gender,
+/// promotions.promotion_id)`): its table holds one row for each
+/// combination of its parts' values some row of the summed table reaches,
+/// [`QueryTable::columns`] its parts; its membership table one row for
+/// each summed row and group it counts for, dated by the summed row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPlan {
+    /// The table whose rows each group counts.
+    pub summed: String,
+    /// The membership table's name.
+    pub members: String,
+    /// Each part's path from the summed table to its column's table, in
+    /// the order of the parts; no step for a column of the summed table.
+    pub paths: Vec<JoinPath>,
 }
 
 /// What the entity of `FOR EACH T.c` names (`ambiguous-links.md`,
@@ -386,12 +306,12 @@ pub struct QueryTable {
 pub enum EntityPlan {
     /// `c` is `T`'s key: the rows of `T`.
     Key,
-    /// `c` is a link of one column: the rows it refers to, reached through
-    /// it alone.
-    Link(GraphLink),
     /// Any other column: the table of its values, by its name among the
     /// plan's tables.
     Values(String),
+    /// A group across tables: the table of its combinations, by its name
+    /// among the plan's tables.
+    Group(String),
     /// A table or column the schema does not hold, or one no value of
     /// which can key a table: left to the checks that name it.
     Unresolved,
@@ -416,13 +336,11 @@ mod tests {
     /// one down to the entity.
     #[test]
     fn the_climb_is_the_entity_ends_links_up_to_a_parent() {
-        let no = |_: &str| false;
         let up = JoinPath::new(
             "facts",
             "branches",
             vec![link("facts", "accounts"), link("accounts", "branches")],
             vec![true, true],
-            &no,
         );
         assert_eq!(up.climb_len(), 0);
         let shared = JoinPath::new(
@@ -434,7 +352,6 @@ mod tests {
                 link("cards", "branches"),
             ],
             vec![true, true, false],
-            &no,
         );
         assert_eq!(shared.climb_len(), 1);
         let down = JoinPath::new(
@@ -442,8 +359,100 @@ mod tests {
             "facts",
             vec![link("facts", "accounts")],
             vec![false],
-            &no,
         );
         assert_eq!(down.climb_len(), 1);
+    }
+
+    /// `table.column` as one side of a hop.
+    fn side(name: &str) -> HopKey {
+        let (table, column) = name.split_once('.').unwrap();
+        HopKey {
+            table: table.to_owned(),
+            columns: vec![column.to_owned()],
+        }
+    }
+
+    /// The hop from `start` to `end`, each `table.column`.
+    fn hop(start: &str, end: &str) -> JoinHop {
+        JoinHop {
+            start: side(start),
+            end: side(end),
+        }
+    }
+
+    /// The path of `link` alone from `start` to `goal`, walked up or down.
+    fn one_step(start: &str, goal: &str, link: GraphLink, up: bool) -> JoinPath {
+        JoinPath::new(start, goal, vec![link], vec![up])
+    }
+
+    /// A path's hops start at its goal, the entity's table, and each runs
+    /// from its link's column on the goal's side to the column on the
+    /// other side.
+    ///
+    /// Assumptions:
+    /// - The path is walked from products: down to the orders naming them,
+    ///   then up to the customer each order names.
+    #[test]
+    fn hops_run_from_the_goal_each_from_its_near_side() {
+        let bought = JoinPath::new(
+            "products",
+            "customers",
+            vec![
+                GraphLink::one("orders", "product_id", "products", "product_id"),
+                GraphLink::one("orders", "customer_id", "customers", "customer_id"),
+            ],
+            vec![false, true],
+        );
+        assert_eq!(
+            bought.hops(),
+            [
+                hop("customers.customer_id", "orders.customer_id"),
+                hop("orders.product_id", "products.product_id"),
+            ]
+        );
+    }
+
+    /// A link from a table to itself is told apart by its columns: walked
+    /// up from the aggregated side, its hop starts at the key; walked down,
+    /// at the link column.
+    ///
+    /// Assumptions:
+    /// - `employees.manager_id` holds values of `employees.employee_id`.
+    #[test]
+    fn a_self_link_s_hop_starts_where_the_walk_from_the_goal_leaves() {
+        let manages = GraphLink::one("employees", "manager_id", "employees", "employee_id");
+        let hops = |up: bool| one_step("employees", "employees", manages.clone(), up).hops();
+        assert_eq!(
+            hops(true),
+            [hop("employees.employee_id", "employees.manager_id")]
+        );
+        assert_eq!(
+            hops(false),
+            [hop("employees.manager_id", "employees.employee_id")]
+        );
+    }
+
+    /// A join node's hops find the path they make, never another path
+    /// between the same two tables, and nothing where no path is theirs.
+    ///
+    /// Assumptions:
+    /// - The plan holds two paths from shipments up to addresses, by
+    ///   `bill_to` first, then by `ship_to`.
+    #[test]
+    fn a_route_is_found_by_its_own_hops_only() {
+        let by = |column: &str| {
+            let link = GraphLink::one("shipments", column, "addresses", "address_id");
+            one_step("shipments", "addresses", link, true)
+        };
+        let plan = Plan {
+            paths: vec![by("bill_to"), by("ship_to")],
+            tables: vec![],
+            references: vec![],
+            clocks: vec![],
+        };
+        let shipped = [hop("addresses.address_id", "shipments.ship_to")];
+        assert_eq!(plan.route(&shipped), Some(&plan.paths[1]));
+        let sent = [hop("addresses.address_id", "shipments.sent_to")];
+        assert_eq!(plan.route(&sent), None);
     }
 }

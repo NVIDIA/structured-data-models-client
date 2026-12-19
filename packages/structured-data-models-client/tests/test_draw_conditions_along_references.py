@@ -9,8 +9,8 @@ entity's row reaches up its links, such as `customers.segment` for each
 order. The draw sends the source that condition as a check that the
 entity's row reaches a row meeting it, nested along the links, so a source
 that can apply it draws only orders that may give an example. An entity
-filter on a column many rows hold for each entity, read as a count of them,
-is sent as the window check of that count.
+filter counting rows many of which one entity holds is sent as the window
+check of that count.
 
 When one customer in twenty is in the segment, a draw of every order keeps
 a twentieth of what it reads. Each label is checked against SQL written by
@@ -206,12 +206,20 @@ def test_a_static_target_of_a_parent_s_column_is_drawn_where_it_holds_a_value(
 def test_an_entity_filter_on_a_child_s_column_is_sent_as_its_count_s_check(
     kind: str,
 ) -> None:
+    """A count of a customer's paid orders in the entity filter keeps only
+    customers with a paid order by the anchor, and is sent as the window
+    check of that count.
+
+    Assumptions:
+    - Each customer has many orders, a paid one in seven.
+    """
     connection = _connection()
     try:
         source = _source(kind, connection)
         request = _materialized(
             'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH customers.id '
-            "WHERE orders.status = 'paid'",
+            "WHERE COUNT(orders.* WHERE orders.status = 'paid', "
+            '-INF, 0, days) > 0',
             source,
             anchor_time=ANCHOR,
         )

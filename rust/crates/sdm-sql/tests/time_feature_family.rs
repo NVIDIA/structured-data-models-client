@@ -52,12 +52,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END <= s."time"
+ AND CASE WHEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."happened" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."happened" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."happened" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
     ),
     (
         r#"{"columns": ["price", "happened"], "key": ["user_id"], "order": null, "per_seed": null, "request": "neighbors", "seeds": {"attachment": 1, "columns": [{"name": "key", "nullable": true, "type": {"type": "int64"}}, {"name": "batch", "nullable": false, "type": {"type": "int64"}}, {"name": "end", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}, {"name": "start", "nullable": false, "type": {"type": "timestamp", "unit": "ns", "zone": null}}]}, "table": {"source": ["orders"]}, "window": {"column": "happened", "lower": {"inclusive": false, "seed_column": "start"}, "upper": {"inclusive": true, "seed_column": "end"}}}"#,
@@ -65,8 +65,8 @@ ORDER BY s."batch", CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' 
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END <= s."end"
- AND CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END > s."start""#,
+ AND CASE WHEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."happened" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END END <= s."end"
+ AND CASE WHEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."happened" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."happened" AS TIMESTAMP_NS) END END > s."start""#,
     ),
 ];
 

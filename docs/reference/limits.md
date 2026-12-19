@@ -19,6 +19,20 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 | hops | relational | 2, or as `num_hops` / `num_neighbors` ask | at most 6, including the length of an explicit `num_neighbors` list |
 | time drawing context examples | relational | 5 minutes | as long as `context_time_limit` asks, in seconds (Java `contextTimeLimit`) |
 
+For a group, such as `FOR EACH orders.channel`, the model's input holds the newest rows of each group, as many as the first value of `num_neighbors`, so a group with many rows may need a larger first value.
+
+Where a row has more linked rows than `num_neighbors` keeps, the newest are kept, compared to the fraction of a second, then the smaller key.
+Of transactions 21, 22 and 23 at one instant, keeping two keeps 21 and 22.
+A table with no key orders such rows by its other columns, in name order.
+This is the same in memory and on every database.
+
+A linked table with no time column is the exception.
+A database or a custom data provider keeps its rows with the smallest keys, and in memory a pick seeded by `random_seed` is kept.
+Of a user's tags 1, 5, 9 and on, `num_neighbors=[3, 3]` keeps tags 1, 5 and 9 on DuckDB, and tags 5, 13 and 17 in memory with the default seed.
+
+A negative entry in `num_neighbors`, written as a number or as text such as `'-1'`, is refused before anything is read, as `INVALID_REQUEST` with reason `negative`: `each hop of num_neighbors is a number of neighbors, zero or more, and one given is -1`.
+An expression that only works out negative, such as `'0-1'`, is not refused this way: it is caller-written code, which a database runs as written.
+
 A context that keeps too few examples is drawn again, larger, until it has as many as were asked for, the source has no more rows, the draws would read more than 5,000,000 rows, or `context_time_limit` has passed.
 A draw already reading when the time passes runs on; then the examples kept so far are the context, and `Request.context_report` says why drawing stopped.
 
@@ -32,6 +46,7 @@ The client checks these:
 | Check | Value |
 |---|---|
 | forecast horizon | 1–10,000 steps, one call per step. Python callers can lower `sdm_client.decompose.MOST_PARTS` to cap the number of calls. |
+| groups of a `FOR EACH` on a column that is not a key | 10,000 per request by default, or as `max_groups` asks (Java `maxGroups`); a request above it is refused before any model call. The warning `GROUP_CALLS` states the groups and model calls first. |
 | model-managed `top_k` | 1–20 |
 | client-ranked `RANK TOP k` | up to the number of scored candidates, with one part per distinct supplied candidate |
 | a response body | at most 64 MiB |
@@ -43,7 +58,25 @@ A forecast keeps its answered steps the same way, under `details['answered']`, n
 A ranking keeps only the count, because an order over some of its candidates is a different answer.
 
 Each forecast step or ranking candidate must fit in one call. With a PQL entity list such as `FOR users.user_id IN (1, 2)`, only rows retained from `indices` by that list count toward `rows_per_call`. Each retained occurrence counts, including repeated IDs.
-A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events.
+A ranking accepts supplied candidates from a foreign key, an event channel or a related product category reached through the dated events; the window then names the events' date with `ON`.
+
+## Groups across tables
+
+A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is read through its membership rows: one row for each summed row and each group it reaches.
+The client holds these rows in memory, whether it builds them or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
+A source that [reads them in full](data-providers.md#groups-across-tables-read-in-full-by-the-source) answers each read of these rows itself, and the client holds only the table of groups.
+A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
+`ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
+A `num_neighbors` entry written as an expression, such as `'1+1'`, is refused for such a group on every source, as in memory.
+
+On Postgres, Snowflake and Databricks the reads of such a group name every table under the source's schema, a table reached through a link too.
+On Postgres a summed table with no date of its own, counted `ON` a date through its link, is read as on the other sources.
+
+## A time in a key on SQLite
+
+SQLite stores a timestamp as text.
+A primary key of several columns with a timestamp part takes that stored text as the part's ID there, so a prediction comes back under the text, such as `('S1', '2024-01-09 00:00:00')`.
+Other sources give the part as a timestamp.
 
 ## Aggregation windows open after the anchor and close on their last day
 

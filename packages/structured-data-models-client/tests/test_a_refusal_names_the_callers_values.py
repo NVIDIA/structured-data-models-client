@@ -99,10 +99,10 @@ def test_indices_naming_no_row_are_refused_alike_on_frames_and_a_database():
 
 @pytest.mark.parametrize('how', ['from_data', 'append'])
 def test_a_relationship_of_several_columns_a_side_is_refused_saying_how(how):
-    """A Relationship names one column a side; one given several is a link
-    of several columns, which is declared by one column of the key. Every
-    way a relationship arrives refuses it saying so, never as a message the
-    core cannot read."""
+    """A Relationship given several columns a side, paired only by their
+    order, is refused. The refusal shows the form that pairs each column
+    with the one it names. Every way a relationship arrives refuses it so,
+    never as a message the core cannot read."""
     tables = {
         'p': pd.DataFrame({'a': [1, 2], 'b': [1, 1]}),
         'c': pd.DataFrame({'id': [1], 'a': [1], 'b': [1]}),
@@ -118,5 +118,5 @@ def test_a_relationship_of_several_columns_a_side_is_refused_saying_how(how):
             schema.relationships[:] = [link]
     message = str(raised.value)
     assert raised.value.code == 'INVALID_REQUEST', message
-    assert "Relationship('c', 'a', 'p', 'a')" in message, message
-    assert 'read as the whole key' in message, message
+    assert "Relationship('c', {'a': 'a', 'b': 'b'}, 'p')" in message, message
+    assert 'by their order' in message, message

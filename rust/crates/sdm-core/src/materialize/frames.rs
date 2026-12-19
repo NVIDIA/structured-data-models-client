@@ -21,6 +21,9 @@ struct Owner {
     // Normalized timestamps cannot retain each text value's calendar/offset
     // meaning. Keep shared input buffers for operations that need that meaning.
     original_time_text: BTreeMap<(String, String), ArrayRef>,
+    /// Each table's rows left out for a time too far to hold, as given
+    /// ([`FrameGraph::read_far_linked`]).
+    far_rows: BTreeMap<String, RecordBatch>,
     folds: Vec<sdm_contract::graph::FoldedKey>,
     /// The continuing neighbor stream, shared with the graphs a request
     /// adds tables of values to ([`FrameGraph::with_tables`]).
@@ -52,6 +55,21 @@ impl Drop for Lease {
         self.0.0.busy.store(false, Ordering::Release);
     }
 }
+
+/// Each seed's window, after its `starts` where given and not after its
+/// `ends`, by whole seconds: the start's own second held, so the read
+/// holds every row the exact bounds hold.
+fn by_seconds(starts: Option<&[i64]>, ends: &[i64]) -> Vec<TemporalWindow> {
+    let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
+    ends.iter()
+        .enumerate()
+        .map(|(seed, &hi)| TemporalWindow {
+            lower: starts.map(|starts| seconds(starts[seed]) - 1),
+            upper: seconds(hi),
+        })
+        .collect()
+}
+
 impl FrameGraph {
     #[cfg(test)]
     pub(super) fn for_test(
@@ -69,6 +87,7 @@ impl FrameGraph {
             types: Default::default(),
             received_types: BTreeMap::new(),
             original_time_text: BTreeMap::new(),
+            far_rows: BTreeMap::new(),
             folds: vec![],
             neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
             busy: AtomicBool::new(false),
@@ -131,6 +150,13 @@ impl FrameGraph {
             .filter(|((table, _), _)| !replaced.contains_key(table))
             .map(|(column, values)| (column.clone(), Arc::clone(values)))
             .collect();
+        let far_rows = self
+            .0
+            .far_rows
+            .iter()
+            .filter(|(table, _)| !replaced.contains_key(*table))
+            .map(|(table, rows)| (table.clone(), rows.clone()))
+            .collect();
         let mut input = BTreeMap::new();
         let mut primary_keys = BTreeMap::new();
         for table in &graph.tables {
@@ -156,11 +182,40 @@ impl FrameGraph {
             types: self.0.types.clone(),
             received_types: self.0.received_types.clone(),
             original_time_text,
+            far_rows,
             folds: self.0.folds.clone(),
             neighbors: Arc::clone(&self.0.neighbors),
             busy: AtomicBool::new(false),
         })))
     }
+    /// Reads, as `times` reads `table`'s time, the time `one` gives each of
+    /// `rows` through links that lead to a row left out for a date too far
+    /// to hold: each such row counted as far, as a source's is
+    /// ([`Times::warn_far`]), not as missing.
+    pub(super) fn read_far_linked(
+        &self,
+        asker: &Asker,
+        times: &Times,
+        table: &Table,
+        one: &sdm_schema::derive::Derived,
+        rows: &RecordBatch,
+    ) -> Result<(), CoreError> {
+        let Some(last) = one.steps.last() else {
+            return Ok(());
+        };
+        let Some(far) = self.0.far_rows.get(&last.parent) else {
+            return Ok(());
+        };
+        let raw = super::derived::with_raw_time(one, rows, &|name| {
+            if name == last.parent {
+                Ok(far.clone())
+            } else {
+                self.admitted(name)
+            }
+        })?;
+        times.read(asker, table, raw).map(|_| ())
+    }
+
     pub(super) fn column_type(&self, table: &str, column: &str) -> Result<DataType, CoreError> {
         self.0.snapshot.column_type(table, column)
     }
@@ -227,6 +282,7 @@ impl FrameGraph {
         &self,
         error: CoreError,
         table: &str,
+        key: &str,
         typed: &ArrayRef,
         original: &ArrayRef,
     ) -> CoreError {
@@ -245,7 +301,7 @@ impl FrameGraph {
             return error;
         }
         missing
-            .error(table, "indices", || self.dropped_summary())
+            .error(table, Some(key), "indices", || self.dropped_summary())
             .unwrap_or(error)
     }
 
@@ -261,33 +317,31 @@ impl FrameGraph {
     ) -> Result<Read, CoreError> {
         // This coarse scan must include the lower bound's second; labels
         // apply the exact exclusive nanosecond bound afterward.
-        let seconds = |at: i64| i128::from(at.div_euclid(1_000_000_000));
-        let windows = ends
-            .iter()
-            .enumerate()
-            .map(|(seed, &hi)| TemporalWindow {
-                lower: starts.map(|starts| seconds(starts[seed]) - 1),
-                upper: seconds(hi),
-            })
-            .collect::<Vec<_>>();
+        let windows = by_seconds(starts, ends);
         let columns = fetch.table.ordered(&fetch.columns);
-        // The route leaves the aggregated table up its link, or down a
-        // link pointing at it, where the table is read by its own key.
-        let first = &fetch.path.steps[0];
-        let selected = if first.up {
-            self.0
-                .snapshot
-                .temporal_rows(&first.link, keys, &windows, &columns)?
-        } else {
-            self.0
-                .snapshot
-                .temporal_keyed_rows(&fetch.table.name, keys, &windows, &columns)?
-        };
         let time = fetch
             .table
             .time_column
             .as_deref()
             .ok_or_else(|| internal("temporal frame has no time column"))?;
+        // The route leaves the aggregated table up its link, or down a
+        // link pointing at it, where the table is read by the column that
+        // link points at.
+        let first = &fetch.path.steps[0];
+        let selected = if first.up {
+            self.0
+                .snapshot
+                .temporal_rows(&first.link, time, keys, &windows, &columns)?
+        } else {
+            self.0.snapshot.temporal_keyed_rows(
+                &fetch.table.name,
+                &super::link_column(first)?,
+                time,
+                keys,
+                &windows,
+                &columns,
+            )?
+        };
         Ok(Read {
             times: times_ns(named(&selected.rows, time)?, time)?,
             rows: selected.rows,
@@ -297,15 +351,41 @@ impl FrameGraph {
     /// One unwindowed step along a chain of links: the rows of `edge.child`
     /// each of `keys` reaches, `columns` of them, each with its key's
     /// position.
-    /// The rows of `table` keyed by each of `keys`, `columns` of them,
-    /// each with its key's position; a key naming no row reaches nothing.
+    /// The rows of `table` whose `column`, its key or a column a link points
+    /// at, holds each of `keys`, `columns` of them, each with its key's
+    /// position; a key naming no row reaches nothing.
     pub(super) fn keyed(
         &self,
         table: &Table,
+        column: &str,
         keys: &ArrayRef,
         columns: &[String],
     ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-        let selected = self.0.snapshot.keyed_rows(&table.name, keys, columns)?;
+        let selected = self
+            .0
+            .snapshot
+            .keyed_rows(&table.name, column, keys, columns)?;
+        Ok((selected.rows, selected.batch))
+    }
+    /// The rows of `edge.child` whose link holds each of `keys` and whose
+    /// `date` is after its `starts`, where given, and not after its `ends`,
+    /// `columns` of them, each with its key's position. Read by whole
+    /// seconds, as [`FrameGraph::fetch`] reads: a row just past a bound
+    /// may come too.
+    pub(super) fn linked_within(
+        &self,
+        edge: &GraphLink,
+        date: &str,
+        keys: &ArrayRef,
+        starts: Option<&[i64]>,
+        ends: &[i64],
+        columns: &[String],
+    ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
+        let windows = by_seconds(starts, ends);
+        let selected = self
+            .0
+            .snapshot
+            .temporal_rows(edge, date, keys, &windows, columns)?;
         Ok((selected.rows, selected.batch))
     }
     pub(super) fn linked(
@@ -422,11 +502,19 @@ impl FrameGraph {
             .links
             .into_iter()
             .map(|link| {
+                let fkey = link.edge.column()?.to_owned();
+                let unique = crate::subgraph::pointed_unique(
+                    graph,
+                    &link.edge.child,
+                    &fkey,
+                    &link.edge.parent,
+                );
                 Ok(SampledLink {
-                    fkey: link.edge.column()?.to_owned(),
+                    fkey,
                     src: link.edge.child,
                     dst: link.edge.parent,
                     pairs: link.pairs,
+                    unique,
                 })
             })
             .collect::<Result<_, CoreError>>()?;
@@ -492,6 +580,7 @@ pub(crate) fn prepare(
     let mut tables = BTreeMap::new();
     let mut received_types = BTreeMap::new();
     let mut original_time_text = BTreeMap::new();
+    let mut far_rows = BTreeMap::new();
     for (name, id) in names.into_iter().zip(input.tables) {
         let Some(Attachment::Arrow(data)) = attachments.remove(&id) else {
             return Err(internal("frame table is not Arrow"));
@@ -527,7 +616,10 @@ pub(crate) fn prepare(
                 original_time_text.insert((name.clone(), field.name().clone()), Arc::clone(values));
             }
         }
-        let rows = times.read(asker, table, rows)?;
+        let (rows, far) = times.read_frame(asker, table, rows)?;
+        if let Some(far) = far {
+            far_rows.insert(name.clone(), far);
+        }
         if tables.insert(name, rows).is_some() {
             return Err(internal("duplicate frame table name"));
         }
@@ -545,20 +637,23 @@ pub(crate) fn prepare(
                 .cloned()
                 .ok_or_else(|| internal("a time path's frame is absent"))
         })?;
-        let read = times.read(asker, table, raw)?;
-        if !one.steps.is_empty() {
-            let path = sdm_contract::names::derived_time_written(&one.column)
-                .ok_or_else(|| internal("a linked time has no original path"))?;
+        let route = (!one.steps.is_empty())
+            .then(|| super::derived::written_route(&one.table, &one.steps, &one.read));
+        let read = times.reading(route.clone()).read(asker, table, raw)?;
+        if let Some(route) = &route {
+            // A date too far to hold is said apart ([`Times::warn_far`]).
+            let missing = super::named(&read, &one.column)?.null_count() as u64;
             super::derived::warn_missing(
                 asker,
                 &one.table,
-                &path,
-                super::named(&read, &one.column)?.null_count() as u64,
+                route,
+                missing.saturating_sub(times.far_count(&one.table, route)),
                 read.num_rows() as u64,
             );
         }
         tables.insert(one.table.clone(), read);
     }
+    times.warn_far(asker);
     let identities = BTreeMap::new();
     let snapshot = Snapshot::new_frame(&native, tables, None, identities)?;
     if let Some(summary) = snapshot.dropped_summary() {
@@ -586,6 +681,7 @@ pub(crate) fn prepare(
         types: read.types,
         received_types,
         original_time_text,
+        far_rows,
         folds: folded.folds,
         neighbors: Arc::new(Mutex::new(Mt19937::seeded(123))),
         busy: AtomicBool::new(false),

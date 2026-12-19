@@ -65,6 +65,23 @@ fn table(columns: Vec<(&str, ArrayRef)>) -> ArrowData {
     ArrowData::new(schema, vec![batch])
 }
 
+/// The schema `run` answers with, as held.
+fn answer(run: &mut Run) -> HeldSchema {
+    let id = match run.next().unwrap() {
+        Step::Done {
+            result: OperationResult::DirectValue(value),
+        } => value.value,
+        Step::Done {
+            result: OperationResult::EditSchema(value),
+        } => value.schema,
+        other => panic!("unexpected schema answer: {other:?}"),
+    };
+    let Some(Attachment::Bytes(value)) = run.take_attachment(id) else {
+        panic!("schema absent")
+    };
+    serde_json::from_slice(&value).unwrap()
+}
+
 #[test]
 fn dates_and_dictionaries_describe_and_prepare_the_same_graph() {
     use arrow_array::types::Int8Type;
@@ -206,21 +223,6 @@ fn frame_float32_survives_description_assembly_and_edits_without_changing_source
     use sdm_contract::ops::{Dtype, EditSchema, SchemaEdit, SchemaEditContext, Stype};
     use std::collections::BTreeMap;
 
-    fn answer(run: &mut Run) -> HeldSchema {
-        let id = match run.next().unwrap() {
-            Step::Done {
-                result: OperationResult::DirectValue(value),
-            } => value.value,
-            Step::Done {
-                result: OperationResult::EditSchema(value),
-            } => value.schema,
-            other => panic!("unexpected schema answer: {other:?}"),
-        };
-        let Some(Attachment::Bytes(value)) = run.take_attachment(id) else {
-            panic!("schema absent")
-        };
-        serde_json::from_slice(&value).unwrap()
-    }
     let data = table(vec![
         ("id", Arc::new(Int64Array::from(vec![1, 2]))),
         (
@@ -266,6 +268,7 @@ fn frame_float32_survives_description_assembly_and_edits_without_changing_source
         key_counts: BTreeMap::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: Some(vec![]),
         observed: BTreeMap::new(),
     };
@@ -310,4 +313,75 @@ fn frame_float32_survives_description_assembly_and_edits_without_changing_source
             Some(if frames { "float32" } else { "float64" })
         );
     }
+}
+
+/// A frame table given no key in `primary_keys` has none, though left out
+/// its key is inferred; the host counts no key for it.
+///
+/// Assumptions:
+/// - `items` holds `item_id` 0 to 4, unique and named for the table, and
+///   `v`.
+#[test]
+fn a_frame_table_given_none_as_its_key_has_no_key() {
+    use sdm_contract::direct::{
+        DirectInput,
+        schema::{ObservedColumn, SchemaObservation},
+    };
+    use sdm_contract::frames::{AssembleFrameSchema, FrameKeyCount};
+    use sdm_contract::ops::{Dtype, Given, Stype};
+    use std::collections::BTreeMap;
+
+    let data = table(vec![
+        ("item_id", Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4]))),
+        ("v", Arc::new(arrow_array::Float64Array::from(vec![1.0; 5]))),
+    ]);
+    let mut described = run(
+        Operation::DescribeFrameTables(DescribeFrameTables {
+            names: AttachmentId(1),
+            tables: vec![AttachmentId(2)],
+        }),
+        [
+            (AttachmentId(1), bytes(&vec!["items"])),
+            (AttachmentId(2), Attachment::Arrow(data)),
+        ]
+        .into(),
+    );
+    let held = answer(&mut described);
+    let observed = |name: &str, dtype: Dtype, stype: Stype| ObservedColumn {
+        name: name.into(),
+        dtype,
+        stype,
+        untyped: false,
+    };
+    let key = |primary_keys: BTreeMap<String, Given<Option<Vec<String>>>>| {
+        let input = AssembleFrameSchema {
+            schema: held.clone(),
+            times: vec![SchemaObservation::TimeChoice {
+                columns: vec![
+                    observed("item_id", Dtype::Int64, Stype::Id),
+                    observed("v", Dtype::Float64, Stype::Numerical),
+                ],
+                primary_key: Some("item_id".into()),
+                rows: 5,
+                populations: vec![],
+                starts: None,
+            }],
+            key_counts: BTreeMap::<String, FrameKeyCount>::new(),
+            primary_keys,
+            time_columns: BTreeMap::new(),
+            unique_columns: BTreeMap::new(),
+            relationships: Some(vec![]),
+            observed: BTreeMap::new(),
+        };
+        let mut assembled = run(
+            Operation::AssembleFrameSchema(DirectInput {
+                input: AttachmentId(1),
+            }),
+            [(AttachmentId(1), bytes(&input))].into(),
+        );
+        answer(&mut assembled).tables[0].primary_key.clone()
+    };
+    let left_out = key(BTreeMap::new());
+    let given_none = key(BTreeMap::from([("items".into(), Given::Value(None))]));
+    assert_eq!((left_out, given_none), (vec!["item_id".to_owned()], vec![]));
 }
