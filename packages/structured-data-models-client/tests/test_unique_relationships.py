@@ -103,6 +103,13 @@ def unlinked(caught) -> list[str]:
     ]
 
 
+def ours(caught) -> list[str]:
+    """The words of this library's own warnings among `caught`, sorted."""
+    return sorted(
+        str(w.message) for w in caught if issubclass(w.category, SDMWarning)
+    )
+
+
 def labelled(schema, query=QUERY):
     """Each product's label at `ANCHOR`, and the reports the run gave."""
     with warnings.catch_warnings(record=True) as caught:
@@ -600,6 +607,7 @@ def test_a_source_that_cannot_count_says_its_undated_sales_went_uncounted(
     Assumptions:
     - The source declares no row count and no is-null filter.
     - Sale 0 has neither a code nor a date, so `EXPECTED` holds.
+    - Only this library's warnings are compared; pandas may add its own.
     """
     tables = shop()
     tables['Sales'].loc[0, 'ProductCode'] = pd.NA
@@ -614,8 +622,7 @@ def test_a_source_that_cannot_count_says_its_undated_sales_went_uncounted(
             )
     labels = {int(row.ENTITY): float(row.TARGET) for row in frame.itertuples()}
     assert labels == EXPECTED
-    assert [w.category for w in caught] == [SDMWarning, SDMWarning]
-    assert sorted(str(w.message) for w in caught) == [
+    assert ours(caught) == [
         '[FRAME_SCHEMA] Sales: the rows with no OrderDate were left out and '
         'not counted, because the source cannot count rows with no value. '
         'Such rows count for no entity.',
