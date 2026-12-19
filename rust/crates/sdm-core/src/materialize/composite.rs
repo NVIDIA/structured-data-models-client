@@ -20,6 +20,8 @@ pub(super) async fn warn_unlinked(
     frames: Option<&frames::FrameGraph>,
     reader: &sdm_engine::time::text::Reader,
 ) -> Result<(), CoreError> {
+    // Rows with no date are counted here, as frames count them.
+    let asker = &asker.with_undated();
     let mut parents: BTreeMap<Vec<(String, String)>, BTreeSet<String>> = BTreeMap::new();
     let mut checked = BTreeSet::new();
     let mut held_bytes = 0_u64;

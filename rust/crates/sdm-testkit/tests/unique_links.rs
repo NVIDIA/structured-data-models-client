@@ -8,12 +8,20 @@
 //! the link names.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use sdm_contract::data::{OptionalRequest, ProviderCapabilities};
 use sdm_testkit::bases;
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Observed};
 use sdm_testkit::layer;
 use serde_json::{Value, json};
+
+#[path = "support/frame_graph.rs"]
+#[allow(dead_code, reason = "the frame helper serves several test files")]
+mod frames;
+use frames::Frames;
 
 fn repository() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -367,4 +375,292 @@ fn the_model_input_names_the_unique_column() {
         codes.sort_unstable();
         assert_eq!(codes, [101, 101, 102], "{provider}");
     }
+}
+
+/// [`sold`] with sale 21, of amount 50, naming no code and holding no date.
+fn sold_with_an_unlinked_undated_sale() -> Case {
+    let mut given = sold();
+    given
+        .input
+        .setup
+        .get_or_insert_with(Vec::new)
+        .push("INSERT INTO sales VALUES (21, NULL, 50.0, NULL)".into());
+    given
+}
+
+/// [`sold_with_an_unlinked_undated_sale`]'s tables as frames, keyed,
+/// dated and linked as [`sold`] says.
+fn sold_frames() -> (sdm_host::Attachment, Vec<Value>) {
+    let day = 86_400_000_000_i64;
+    let march = 1_709_251_200_000_000_i64;
+    let products = RecordBatch::try_from_iter([
+        (
+            "product_key",
+            Arc::new(Int64Array::from_iter_values(PRODUCTS.iter().map(|p| p.0))) as ArrayRef,
+        ),
+        (
+            "product_code",
+            Arc::new(Int64Array::from_iter_values(PRODUCTS.iter().map(|p| p.1))) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let sales = RecordBatch::try_from_iter([
+        (
+            "sale_key",
+            Arc::new(Int64Array::from_iter_values(
+                SALES.iter().map(|s| s.0).chain([21]),
+            )) as ArrayRef,
+        ),
+        (
+            "product_code",
+            Arc::new(Int64Array::from_iter(
+                SALES.iter().map(|s| Some(s.1)).chain([None]),
+            )) as ArrayRef,
+        ),
+        (
+            "amount",
+            Arc::new(Float64Array::from_iter_values(
+                SALES.iter().map(|s| s.2).chain([50.0]),
+            )) as ArrayRef,
+        ),
+        (
+            "sold_at",
+            Arc::new(TimestampMicrosecondArray::from_iter(
+                SALES.iter().map(|s| Some(march + s.3 * day)).chain([None]),
+            )) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    Frames::new(vec![("products", products), ("sales", sales)]).graph_warned(|schema| {
+        for table in schema["tables"].as_array_mut().unwrap() {
+            let (key, time) = match table["name"].as_str().unwrap() {
+                "products" => ("product_key", Value::Null),
+                _ => ("sale_key", json!("sold_at")),
+            };
+            table["primary_key"] = json!([key]);
+            table["time_column"] = time;
+            if key == "product_key" {
+                table["unique_columns"] = json!(["product_code"]);
+            }
+        }
+        schema["links"] = json!([[
+            {"table": "sales", "column": "product_code"},
+            {"table": "products", "column": "product_code"}
+        ]]);
+        if let Some(inference) = schema.get_mut("inference") {
+            inference["links"] = json!([]);
+        }
+    })
+}
+
+/// What a source declares that counts no rows itself and answers neither
+/// lookups, neighbors nor samples: only previews and time bounds, every
+/// other read the core's in-memory fallback's, of its scans.
+fn previews_and_bounds() -> ProviderCapabilities {
+    let mut declared = sdm_testkit::sql_source::SqlSource::of("duckdb")
+        .provider()
+        .unwrap()
+        .capabilities;
+    declared.optional = [OptionalRequest::Preview, OptionalRequest::TimeBounds]
+        .into_iter()
+        .collect();
+    declared.filters = Default::default();
+    declared.join_paths = false;
+    declared.grouped_relations = false;
+    declared.fallback = Some(sdm_contract::data::FallbackLimits {
+        max_rows: 1_000_000,
+        max_bytes: 1 << 30,
+    });
+    declared
+}
+
+/// The reports a run gave of the sale with no code and of rows with no
+/// date, each as its code and its words' fields: the link's source,
+/// missing and unmatched counts; a dropped-rows summary; or the table and
+/// column of rows left out uncounted.
+fn reports(warnings: &[Value]) -> Vec<Value> {
+    let field = |warning: &Value, name: &str| warning["fields"][name]["v"].clone();
+    warnings
+        .iter()
+        .filter_map(|w| match w["code"].as_str().unwrap() {
+            "UNLINKED_ROWS" => Some(json!([
+                "UNLINKED_ROWS",
+                field(w, "source"),
+                field(w, "missing"),
+                field(w, "unmatched")
+            ])),
+            "FRAME_SCHEMA" if w["fields"].get("summary").is_some() => {
+                Some(json!(["FRAME_SCHEMA", field(w, "summary")]))
+            }
+            "FRAME_SCHEMA" if w["fields"].get("table").is_some() => Some(json!([
+                "FRAME_SCHEMA",
+                field(w, "table"),
+                field(w, "column")
+            ])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A sale with neither a code nor a date counts for no product and is
+/// reported twice, as frames report it: once as a link value missing, once
+/// as a row left out with no date; where the source counts no rows with no
+/// date, the second report says they were not counted.
+///
+/// Assumptions:
+/// - [`sold_with_an_unlinked_undated_sale`]: 12 sales, sale 21 with no code
+///   and no date; materialized for products 1 and 2.
+/// - Frames, DuckDB and SQLite count the rows with no date; the minimal
+///   non-SQL provider and a source answering only previews and time bounds
+///   do not ([`previews_and_bounds`]).
+#[test]
+fn a_sale_with_neither_code_nor_date_is_reported_on_every_source() {
+    let bases = bases();
+    let given = sold_with_an_unlinked_undated_sale();
+    let missing = json!(["UNLINKED_ROWS", "sales.product_code", "1", "0"]);
+    let dropped = json!([
+        "FRAME_SCHEMA",
+        "[sales: 1 of 12 rows dropped (1 with no time)]"
+    ]);
+    let uncounted = json!(["FRAME_SCHEMA", "sales", "sold_at"]);
+    let (graph, mut said) = sold_frames();
+    let call = json!({"candidate_prediction": null,
+        "query": "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH products.product_key",
+        "candidates": null,
+        "anchor_time": {"t": "ts", "v": "1709251200000000000", "unit": "ns", "zone": null},
+        "seed": null, "unseeded": false, "anchor_entity": false, "options": [],
+        "most_parts": null});
+    let products = RecordBatch::try_from_iter([(
+        "product_key",
+        Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+    )])
+    .unwrap();
+    said.extend(frames::payload_warned(graph, &call, &products).1);
+    let mut both = reports(&said);
+    both.sort_by_key(|report| report.to_string());
+    assert_eq!(both, [dropped.clone(), missing.clone()], "frames");
+    let runs = [
+        (
+            "duckdb",
+            host::run(&given, &bases).unwrap(),
+            vec![dropped.clone(), missing.clone()],
+        ),
+        (
+            "sqlite",
+            host::run_sqlite(&given, &bases, &repository()).unwrap(),
+            vec![dropped.clone(), missing.clone()],
+        ),
+        (
+            "fallback",
+            host::run_declaring(&given, &bases, &previews_and_bounds()).unwrap(),
+            vec![uncounted.clone(), missing.clone()],
+        ),
+        (
+            "memory",
+            host::run_memory(&given, &bases, &layer::root()).unwrap(),
+            vec![missing.clone()],
+        ),
+    ];
+    for (on, observed, expected) in runs {
+        let mut found = reports(&observed.warnings);
+        found.sort_by_key(|report| report.to_string());
+        let mut expected = expected;
+        expected.sort_by_key(|report| report.to_string());
+        assert_eq!(found, expected, "{on}: {:?}", observed.warnings);
+        labels_match_sales(on, &observed);
+    }
+}
+
+/// A fetch as a line: its kind; for a scan or a preview, its table, its
+/// columns and its filters' kinds; for time bounds, each column bounded.
+fn asked_line(fetch: &Value) -> String {
+    let request = &fetch["request"];
+    let kind = request["request"].as_str().unwrap();
+    let names = |values: &Value, field: &str| -> String {
+        values
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|value| value[field].as_str().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    };
+    match kind {
+        "scan" | "preview" => format!(
+            "{kind} {} {} {}",
+            request["table"]["source"][0].as_str().unwrap(),
+            request["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(","),
+            names(&request["filters"], "filter"),
+        )
+        .trim_end()
+        .to_owned(),
+        "time_bounds" => format!("time_bounds {}", names(&request["columns"], "column")),
+        _ => kind.to_owned(),
+    }
+}
+
+/// On a source that counts no rows with no date, the run asks what it
+/// asked before such rows were left out: no time column is added to any
+/// read, the report of a link's unlinked rows reading the link's columns
+/// alone.
+///
+/// Assumptions:
+/// - [`sold_with_an_unlinked_undated_sale`] on a source answering only
+///   previews and time bounds ([`previews_and_bounds`]), every other read
+///   the core's fallback's, of its scans.
+/// - The list is the one the run made before rows with no date were left
+///   out (commit e736885d5): the description's reads; the products' keys
+///   and the sales' keys counted, and the products' unique codes; the
+///   sales' dates bounded; the products drawn; the sales read for the
+///   labels and for the model input with their dates, as each window
+///   reads them; and last the report of the link, its two columns whole.
+#[test]
+fn a_source_counting_no_rows_with_no_date_is_asked_what_it_was_asked_before() {
+    let observed = host::run_declaring(
+        &sold_with_an_unlinked_undated_sale(),
+        &bases(),
+        &previews_and_bounds(),
+    )
+    .unwrap();
+    let asked: Vec<String> = observed.fetches.iter().map(asked_line).collect();
+    assert_eq!(
+        asked,
+        [
+            "describe",
+            "describe",
+            "describe",
+            "preview products product_key,product_code",
+            "describe",
+            "describe",
+            "preview sales sale_key,product_code,amount,sold_at",
+            "describe",
+            "describe",
+            "scan products product_key",
+            "scan sales sale_key",
+            "describe",
+            "describe",
+            "describe",
+            "scan products product_code",
+            "time_bounds sold_at",
+            "scan products product_key not_null",
+            "scan products product_key not_null",
+            "scan products product_key not_null",
+            "scan products product_key,product_code",
+            "scan sales product_code,amount,sold_at",
+            "scan products product_code",
+            "scan products product_key,product_code",
+            "scan sales product_code,sale_key,amount,sold_at",
+            "scan products product_code",
+            "scan sales product_code"
+        ]
+    );
 }

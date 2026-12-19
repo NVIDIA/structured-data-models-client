@@ -748,3 +748,33 @@ fn a_day_sold_stored_as_text_is_sent_alike_on_every_source_route() {
     assert_eq!(asked.read(&sources[0].payload).labels(), base_labels());
     sent_alike(&sources, &asked.query);
 }
+
+/// A negative neighbor bound, `num_neighbors=[-1]`, is refused alike on
+/// every route, before anything is read: one refusal, naming the option
+/// and the value.
+///
+/// Assumptions:
+/// - The customer's question, asked at 2024-03-01 for (F, 1) and (M, 2).
+/// - A source's run describes the source first; refused, it reads no more
+///   than a run describing the source alone. Frames read nothing.
+/// - A source's run records a refusal's text fields only; frames record
+///   the hop's place too.
+#[test]
+fn a_negative_neighbor_bound_is_refused_alike_on_every_route() {
+    let asked = Asked::genders_and_promotions(&BOTH).with_neighbors("[-1]");
+    let said = serde_json::json!({"field": "num_neighbors", "reason": "negative", "given": "-1"});
+
+    let frames = asked.refusals(&["frames"], None).remove(0);
+    let mut shown = said.clone();
+    shown["hop"] = serde_json::json!("0");
+    assert_eq!((frames.1, frames.2), (None, shown));
+    for source in ["duckdb", "sqlite", "memory", "memory_full"] {
+        let refused = asked.refused_on(source);
+        assert_eq!(
+            (refused.code.as_str(), &refused.fields),
+            ("INVALID_REQUEST", &said),
+            "{source}"
+        );
+        assert_eq!(refused.reads, refused.described, "{source}");
+    }
+}

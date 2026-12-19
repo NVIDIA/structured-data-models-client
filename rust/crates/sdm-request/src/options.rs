@@ -653,8 +653,8 @@ pub enum Hop {
     /// for a size between zero and one, as `ROW_NUMBER <= 0.5` keeps none
     /// while the hop's lookups still run.
     Keep(u64),
-    /// A negative bound reaches the provider; its native predicate or
-    /// limit semantics decide the result.
+    /// A negative bound, read by the provider's own rule. No option makes
+    /// one: [`hop_sizes`] and [`neighbors`] refuse a negative size.
     Negative(NegativeNeighborBound),
     /// Caller-authored provider expression, kept opaque in the original
     /// neighbor-bound position, not a parsed or normalized row count.
@@ -790,10 +790,13 @@ pub fn neighbors(asked: &Asked, mode: RunMode) -> Result<Hops, CoreError> {
 /// one keeping no rows, else keeping its whole part, any past `u64` read
 /// as `u64::MAX`. Other text is caller-authored SQL expression code and
 /// reaches the provider unchanged, where the reference writes it. A
-/// negative numeric bound keeps its sign and value for native provider
-/// semantics; a list or none remains mistyped.
+/// negative size, a number or text spelling one, is refused
+/// ([`negative_hop`]); a list or none remains mistyped.
 fn hop(given: &Value) -> Result<Hop, CoreError> {
     let refused = || mistyped(Sentence::HopNotWhole, "num_neighbors", "not_a_whole_number");
+    if negative_size(given) {
+        return Err(negative_hop(given));
+    }
     let size = match given {
         Value::Bool(b) => f64::from(u8::from(*b)),
         Value::Text(text) => {
@@ -811,12 +814,6 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
             else {
                 return Ok(Hop::Expression(text.clone()));
             };
-            if size < 0.0 {
-                // Preserve the caller's text origin: warehouse sizing
-                // arithmetic refuses text before SQL, while SQL-only
-                // providers evaluate the original expression in place.
-                return Ok(Hop::Expression(text.clone()));
-            }
             // `'0' == 0` is false: a zero spelled as text ends nothing.
             return Ok(if size >= 1.0 {
                 Hop::Keep(size.floor() as u64)
@@ -832,11 +829,7 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
             {
                 return Ok(match magnitude {
                     Some(0) => Hop::Stop,
-                    _ if negative => {
-                        return NegativeNeighborBound::new(token.clone())
-                            .map(Hop::Negative)
-                            .ok_or_else(refused);
-                    }
+                    _ if negative => return Err(negative_hop(given)),
                     Some(n) => Hop::Keep(u64::try_from(n).unwrap_or(u64::MAX)),
                     None => Hop::Keep(u64::MAX),
                 });
@@ -849,12 +842,7 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
         return Err(refused());
     }
     if size < 0.0 {
-        let Value::Number(token) = given else {
-            return Err(refused());
-        };
-        return NegativeNeighborBound::new(token.clone())
-            .map(Hop::Negative)
-            .ok_or_else(refused);
+        return Err(negative_hop(given));
     }
     Ok(if size == 0.0 {
         Hop::Stop
@@ -864,6 +852,44 @@ fn hop(given: &Value) -> Result<Hop, CoreError> {
         // `as` saturates a float past `u64` to `u64::MAX`.
         Hop::Keep(size.floor() as u64)
     })
+}
+
+/// Whether `given`, one hop's size, is below zero: a negative number, or
+/// text spelling one as [`hop`] reads it. A zero written `-0` is not.
+fn negative_size(given: &Value) -> bool {
+    let number = match given {
+        Value::Number(token) => token.as_str(),
+        Value::Text(text) => text.trim_ascii(),
+        _ => return false,
+    };
+    let plain = number.bytes().any(|b| b.is_ascii_digit())
+        && number
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'));
+    plain
+        && number
+            .parse::<f64>()
+            .is_ok_and(|size| size.is_finite() && size < 0.0)
+}
+
+/// The refusal of a negative hop size `given`: a hop keeps zero rows or
+/// more.
+fn negative_hop(given: &Value) -> CoreError {
+    invalid(Sentence::HopNegative, "num_neighbors", "negative")
+        .with_field("given", given_text(given))
+}
+
+/// Refuses a negative size among the hops `num_neighbors` asks, with the
+/// hop's place, before the run reads anything ([`negative_hop`]).
+pub fn hop_sizes(asked: &Asked) -> Result<(), CoreError> {
+    for (at, size) in asked.neighbors.iter().flatten().enumerate() {
+        if negative_size(size) {
+            return Err(
+                negative_hop(size).with_field("hop", Detail::Scalar(Scalar::UInt64(at as u64)))
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Where the engine says it ignores `num_hops` (`_resolve_options`'s
@@ -2175,28 +2201,25 @@ mod tests {
             neighbors(&given, RunMode::Fast).unwrap(),
             Hops::from(vec![Hop::Keep(5), Hop::Keep(1), Hop::Stop, Hop::Keep(3)])
         );
-        // Numeric bounds keep their sign; caller text retains its origin
-        // for capability-driven warehouse lookback arithmetic.
-        for (sizes, wanted) in [
-            (
-                "[4, -1]",
-                Hop::Negative(sdm_contract::data::NegativeNeighborBound::new("-1".into()).unwrap()),
-            ),
-            (
-                "[4, -0.5]",
-                Hop::Negative(
-                    sdm_contract::data::NegativeNeighborBound::new("-0.5".into()).unwrap(),
-                ),
-            ),
-            (r#"[4, "-2"]"#, Hop::Expression("-2".into())),
+        // A negative size, a number or text spelling one, is refused with
+        // its place and the value as given.
+        for (sizes, given) in [
+            ("[4, -1]", "-1"),
+            ("[4, -0.5]", "-0.5"),
+            (r#"[4, "-2"]"#, r#""-2""#),
         ] {
+            let e = neighbors(
+                &asked(&format!(r#"{{"num_neighbors": {sizes}}}"#)),
+                RunMode::Fast,
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidRequest, "{sizes}");
+            assert_eq!(reason(&e), Detail::text("negative"), "{sizes}");
+            assert_eq!(e.fields["given"], Detail::text(given), "{sizes}");
             assert_eq!(
-                neighbors(
-                    &asked(&format!(r#"{{"num_neighbors": {sizes}}}"#)),
-                    RunMode::Fast
-                )
-                .unwrap(),
-                Hops::from(vec![Hop::Keep(4), wanted]),
+                e.fields["hop"],
+                Detail::Scalar(Scalar::UInt64(1)),
+                "{sizes}"
             );
         }
         assert_eq!(hops_ignored(&given), None);
@@ -2240,24 +2263,36 @@ mod tests {
         }
     }
 
+    /// The neighbor values an owner admitted keep their meanings, and a
+    /// negative size, a number or text spelling one, is refused, before the
+    /// run reads anything ([`hop_sizes`]) as where the walk reads it.
+    ///
+    /// Assumptions:
+    /// - `-0` written as text and `-0.0` are zero, not negative (the test
+    ///   above).
     #[test]
-    fn owner_admitted_neighbor_values_keep_their_distinct_meanings() {
-        let values = asked(
-            r#"{"num_neighbors": [-1, -0.5, "-2", "3 OR TRUE", "nonsense", 18446744073709551615]}"#,
-        );
+    fn owner_admitted_neighbor_values_keep_their_meanings_and_a_negative_one_is_refused() {
+        let values = asked(r#"{"num_neighbors": ["3 OR TRUE", "nonsense", 18446744073709551615]}"#);
         assert_eq!(
             neighbors(&values, RunMode::Fast).unwrap(),
             Hops::from(vec![
-                Hop::Negative(sdm_contract::data::NegativeNeighborBound::new("-1".into()).unwrap()),
-                Hop::Negative(
-                    sdm_contract::data::NegativeNeighborBound::new("-0.5".into()).unwrap()
-                ),
-                Hop::Expression("-2".into()),
                 Hop::Expression("3 OR TRUE".into()),
                 Hop::Expression("nonsense".into()),
                 Hop::Keep(u64::MAX),
             ])
         );
+        assert!(hop_sizes(&values).is_ok());
+        for size in ["-1", "-0.5", r#""-2""#, r#"" -.5 ""#] {
+            let given = asked(&format!(r#"{{"num_neighbors": [3, {size}]}}"#));
+            let early = hop_sizes(&given).unwrap_err();
+            let late = neighbors(&given, RunMode::Fast).unwrap_err();
+            assert_eq!(
+                (reason(&early), reason(&late)),
+                (Detail::text("negative"), Detail::text("negative")),
+                "{size}"
+            );
+            assert_eq!(early.fields, late.fields, "{size}");
+        }
     }
 
     #[test]

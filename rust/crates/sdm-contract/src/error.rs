@@ -1153,6 +1153,7 @@ sentences! {
     TimeConstantPast = "time_constant_past", E::InvalidRequest;
     TimeSeriesIrregular = "time_series_irregular", W::FrameSchema;
     FrameRowsDropped = "frame_rows_dropped", W::FrameSchema;
+    UndatedRowsUncounted = "undated_rows_uncounted", W::FrameSchema;
     TimestampFormatUnread = "timestamp_format_unread", E::InvalidRequest;
     TimeNumberNoDate = "time_number_no_date", E::InvalidRequest;
     FrameTimeUnread = "frame_time_unread", E::InvalidRequest;

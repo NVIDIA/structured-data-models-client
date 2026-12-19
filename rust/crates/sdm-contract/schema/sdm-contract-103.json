@@ -17587,6 +17587,7 @@
         "time_constant_past",
         "time_series_irregular",
         "frame_rows_dropped",
+        "undated_rows_uncounted",
         "timestamp_format_unread",
         "time_number_no_date",
         "frame_time_unread",

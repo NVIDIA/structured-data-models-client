@@ -880,6 +880,40 @@ impl Asked {
             .collect()
     }
 
+    /// This query refused at the anchor on the source `source` (`duckdb`,
+    /// `sqlite`, `memory` or `memory_full`), beside a run of it that only
+    /// describes the source ([`Refused`]).
+    pub fn refused_on(&self, source: &'static str) -> Refused {
+        let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+        let run = |given: &Case| {
+            match source {
+                "duckdb" => host::run(given, &bases),
+                "sqlite" => host::run_sqlite(given, &bases, &repository()),
+                "memory" => host::run_memory(given, &bases, &layer::root()),
+                "memory_full" => host::run_memory_over(
+                    given,
+                    &crate::groups::grouping_source(given, &bases),
+                    &layer::root(),
+                ),
+                other => panic!("no source {other}"),
+            }
+            .unwrap()
+        };
+        let mut given = self.case(ANCHOR_NS, None);
+        let refused = run(&given);
+        given.until = case::Until::FromSource;
+        let described = run(&given);
+        let host::Answer::Error { code, fields, .. } = refused.answer else {
+            panic!("{source}: not refused: {:?}", refused.answer)
+        };
+        Refused {
+            code,
+            fields: json!(fields),
+            reads: refused.fetches,
+            described: described.fetches,
+        }
+    }
+
     /// The refusal of this query at the anchor on each of `sources`, as
     /// `(source, refusal reason, fields)`, `max_groups` where given.
     pub fn refusals(
@@ -947,6 +981,16 @@ impl Asked {
             })
             .collect()
     }
+}
+
+/// A query refused on a source ([`Asked::refused_on`]): the refusal's code
+/// and text fields, the requests the refused run read with, and the ones a
+/// run describing the source alone reads with.
+pub struct Refused {
+    pub code: String,
+    pub fields: Value,
+    pub reads: Vec<Value>,
+    pub described: Vec<Value>,
 }
 
 /// `given` with its tables' keys left uncounted: a source then serves no

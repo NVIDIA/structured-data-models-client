@@ -583,7 +583,7 @@ pub(crate) async fn extract(
         times.read(
             asker,
             entity,
-            one_batch(&ask(&asker.entity_rows(), request).await?)?,
+            one_batch(&ask(&asker.with_undated(), request).await?)?,
         )?
     } else {
         let mut filters = vec![Filter::NotNull { column: key.into() }];
@@ -597,7 +597,7 @@ pub(crate) async fn extract(
             entity,
             one_batch(
                 &ask(
-                    &asker.entity_rows(),
+                    &asker.with_undated(),
                     DataRequest::SampleEntities {
                         table: entity.source.clone(),
                         key: vec![key.into()],

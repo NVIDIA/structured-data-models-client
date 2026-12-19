@@ -402,7 +402,7 @@ async fn run(
                 entity,
                 one_batch(
                     &ask(
-                        &asker.entity_rows(),
+                        &asker.with_undated(),
                         sample::by_pkey(
                             entity,
                             names.clone(),

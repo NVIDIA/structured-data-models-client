@@ -210,6 +210,19 @@ struct Shared {
     undated: BTreeMap<Relation, crate::kept::Undated>,
 }
 
+/// The relation the run's tables with no date are held by: `relation` as
+/// the description names it, not as the source's catalog located it.
+fn undated_key(relation: &Relation) -> Relation {
+    if !relation.found {
+        return relation.clone();
+    }
+    Relation {
+        columns: Vec::new(),
+        found: false,
+        ..relation.clone()
+    }
+}
+
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     // A panic while the lock is held panics the body, and that poisons the
     // run, so a poisoned lock is never read in a half-changed state that
@@ -231,10 +244,9 @@ pub struct Asker {
     /// the source holds them, not one a key ([`crate::kept`]): a count of
     /// the table's rows ([`Asker::say_dropped`]). Clone-local.
     whole: bool,
-    /// Whether this scope reads the run's entities' own rows, the entities
-    /// scored, drawn or looked up, which keep their rows with no date
-    /// ([`Asker::entity_rows`]). Clone-local.
-    entity_rows: bool,
+    /// Whether this scope reads rows with no date as any row
+    /// ([`Asker::with_undated`]). Clone-local.
+    with_undated: bool,
 }
 
 impl crate::Zones for Asker {
@@ -437,8 +449,8 @@ impl Asker {
             && !self.holds(relation)
         {
             let kept = self.kept_columns(relation);
-            let undated = (!self.entity_rows)
-                .then(|| self.undated_column(relation, &request))
+            let undated = (!self.with_undated)
+                .then(|| self.undated_column(relation, &request, asked))
                 .flatten();
             if kept.is_some() || undated.is_some() {
                 let mut columns = kept.unwrap_or_default();
@@ -584,7 +596,7 @@ impl Asker {
     pub(crate) fn drop_undated(&self, relation: Relation, undated: crate::kept::Undated) {
         lock(&self.shared)
             .undated
-            .entry(relation)
+            .entry(undated_key(&relation))
             .or_insert(undated);
     }
 
@@ -601,7 +613,7 @@ impl Asker {
         shared.repeated.contains_key(relation)
             || shared
                 .undated
-                .get(relation)
+                .get(&undated_key(relation))
                 .is_some_and(|undated| undated.rows.is_some_and(|rows| rows > 0))
     }
 
@@ -625,7 +637,7 @@ impl Asker {
         &self,
         relation: &Relation,
     ) -> Result<Option<u64>, CoreError> {
-        let column = match lock(&self.shared).undated.get(relation) {
+        let column = match lock(&self.shared).undated.get(&undated_key(relation)) {
             None => return Ok(Some(0)),
             Some(undated) => match undated.rows {
                 Some(rows) => return Ok(Some(rows)),
@@ -646,23 +658,37 @@ impl Asker {
             return Ok(None);
         }
         let rows = count(vec![Filter::IsNull { column }]).await?;
-        if let Some(undated) = lock(&self.shared).undated.get_mut(relation) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
             undated.rows = Some(rows);
         }
         Ok(Some(rows))
     }
 
-    /// The column `request` leaves out the rows holding no value of, where
-    /// its table may hold rows with no date: every read of a table whose
-    /// schema counted them, and every read but a window by its time column,
-    /// which no such row enters, of one whose schema did not.
-    fn undated_column(&self, relation: &Relation, request: &DataRequest) -> Option<String> {
+    /// The column `request`, asking `asked`, leaves out the rows holding no
+    /// value of, where its table may hold rows with no date: every read of
+    /// a table whose schema counted them, and every read but a window by
+    /// its time column, which no such row enters, of one whose schema did
+    /// not; on a source that counts no such rows, only a read that asks
+    /// that column already.
+    fn undated_column(
+        &self,
+        relation: &Relation,
+        request: &DataRequest,
+        asked: &[String],
+    ) -> Option<String> {
+        let counts = self.counts_nulls().unwrap_or(false);
         let shared = lock(&self.shared);
-        let undated = shared.undated.get(relation)?;
+        let undated = shared.undated.get(&undated_key(relation))?;
         let windowed = matches!(
             request,
             DataRequest::Neighbors { window: Some(window), .. } if window.column == undated.time
         );
+        // A source that counts no rows with no date is asked no column more
+        // than before such rows were left out: they are left out where a
+        // read already holds the date.
+        if !counts && !asked.contains(&undated.column) {
+            return None;
+        }
         match undated.rows {
             Some(0) => None,
             Some(_) => Some(undated.column.clone()),
@@ -678,7 +704,7 @@ impl Asker {
         let (table, rows) = {
             let mut shared = lock(&self.shared);
             let kept = shared.repeated.contains_key(relation);
-            let Some(undated) = shared.undated.get_mut(relation) else {
+            let Some(undated) = shared.undated.get_mut(&undated_key(relation)) else {
                 return;
             };
             if undated.said || (undated.rows.is_none() && !met) {
@@ -695,12 +721,16 @@ impl Asker {
             (table, rows)
         };
         // Said with counts the source makes itself, as it declares them;
-        // else not said, and nothing is sent.
+        // else said uncounted, where a read met such a row, and nothing is
+        // sent.
         let counts = self.capabilities().is_ok_and(|can| {
             can.optional
                 .contains(&sdm_contract::data::OptionalRequest::CountRows)
         });
-        if !counts {
+        if !counts || (rows.is_none() && !self.counts_nulls().unwrap_or(false)) {
+            if rows.is_none() && met {
+                self.say_uncounted(relation, table);
+            }
             return;
         }
         let whole = self.whole();
@@ -731,7 +761,7 @@ impl Asker {
             None => {
                 let column = lock(&self.shared)
                     .undated
-                    .get(relation)
+                    .get(&undated_key(relation))
                     .map(|undated| undated.column.clone());
                 let Some(column) = column else {
                     return;
@@ -756,21 +786,22 @@ impl Asker {
 
     /// Marks the table `relation` names as the run's entities': its rows
     /// with no date are never said dropped, as an entity's own such row is
-    /// still scored ([`Asker::entity_rows`]); other reads of it still leave
-    /// them out.
+    /// still scored ([`Asker::with_undated`]); other reads of it still
+    /// leave them out.
     pub(crate) fn scores_entities_of(&self, relation: &Relation) {
-        if let Some(undated) = lock(&self.shared).undated.get_mut(relation) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
             undated.said = true;
         }
     }
 
-    /// This asker reading the run's entities' own rows: an entity whose
-    /// own date is empty is still scored, drawn or looked up, as it was
-    /// before rows with no date were left out of other reads
-    /// ([`crate::kept::Undated`]).
-    pub(crate) fn entity_rows(&self) -> Asker {
+    /// This asker reading rows with no date as any row, as before such rows
+    /// were left out of other reads ([`crate::kept::Undated`]): the run's
+    /// entities' own rows, an entity whose own date is empty still scored,
+    /// drawn or looked up; and the reads of the report of a link's unlinked
+    /// rows, which counts them as frames do.
+    pub(crate) fn with_undated(&self) -> Asker {
         Asker {
-            entity_rows: true,
+            with_undated: true,
             ..self.clone()
         }
     }
@@ -1008,6 +1039,25 @@ impl Asker {
         if let Some(rows) = rows {
             self.say_dropped_rows(table, rows, repeats, undated);
         }
+    }
+
+    /// The warning that the rows with no date of the table `relation` names,
+    /// `table`, were left out and not counted, the source counting no such
+    /// rows itself.
+    fn say_uncounted(&self, relation: &Relation, table: String) {
+        let column = lock(&self.shared)
+            .undated
+            .get(&undated_key(relation))
+            .map(|undated| undated.column.clone())
+            .unwrap_or_default();
+        self.warn(
+            CoreWarning::new(
+                Sentence::UndatedRowsUncounted,
+                "rows with no date left out, not counted",
+            )
+            .with_field("table", Detail::text(table))
+            .with_field("column", Detail::text(column)),
+        );
     }
 
     /// The warning frames give of a table's dropped rows: of its `rows`
@@ -2414,7 +2464,7 @@ impl Run {
             data,
             retained_memory: 0,
             whole: false,
-            entity_rows: false,
+            with_undated: false,
         });
         Self {
             state: State::Ready,

@@ -112,8 +112,9 @@ pub(super) async fn keys(
 /// rows itself counts them; any other's columns are read whole ([`keys`]),
 /// as are a link's to a table the run holds ([`Asker::hold`]).
 /// A link whose columns would pass a read limit is said uncounted, and the
-/// run goes on. Each link is counted once a run. A link of several columns
-/// is [`super::composite::warn_unlinked`]'s.
+/// run goes on. Each link is counted once a run, its rows with no date
+/// among them. A link of several columns is
+/// [`super::composite::warn_unlinked`]'s.
 pub(super) async fn warn_unlinked(
     asker: &Asker,
     schema: &SourceDescription,
@@ -121,6 +122,8 @@ pub(super) async fn warn_unlinked(
     links: &[&GraphLink],
     reader: &Reader,
 ) -> Result<(), CoreError> {
+    // Rows with no date are counted here, as frames count them.
+    let asker = &asker.with_undated();
     let mut report = Report {
         asker,
         schema,

@@ -3006,7 +3006,7 @@ async fn drawn(
         entity,
         one_batch(
             &ask(
-                &asker.entity_rows(),
+                &asker.with_undated(),
                 DataRequest::SampleEntities {
                     table: entity.source.clone(),
                     key: vec![key.to_owned()],
@@ -4423,8 +4423,10 @@ pub(crate) async fn one(
         asked_values.num_context_samples_given.as_deref(),
     )?;
     // The hops the sampling options ask, bounded as the client bounds them,
-    // before the options this core does not take are refused by name.
+    // before the options this core does not take are refused by name; a
+    // negative size refused before anything is read.
     options::hops(asked_values.num_hops, asked_values.num_neighbors)?;
+    options::hop_sizes(&asked_values)?;
     // The seed the call names, in place of the host's `seed` and
     // `unseeded` where it names one.
     let (seed, unseeded) = match &asked_values.seed {
@@ -5449,7 +5451,7 @@ pub(crate) async fn one(
                         entity,
                         one_batch(
                             &ask(
-                                &asker.entity_rows(),
+                                &asker.with_undated(),
                                 sample::by_pkey(
                                     entity,
                                     columns.clone(),
@@ -6344,7 +6346,7 @@ pub(crate) async fn one(
                 entity,
                 one_batch(
                     &ask(
-                        &asker.entity_rows(),
+                        &asker.with_undated(),
                         sample::by_pkey(
                             entity,
                             entity_read.clone(),

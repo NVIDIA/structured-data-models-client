@@ -1082,9 +1082,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::HopNotWhole => said(
             r#"each hop of num_neighbors is a whole number of neighbors, and one given is not"#,
         ),
-        S::HopNegative => {
-            said(r#"each hop of num_neighbors is a number of neighbors, and one given is negative"#)
-        }
+        S::HopNegative => said(
+            r#"each hop of num_neighbors is a number of neighbors, zero or more, and one given is {given!G}"#,
+        ),
         S::NeighborLookbackRange => {
             said(r#"a neighbor lookback is outside the supported time range"#)
         }
@@ -1148,6 +1148,9 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the query compares with a time past what a timestamp of nanoseconds holds, the years 1677 to 2262"#,
         ),
         S::FrameRowsDropped => said(r#"The graph was built without some of the rows: {summary}"#),
+        S::UndatedRowsUncounted => said(
+            "{table}: the rows with no {column} were left out and not counted, because the source cannot count rows with no value. Such rows count for no entity.",
+        ),
         S::TimestampFormatUnread => {
             said(r#"{column} cannot read {example!r} using timestamp format {format!r}."#)
         }

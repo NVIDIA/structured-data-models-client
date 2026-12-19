@@ -13,7 +13,8 @@
 //! as many rows kept as it asks. A table whose schema counts no repeat, or
 //! holds no count, is read as it was. Rows whose time column holds no date
 //! are left out too, as frames leave them out ([`Undated`]), but where they
-//! are the run's entities' own rows ([`Asker::entity_rows`]).
+//! are the run's entities' own rows, or the rows the report of a link's
+//! unlinked rows counts ([`Asker::with_undated`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

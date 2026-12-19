@@ -1241,26 +1241,21 @@ fn a_neighbor_bound_written_as_an_expression_is_refused_on_every_route() {
     }
 }
 
-/// A negative neighbor bound, `num_neighbors=[-1]`, keeps no membership
-/// row on any source, as the in-memory fallback keeps none where the run
-/// builds them; SQLite's `LIMIT -1`, which keeps every row, is not written
-/// for them.
+/// A negative neighbor bound, `num_neighbors=[-1]`, is refused on every
+/// source before anything is read, so no membership row is read by one.
 ///
 /// Assumptions:
-/// - The customer's question, asked at 2024-03-01 for (F, 1) and (M, 2);
-///   the walk's one hop reads the membership rows of each group.
-/// - Frames read -1 as every neighbor, as their sampler does, and are left
-///   out.
+/// - The customer's question, asked at 2024-03-01 for (F, 1) and (M, 2).
 #[test]
-fn a_negative_neighbor_bound_keeps_no_membership_row_on_any_source() {
+fn a_negative_neighbor_bound_is_refused_on_every_source() {
     let asked = Asked::genders_and_promotions(&BOTH).with_neighbors("[-1]");
-    for run in asked.runs(ANCHOR_NS, &["duckdb", "sqlite", "memory", "memory_full"]) {
-        let read = asked.read(&run.payload);
+    for (source, reason, fields) in
+        asked.refusals(&["duckdb", "sqlite", "memory", "memory_full"], None)
+    {
         assert_eq!(
-            (read.member_count("context"), read.member_count("predict")),
-            (0, 0),
-            "{}",
-            run.source
+            (reason, &fields["field"], &fields["reason"]),
+            (None, &json!("num_neighbors"), &json!("negative")),
+            "{source}"
         );
     }
 }
