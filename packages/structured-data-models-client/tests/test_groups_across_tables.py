@@ -493,6 +493,52 @@ def test_a_sale_reaching_two_groups_counts_once_in_each(shop: Shop) -> None:
     assert got == {('F', 1): 40.0, ('F', 2): 40.0}
 
 
+#: The promotion part written to the key its last link leads to: one hop
+#: from the sale, and through the bridge past its column.
+KEY_ENDED = 'sales.promotion_id -> promotions.promotion_id'
+BRIDGE_KEY_ENDED = f'{BRIDGE_PATH} -> promotions.promotion_id'
+
+
+@pytest.mark.parametrize(
+    ('ended', 'named', 'bridge', 'at', 'expected'),
+    [
+        (KEY_ENDED, 'promotions.promotion_id', False, ANCHOR, AT_ANCHOR),
+        (
+            BRIDGE_KEY_ENDED,
+            BRIDGE_PATH,
+            True,
+            JANUARY_31,
+            {('F', 1): 40.0, ('F', 2): 40.0},
+        ),
+    ],
+    ids=['one-hop', 'through-the-bridge'],
+)
+def test_a_part_may_end_at_the_key_its_last_link_leads_to(
+    shop: Shop,
+    ended: str,
+    named: str,
+    bridge: bool,
+    at: pd.Timestamp,
+    expected: dict[Any, float],
+) -> None:
+    """A part written to the key its last link leads to is the group its
+    shorter spelling names: the same labels, under the same tuples.
+
+    Assumptions:
+    - Without the bridge one route leads from a sale to its promotion, so
+      `promotions.promotion_id` alone is the short spelling. Through the
+      bridge, the shorter spelling stops at the bridge's column.
+    - The labels are counted by hand: `AT_ANCHOR`, and through the bridge
+      as in `test_a_sale_reaching_two_groups_counts_once_in_each`.
+    """
+    held = shop.schema(bridge=bridge)
+
+    got = labels_at(SPEND + f'(customers.gender, {ended})', held, at)
+
+    assert got == labels_at(SPEND + f'(customers.gender, {named})', held, at)
+    assert got == expected
+
+
 def test_a_group_is_an_example_from_its_first_sale_on(shop: Shop) -> None:
     """A group is an example at a date only from its first sale on. (M, 2),
     whose one sale is on 2024-02-10, is none the day before and one that

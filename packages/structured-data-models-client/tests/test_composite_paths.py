@@ -6,8 +6,9 @@
 
 `Sales.(StoreKey, Month) -> Budget.(StoreKey, Month)` is one hop over the
 link pairing both columns. It is written beside the entity, in the middle
-of a route, in `ON` and in a filter, its columns in any order. Every label
-is checked against plain pandas, on frames and on DuckDB.
+of a route, in `ON`, in a filter and in a group's path, its columns in any
+order. Every label is checked against plain pandas or counted by hand, on
+frames and on DuckDB.
 """
 
 from __future__ import annotations
@@ -434,3 +435,57 @@ def test_the_route_a_refusal_lists_runs_when_pasted(
     )
     pasted = PER_STORE.replace('Sales.Amount', through_budgets)
     assert shop.labels(pasted, source, tmp_path) == shop.by_store('SUM')
+
+
+class RegionShop(Shop):
+    """The shop with each store's region: S1 and S3 north, S2 south."""
+
+    def __init__(self, times: dict[str, str | None]) -> None:
+        super().__init__(times)
+        stores = self.tables['Stores']
+        self.tables['Stores'] = stores.assign(
+            Region=['north', 'south', 'north']
+        )
+
+
+#: A group's path from a sale over the hop of both columns to its budget.
+TO_BUDGET = 'Sales.(StoreKey, Month) -> Budget.(StoreKey, Month)'
+#: Each group's label at the anchor, counted by hand from `SALES`: the sales
+#: of days 1 to 30 that name a budget. Promo budgets hold sales 1, 9, 10 and
+#: 13 (5 + 11 + 13 + 8), plain ones 2, 3 and 6 (7 + 3 + 2). S1's budgets
+#: hold sales 1, 2 and 9 (5 + 7 + 11), S2's 3, 6, 10 and 13 (3 + 2 + 13 +
+#: 8). Each group's first sale, 11, 12 or 5, is before the anchor.
+BY_KIND = {'promo': 37.0, 'plain': 12.0}
+BY_REGION = {'north': 23.0, 'south': 26.0}
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize(
+    'group,expected',
+    [
+        (f'{TO_BUDGET} -> Budget.Kind', BY_KIND),
+        (
+            f'{TO_BUDGET} -> Budget.StoreKey -> Stores.StoreKey -> '
+            'Stores.Region',
+            BY_REGION,
+        ),
+    ],
+    ids=['budget-kind', 'through-to-the-store'],
+)
+def test_a_group_s_path_crosses_a_link_of_several_columns(
+    group: str, expected: dict[str, float], source: str, tmp_path: Path
+) -> None:
+    """A group whose path crosses the link of both columns labels each
+    value by the sales of the one budget each sale names.
+
+    Assumptions:
+    - Both stores hold months 1 and 2, so a hop over one column would put
+      a sale in both kinds' groups.
+    - Sales 7 and 8 name no budget: they are in no group.
+    """
+    got = RegionShop(SALES_DATED).labels(
+        f'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH {group}',
+        source,
+        tmp_path,
+    )
+    assert got == expected

@@ -232,6 +232,24 @@ def test_a_window_on_a_later_date_leaves_out_rows_with_no_first_date(
     assert DROPPED in said
 
 
+@pytest.mark.parametrize('kind', ['frames', 'custom', 'partner', 'partial'])
+def test_a_source_that_cannot_count_labels_a_later_date_as_frames_do(
+    kind: str, tmp_path: Path
+) -> None:
+    """A window counting by a later date leaves out the rows with no first
+    date on a source that cannot count rows with no value, as frames do.
+
+    Assumptions:
+    - custom, partner and partial declare no row count and no is-null
+      filter; frames are in memory.
+    - The labels are counted by hand (`LABELS`).
+    """
+    with described(kind, shop(), OPTIONS, tmp_path) as held:
+        got, _ = labels(held)
+
+    assert got == LABELS
+
+
 def test_a_schema_that_counted_no_undated_rows_still_leaves_them_out(
     source: Shop,
 ) -> None:

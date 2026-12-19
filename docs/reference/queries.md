@@ -269,6 +269,7 @@ request = PredictiveQuery(
 Each part's path starts at the summed table, and the parts are separated by commas.
 Where one route reaches each part's table, the short spelling in parentheses is enough.
 In a shop where each sale names one customer and one promotion, that is `FOR EACH (Customers.Gender, Promotions.PromotionKey)`.
+A part's path may end at the key its last link leads to: `Sales.PromotionKey -> Promotions.PromotionKey` groups as `Promotions.PromotionKey` does.
 In this shop, sales reach customers through their customer and through their store's region, so `FOR EACH (Customers.Segment, Stores.RegionKey)` is refused, and the message lists the paths to write.
 
 - Each combination that at least one sale reaches is a group, and its ID is a tuple in the order the query writes the parts.
