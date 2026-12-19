@@ -21,6 +21,18 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 
 For a group, such as `FOR EACH orders.channel`, the model's input holds the newest rows of each group, as many as the first value of `num_neighbors`, so a group with many rows may need a larger first value.
 
+Where a row has more linked rows than `num_neighbors` keeps, the newest are kept, compared to the fraction of a second, then the smaller key.
+Of transactions 21, 22 and 23 at one instant, keeping two keeps 21 and 22.
+A table with no key orders such rows by its other columns, in name order.
+This is the same in memory and on every database.
+
+A linked table with no time column is the exception.
+A database keeps its rows with the smallest keys, and in memory a pick seeded by `random_seed` is kept.
+Of a user's tags 1, 5, 9 and on, `num_neighbors=[3, 3]` keeps tags 1, 5 and 9 on DuckDB, and tags 5, 13 and 17 in memory with the default seed.
+
+A negative entry in `num_neighbors`, written as a number or as text such as `'-1'`, is refused before anything is read, as `INVALID_REQUEST` with reason `negative`: `each hop of num_neighbors is a number of neighbors, zero or more, and one given is -1`.
+An expression that only works out negative, such as `'0-1'`, is not refused this way: it is caller-written code, which a database runs as written.
+
 A context that keeps too few examples is drawn again, larger, until it has as many as were asked for, the source has no more rows, the draws would read more than 5,000,000 rows, or `context_time_limit` has passed.
 A draw already reading when the time passes runs on; then the examples kept so far are the context, and `Request.context_report` says why drawing stopped.
 
@@ -55,6 +67,10 @@ The client holds these rows in memory, whether it builds them or [the source doe
 A source that [reads them in full](data-providers.md#groups-across-tables-read-in-full-by-the-source) answers each read of these rows itself, and the client holds only the table of groups.
 A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
 `ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
+A `num_neighbors` entry written as an expression, such as `'1+1'`, is refused for such a group on every source, as in memory.
+
+On Postgres, Snowflake and Databricks the reads of such a group name every table under the source's schema, a table reached through a link too.
+On Postgres a summed table with no date of its own, counted `ON` a date through its link, is read as on the other sources.
 
 ## A time in a key on SQLite
 

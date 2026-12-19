@@ -710,6 +710,18 @@ For row-returning scans and samples, the client applies every value filter itsel
 A source whose engine cannot write a value may leave that filter out, which only widens its read.
 Declaring a kind the engine handles makes a selective query read fewer rows.
 
+## Rows with no date
+
+The client leaves out a dated table's rows whose date is empty, as in memory ([Date rules](date-rules.md#rows-with-no-date)).
+When the schema is built with its keys checked, it counts them once per table, by a `count_rows` with an `IsNull` filter on the time column.
+It asks only a source that declares `count_rows` in `Capabilities.optional` and the `IsNull` filter.
+From any other source it leaves such rows out as each read returns them, and does not read a route through a dated table in one `PathTotals` request.
+
+A source that cannot count them is sent no read for them.
+Where a read the run already makes meets such a row, the run says so once per table, under `FRAME_SCHEMA`: `orders: the rows with no placed were left out and not counted, because the source cannot count rows with no value. Such rows count for no entity.`
+A source that answers reads windowed by the date itself never returns such rows, so nothing is said there.
+The report of unlinked rows still counts a row with no date, as in memory: a sale with neither a product code nor a date is counted under `UNLINKED_ROWS` on every source.
+
 ## Large key sets
 
 With a key limit (`max_keys_per_request` in Python, `maxKeysPerRequest` in Java), a `neighbors` or `lookup` with more seeds reaches the source as several requests of at most that many seeds each.

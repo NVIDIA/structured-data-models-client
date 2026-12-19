@@ -143,6 +143,13 @@ Each key is then checked against every row, in one statement that scans each tab
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
 Below that, the schema warns (`KEY_REPEATS`), and each run keeps the first row the source returns for a repeated key, for the whole run.
 The run reports the rows it left out, and a prediction for such a key answers from the kept row.
+A longer path that passes through such a table keeps each key's first row too, and the run says how many rows it dropped, as `[customers: 1 of 201 rows dropped (1 with a repeated primary key)]`.
+On a database such a path is read a table at a time, not in one statement.
+
+With `check_keys=False` you vouch for the keys.
+A key that repeats then gives wrong labels, with no warning.
+If order 5 is held by two rows, of amounts 1.0 and 100.0, customer 5's 30-day total over orders 5, 15 and 25 is 103.0, where checked keys keep the first row and give 3.0.
+A longer path through a table whose key repeats is refused instead, naming the key.
 
 A link points at a table's primary key, or at a column declared unique.
 When sales name products by a code rather than by the key, declare the code

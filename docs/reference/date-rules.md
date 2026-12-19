@@ -83,6 +83,19 @@ history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
 
+## Rows with no date
+
+A row of a dated table whose date is empty is left out of the labels and of
+the model's input, in memory and on a database. The run says how many, under
+`FRAME_SCHEMA`: `[orders: 2 of 60 rows dropped (2 with no time)]`. On a
+database the rows are counted once per table. A source that cannot count them
+says instead that they were left out and not counted.
+[Your own source](data-providers.md#rows-with-no-date) says what a source
+declares to count them.
+
+An entity whose own date is empty is still answered on a database. In memory
+it is refused: its row "had no usable time".
+
 ## Whole numbers and far dates
 
 A whole number can be read as a date written `YYYYMMDD`, such as `20240131`.
@@ -98,6 +111,14 @@ its row "had no usable time". A table left with no usable date at all is
 refused as `Found no valid rows in table 'Sales'`, with a count of the rows
 that had no usable time. On a database, the entity's own table left so is
 refused as holding no row to sample.
+
+A time outside those years in a column that is not a time column stops a
+query only when the model's input would hold it. The refusal,
+`VALUE_OUT_OF_RANGE`, names the table and the column: `column
+'orders.shipped_at' holds a time past what nanoseconds since the epoch hold,
+the years 1677 to 2262`. A far date in a `DATE` column is treated the same
+way. On SQLite, and for a column stored as text, the query stops when such a
+row is read.
 
 ## Complete historical examples
 
