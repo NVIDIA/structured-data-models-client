@@ -18,6 +18,7 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 | Already typed Arrow timestamps | Their declared unit and timezone; no text guessing |
 | Provider data | The provider's declared `text_times` capability, never a guess based on connector name |
 | `anchor_time` given as text in Python | `pandas.Timestamp`, in the client: `'2024-07-11'` is that timestamp, and text it reads as no date, such as `'soon'`, is refused |
+| `context_anchor_time` given as text in Python | As `anchor_time` is: `pandas.Timestamp`, in the client; `'entity'` keeps its meaning |
 
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
@@ -162,7 +163,8 @@ end, the historical cutoff is one nanosecond before June 1. Future rows are
 excluded from that example's model inputs.
 
 An explicit `context_anchor_time` is preserved if its window is complete and
-refused otherwise. If no complete period exists, materialization stops. If
+refused otherwise. In Python it may be a date as text, such as `'2024-06-01'`,
+read as `anchor_time` is. If no complete period exists, materialization stops. If
 coverage for a needed table is unknown, the client warns and keeps the existing
 selection. It does not infer missing records from days without sales. For
 confirmed coverage, calendar month steps use the actual month lengths,

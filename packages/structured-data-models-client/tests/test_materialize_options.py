@@ -373,12 +373,18 @@ class AnchoredShop:
 
     def answer(self, call: str, anchor: Any) -> Any:
         """What `call`, `labels` or `materialize`, gives at `anchor`."""
+        if call == 'materialize':
+            return self.sent(anchor_time=anchor)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            if call == 'labels':
-                labels = self.query.labels(10, anchor_time=anchor)
-                return labels.to_dict('records')
-            request = self.query.materialize(indices=[0, 1], anchor_time=anchor)
+            labels = self.query.labels(10, anchor_time=anchor)
+        return labels.to_dict('records')
+
+    def sent(self, **options: Any) -> Any:
+        """The payload `materialize()` builds for users 0 and 1."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = self.query.materialize(indices=[0, 1], **options)
         return json.loads(json.dumps(request._payloads[0], default=str))
 
 
@@ -417,6 +423,48 @@ def test_an_anchor_time_text_that_is_no_date_is_refused(
 
     assert raised.value.code == 'INVALID_REQUEST'
     assert repr(text) in str(raised.value)
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'frames'])
+@pytest.mark.parametrize(
+    'text', ['2023-12-01', '2023-12-01 12:30', '2023-12-01T05:00:00-05:00']
+)
+def test_a_context_anchor_time_given_as_text_is_that_timestamp(
+    route: str, text: str
+) -> None:
+    """A date given as text for `context_anchor_time` builds the request
+    `pandas.Timestamp(text)` builds.
+
+    Assumptions:
+    - The shop, in DuckDB or as frames read from it, anchored at `ANCHOR`.
+    """
+    shop = AnchoredShop(route)
+
+    given = shop.sent(anchor_time=ANCHOR, context_anchor_time=text)
+
+    assert given == shop.sent(
+        anchor_time=ANCHOR, context_anchor_time=pd.Timestamp(text)
+    )
+
+
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45'])
+def test_a_context_anchor_time_text_that_is_no_date_is_refused(
+    text: str,
+) -> None:
+    """Text that is no date is refused for `context_anchor_time` as an
+    invalid request that quotes it and names the option.
+
+    Assumptions:
+    - The shop in DuckDB, anchored at `ANCHOR`.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        AnchoredShop('duckdb').sent(
+            anchor_time=ANCHOR, context_anchor_time=text
+        )
+
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert repr(text) in str(raised.value)
+    assert 'context_anchor_time' in str(raised.value)
 
 
 #: Order 3 dated outside the years 1677 to 2262, `ts` stored each way.

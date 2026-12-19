@@ -117,9 +117,10 @@ def _anchor(value: Any) -> dict[str, Any] | None:
     return codec.timestamp(int(value.as_unit('ns').value), 'ns', zone)
 
 
-def _read_anchor(text: str) -> pd.Timestamp:
-    r"""``text`` as ``pandas.Timestamp`` reads it; refused, quoted, where
-    it reads no date: an empty text or ``'NaT'`` reads as no date."""
+def _read_anchor(text: str, field: str = 'anchor_time') -> pd.Timestamp:
+    r"""``text``, given as ``field``, as ``pandas.Timestamp`` reads it;
+    refused, quoted, where it reads no date: an empty text or ``'NaT'``
+    reads as no date."""
     import pandas as pd
 
     try:
@@ -129,7 +130,7 @@ def _read_anchor(text: str) -> pd.Timestamp:
         dated = False
     if not dated:
         raise StructuredDataError(
-            f"'anchor_time' {text!r} is not a date; give a pandas.Timestamp, "
+            f"'{field}' {text!r} is not a date; give a pandas.Timestamp, "
             "a date as text such as '2024-06-01', or the literal 'entity'",
             code='INVALID_REQUEST',
         )
@@ -138,8 +139,9 @@ def _read_anchor(text: str) -> pd.Timestamp:
 
 def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
     r"""``context_anchor_time`` among the call's values, where the call names
-    it: a ``pandas.Timestamp`` as the anchor time is written, the
-    literal ``'entity'`` and none as they are, and any other value as the
+    it: a ``pandas.Timestamp``, or other text than ``'entity'`` read as
+    ``pandas.Timestamp`` reads it, as the anchor time is written; the
+    literal ``'entity'`` and none as they are; and any other value as the
     text ``unreadable``, which the core refuses as the engine refuses it,
     where the engine refuses it."""
     import pandas as pd
@@ -147,10 +149,12 @@ def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
     if 'context_anchor_time' not in options:
         return {}
     value = options['context_anchor_time']
-    if isinstance(value, pd.Timestamp):
-        return {'context_anchor_time': _anchor(value)}
     if value is None or (isinstance(value, str) and value == 'entity'):
         return {'context_anchor_time': value}
+    if isinstance(value, str):
+        value = _read_anchor(value, 'context_anchor_time')
+    if isinstance(value, pd.Timestamp):
+        return {'context_anchor_time': _anchor(value)}
     return {'context_anchor_time': 'unreadable'}
 
 
