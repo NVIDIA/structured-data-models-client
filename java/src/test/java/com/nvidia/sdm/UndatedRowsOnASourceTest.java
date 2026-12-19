@@ -159,27 +159,73 @@ class UndatedRowsOnASourceTest {
    */
   @Test void aSourceThatCannotCountRowsWithNoDateLeavesThemOutUncounted() throws Exception {
     try (Connection connection = shop(); org.apache.arrow.memory.RootAllocator allocator =
-        new org.apache.arrow.memory.RootAllocator()) {
+        new org.apache.arrow.memory.RootAllocator(); GeneratedCasesTest.TablesSource source = uncountable(connection, allocator)) {
+      Schema schema = described(source);
+      assertNull(schema.table("orders").nullTimeRowsOrNull());
+      var said = CompositeKeysTest.warnings(() -> PredictiveQuery.parse(SHIPPED).materialize(schema,
+          MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(1L, 2L))
+              .anchorTime(LocalDateTime.of(2024, 3, 16, 0, 0)).build()));
+      assertEquals(1, said.stream().filter(line -> line.contains("[FRAME_SCHEMA]") && line.contains(UNCOUNTED))
+          .count(), said::toString);
+      assertTrue(source.requests.stream().noneMatch(request -> request.name().equals("count_rows")),
+          source.requests::toString);
+    }
+  }
+
+  /** What a run says of the orders with no day ordered on a source that cannot count them. */
+  static final String UNCOUNTED = "orders: the rows with no ordered_at were left out and not counted, because the "
+      + "source cannot count rows with no value. Such rows count for no entity.";
+
+  /**
+   * The shop's tables in {@link GeneratedCasesTest.TablesSource}, which declares no count and no
+   * filter. The caller closes it, then {@code allocator}.
+   */
+  static GeneratedCasesTest.TablesSource uncountable(Connection connection,
+      org.apache.arrow.memory.RootAllocator allocator) throws Exception {
+    Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
+    try {
+      for (String name : List.of("stores", "orders")) tables.put(name, Readers.readTable(connection, name, allocator));
+      return new GeneratedCasesTest.TablesSource(tables);
+    } finally {
+      tables.values().forEach(org.apache.arrow.vector.table.Table::close);
+    }
+  }
+
+  /** The shop's tables in memory, keyed, linked and dated as {@link #described(Source)} declares them. */
+  static Schema inMemory(Connection connection) throws Exception {
+    try (org.apache.arrow.memory.RootAllocator allocator = new org.apache.arrow.memory.RootAllocator()) {
       Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
-      GeneratedCasesTest.TablesSource source;
       try {
         for (String name : List.of("stores", "orders")) tables.put(name, Readers.readTable(connection, name, allocator));
-        source = new GeneratedCasesTest.TablesSource(tables);
+        return Schema.fromData(tables).withPrimaryKey("stores", "store_id").withPrimaryKey("orders", "order_id")
+            .withoutTimeColumn("stores").withTimeColumns("orders", "ordered_at", "shipped_at")
+            .withRelationships(List.of(new Relationship("orders", "store_id", "stores", "store_id")));
       } finally {
         tables.values().forEach(org.apache.arrow.vector.table.Table::close);
       }
-      try (source) {
-        Schema schema = described(source);
-        assertNull(schema.table("orders").nullTimeRowsOrNull());
-        var said = CompositeKeysTest.warnings(() -> PredictiveQuery.parse(SHIPPED).materialize(schema,
-            MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(1L, 2L))
-                .anchorTime(LocalDateTime.of(2024, 3, 16, 0, 0)).build()));
-        assertEquals(1, said.stream().filter(line -> line.contains("[FRAME_SCHEMA]") && line.contains(
-            "orders: the rows with no ordered_at were left out and not counted, because the source cannot count "
-                + "rows with no value. Such rows count for no entity.")).count(), said::toString);
-        assertTrue(source.requests.stream().noneMatch(request -> request.name().equals("count_rows")),
-            source.requests::toString);
-      }
+    }
+  }
+
+  /**
+   * A window counting by a later date gives the same labels on a source that cannot count rows with
+   * no value as on DuckDB and in memory: its orders with no day ordered are left out, uncounted, and
+   * the run says so.
+   *
+   * <p>Assumptions: the shop above, keys checked; the hand counts of {@link
+   * #aWindowOnALaterDateLeavesOutRowsWithNoFirstDate}: store 1 counts 2 and store 2 counts 3.
+   */
+  @Test void aWindowOnALaterDateGivesTheSameLabelsOnASourceThatCannotCount() throws Exception {
+    LabelsOptions at = LabelsOptions.builder(100).anchorTime(LocalDateTime.of(2024, 3, 2, 0, 0)).build();
+    try (Connection connection = shop(); org.apache.arrow.memory.RootAllocator allocator =
+        new org.apache.arrow.memory.RootAllocator(); GeneratedCasesTest.TablesSource source = uncountable(connection, allocator)) {
+      Map<Object, Double> byHand = Map.of(1L, 2.0, 2L, 3.0);
+      List<Map<Object, Double>> got = new ArrayList<>();
+      var said = CompositeKeysTest.warnings(() -> got.add(CompositePathsTest.labels(described(source), SHIPPED, at)));
+      assertEquals(byHand, got.get(0));
+      assertTrue(said.stream().anyMatch(line -> line.contains("[FRAME_SCHEMA]") && line.contains(UNCOUNTED)),
+          said::toString);
+      assertEquals(byHand, CompositePathsTest.labels(described(connection), SHIPPED, at));
+      assertEquals(byHand, CompositePathsTest.labels(inMemory(connection), SHIPPED, at));
     }
   }
 }

@@ -397,4 +397,31 @@ class GroupsAcrossTablesTest {
           labels(schema, GENDER_AND_PROMOTION, "2023-12-02", "2024-01-01", "2024-01-31", "2024-03-01"));
     }
   }
+
+  /** The customer's group, each part written with its path, the promotion's ending at the key its one hop links to. */
+  static final String WRITTEN = SPEND + "sales.customer_id -> customers.customer_id -> customers.gender, "
+      + "sales.promotion_id -> promotions.promotion_id";
+
+  /**
+   * Each part written with its path, the promotion's ending at the key its one hop links to, is the
+   * customer's group: the labels counted by hand, which the short spelling gives too.
+   *
+   * <p>Assumptions: sales link to customers and to promotions directly, so the short spelling follows
+   * the same hops; the hand counts of {@link #eachGroupIsLabelledByTheSalesItReaches}.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aPartWrittenToTheKeyItLinksToIsTheShortSpelling(String route) throws Exception {
+    try (Connection connection = shop(false)) {
+      Schema schema = described(route, connection, false);
+      String[] days = {"2023-12-02", "2024-01-01", "2024-01-31", "2024-03-01"};
+      Map<String, Map<String, Double>> byHand = Map.of(
+          "2023-12-02", Map.of("[F, 1]", 0.0),
+          "2024-01-01", Map.of("[F, 1]", 0.0),
+          "2024-01-31", Map.of("[F, 1]", 40.0),
+          "2024-03-01", Map.of("[F, 1]", 160.0, "[M, 2]", 0.0));
+      assertEquals(byHand, labels(schema, WRITTEN, days));
+      assertEquals(byHand, labels(schema, GENDER_AND_PROMOTION, days));
+    }
+  }
 }
