@@ -106,7 +106,8 @@ pub fn schema() -> SchemaDefinition {
 }
 
 /// The routes from order lines the caller lists, as its planner finds them:
-/// one to customers and to the promotions' bridge, two to regions.
+/// one to customers, to the promotions' bridge and to promotions, two to
+/// regions.
 pub struct Routed;
 
 impl Routes for Routed {
@@ -122,6 +123,11 @@ impl Routes for Routed {
             ("order_lines", "order_promotions") => vec![vec![
                 to_orders,
                 hop("orders.order_id", "order_promotions.order_id"),
+            ]],
+            ("order_lines", "promotions") => vec![vec![
+                to_orders,
+                hop("orders.order_id", "order_promotions.order_id"),
+                hop("order_promotions.promotion_id", "promotions.promotion_id"),
             ]],
             ("order_lines", "regions") => vec![
                 vec![

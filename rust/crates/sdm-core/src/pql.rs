@@ -31,7 +31,7 @@ use sdm_contract::ops::{
     ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, ResultQuery,
     ResultWindow, Severity, Span, Stype,
 };
-use sdm_contract::plan::{JoinPath, Plan, Reference};
+use sdm_contract::plan::{GroupPlan, JoinPath, Plan, Reference};
 use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, Dated, EntityClause, HopKey, JoinHop, LogicalOp,
     NodeKind, NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
@@ -2016,9 +2016,15 @@ impl HiddenKeys<'_> {
             self.path(&mut reference.path);
         }
         for group in plan.tables.iter_mut().filter_map(|t| t.group.as_mut()) {
-            for path in &mut group.paths {
-                self.path(path);
-            }
+            self.group(group);
+        }
+    }
+
+    /// `group`'s paths as the engine reads them: each link of a key of
+    /// several columns by its hidden column.
+    pub(crate) fn group(&self, group: &mut GroupPlan) {
+        for path in &mut group.paths {
+            self.path(path);
         }
     }
 }

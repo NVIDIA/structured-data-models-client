@@ -117,8 +117,14 @@ impl ValueTable {
     }
 }
 
-/// The tables of values a run adds to its graph: the plan's `tables`.
-pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
+/// The tables of values a run adds to its graph: the plan's `tables`, a
+/// group's paths read by the run's keys of several columns, `folds`, as
+/// the engine reads them.
+pub(super) fn tables(
+    tables: &[QueryTable],
+    folds: &[sdm_contract::graph::FoldedKey],
+) -> Vec<ValueTable> {
+    let hidden = crate::pql::HiddenKeys(folds);
     tables
         .iter()
         .map(|t| ValueTable {
@@ -130,7 +136,10 @@ pub(super) fn tables(tables: &[QueryTable]) -> Vec<ValueTable> {
             parts: t.key.clone(),
             columns: t.columns.clone(),
             entity: t.entity.clone(),
-            group: t.group.clone(),
+            group: t.group.clone().map(|mut group| {
+                hidden.group(&mut group);
+                group
+            }),
             served: false,
         })
         .collect()

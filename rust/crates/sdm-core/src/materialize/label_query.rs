@@ -235,7 +235,8 @@ pub(crate) async fn extract(
     )?;
     // A key of several columns the entity names, in declared order.
     let composite_parts = validation.entity_parts();
-    let mut value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    let mut value_tables =
+        values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables), &folds);
     // A group whose membership rows the source serves is read through them.
     if frames.is_none() {
         values::serve(

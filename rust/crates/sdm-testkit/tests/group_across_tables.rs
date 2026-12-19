@@ -20,8 +20,6 @@ use arrow_array::types::{Float32Type, Float64Type, Int64Type};
 use arrow_schema::DataType;
 use sdm_contract::data::DataRequest;
 use sdm_contract::names;
-use sdm_host::kit::{Dialect, SqlChoice};
-use sdm_testkit::sql_source::SqlSource;
 use serde_json::json;
 
 #[path = "support/groups.rs"]
@@ -36,9 +34,12 @@ mod groups;
     reason = "the shared sales fixture serves several test files"
 )]
 mod sales;
+#[path = "support/warehouse.rs"]
+mod warehouse;
 
 use groups::{ANCHOR_NS, DAY_NS};
 use sales::{Asked, Run, SPEND, base_labels};
+use warehouse::Warehouse;
 
 /// Every source a group is asked on.
 const SOURCES: [&str; 4] = ["frames", "duckdb", "sqlite", "memory"];
@@ -568,6 +569,50 @@ fn one_part_written_with_its_path_is_a_group_of_its_values() {
     }
 }
 
+/// Each part written with its path, the promotion's ending at the key its
+/// one hop links to (`sales.promotion_id -> promotions.promotion_id`), is
+/// the customer's group: the same labels and the same request as the
+/// short spelling.
+///
+/// Assumptions:
+/// - Sales link to customers and to promotions directly: the short
+///   spelling follows the same hops.
+/// - Asked at 2024-03-31, labelled as [`base_labels`] counts by hand.
+/// - The request names the query as written, so that text is left out.
+#[test]
+fn a_part_written_to_the_key_it_links_to_is_the_short_spelling() {
+    let short = Asked::genders_and_promotions(&BOTH);
+    let mut written = Asked::genders_and_promotions(&BOTH);
+    written.query = format!(
+        "{SPEND} FOR EACH sales.customer_id -> customers.customer_id -> customers.gender, \
+         sales.promotion_id -> promotions.promotion_id"
+    );
+    let unnamed = |run: &Run| {
+        let mut payload = run.payload.clone();
+        payload["metadata"]["source_query"] = json!(null);
+        payload
+    };
+    let sources = ["frames", "duckdb"];
+    for (by_short, by_written) in short
+        .runs(A_MONTH_LATER, &sources)
+        .iter()
+        .zip(written.runs(A_MONTH_LATER, &sources))
+    {
+        assert_eq!(
+            short.read(&by_written.payload).labels(),
+            base_labels(),
+            "{}",
+            by_written.source
+        );
+        assert_eq!(
+            unnamed(&by_written),
+            unnamed(by_short),
+            "{}",
+            by_written.source
+        );
+    }
+}
+
 /// The labels operation at an anchor gives each group as a tuple of its
 /// parts in the order the query writes them, with its label.
 ///
@@ -984,83 +1029,6 @@ fn the_served_route_returns_membership_rows_bounded_by_its_seeds() {
                 run.source
             ),
         }
-    }
-}
-
-/// A warehouse a read is planned for, given its namespace, as a source
-/// given its schema is: its dialect, the namespace's parts and the quote its
-/// identifiers are written in.
-struct Warehouse {
-    dialect: &'static str,
-    namespace: &'static [&'static str],
-    quote: char,
-}
-
-impl Warehouse {
-    /// Postgres given the schema `shop`, Snowflake `DB.SHOP` and Databricks
-    /// `cat.shop`.
-    const ALL: [Warehouse; 3] = [
-        Warehouse {
-            dialect: "postgres",
-            namespace: &["shop"],
-            quote: '"',
-        },
-        Warehouse {
-            dialect: "snowflake",
-            namespace: &["DB", "SHOP"],
-            quote: '"',
-        },
-        Warehouse {
-            dialect: "databricks",
-            namespace: &["cat", "shop"],
-            quote: '`',
-        },
-    ];
-
-    /// `name` as the warehouse quotes it.
-    fn quoted(&self, name: &str) -> String {
-        format!("{q}{name}{q}", q = self.quote)
-    }
-
-    /// The namespace's parts, quoted, each followed by a dot.
-    fn under(&self) -> String {
-        self.namespace
-            .iter()
-            .map(|p| self.quoted(p) + ".")
-            .collect()
-    }
-
-    /// Each of `tables` that `text` names outside the namespace.
-    fn outside<'t>(&self, text: &str, tables: &[&'t str]) -> Vec<&'t str> {
-        let under = self.under();
-        tables
-            .iter()
-            .copied()
-            .filter(|table| {
-                let table = self.quoted(table);
-                text.matches(&table).count() != text.matches(&format!("{under}{table}")).count()
-            })
-            .collect()
-    }
-
-    /// The text of the statements `read` is planned as, or the refusal's
-    /// message.
-    fn planned(&self, read: &DataRequest) -> Result<String, String> {
-        let source = SqlSource::new(SqlChoice {
-            timestamp_encoding: None,
-            dialect: Dialect::new(self.dialect),
-            namespace: self
-                .namespace
-                .iter()
-                .map(|p| Some((*p).to_owned()))
-                .collect(),
-            view: None,
-        })
-        .unwrap();
-        source
-            .plan(read)
-            .map(|plan| plan.statements.iter().map(|s| s.text.clone()).collect())
-            .map_err(|error| error.message)
     }
 }
 

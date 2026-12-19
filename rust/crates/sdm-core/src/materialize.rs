@@ -4709,7 +4709,8 @@ pub(crate) async fn one(
     let composite_parts = validation.entity_parts();
     // The tables of a column's values the query was resolved with, each
     // added to the graph with its links (`per-value-entities.md`).
-    let mut value_tables = values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables));
+    let mut value_tables =
+        values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables), &folds);
     // A group whose membership rows the source serves is read through them.
     if frames.is_none() {
         values::serve(

@@ -168,6 +168,54 @@ fn the_short_spelling_follows_the_one_route_of_each_part() {
     assert_eq!(group(&short), group(&full));
 }
 
+/// A part's path may end at the key its last item links to: the group of
+/// the short spelling of that key, whose one route the path writes.
+///
+/// Assumptions:
+/// - The caller lists one route from order lines to promotions, through
+///   the promotions' bridge.
+#[test]
+fn a_part_may_end_at_the_key_its_last_item_links_to() {
+    let written = accepted(&format!(
+        "{SPEND} FOR EACH {GENDER}, {PROMOTION} -> promotions.promotion_id"
+    ));
+    let short = accepted(&format!(
+        "{SPEND} FOR EACH (customers.gender, promotions.promotion_id)"
+    ));
+
+    assert_eq!(group(&written), group(&short));
+    assert_eq!(
+        group(&written).1[1],
+        (
+            ColumnKey::new("promotions", "promotion_id"),
+            vec![
+                hop("order_lines.order_id", "orders.order_id"),
+                hop("orders.order_id", "order_promotions.order_id"),
+                hop("order_promotions.promotion_id", "promotions.promotion_id"),
+            ]
+        )
+    );
+}
+
+/// A part of one hop may end at the key its one item links to.
+///
+/// Assumptions:
+/// - Order lines link to orders by `order_id`.
+#[test]
+fn a_part_of_one_hop_may_end_at_the_key_it_links_to() {
+    let validated = accepted(&format!(
+        "{SPEND} FOR EACH {GENDER}, order_lines.order_id -> orders.order_id"
+    ));
+
+    assert_eq!(
+        group(&validated).1[1],
+        (
+            ColumnKey::new("orders", "order_id"),
+            vec![hop("order_lines.order_id", "orders.order_id")]
+        )
+    );
+}
+
 /// A part the caller lists several routes to is refused, each route written
 /// to paste in its place; one pasted back is followed, beside a short part.
 ///

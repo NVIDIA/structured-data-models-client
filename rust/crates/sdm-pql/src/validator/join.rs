@@ -565,9 +565,10 @@ impl<'a> JoinValidator<'a> {
     }
 
     /// The hops from `summed` to `part`'s column, in order: its written path,
-    /// whose first item is on `summed`; else the one route from `summed` the
-    /// caller lists that can be written, refused where it lists none or
-    /// several; none for a column of `summed`.
+    /// whose first item is on `summed` and whose last hop the column may
+    /// end; else the one route from `summed` the caller lists that can be
+    /// written, refused where it lists none or several; none for a column
+    /// of `summed`.
     pub(super) fn group_hops(
         &self,
         summed: &str,
@@ -577,10 +578,21 @@ impl<'a> JoinValidator<'a> {
         let column = ast::column(part.column.clone(), part.path.clone(), part.location)
             .map_err(|e| missing_part(part, e.message()))?;
         if let Some((first, rest)) = part.path.split_first() {
-            if rest.is_empty() {
+            // The column may itself end the last hop, as the far side of the
+            // link the path's last item leaves by:
+            // `order_lines.promotion_id -> promotions.promotion_id`.
+            let reached = HopKey::column(&part.column);
+            let last = rest.last().unwrap_or(first);
+            let mut path = rest.to_vec();
+            if last.key.table != *table && self.link_between(&last.key, &reached).is_some() {
+                path.push(PathItem {
+                    key: reached,
+                    location: None,
+                });
+            } else if rest.is_empty() {
                 return Err(incomplete(first));
             }
-            let hops = self.written(Some(&column), first, rest, table)?;
+            let hops = self.written(Some(&column), first, &path, table)?;
             return Ok(hops.into_iter().map(|(hop, _)| hop).collect());
         }
         if table == summed {
