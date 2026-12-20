@@ -808,6 +808,7 @@ warning_codes! {
     ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
     ContextAnswers = "CONTEXT_ANSWERS",
     TargetHidden = "TARGET_HIDDEN",
+    TargetCopy = "TARGET_COPY",
     NullKeysLeftOut = "NULL_KEYS_LEFT_OUT",
     DateLiteralDayFirst = "DATE_LITERAL_DAY_FIRST",
     InvalidStringEscape = "INVALID_STRING_ESCAPE",
@@ -1121,6 +1122,8 @@ sentences! {
     RankedTopKOutOfRange = "ranked_top_k_out_of_range", E::InvalidRequest;
     RowsPerCall = "rows_per_call", E::InvalidRequest;
     ContextTimeLimit = "context_time_limit", E::InvalidRequest;
+    ContextStep = "context_step", E::InvalidRequest;
+    ContextSampling = "context_sampling", E::InvalidRequest;
     MaxPqIterationsNotAWholeNumber = "max_pq_iterations_not_a_whole_number", E::InvalidRequest;
     IterationsBelowOne = "iterations_below_one", E::InvalidRequest;
     OptionNotWhole = "option_not_whole", E::InvalidRequest;
@@ -1180,6 +1183,8 @@ sentences! {
     UnlinkedRowsUnmatchedOneGroup = "unlinked_rows_unmatched_one_group", W::UnlinkedRows;
     UnlinkedRowsUnmatchedSeveralGroup = "unlinked_rows_unmatched_several_group", W::UnlinkedRows;
     UnlinkedRowsUncountedGroup = "unlinked_rows_uncounted_group", W::UnlinkedRows;
+    UnlinkedRowsReachedOneGroup = "unlinked_rows_reached_one_group", W::UnlinkedRows;
+    UnlinkedRowsReachedSeveralGroup = "unlinked_rows_reached_several_group", W::UnlinkedRows;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
     WireReservedOne = "wire_reserved_one", E::InvalidSchema;
     WireReservedSeveral = "wire_reserved_several", E::InvalidSchema;
@@ -1246,6 +1251,7 @@ sentences! {
     TooManyGroups = "too_many_groups", E::InvalidRequest, reason TooManyCombinations;
     MaxGroups = "max_groups", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
+    ForecastAssuming = "forecast_assuming", E::InvalidRequest, rule "forecast_assuming";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
     MissingIndexTable = "missing_index_table", W::MissingIndices;
     MissingIndexTables = "missing_index_tables", W::MissingIndices;
@@ -1284,6 +1290,7 @@ sentences! {
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;
     TargetHidden = "target_hidden", W::TargetHidden;
+    TargetCopy = "target_copy", W::TargetCopy;
     NullKeysLeftOut = "null_keys_left_out", W::NullKeysLeftOut;
     DateLiteralDayFirst = "date_literal_day_first", W::DateLiteralDayFirst;
     InvalidStringEscape = "invalid_string_escape", W::InvalidStringEscape;

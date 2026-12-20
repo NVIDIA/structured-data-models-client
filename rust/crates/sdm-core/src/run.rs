@@ -475,12 +475,14 @@ impl Asker {
         // A count of every row of a table whose key repeats, which the
         // provider answers itself, is of its rows kept: the source's count
         // less the rows the schema counted as repeating a key. The
-        // in-memory fallback counts the rows its scans keep.
+        // in-memory fallback counts the rows its scans keep, a table whose
+        // time the run derives among them.
         if let DataRequest::CountRows { table, filters } = &request
             && filters.is_empty()
             && budget.is_none()
             && !self.whole
             && !self.holds(table)
+            && !self.derives(table)
             && let Some(repeats) = self.repeats(table)
             && self
                 .capabilities()?

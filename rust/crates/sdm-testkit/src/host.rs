@@ -820,6 +820,17 @@ pub fn labels_on_memory(
     labels_over(case, Source::Memory(memory, root), call)
 }
 
+/// [`labels_on_memory`], with what the host saw ([`labels_observed_on`]).
+pub fn labels_observed_on_memory(
+    case: &Case,
+    memory: &Memory,
+    root: &CompositionRoot,
+    call: &Value,
+) -> Result<(std::result::Result<RecordBatch, Answer>, Observed)> {
+    let (labels, observed, _) = labels_observed(case, Source::Memory(memory, root), call)?;
+    Ok((labels, observed))
+}
+
 /// The case's data copied into the minimal non-SQL provider, as
 /// [`run_memory`] copies it: for [`labels_on_memory`].
 pub fn memory_of(case: &Case, bases: &Bases) -> Result<Memory> {
@@ -2052,6 +2063,7 @@ fn start_materialize(
     // An anchor at each entity's own time, which the Python host passes as
     // `anchor_entity` beside no anchor time.
     let anchor_entity = given.anchor_time.as_deref() == Some("entity");
+    values.extend(given.values.clone());
     let mut values_bytes = serde_json::to_vec(&Value::Object(values))?;
     for (name, value) in [
         ("random_seed", &given.random_seed),

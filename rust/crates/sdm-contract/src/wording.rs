@@ -1063,6 +1063,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextTimeLimit => said(
             r#"context_time_limit is not a number of seconds of at least zero, and it is how long a request may draw its context examples"#,
         ),
+        S::ContextStep => said(
+            r#"context_step is {given!G}, and it is the time between two context dates: one of seconds, minutes, hours, days, weeks or months, mapped to a whole number of at least one, such as {{"days": 7}}"#,
+        ),
+        S::ContextSampling => {
+            said(r#"context_sampling is {given!G}, and it is 'newest' or 'across_dates'"#)
+        }
         S::MaxPqIterationsNotAWholeNumber => owned(
             r#"max_pq_iterations must be a whole number, got {given!N}"#,
             Owner::HostComparison,
@@ -1228,6 +1234,12 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::UnlinkedRowsUncountedGroup => said(
             "{source}: the rows that match no row of {target} were not counted, because reading them would pass {limit} ({most:,}). Such rows count for no group.",
+        ),
+        S::UnlinkedRowsReachedOneGroup => said(
+            "{table}: {unmatched:,} row reaches {source} but no row of {target}. This row counts for no group.",
+        ),
+        S::UnlinkedRowsReachedSeveralGroup => said(
+            "{table}: {unmatched:,} rows reach {source} but no row of {target}. These rows count for no group.",
         ),
         S::SchemaLinkUnread => said(
             r#"a relationship of the schema cannot be sampled: it does not join a foreign key to its table's primary key"#,
@@ -1396,6 +1408,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::ForecastTopK => said(
             r#"top_k is how many candidates a ranking keeps, and a forecast ranks nothing; it gives back one value per step"#,
         ),
+        S::ForecastAssuming => said(
+            r#"FORECAST and ASSUMING cannot be asked together: each step would be asked without the assumption. Ask each step as a query of its own, with one window and the ASSUMING clause"#,
+        ),
         S::NotYetMaterialize => said(
             r#"materializing this request needs the {rule!r} rule, which is not one this client's core supports yet"#,
         ),
@@ -1503,6 +1518,9 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::TargetHidden => said(
             r#"You are predicting {column}. The model is not shown that column, because it holds the answer. For the same reason it cannot follow the link from {table} to {linked}, so these predictions do not use data from {linked} through that link."#,
+        ),
+        S::TargetCopy => said(
+            r#"{table}.{column} equals the answer on all {examples:,} labelled examples sent, so it may be a copy of the answer. The model is still shown this column."#,
         ),
         S::NullKeysLeftOut => said(
             r#"{table}.{column} has no value in {rows:,} of the rows sampled, beside rows that do, so those rows were left out of the request: a row with no key cannot be told apart. Fill or drop them, or name a different primary key."#,

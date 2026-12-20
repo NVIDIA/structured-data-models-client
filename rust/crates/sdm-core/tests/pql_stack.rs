@@ -110,9 +110,10 @@ fn the_adapter_grows_one_stack_per_call_and_the_parser_none() {
             }
         }
     }
-    // One: `on_adapter_stack`, which `validate`, `resolve`, `normalized` and `candidate_query`
-    // (the query as the PQL library writes it back) each enter once,
-    // and nothing below them enters again.
+    // One: `on_adapter_stack`, which `validate`, `resolve`, `normalized`,
+    // `candidate_query` (the query as the PQL library writes it back) and
+    // `refuse_forecast_assuming` each enter once, and nothing below them
+    // enters again.
     assert_eq!(sites.len(), 1, "{sites:#?}");
     assert!(sites[0].starts_with("sdm-core/pql.rs:"), "{sites:#?}");
     assert!(
@@ -121,7 +122,7 @@ fn the_adapter_grows_one_stack_per_call_and_the_parser_none() {
     );
     let core =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pql.rs")).unwrap();
-    assert_eq!(core.matches("on_adapter_stack(||").count(), 4);
+    assert_eq!(core.matches("on_adapter_stack(||").count(), 5);
     // And the stack it gives is the grown one, whatever the caller's.
     let remaining = std::thread::Builder::new()
         .stack_size(256 << 10)

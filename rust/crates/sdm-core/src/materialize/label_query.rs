@@ -231,8 +231,7 @@ pub(crate) async fn extract(
     // Each table of the source whose key repeats, kept to one row a key;
     // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
-        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
-        crate::kept::keep_first_of(asker, &inputs.description, &folds, &derived);
+        crate::kept::keep_first_of(asker, &inputs.description, &folds, &derived_times);
         crate::kept::drop_undated(asker, &inputs.description, &derived_times);
     }
     let mut graph = match &frames {

@@ -53,9 +53,10 @@ pub(super) async fn warn_unlinked(
         };
         let counted = async {
             if !parents.contains_key(&target_key) {
-                let values =
-                    super::relationships::keys(asker, schema, frames, target, held_bytes, reader)
-                        .await?;
+                let values = super::relationships::keys(
+                    asker, schema, frames, target, held_bytes, reader, false,
+                )
+                .await?;
                 let targets: BTreeSet<String> =
                     values.iter().flatten().map(str::to_owned).collect();
                 held_bytes = held_bytes.saturating_add(targets.iter().fold(0_u64, |total, key| {
@@ -64,9 +65,10 @@ pub(super) async fn warn_unlinked(
                 parents.insert(target_key.clone(), targets);
             }
             let targets = &parents[&target_key];
-            let values =
-                super::relationships::keys(asker, schema, frames, source, held_bytes, reader)
-                    .await?;
+            let values = super::relationships::keys(
+                asker, schema, frames, source, held_bytes, reader, false,
+            )
+            .await?;
             let unmatched = values
                 .iter()
                 .flatten()

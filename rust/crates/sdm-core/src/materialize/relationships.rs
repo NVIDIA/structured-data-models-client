@@ -31,6 +31,8 @@ fn limit(which: &str, most: u64) -> CoreError {
     .with_field("most", Detail::Scalar(Scalar::UInt64(most)))
 }
 
+/// The values of `columns`, one table's, each row's folded into one key;
+/// on a source, only the rows holding each of them where `present`.
 pub(super) async fn keys(
     asker: &Asker,
     schema: &SourceDescription,
@@ -38,6 +40,7 @@ pub(super) async fn keys(
     columns: &[ColumnRef],
     held_bytes: u64,
     reader: &Reader,
+    present: bool,
 ) -> Result<StringArray, CoreError> {
     let column = columns
         .first()
@@ -69,7 +72,7 @@ pub(super) async fn keys(
         values
     } else {
         let names: Vec<String> = columns.iter().map(|column| column.column.clone()).collect();
-        let read = read_whole(asker, &table.source, &names, held_bytes).await?;
+        let read = read_whole(asker, &table.source, &names, held_bytes, present).await?;
         // Each part the run reads as a time from the source's text, read as
         // that time before it is folded, as the run's join reads it.
         let utc =
@@ -242,11 +245,16 @@ impl Report<'_> {
     }
 
     /// `link`'s empty and unmatched rows, both its columns read whole.
+    /// Where the source counts a column's empty rows itself, only the values
+    /// are read and the empty rows are counted apart, so a driver that types
+    /// a column by its first rows meets values first.
     async fn whole(&mut self, link: &Followed<'_>) -> Result<(usize, usize), CoreError> {
         let column = |table: &str, column: &str| ColumnRef {
             table: table.to_owned(),
             column: column.to_owned(),
         };
+        // No filter reads a column the run folds itself.
+        let apart = self.frames.is_none() && !link.folded && self.asker.counts_nulls()?;
         let target = [column(&link.link.parent, link.to)];
         let targets: BTreeSet<String> = keys(
             self.asker,
@@ -255,6 +263,7 @@ impl Report<'_> {
             &target,
             self.held_bytes,
             self.reader,
+            apart,
         )
         .await?
         .iter()
@@ -272,6 +281,7 @@ impl Report<'_> {
             &source,
             self.held_bytes,
             self.reader,
+            apart,
         )
         .await?;
         let unmatched = values
@@ -279,7 +289,12 @@ impl Report<'_> {
             .flatten()
             .filter(|value| !targets.contains(*value))
             .count();
-        Ok((values.null_count(), unmatched))
+        // A NaN read is empty as a null is ([`sdm_engine::fold`]).
+        let empty = match apart {
+            true => nulls(self.asker, link.child, link.fkey).await?,
+            false => 0,
+        };
+        Ok((values.null_count() + empty, unmatched))
     }
 }
 
@@ -335,23 +350,36 @@ pub(super) fn uncounted(error: &CoreError, source: &str, target: &str) -> Option
     )
 }
 
-/// The warning that `unmatched` rows of `source`, followed down a group's
-/// path, reach no row of `target`: they count for no group. None where
-/// there are none.
-pub(super) fn unreached(source: &str, target: &str, unmatched: usize) -> Option<CoreWarning> {
-    let sentence = match unmatched {
-        0 => return None,
-        1 => Sentence::UnlinkedRowsUnmatchedOneGroup,
-        _ => Sentence::UnlinkedRowsUnmatchedSeveralGroup,
+/// The warning that `unmatched` summed rows, followed down a group's path,
+/// reach `source` but no row of `target`: they count for no group. Said as
+/// rows of `source`'s table where the step leaves the summed table itself,
+/// else as rows of the summed table, `past`. None where there are none.
+pub(super) fn unreached(
+    past: Option<&str>,
+    source: &str,
+    target: &str,
+    unmatched: usize,
+) -> Option<CoreWarning> {
+    let sentence = match (past, unmatched) {
+        (_, 0) => return None,
+        (None, 1) => Sentence::UnlinkedRowsUnmatchedOneGroup,
+        (None, _) => Sentence::UnlinkedRowsUnmatchedSeveralGroup,
+        (Some(_), 1) => Sentence::UnlinkedRowsReachedOneGroup,
+        (Some(_), _) => Sentence::UnlinkedRowsReachedSeveralGroup,
+    };
+    let warning = CoreWarning::new(
+        sentence,
+        "rows reaching no row down a group's path count for no group",
+    );
+    let warning = match past {
+        Some(table) => warning.with_field("table", Detail::text(table)),
+        None => warning,
     };
     Some(
-        CoreWarning::new(
-            sentence,
-            "rows reaching no row down a group's path count for no group",
-        )
-        .with_field("source", Detail::text(source))
-        .with_field("target", Detail::text(target))
-        .with_field("unmatched", count(unmatched)),
+        warning
+            .with_field("source", Detail::text(source))
+            .with_field("target", Detail::text(target))
+            .with_field("unmatched", count(unmatched)),
     )
 }
 
@@ -368,6 +396,9 @@ pub(super) struct DownStep {
     /// table it reaches and that table's column, by which a source counting
     /// no `has_rows` is read whole, as a link's report reads a link.
     pub first: Option<(String, Relation, String)>,
+    /// For a step starting past the summed table: that table's name, whose
+    /// rows the step's count counts ([`unreached`]).
+    pub summed: Option<String>,
 }
 
 /// Says, for each of `steps`, the rows of `summed` that reach its first
@@ -417,7 +448,12 @@ pub(super) async fn warn_unreached(
             }
             (None, false) => continue,
         };
-        if let Some(warning) = unreached(&step.source, &step.target, unmatched) {
+        if let Some(warning) = unreached(
+            step.summed.as_deref(),
+            &step.source,
+            &step.target,
+            unmatched,
+        ) {
             asker.warn(warning);
         }
     }
@@ -425,7 +461,7 @@ pub(super) async fn warn_unreached(
 }
 
 /// How many rows of `summed` hold a value of `from` that no row of `table`
-/// holds in `to`, both columns read whole.
+/// holds in `to`, the rows holding each read whole.
 async fn whole_unmatched(
     asker: &Asker,
     summed: &Relation,
@@ -436,11 +472,14 @@ async fn whole_unmatched(
     let fold = |values: Vec<arrow_array::ArrayRef>, name: &str| {
         sdm_engine::fold::encode_arrays(&values, &[name.to_owned()], &[false])
     };
-    let targets = fold(read_whole(asker, table, &[to.to_owned()], 0).await?, to)?;
+    let targets = fold(
+        read_whole(asker, table, &[to.to_owned()], 0, true).await?,
+        to,
+    )?;
     let held: BTreeSet<&str> = targets.iter().flatten().collect();
     let bytes = held.iter().map(|key| key.len() as u64 + 64).sum::<u64>();
     let values = fold(
-        read_whole(asker, summed, &[from.to_owned()], bytes).await?,
+        read_whole(asker, summed, &[from.to_owned()], bytes, true).await?,
         from,
     )?;
     Ok(values
@@ -484,12 +523,14 @@ fn as_times(
 }
 
 /// `columns` of `source`, every row read by one `scan` within the read
-/// limits of a link's report: past them, the error [`uncounted`] says.
+/// limits of a link's report, only the rows holding each where `present`:
+/// past them, the error [`uncounted`] says.
 async fn read_whole(
     asker: &Asker,
     source: &Relation,
     columns: &[String],
     held_bytes: u64,
+    present: bool,
 ) -> Result<Vec<arrow_array::ArrayRef>, CoreError> {
     let fallback = asker.capabilities()?.fallback;
     let max_rows = fallback.map_or(u64::MAX, |limits| limits.max_rows);
@@ -509,7 +550,15 @@ async fn read_whole(
             DataRequest::Scan {
                 table: source.clone(),
                 columns: columns.to_vec(),
-                filters: Vec::new(),
+                filters: match present {
+                    true => columns
+                        .iter()
+                        .map(|column| Filter::NotNull {
+                            column: column.clone(),
+                        })
+                        .collect(),
+                    false => Vec::new(),
+                },
                 limit: max_rows.checked_add(1),
             },
             budget,
@@ -520,6 +569,19 @@ async fn read_whole(
         .iter()
         .map(|column| named(&rows, column).cloned())
         .collect::<Result<Vec<_>, _>>()
+}
+
+/// How many of `child`'s rows leave their link `fkey` empty, as the source
+/// counts them.
+async fn nulls(asker: &Asker, child: &DescribedTable, fkey: &str) -> Result<usize, CoreError> {
+    let counted = DataRequest::CountRows {
+        table: child.source.clone(),
+        filters: vec![Filter::IsNull {
+            column: fkey.to_owned(),
+        }],
+    };
+    let rows = row_count(&crate::describe::ask(asker, counted).await?)?;
+    Ok(usize::try_from(rows).unwrap_or(usize::MAX))
 }
 
 /// How many of `child`'s rows leave their link `fkey` empty, and how many
@@ -604,15 +666,39 @@ mod tests {
     #[test]
     fn rows_reaching_no_row_pick_the_group_sentence_of_their_number() {
         use Sentence as S;
-        assert!(unreached("a.b", "c.d", 0).is_none());
+        assert!(unreached(None, "a.b", "c.d", 0).is_none());
         for (rows, said) in [
             (1, S::UnlinkedRowsUnmatchedOneGroup),
             (3, S::UnlinkedRowsUnmatchedSeveralGroup),
         ] {
-            let warning = unreached("a.b", "c.d", rows).unwrap();
+            let warning = unreached(None, "a.b", "c.d", rows).unwrap();
             assert_eq!(
                 (warning.sentence, warning.code.as_str()),
                 (said, "UNLINKED_ROWS"),
+                "{rows}"
+            );
+        }
+    }
+
+    /// Rows reaching no row on a step that starts past the summed table are
+    /// said as the summed table's rows, which it names.
+    ///
+    /// Assumptions:
+    /// - The step leaves `orders.order_id`; the summed table is
+    ///   `order_lines`.
+    #[test]
+    fn rows_reaching_no_row_past_the_summed_table_name_it() {
+        use Sentence as S;
+        assert!(unreached(Some("order_lines"), "orders.order_id", "p.order_id", 0).is_none());
+        for (rows, said) in [
+            (1, S::UnlinkedRowsReachedOneGroup),
+            (3, S::UnlinkedRowsReachedSeveralGroup),
+        ] {
+            let warning =
+                unreached(Some("order_lines"), "orders.order_id", "p.order_id", rows).unwrap();
+            assert_eq!(
+                (warning.sentence, warning.fields.get("table")),
+                (said, Some(&Detail::text("order_lines"))),
                 "{rows}"
             );
         }

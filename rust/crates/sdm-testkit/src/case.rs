@@ -799,6 +799,10 @@ pub struct Materialize {
     /// `null`.
     #[serde(default, deserialize_with = "present")]
     pub num_context_samples: Option<Written>,
+    /// Option values the case format writes none of, passed as given: a
+    /// test gives them here.
+    #[serde(skip)]
+    pub values: serde_json::Map<String, Value>,
 }
 
 /// Any JSON value, `null`, a list and an object included, kept as the

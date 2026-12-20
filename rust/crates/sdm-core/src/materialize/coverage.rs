@@ -218,6 +218,15 @@ enum Step {
 }
 
 impl Step {
+    /// The step a caller gave (`context_step`): months by the calendar,
+    /// any other unit a fixed span.
+    fn given(step: Offset) -> Self {
+        match step.fixed_nanos() {
+            Some(span) => Self::Fixed(span),
+            None => Self::Months(step.count),
+        }
+    }
+
     fn new(start: Offset, end: Offset) -> Result<Self, CoreError> {
         if start.unit == TimeUnit::Months && end.unit == TimeUnit::Months {
             Ok(Self::Months(end.count - start.count))
@@ -281,6 +290,7 @@ impl<'a> Schedule<'a> {
         anchor: i64,
         explicit: bool,
         earliest: i64,
+        given: Option<Offset>,
     ) -> Result<Self, CoreError> {
         let windows = required(asked);
         let known = coverage.known(asked);
@@ -319,12 +329,12 @@ impl<'a> Schedule<'a> {
             anchor: selected,
             earliest,
             prediction,
-            step: if known {
-                Step::new(span.0, span.1)?
-            } else {
+            step: match given {
+                Some(step) => Step::given(step),
+                None if known => Step::new(span.0, span.1)?,
                 // Unknown coverage retains the existing schedule, including
                 // its fixed timeframe for month windows.
-                Step::Fixed(timeframe(span.0, span.1, "anchor_time")?)
+                None => Step::Fixed(timeframe(span.0, span.1, "anchor_time")?),
             },
         })
     }
@@ -467,6 +477,28 @@ impl Walk<'_, '_> {
             Ok((self.index == 1 || at >= self.schedule.earliest).then_some(at))
         }
     }
+}
+
+/// The places of `rows`, examples at `anchors`, taken a date at a time,
+/// newest date first, each date's in their order (`context_sampling`
+/// `across_dates`): any first of them are spread over the dates as evenly
+/// as their number allows.
+pub(super) fn across_dates(rows: &[usize], anchors: &[i64]) -> Vec<usize> {
+    let mut dates: BTreeMap<std::cmp::Reverse<i64>, Vec<usize>> = BTreeMap::new();
+    for (place, &row) in rows.iter().enumerate() {
+        dates
+            .entry(std::cmp::Reverse(anchors[row]))
+            .or_default()
+            .push(place);
+    }
+    let longest = dates.values().map(Vec::len).max().unwrap_or(0);
+    (0..longest)
+        .flat_map(|round| {
+            dates
+                .values()
+                .filter_map(move |places| places.get(round).copied())
+        })
+        .collect()
 }
 
 pub(super) fn shortage(asker: &Asker, skipped: usize) {

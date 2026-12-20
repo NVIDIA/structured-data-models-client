@@ -8,6 +8,7 @@
 //! Errors identify the option and reason without exposing the supplied value.
 
 use sdm_contract::data::NegativeNeighborBound;
+use sdm_contract::pql::TimeUnit;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_wire::json::{Value, is_integer_token, whole};
 use sdm_wire::payload::{ClassificationConfig, InferenceConfig};
@@ -138,6 +139,25 @@ pub enum AskedAnchor {
     At(i64),
 }
 
+/// The time between two context dates the call names (`context_step`):
+/// `count` of a unit a query window takes ([`context_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextStep {
+    pub count: i64,
+    pub unit: TimeUnit,
+}
+
+/// Which labelled context examples are kept past the context's cap
+/// (`context_sampling`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ContextSampling {
+    /// The newest date's first, as before the option.
+    #[default]
+    Newest,
+    /// A date at a time, newest first.
+    AcrossDates,
+}
+
 /// The call's option values the core reads ([`values`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asked {
@@ -191,6 +211,9 @@ pub struct Asked {
     /// How long the context's draws may take (`context_time_limit`), in
     /// seconds, as given: read by [`context_time_limit`].
     pub context_time_limit: Option<Value>,
+    /// The time between context dates, none where the call names none.
+    pub context_step: Option<ContextStep>,
+    pub context_sampling: ContextSampling,
 }
 
 /// A value of the wrong type for its option, refused as the client
@@ -306,6 +329,8 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
         max_groups: None,
         lag_timesteps: None,
         context_time_limit: None,
+        context_step: None,
+        context_sampling: ContextSampling::Newest,
     };
     let Some(given) = given else {
         return Ok(asked);
@@ -397,6 +422,9 @@ pub fn values(given: Option<&Value>) -> Result<Asked, CoreError> {
                 context_seconds(v)?;
                 asked.context_time_limit = Some(v.clone());
             }
+            ("context_step" | "context_sampling", Value::Null) => {}
+            ("context_step", v) => asked.context_step = Some(context_step(v)?),
+            ("context_sampling", v) => asked.context_sampling = context_sampling(v)?,
             ("random_seed", Value::Null) => asked.seed = AskedSeed::Unseeded,
             ("random_seed", v) => {
                 let (negative, digits) = integer(name, v)?;
@@ -489,6 +517,62 @@ pub fn context_time_limit(asked: &Asked) -> Result<std::time::Duration, CoreErro
         .context_time_limit
         .as_ref()
         .map_or(Ok(CONTEXT_TIME_LIMIT), context_seconds)
+}
+
+/// `context_step` as given: one unit a query window takes mapped to a
+/// whole number of at least one, as many as a window's bound holds
+/// (`{"days": 7}`); else `INVALID_REQUEST` naming the option and why
+/// (`not_a_length`, `not_positive`).
+fn context_step(value: &Value) -> Result<ContextStep, CoreError> {
+    let refused = |reason: &'static str| {
+        mistyped(Sentence::ContextStep, "context_step", reason)
+            .with_field("given", given_text(value))
+    };
+    let Value::Object(members) = value else {
+        return Err(refused("not_a_length"));
+    };
+    let [(name, count)] = members.as_slice() else {
+        return Err(refused("not_a_length"));
+    };
+    let unit = match name.as_str() {
+        "seconds" => TimeUnit::Seconds,
+        "minutes" => TimeUnit::Minutes,
+        "hours" => TimeUnit::Hours,
+        "days" => TimeUnit::Days,
+        "weeks" => TimeUnit::Weeks,
+        "months" => TimeUnit::Months,
+        _ => return Err(refused("not_a_length")),
+    };
+    let Value::Number(token) = count else {
+        return Err(refused("not_a_length"));
+    };
+    if !is_integer_token(token) {
+        return Err(refused("not_a_length"));
+    }
+    let (negative, digits) = integer("context_step", count)?;
+    if negative || digits.is_empty() {
+        return Err(refused("not_positive"));
+    }
+    let count = digits.parse::<i32>().map_err(|_| refused("not_a_length"))?;
+    Ok(ContextStep {
+        count: i64::from(count),
+        unit,
+    })
+}
+
+/// `context_sampling` as given: `newest` or `across_dates`; else
+/// `INVALID_REQUEST` naming the option (`not_a_sampling`).
+fn context_sampling(value: &Value) -> Result<ContextSampling, CoreError> {
+    match value {
+        Value::Text(name) if name == "newest" => Ok(ContextSampling::Newest),
+        Value::Text(name) if name == "across_dates" => Ok(ContextSampling::AcrossDates),
+        _ => Err(mistyped(
+            Sentence::ContextSampling,
+            "context_sampling",
+            "not_a_sampling",
+        )
+        .with_field("given", given_text(value))),
+    }
 }
 
 fn context_seconds(value: &Value) -> Result<std::time::Duration, CoreError> {

@@ -260,6 +260,40 @@ pub fn normalized(query: &str) -> Option<String> {
     })
 }
 
+/// The refusal of `FORECAST n TIMEFRAMES` asked with `ASSUMING`: each step
+/// is a query of one window, written without the assumption, so the
+/// clause would be dropped.
+fn forecast_assuming() -> CoreError {
+    CoreError::new(
+        Sentence::ForecastAssuming,
+        "a forecast's steps would be asked without its assumption",
+    )
+}
+
+/// Refuses `text` where it asks a forecast with an assumption, before
+/// anything is read. A query that does not parse is left to be refused
+/// as itself.
+pub(crate) fn refuse_forecast_assuming(
+    text: &str,
+    facts: &HostFacts,
+    zones: &dyn Zones,
+) -> Result<(), CoreError> {
+    on_adapter_stack(|| {
+        let reader = parser::dates::Reader {
+            year: local_year(facts, zones).ok(),
+            pads_year: facts.platform.strftime_pads_year,
+        };
+        let Ok(parsed) = parser::parse(text, parser::Mode::Inference, reader).outcome else {
+            return Ok(());
+        };
+        let query = &parsed.query;
+        match query.problem_type == Some(t::ProblemType::Forecast) && query.whatif_ast.is_some() {
+            true => Err(forecast_assuming()),
+            false => Ok(()),
+        }
+    })
+}
+
 pub(crate) fn candidate_query(
     text: &str,
     threshold: bool,
@@ -783,6 +817,9 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     let query = &validated.query;
     if query.problem_type != Some(t::ProblemType::Forecast) {
         return Ok(None);
+    }
+    if query.whatif_ast.is_some() {
+        return Err(forecast_assuming());
     }
     let aggregation = validated
         .get_final_target_aggregation()

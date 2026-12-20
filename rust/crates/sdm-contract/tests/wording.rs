@@ -353,6 +353,30 @@ fn rows_reaching_no_row_down_a_group_s_path_count_for_no_group() {
     }
 }
 
+/// Rows of a group's summed table that reach no row on a step starting
+/// past that table are said as its rows, with the column they reach.
+///
+/// Assumptions:
+/// - The hosts fill the templates; the core picks one or several by the
+///   count, and these where the step starts past the summed table.
+#[test]
+fn rows_reaching_no_row_past_the_summed_table_are_said_as_its_rows() {
+    for (sentence, text) in [
+        (
+            Sentence::UnlinkedRowsReachedOneGroup,
+            "{table}: {unmatched:,} row reaches {source} but no row of {target}. This row counts \
+             for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsReachedSeveralGroup,
+            "{table}: {unmatched:,} rows reach {source} but no row of {target}. These rows count \
+             for no group.",
+        ),
+    ] {
+        assert_eq!(wording::template(sentence).text, text, "{sentence:?}");
+    }
+}
+
 #[test]
 fn every_advice_is_used_and_named_once() {
     let mut used = BTreeSet::new();

@@ -38,13 +38,14 @@ use crate::run::{ArrowData, Asker, internal};
 /// Each table of `description`, read from a source, whose schema counts
 /// rows repeating its key, kept to one row a key for the run: a key of one
 /// column, or of several folded into one, but not a key of a date (`folds`
-/// names those folded alone), nor a table whose time the run derives
-/// (`derived`). Every other table is read as it was.
+/// names those folded alone). A table whose time the run derives
+/// (`derived`) is kept alike, by its own columns: the time is computed on
+/// the rows kept. Every other table is read as it was.
 pub(crate) fn keep_first_of(
     asker: &Asker,
     description: &SourceDescription,
     folds: &[FoldedKey],
-    derived: &[String],
+    derived: &[Derived],
 ) {
     for table in &description.tables {
         let repeats = match table.duplicate_keys {
@@ -61,15 +62,25 @@ pub(crate) fn keep_first_of(
                 .columns
                 .iter()
                 .any(|c| &c.name == key && sdm_schema::fold::folds_alone(c.dtype));
-        if repeats == 0 || date || derived.contains(&table.name) {
+        if repeats == 0 || date {
             continue;
         }
+        let computed: Vec<&str> = derived
+            .iter()
+            .filter(|clock| clock.table == table.name)
+            .map(|clock| clock.column.as_str())
+            .collect();
         asker.keep_first(
             table.source.clone(),
             Repeated::new(
                 table.name.clone(),
                 key.clone(),
-                table.columns.iter().map(|c| c.name.clone()).collect(),
+                table
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .filter(|name| !computed.contains(&name.as_str()))
+                    .collect(),
                 repeats,
             ),
         );

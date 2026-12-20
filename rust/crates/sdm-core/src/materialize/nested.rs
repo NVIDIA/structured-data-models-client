@@ -1502,6 +1502,7 @@ mod tests {
                 context_anchor,
                 false,
                 earliest.unwrap_or(TIME_MAX),
+                None,
             )?;
             let mut rng = default_rng(&Entropy::from_hex("7").unwrap());
             let validity = sample::Validity {

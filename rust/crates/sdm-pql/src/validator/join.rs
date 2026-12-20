@@ -17,6 +17,9 @@ use crate::schema::{ColumnKey, Link, SchemaDefinition};
 
 use super::time_range::{adds, dates, listed};
 
+/// The most routes a refusal of a group's part lists.
+const SHOWN_ROUTES: usize = 5;
+
 /// A join could not be built: the merge of two windows overflowed, which
 /// Python raises rather than reports.
 #[derive(Debug)]
@@ -628,13 +631,26 @@ impl<'a> JoinValidator<'a> {
                 ),
             )),
             several => {
-                let written: Vec<String> = found.into_iter().map(|(_, text)| text).collect();
+                // Past five routes, the five shortest, ties in the order
+                // found, and how many more.
+                if several > SHOWN_ROUTES {
+                    found.sort_by_key(|(hops, _)| hops.len());
+                }
+                let written: Vec<String> = found
+                    .into_iter()
+                    .take(SHOWN_ROUTES)
+                    .map(|(_, text)| text)
+                    .collect();
+                let more = match several - written.len() {
+                    0 => String::new(),
+                    more => format!(", and {more} more"),
+                };
                 Err(ValidationResponse::error(ValidationError::new(
                     "Ambiguous link between tables",
                     format!(
                         "{}: Table {summed}, which the group counts, reaches table {table} by \
                          {several} routes, so the query must write the one each of its rows \
-                         follows. Write one of these in place of '{read}': {}.",
+                         follows. Write one of these in place of '{read}': {}{more}.",
                         part.location.map(|l| l.message_start()).unwrap_or_default(),
                         written.join(", ")
                     ),

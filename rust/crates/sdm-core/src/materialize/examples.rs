@@ -222,8 +222,7 @@ async fn run(
     // Each table of the source whose key repeats, kept to one row a key;
     // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
-        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
-        crate::kept::keep_first_of(&asker, &description, &[], &derived);
+        crate::kept::keep_first_of(&asker, &description, &[], &derived_times);
         crate::kept::drop_undated(&asker, &description, &derived_times);
     }
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;

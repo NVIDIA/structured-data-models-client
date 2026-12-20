@@ -347,6 +347,59 @@ fn whole_links_are_counted_alike_on_every_source() {
     }
 }
 
+/// [`linked`] with float links whose 1,100 empty rows come before any
+/// value, more rows than a driver reads to type a column: children 0 to
+/// 1,099 link to nothing, 1,100 to 1.0, 1,101 to 3.0 and 1,102 to 2.5,
+/// which names no parent.
+fn empty_first() -> Case {
+    let mut given = linked(true, true);
+    given.input.setup = Some(vec![
+        "DROP TABLE orders".into(),
+        "DROP TABLE users".into(),
+        "CREATE TABLE parents AS SELECT i::BIGINT AS pid FROM range(1, 4) t(i)".into(),
+        "CREATE TABLE children AS SELECT i::BIGINT AS cid, CASE WHEN i < 1100 THEN NULL \
+         WHEN i = 1100 THEN 1.0 WHEN i = 1101 THEN 3.0 ELSE 2.5 END::DOUBLE AS pid, \
+         TIMESTAMP '2023-11-01' + INTERVAL (i % 100) DAY AS seen FROM range(0, 1103) t(i)"
+            .into(),
+    ]);
+    given
+}
+
+/// A float link whose empty rows come first is counted on SQLite as on
+/// DuckDB, and the run answers: 1,100 rows empty, one unmatched.
+///
+/// Assumptions:
+/// - [`empty_first`]'s children; SQLite returns them in the order loaded,
+///   and its driver types a column by its first 1,024 rows.
+/// - The memory provider compares no float key with integer seeds, as
+///   above, so it is left out.
+#[test]
+fn a_float_link_whose_empty_rows_come_first_is_counted_on_sqlite() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let given = empty_first();
+    for (source, observed) in [
+        ("duckdb", host::run(&given, &bases)),
+        ("sqlite", host::run_sqlite(&given, &bases, &repository())),
+    ] {
+        let observed = observed.unwrap();
+        assert!(
+            !matches!(observed.answer, host::Answer::Error { .. }),
+            "{source}: {:?}",
+            observed.answer
+        );
+        assert_eq!(
+            reported(&observed.warnings),
+            [[
+                json!("children.pid"),
+                json!("parents.pid"),
+                json!("1100"),
+                json!("1")
+            ]],
+            "{source}"
+        );
+    }
+}
+
 /// A link every row of which names a parent is not reported.
 ///
 /// Assumptions:

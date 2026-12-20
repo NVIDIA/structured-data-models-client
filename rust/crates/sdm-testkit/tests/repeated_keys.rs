@@ -1068,3 +1068,232 @@ fn the_model_input_of_a_route_climbing_through_a_repeated_key_holds_its_first_ro
         }
     }
 }
+
+/// Each customer's spending on order lines in the 30 days after an anchor,
+/// each line dated by its order.
+const DATED_LINES: &str = "PREDICT SUM(orders.cid -> orders.oid -> lines.oid -> lines.amount, \
+     0, 30, days ON lines.oid -> orders.oid -> orders.at) FOR EACH customers.cid";
+
+/// [`DATED_LINES`] for each gender.
+const DATED_LINES_BY_GENDER: &str = "PREDICT SUM(orders.cid -> orders.oid -> lines.oid -> \
+     lines.amount, 0, 30, days ON lines.oid -> orders.oid -> orders.at) FOR EACH customers.gender";
+
+/// A shop whose order lines hold no date of their own, each dated by its
+/// order: customers 0 and 2 `M`, 1 `F`; order 1 of customer 0 on
+/// 2024-03-05, 2 of customer 1 on 2024-03-06, 3 of customer 2 on
+/// 2023-06-01; lines keyed by order and line number: (1, 1) of 5.0,
+/// (2, 1) of 3.0, (3, 1) to (3, 100) of 0.0, then a second row of (1, 1),
+/// of 500.0. So one row in 103 repeats a key.
+struct LinesDated {
+    query: &'static str,
+}
+
+impl LinesDated {
+    fn sql() -> Vec<String> {
+        vec![
+            "CREATE TABLE customers AS SELECT * FROM (VALUES (0::BIGINT, 'M'), (1, 'F'), \
+             (2, 'M')) t(cid, gender)"
+                .to_owned(),
+            "CREATE TABLE orders AS SELECT oid, cid, placed AS at FROM (VALUES (1::BIGINT, \
+             0::BIGINT, TIMESTAMP '2024-03-05'), (2, 1, TIMESTAMP '2024-03-06'), (3, 2, \
+             TIMESTAMP '2023-06-01')) t(oid, cid, placed)"
+                .to_owned(),
+            "CREATE TABLE lines AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT, 5.0::DOUBLE), \
+             (2, 1, 3.0)) t(oid, line_no, amount)"
+                .to_owned(),
+            "INSERT INTO lines SELECT 3, i, 0.0 FROM range(1, 101) t(i)".to_owned(),
+            "INSERT INTO lines VALUES (1, 1, 500.0)".to_owned(),
+        ]
+    }
+
+    /// The shop on a source, keys counted.
+    fn case(&self) -> Case {
+        let mut given = asked(
+            Self::sql(),
+            json!({"customers": {"value": ["cid"]}, "orders": {"value": ["oid"]},
+                "lines": {"value": ["oid", "line_no"]}}),
+            Self::links(),
+            self.query,
+            &[],
+        );
+        given
+            .core
+            .as_mut()
+            .unwrap()
+            .describe_source
+            .as_mut()
+            .unwrap()
+            .source["time_columns"] = json!({"customers": {"value": null},
+            "orders": {"value": "at"}, "lines": {"value": null}});
+        given
+    }
+
+    fn links() -> Value {
+        json!([
+            [{"table": "orders", "column": "cid"}, {"table": "customers", "column": "cid"}],
+            [{"table": "lines", "column": "oid"}, {"table": "orders", "column": "oid"}]
+        ])
+    }
+
+    /// The labels call of the query at [`MARCH`].
+    fn call(&self) -> Value {
+        json!({"query": self.query, "size": 100, "max_iterations": 1,
+            "anchor_time": {"t": "ts", "v": MARCH, "unit": "ns", "zone": null},
+            "anchor_entity": false, "seed": null, "unseeded": false})
+    }
+
+    /// The shop in the minimal non-SQL provider: answering what it
+    /// declares itself (`pushed`), or reading by scans alone, the core's
+    /// in-memory fallback answering the rest.
+    fn memory(&self, pushed: bool) -> Memory {
+        let mut memory = host::memory_of(&self.case(), &bases()).unwrap();
+        if !pushed {
+            let mut declared = Memory::capabilities();
+            declared.optional = Default::default();
+            declared.fallback = Some(FallbackLimits {
+                max_rows: 1_000_000,
+                max_bytes: 1 << 30,
+            });
+            memory.declared = Some(declared);
+        }
+        memory
+    }
+
+    /// The labels of the query at [`MARCH`] in memory (`frames`), on DuckDB,
+    /// on SQLite, or on the minimal non-SQL provider (`custom pushed`,
+    /// `custom scans`): each entity and its sum; and the summaries of the
+    /// rows the run said it dropped.
+    fn labels(&self, on: &str) -> Labelled {
+        let (rows, warnings) = match on {
+            "frames" => {
+                let memory = self.memory(true);
+                let tables = ["customers", "orders", "lines"].map(|name| {
+                    let rows = memory.tables.iter().find(|t| t.name == name).unwrap();
+                    (name, rows.rows.clone())
+                });
+                // Frames say the rows they drop as their graph is prepared.
+                let (graph, mut said) = Frames::new(tables.to_vec()).graph_warned(|schema| {
+                    for table in schema["tables"].as_array_mut().unwrap() {
+                        let (key, time) = match table["name"].as_str().unwrap() {
+                            "customers" => (json!(["cid"]), Value::Null),
+                            "orders" => (json!(["oid"]), json!("at")),
+                            _ => (json!(["oid", "line_no"]), Value::Null),
+                        };
+                        table["primary_key"] = key;
+                        table["time_column"] = time;
+                    }
+                    schema["links"] = Self::links();
+                    if let Some(inference) = schema.get_mut("inference") {
+                        inference["links"] = json!([]);
+                    }
+                });
+                let (rows, warnings) = frames::labels_warned(graph, &self.call())
+                    .unwrap_or_else(|error| panic!("frames: no labels: {error:?}"));
+                said.extend(warnings);
+                (rows, said)
+            }
+            source => {
+                let (rows, observed) = match source {
+                    "duckdb" => {
+                        host::labels_observed_on(&self.case(), &bases(), None, &self.call())
+                    }
+                    "sqlite" => host::labels_observed_on(
+                        &self.case(),
+                        &bases(),
+                        Some(&repository()),
+                        &self.call(),
+                    ),
+                    custom => host::labels_observed_on_memory(
+                        &self.case(),
+                        &self.memory(custom == "custom pushed"),
+                        &layer::root(),
+                        &self.call(),
+                    ),
+                }
+                .unwrap();
+                let rows = rows.unwrap_or_else(|answer| panic!("{on}: no labels: {answer:?}"));
+                (rows, observed.warnings)
+            }
+        };
+        let (entities, targets) = (rows.column(0), rows.column(2));
+        let entity = |row: usize| match entities.data_type() {
+            DataType::Int64 => entities.as_primitive::<Int64Type>().value(row).to_string(),
+            _ => entities.as_string::<i32>().value(row).to_owned(),
+        };
+        let target = |row: usize| match targets.data_type() {
+            DataType::Float32 => f64::from(targets.as_primitive::<Float32Type>().value(row)),
+            DataType::Float64 => targets.as_primitive::<Float64Type>().value(row),
+            other => panic!("{on}: a sum as {other}"),
+        };
+        let mut labels: Vec<(String, f64)> = (0..rows.num_rows())
+            .map(|row| (entity(row), target(row)))
+            .collect();
+        labels.sort_by(|a, b| a.0.cmp(&b.0));
+        (labels, summaries(&warnings))
+    }
+}
+
+/// What every route says of [`LinesDated`]'s lines.
+const LINES_DROPPED: &str = "[lines: 1 of 103 rows dropped (1 with a repeated primary key)]";
+
+/// Every route [`LinesDated`] is asked on.
+const LINES_DATED_ON: [&str; 5] = [
+    "frames",
+    "duckdb",
+    "sqlite",
+    "custom pushed",
+    "custom scans",
+];
+
+/// A sum over a table dated through links, whose key repeats with its
+/// repeats counted, counts each key's first row only and says the row it
+/// drops, on every route.
+///
+/// Assumptions:
+/// - [`LinesDated`]: line (1, 1)'s first row, 5.0, is written first.
+/// - By hand, the lines whose order is placed in the 30 days after
+///   2024-03-01 are (1, 1) of customer 0 and (2, 1) of customer 1; customer
+///   2's order is earlier. So 5.0, 3.0 and 0.0; counting (1, 1)'s second
+///   row too would make customer 0 505.0.
+#[test]
+fn a_sum_over_a_table_dated_through_links_counts_a_repeated_key_s_first_row_only() {
+    let shop = LinesDated { query: DATED_LINES };
+    for on in LINES_DATED_ON {
+        assert_eq!(
+            shop.labels(on),
+            (
+                vec![
+                    ("0".to_owned(), 5.0),
+                    ("1".to_owned(), 3.0),
+                    ("2".to_owned(), 0.0)
+                ],
+                vec![LINES_DROPPED.to_owned()]
+            ),
+            "{on}"
+        );
+    }
+}
+
+/// [`a_sum_over_a_table_dated_through_links_counts_a_repeated_key_s_first_row_only`]
+/// for each gender.
+///
+/// Assumptions:
+/// - [`LinesDated`] by gender: `M` holds customers 0 and 2, `F` customer 1.
+/// - By hand: `M` 5.0 + 0.0, `F` 3.0; counting (1, 1)'s second row too
+///   would make `M` 505.0.
+#[test]
+fn a_group_s_sum_over_a_table_dated_through_links_counts_a_repeated_key_s_first_row_only() {
+    let shop = LinesDated {
+        query: DATED_LINES_BY_GENDER,
+    };
+    for on in LINES_DATED_ON {
+        assert_eq!(
+            shop.labels(on),
+            (
+                vec![("F".to_owned(), 3.0), ("M".to_owned(), 5.0)],
+                vec![LINES_DROPPED.to_owned()]
+            ),
+            "{on}"
+        );
+    }
+}

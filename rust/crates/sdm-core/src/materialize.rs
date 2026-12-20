@@ -73,6 +73,7 @@ mod pushdown;
 mod relationships;
 mod routes;
 pub(crate) mod static_range;
+mod target_copy;
 mod values;
 
 use sdm_contract::question::Question;
@@ -486,6 +487,22 @@ impl PreparedLabels {
         match self {
             Self::Scalar(values) => Self::Scalar(values.truncated(count)),
             Self::Links(values) => Self::Links(values.iter().take(count).cloned().collect()),
+        }
+    }
+    /// The labels in `order`, each a place among them.
+    fn ordered(self, order: &[usize]) -> Self {
+        fn pick<T: Clone>(values: &[T], order: &[usize]) -> Vec<T> {
+            order.iter().map(|&at| values[at].clone()).collect()
+        }
+        match self {
+            Self::Scalar(values) => Self::Scalar(match values {
+                labels::Labels::Float(v) => labels::Labels::Float(pick(&v, order)),
+                labels::Labels::Float64(v) => labels::Labels::Float64(pick(&v, order)),
+                labels::Labels::Int(v) => labels::Labels::Int(pick(&v, order)),
+                labels::Labels::Bool(v) => labels::Labels::Bool(pick(&v, order)),
+                labels::Labels::Text(v) => labels::Labels::Text(pick(&v, order)),
+            }),
+            Self::Links(values) => Self::Links(pick(&values, order)),
         }
     }
 }
@@ -4008,6 +4025,7 @@ fn typed_indices(
 }
 
 pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
+    crate::pql::refuse_forecast_assuming(&inputs.query.text, &inputs.facts, &*inputs.zones)?;
     if let Some(scoring) = &inputs.candidate_prediction {
         crate::ranking::check_prediction(scoring, &inputs)?;
         inputs.query.text = crate::pql::candidate_query(
@@ -4493,6 +4511,8 @@ pub(crate) async fn one(
         rows_per_call,
         max_groups,
         lag_timesteps,
+        context_step,
+        context_sampling,
         ..
     } = asked_values;
     let anchor_entity = inputs_anchor_entity;
@@ -4672,8 +4692,7 @@ pub(crate) async fn one(
     // Each table of the source whose key repeats, kept to one row a key;
     // each whose time column is empty in some rows, read without them.
     if frames.is_none() {
-        let derived: Vec<String> = derived_times.iter().map(|d| d.table.clone()).collect();
-        crate::kept::keep_first_of(asker, &description, &folds, &derived);
+        crate::kept::keep_first_of(asker, &description, &folds, &derived_times);
         crate::kept::drop_undated(asker, &description, &derived_times);
     }
 
@@ -5169,6 +5188,10 @@ pub(crate) async fn one(
                 context_anchor,
                 explicit_context_anchor,
                 earliest.unwrap_or(TIME_MAX),
+                context_step.map(|step| Offset {
+                    count: step.count,
+                    unit: step.unit,
+                }),
             )
         })
         .transpose()?;
@@ -5820,6 +5843,17 @@ pub(crate) async fn one(
             }
         }
     };
+    // Kept a date at a time where the call asks it (`across_dates`):
+    // each cut below keeps the first, so every cut spreads over the dates.
+    let (labelled_rows, labelled) = match context_sampling {
+        options::ContextSampling::AcrossDates if span.is_some() => {
+            let order = coverage::across_dates(&labelled_rows, &examples.anchors);
+            let rows = order.iter().map(|&place| labelled_rows[place]).collect();
+            let labels = labelled.labels.ordered(&order);
+            (rows, PreparedLabelled { labels, ..labelled })
+        }
+        _ => (labelled_rows, labelled),
+    };
     coverage::shortage(asker, skipped_coverage_windows);
     let gathered = labelled_rows.len().min(context_examples);
     if gathered == 0 && (answering > 0 || context_indices.is_some()) {
@@ -6312,6 +6346,8 @@ pub(crate) async fn one(
     }
     let mut gathered = Vec::with_capacity(num_test.div_ceil(per_call));
     let mut sent = BTreeSet::new();
+    // The columns said to hold the answer, each once a run.
+    let mut copies = BTreeSet::new();
     // Each call's payload, in order: the context's examples and labels, the
     // same for every call, with the call's own entities, and the subgraph
     // walked from both, as the reference's engine builds each batch
@@ -6497,6 +6533,23 @@ pub(crate) async fn one(
         };
         let built = match &labels {
             PreparedLabels::Scalar(_) => {
+                if let Some(held) = target_copy::Copies::of(&sampled_payload, &excluded_context) {
+                    for column in held.columns() {
+                        if copies.insert(column.clone()) {
+                            asker.warn(
+                                CoreWarning::new(
+                                    Sentence::TargetCopy,
+                                    "a column sent with the examples equals the answer on each",
+                                )
+                                .with_fields([
+                                    ("table", Detail::text(&entity.name)),
+                                    ("column", Detail::text(column)),
+                                    ("examples", count(held.examples())),
+                                ]),
+                            );
+                        }
+                    }
+                }
                 payload::build_excluding(&sampled_payload, &excluded_context)?
             }
             PreparedLabels::Links(values) => {

@@ -311,6 +311,11 @@ type Passed = (usize, Vec<usize>);
 /// position with the rows of the steps the part shares with another.
 type Reaching = Vec<Vec<Passed>>;
 
+/// The summed rows a step down into a table leaves with no row: the summed
+/// table's name where the step starts past it, the step's two columns, and
+/// the rows.
+type Lost = (Option<String>, String, String, BTreeSet<usize>);
+
 /// What the summed rows reach, however it was read: each summed row's key
 /// and date, each part's values, and each combination, a summed row and one
 /// position in each part's values.
@@ -481,6 +486,7 @@ impl Membership<'_> {
                         ),
                         past: reaching(&through, Vec::new()),
                         first: walked.is_empty().then(|| followed.clone()),
+                        summed: (!walked.is_empty()).then(|| self.group.summed.clone()),
                     });
                 }
                 walked.push(followed);
@@ -757,10 +763,14 @@ impl Membership<'_> {
         }
         // The summed rows a step down into a table leaves with no row: they
         // count for no group. Each step once a run.
-        for (source, target, rows) in &lost {
+        for (summed, source, target, rows) in &lost {
             if self.asker.first_count(source, target)
-                && let Some(warning) =
-                    super::super::relationships::unreached(source, target, rows.len())
+                && let Some(warning) = super::super::relationships::unreached(
+                    summed.as_deref(),
+                    source,
+                    target,
+                    rows.len(),
+                )
             {
                 self.asker.warn(warning);
             }
@@ -999,20 +1009,21 @@ impl Membership<'_> {
     ///
     /// Each step going down into a table records in `lost` the summed rows
     /// that reached its first table with a value to follow but no row past
-    /// it, by the step's two columns.
+    /// it, by the step's two columns, with the summed table's name where the
+    /// step starts past it.
     fn followed<'b>(
         &self,
         path: &JoinPath,
         part: &ColumnRef,
         summed: &'b RecordBatch,
         rows: &impl Fn(&str) -> Result<&'b RecordBatch, CoreError>,
-        lost: &mut Vec<(String, String, BTreeSet<usize>)>,
+        lost: &mut Vec<Lost>,
     ) -> Result<(ArrayRef, Vec<Passed>), CoreError> {
         let mut pairs: Vec<Passed> = (0..summed.num_rows()).map(|r| (r, Vec::new())).collect();
         let mut at = self.graph_table(&self.group.summed)?;
         let mut held = summed;
         let tables = path.tables();
-        for (step, next) in path.steps.iter().zip(&tables[1..]) {
+        for (at_step, (step, next)) in path.steps.iter().zip(&tables[1..]).enumerate() {
             let (from, to) = (link_column(step)?, reached_column(step)?);
             let next_table = self.graph_table(next)?;
             let next_rows = rows(next)?;
@@ -1063,6 +1074,7 @@ impl Membership<'_> {
                 let past: BTreeSet<usize> =
                     pairs.iter().map(|(summed_row, _)| *summed_row).collect();
                 lost.push((
+                    (at_step > 0).then(|| self.group.summed.clone()),
                     format!("{}.{from}", at.name),
                     format!("{next}.{to}"),
                     reached.difference(&past).copied().collect(),
