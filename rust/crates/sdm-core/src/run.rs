@@ -602,21 +602,50 @@ impl Asker {
             .or_insert(undated);
     }
 
+    /// Leaves out of the later reads of the table `relation` names, as its
+    /// rows with no date are, its rows whose date is too far to hold, told
+    /// apart by `far`; a table whose rows with no date the run never leaves
+    /// out stays as it is.
+    pub(crate) fn leave_out_far(&self, relation: &Relation, far: crate::kept::FarDates) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
+            undated.far.get_or_insert(far);
+        }
+    }
+
+    /// How the rows of the table `relation` names whose date is too far to
+    /// hold are told apart, where the run leaves them out.
+    fn far_dates(&self, relation: &Relation) -> Option<crate::kept::FarDates> {
+        lock(&self.shared)
+            .undated
+            .get(&undated_key(relation))
+            .and_then(|undated| undated.far.clone())
+    }
+
+    /// Whether the run may leave rows of the table `relation` names out for
+    /// their date ([`crate::kept::drop_undated`]).
+    pub(crate) fn dates_rows_of(&self, relation: &Relation) -> bool {
+        lock(&self.shared)
+            .undated
+            .contains_key(&undated_key(relation))
+    }
+
     /// Whether the run keeps one row a key of the table `relation` names.
     pub(crate) fn keeps_first(&self, relation: &Relation) -> bool {
         lock(&self.shared).repeated.contains_key(relation)
     }
 
     /// Whether the run leaves rows of the table `relation` names out of
-    /// every read: later rows of a repeated key, or the rows with no date
-    /// its schema counted.
+    /// every read: later rows of a repeated key, the rows with no date its
+    /// schema counted, or rows whose date is too far to hold.
     pub(crate) fn drops_rows(&self, relation: &Relation) -> bool {
         let shared = lock(&self.shared);
         shared.repeated.contains_key(relation)
             || shared
                 .undated
                 .get(&undated_key(relation))
-                .is_some_and(|undated| undated.rows.is_some_and(|rows| rows > 0))
+                .is_some_and(|undated| {
+                    undated.rows.is_some_and(|rows| rows > 0) || undated.far.is_some()
+                })
     }
 
     /// Whether the source counts a column's rows with no value itself, in
@@ -669,9 +698,10 @@ impl Asker {
     /// The column `request` leaves out the rows holding no value of, where
     /// its table may hold rows with no date: every read of a table whose
     /// schema counted them, and every read but a window by its time column,
-    /// which no such row enters, of one whose schema did not, on every
-    /// source. The reads of the run's entities' own rows and of the report
-    /// of a link's unlinked rows keep them ([`Asker::with_undated`]).
+    /// which no such row enters, of one whose schema did not, or that holds
+    /// a date too far to hold, on every source. The reads of the run's
+    /// entities' own rows and of the report of a link's unlinked rows keep
+    /// them ([`Asker::with_undated`]).
     fn undated_column(&self, relation: &Relation, request: &DataRequest) -> Option<String> {
         let shared = lock(&self.shared);
         let undated = shared.undated.get(&undated_key(relation))?;
@@ -680,9 +710,9 @@ impl Asker {
             DataRequest::Neighbors { window: Some(window), .. } if window.column == undated.time
         );
         match undated.rows {
-            Some(0) => None,
-            Some(_) => Some(undated.column.clone()),
-            None => (!windowed).then(|| undated.column.clone()),
+            Some(0) if undated.far.is_none() => None,
+            Some(rows) if rows > 0 => Some(undated.column.clone()),
+            _ => (!windowed).then(|| undated.column.clone()),
         }
     }
 
@@ -701,6 +731,10 @@ impl Asker {
                 return;
             }
             undated.said = true;
+            // Read only for its dates too far to hold, which are said apart.
+            if undated.rows == Some(0) {
+                return;
+            }
             let (table, rows) = (undated.table.clone(), undated.rows);
             if kept && let Some(rows) = rows {
                 if let Some(repeated) = shared.repeated.get_mut(relation) {
@@ -941,7 +975,8 @@ impl Asker {
                 keep.extend((!asked.contains(column)).then(|| column.clone()));
                 match asker.kept_reply(read, &relation, data, &keep, &seen).await {
                     Reply::Fetch(FetchResult::Data(data)) => {
-                        match crate::kept::dated(data, column, &asked) {
+                        let far = asker.far_dates(&relation);
+                        match crate::kept::dated(data, column, &asked, far.as_ref()) {
                             Ok((data, left)) => {
                                 if left > 0 {
                                     asker.say_undated(&relation, true).await;
@@ -1116,6 +1151,18 @@ impl Asker {
                 .relations()
                 .iter()
                 .any(|(_, relation)| shared.derived.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        // A count of a link's empty rows, which keeps the rows with no date
+        // (the report's), is the source's: no filter names the time the run
+        // derives, and the in-memory fallback would read every row it counts.
+        if self.with_undated
+            && let DataRequest::CountRows { table, filters } = request
+            && let Some(time) = shared.derived.get(table)
+            && filters
+                .iter()
+                .all(|f| matches!(f, Filter::IsNull { column } if column != time.column()))
         {
             return Ok(None);
         }

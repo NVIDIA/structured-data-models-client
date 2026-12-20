@@ -400,6 +400,54 @@ fn a_float_link_whose_empty_rows_come_first_is_counted_on_sqlite() {
     }
 }
 
+/// The request each read of `observed` that counts or reads `children`'s
+/// rows by `pid` holding no value is: `count_rows` or `scan`.
+fn empty_link_reads(observed: &host::Observed) -> Vec<String> {
+    observed
+        .fetches
+        .iter()
+        .map(|fetch| &fetch["request"])
+        .filter(|request| {
+            request["table"]["source"] == json!(["children"])
+                && request["filters"] == json!([{"filter": "is_null", "column": "pid"}])
+        })
+        .map(|request| request["request"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A source of the caller's own that counts rows holding no value is asked
+/// to count a link's empty rows, even where the run derives the table's
+/// time from its text: no row is read to count them.
+///
+/// Assumptions:
+/// - [`linked`]'s integer links, two empty and one naming no parent, each
+///   child's day held as text.
+/// - The minimal non-SQL provider declares `count_rows` with `is_null`,
+///   and reads and compares times stored as text as SQLite does, so the run
+///   derives the children's time.
+#[test]
+fn a_source_counting_empty_rows_is_asked_to_count_a_link_s() {
+    let bases = bases::load(&repository().join("contract/bases.yaml")).unwrap();
+    let mut given = linked(false, false);
+    for statement in given.input.setup.iter_mut().flatten() {
+        *statement = statement.replace("seen TIMESTAMP)", "seen VARCHAR)");
+    }
+    let mut memory = host::memory_of(&given, &bases).unwrap();
+    let mut declared = sdm_testkit::memory::Memory::capabilities();
+    declared.filters = [sdm_contract::data::FilterKind::IsNull].into();
+    declared.compares_stored_times = true;
+    declared.text_times = Some(sdm_contract::data::TextTimes::ValueByValue);
+    memory.declared = Some(declared);
+    let observed = host::run_memory_over(&given, &memory, &layer::root()).unwrap();
+    assert!(
+        !matches!(observed.answer, host::Answer::Error { .. }),
+        "{:?}",
+        observed.answer
+    );
+    assert_eq!(reported(&observed.warnings), two_empty_one_unmatched());
+    assert_eq!(empty_link_reads(&observed), ["count_rows"]);
+}
+
 /// A link every row of which names a parent is not reported.
 ///
 /// Assumptions:

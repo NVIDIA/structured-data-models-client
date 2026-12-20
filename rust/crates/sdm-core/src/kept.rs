@@ -102,14 +102,26 @@ pub(crate) struct Undated {
     pub rows: Option<u64>,
     /// Whether the run has said the rows it leaves out.
     pub said: bool,
+    /// Its rows whose date is too far to hold, where the run found some
+    /// ([`Asker::leave_out_far`]): left out as rows with no date are.
+    pub far: Option<FarDates>,
 }
+
+/// Each value of a date column read as too far to hold or not.
+type FarRead = dyn Fn(&ArrayRef) -> Result<Vec<bool>, CoreError> + Send + Sync;
+
+/// How the rows of a table whose date is too far to hold are told apart:
+/// each value of its date column read as far or not.
+#[derive(Clone)]
+pub(crate) struct FarDates(pub Arc<FarRead>);
 
 /// Each table of `description`, read from a source, whose time column may
 /// hold no date in some rows ([`Undated`]): every read of a table whose
 /// schema counted such rows leaves them out, and each read that can return
 /// them of one whose schema did not count them. A count of no rows changes
-/// nothing. A time read through links (`derived`), or one the source
-/// derives, is read as it was.
+/// nothing, until the run finds a date too far to hold in it. A time read
+/// through links (`derived`), or one the source derives, is read as it
+/// was.
 pub(crate) fn drop_undated(asker: &Asker, description: &SourceDescription, derived: &[Derived]) {
     for table in &description.tables {
         let Some(time) = &table.time_column else {
@@ -127,7 +139,6 @@ pub(crate) fn drop_undated(asker: &Asker, description: &SourceDescription, deriv
             continue;
         }
         let rows = match &table.null_time_rows {
-            Some(Scalar::UInt64(0)) => continue,
             Some(Scalar::UInt64(rows)) => Some(*rows),
             _ => None,
         };
@@ -139,6 +150,7 @@ pub(crate) fn drop_undated(asker: &Asker, description: &SourceDescription, deriv
                 column: column.clone(),
                 rows,
                 said: false,
+                far: None,
             },
         );
     }
@@ -146,11 +158,14 @@ pub(crate) fn drop_undated(asker: &Asker, description: &SourceDescription, deriv
 
 /// `data`, a page of a read of a table, without its rows that hold no
 /// value of `column`, the column of its own its date is read off, and how
-/// many it left out; with that column only where `asked`.
+/// many it left out; with that column only where `asked`. Where `column`
+/// was not asked, its rows whose date is too far to hold (`far`) are left
+/// out too, uncounted: a read asking it reads such a date itself.
 pub(crate) fn dated(
     data: ArrowData,
     column: &str,
     asked: &[String],
+    far: Option<&FarDates>,
 ) -> Result<(ArrowData, usize), CoreError> {
     let batch = arrow_select::concat::concat_batches(&data.schema, &data.batches)
         .map_err(|_| internal("a read's pages do not make one batch"))?;
@@ -158,12 +173,17 @@ pub(crate) fn dated(
         .schema()
         .index_of(column)
         .map_err(|_| internal("a read of a table with undated rows does not hold its date"))?;
+    let values = batch.column(at);
+    let far = match far {
+        Some(far) if !asked.iter().any(|c| c == column) => (far.0)(values)?,
+        _ => vec![false; batch.num_rows()],
+    };
     let dated = arrow_array::BooleanArray::from(
         (0..batch.num_rows())
-            .map(|row| batch.column(at).is_valid(row))
+            .map(|row| values.is_valid(row) && !far[row])
             .collect::<Vec<_>>(),
     );
-    let left = dated.false_count();
+    let left = values.null_count();
     let mut batch = arrow_select::filter::filter_record_batch(&batch, &dated)
         .map_err(|_| internal("rows with no date could not be left out"))?;
     let mut schema = Arc::clone(&data.received);

@@ -789,6 +789,7 @@ pub(crate) async fn extract(
     let fetched = labelling
         .read(&all_fetches, &asked.every_windowed())
         .await?;
+    super::keep_far_checked(&mut memo, &times);
     let labelled = label_examples(
         &asked,
         &labelling,

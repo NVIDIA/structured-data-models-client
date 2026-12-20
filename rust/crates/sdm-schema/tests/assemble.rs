@@ -1258,6 +1258,7 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
         Sentence::TimeThroughLink,
         Sentence::LinkedTimeValuesMissing,
         Sentence::TimeValuesFar,
+        Sentence::TimeValuesFarEmptied,
     ];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for warning in &given {

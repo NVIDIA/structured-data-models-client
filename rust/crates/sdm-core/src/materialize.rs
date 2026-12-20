@@ -1523,7 +1523,8 @@ pub(crate) struct Times {
 
 /// The rows whose time column holds a real date past what nanoseconds
 /// hold (the years 1677 to 2262): left out where the run meets them,
-/// counted per column, and said once ([`Times::warn_far`]).
+/// counted per column, and said once ([`Times::warn_far`]); a later date
+/// so far reads as empty, its row kept, and is said apart.
 #[derive(Default)]
 struct FarTimes {
     /// Such rows keep no time, which the frame graph leaves out, in place
@@ -1531,6 +1532,13 @@ struct FarTimes {
     blank: bool,
     /// By table and the column as said.
     met: Mutex<BTreeMap<(String, String), FarColumn>>,
+    /// The columns, by table and name, whose far times the run knows: its
+    /// time bounds read, or kept by an earlier run, which keeps none of a
+    /// column holding a far time ([`time_bounds`]).
+    checked: Mutex<BTreeSet<(String, String)>>,
+    /// The time bounds read but not in the memo: each column's, and
+    /// whether it holds a far time, whose bounds no memo keeps.
+    bounds: Mutex<Vec<(MemoBounds, bool)>>,
 }
 
 /// A column a far time was met in: its table, its name there, and how many
@@ -1545,12 +1553,24 @@ struct FarColumn {
     read: u64,
     /// Said already ([`Times::warn_far`]).
     said: bool,
+    /// A later date: its far values read as empty, their rows kept.
+    emptied: bool,
 }
 
 impl FarTimes {
     /// Records `rows` rows of `table` read holding a far time in `column`
     /// (`said` as a message names it).
     fn record(&self, table: &Table, column: &str, said: &str, rows: usize) {
+        self.met_in(table, column, said, rows, false);
+    }
+
+    /// Records `rows` rows of `table` read whose far later date in `column`
+    /// read as empty.
+    fn record_emptied(&self, table: &Table, column: &str, said: &str, rows: usize) {
+        self.met_in(table, column, said, rows, true);
+    }
+
+    fn met_in(&self, table: &Table, column: &str, said: &str, rows: usize, emptied: bool) {
         let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
         let far = met
             .entry((table.name.clone(), said.to_owned()))
@@ -1560,6 +1580,7 @@ impl FarTimes {
                 rows: None,
                 read: 0,
                 said: false,
+                emptied,
             });
         far.read += rows as u64;
         if self.blank {
@@ -1578,6 +1599,7 @@ impl FarTimes {
                 rows: None,
                 read: 0,
                 said: false,
+                emptied: table.later_time_columns.iter().any(|c| c == column),
             })
             .rows = Some(rows);
     }
@@ -1600,6 +1622,23 @@ impl FarTimes {
             .get(&(table.to_owned(), column.to_owned()))
             .and_then(|far| far.rows)
             .unwrap_or(0)
+    }
+
+    /// Marks column `column` of `table` as one whose far times the run
+    /// knows.
+    fn check(&self, table: &str, column: &str) {
+        self.checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((table.to_owned(), column.to_owned()));
+    }
+
+    /// Whether the run knows the far times of column `column` of `table`.
+    fn checks(&self, table: &str, column: &str) -> bool {
+        self.checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(table.to_owned(), column.to_owned()))
     }
 
     /// The columns met whose rows are not counted yet.
@@ -1669,6 +1708,10 @@ impl Times {
     /// The reading of a run's times, holding the memo's stored values
     /// after the source refresh policy has expired any stale data facts.
     pub(crate) fn new(reader: Reader, text: Option<TextTimes>, memo: &SamplerMemo) -> Self {
+        let far = FarTimes::default();
+        for kept in &memo.bounds {
+            far.check(&kept.table, &kept.column);
+        }
         Times {
             frames: None,
             reader,
@@ -1681,7 +1724,7 @@ impl Times {
                     .map(|s| (s.table.clone(), s.value.clone()))
                     .collect(),
             ),
-            far: Arc::new(FarTimes::default()),
+            far: Arc::new(far),
             routes: BTreeMap::new(),
         }
     }
@@ -1701,7 +1744,8 @@ impl Times {
     }
 
     /// Says, once for each column counted, how many rows the run left out
-    /// for a time too far to hold ([`FarTimes`]).
+    /// for a time too far to hold, or read with such a later date empty
+    /// ([`FarTimes`]).
     pub(crate) fn warn_far(&self, asker: &Asker) {
         let mut met = self.far.met.lock().unwrap_or_else(PoisonError::into_inner);
         for ((table, column), far) in met.iter_mut() {
@@ -1709,14 +1753,22 @@ impl Times {
                 continue;
             };
             far.said = true;
-            asker.warn(
+            let warning = if far.emptied {
+                CoreWarning::new(
+                    Sentence::TimeValuesFarEmptied,
+                    "later dates past what nanoseconds hold were read as empty",
+                )
+            } else {
                 CoreWarning::new(
                     Sentence::TimeValuesFar,
                     "rows whose time is past what nanoseconds hold were left out",
                 )
-                .with_field("table", Detail::text(table))
-                .with_field("column", Detail::text(column))
-                .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
+            };
+            asker.warn(
+                warning
+                    .with_field("table", Detail::text(table))
+                    .with_field("column", Detail::text(column))
+                    .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
             );
         }
     }
@@ -1744,6 +1796,30 @@ impl Times {
     /// How many far rows of `table` this run met in `column` (as said).
     pub(crate) fn far_count(&self, table: &str, column: &str) -> u64 {
         self.far.count(table, column)
+    }
+
+    /// Whether column `column` of `table` holds a far time, where the run
+    /// knows ([`FarTimes::checked`]).
+    fn holds_far(&self, table: &Table, column: &str) -> Option<bool> {
+        let said = self.said(table, column);
+        self.far.checks(&table.name, column).then(|| {
+            self.far.count(&table.name, &said) > 0 || self.far.times_read(&table.name, &said) > 0
+        })
+    }
+
+    /// Each value of `values`, column `column` of `table`, read as a time
+    /// too far to hold or not, for a read leaving such rows out
+    /// ([`crate::kept::FarDates`]). A column this reading does not take
+    /// (whole numbers, a set format, text it cannot read) reads as holding
+    /// none, left to the run's own reading of it.
+    fn far_dates(&self, table: &Table, column: &str) -> crate::kept::FarDates {
+        let (reading, said) = (self.reading(None), self.said(table, column));
+        crate::kept::FarDates(Arc::new(move |values: &ArrayRef| {
+            Ok(match reading.bounds(values, &said) {
+                Ok(read) => read.iter().map(|time| *time == TimeRead::Far).collect(),
+                Err(_) => vec![false; values.len()],
+            })
+        }))
     }
 
     /// How many far times of `table` this run read in `column` (as said),
@@ -2003,7 +2079,8 @@ impl Times {
     }
 
     /// `batch` with its times read, and the rows whose time column holds a
-    /// time too far to hold, recorded and given none.
+    /// time too far to hold, recorded and given none; a later date too far
+    /// to hold is recorded and read as empty, its row kept.
     fn read_marking(
         &self,
         asker: &Asker,
@@ -2020,11 +2097,27 @@ impl Times {
             let timestamp = table
                 .column(field.name())
                 .is_some_and(|c| c.stype == sdm_contract::ops::Stype::Timestamp);
-            match timestamp
-                .then(|| self.column(asker, table, field.name(), array, order, &mut far))
+            let mut emptied = Vec::new();
+            let read = timestamp
+                .then(|| {
+                    self.column(
+                        asker,
+                        table,
+                        field.name(),
+                        array,
+                        order,
+                        &mut far,
+                        &mut emptied,
+                    )
+                })
                 .transpose()?
-                .flatten()
-            {
+                .flatten();
+            if !emptied.is_empty() {
+                let said = self.said(table, field.name());
+                self.far
+                    .record_emptied(table, field.name(), &said, emptied.len());
+            }
+            match read {
                 Some(read) => {
                     read_any = true;
                     fields.push(arrow_schema::Field::new(
@@ -2077,9 +2170,14 @@ impl Times {
     /// Column `name` of `table` read to a zone-less timestamp, or `None`
     /// when it is one already or of a type no reading takes. A time too far
     /// to hold in the table's time column, or in the column of its own that
-    /// time is derived from, is given none and its row pushed to `far`; in
+    /// time is derived from, is given none and its row pushed to `far`; in a
+    /// later time column, given none and its row pushed to `emptied`; in
     /// any other column it is refused, in a column that is none of the
     /// table's times as the payload refuses one it sends.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the rows a far time leaves out, apart from those it empties"
+    )]
     fn column(
         &self,
         asker: &Asker,
@@ -2088,16 +2186,20 @@ impl Times {
         array: &ArrayRef,
         order: Option<sdm_engine::time::text::Order>,
         far: &mut Vec<usize>,
+        emptied: &mut Vec<usize>,
     ) -> Result<Option<ArrayRef>, CoreError> {
         let timed = table.time_column.as_deref().is_some_and(|time| {
             time == name || names::derived_time_written(time).as_deref() == Some(name)
         });
-        let ordinary = !timed
-            && !table.later_time_columns.iter().any(|c| c == name)
-            && table.end_time_column.as_deref() != Some(name);
+        // A later date too far to hold reads as empty on its row, which stays.
+        let later = !timed && table.later_time_columns.iter().any(|c| c == name);
+        let ordinary = !timed && !later && table.end_time_column.as_deref() != Some(name);
         let mut beyond = |row: usize, refused: CoreError| -> Result<Option<i64>, CoreError> {
             if timed {
                 far.push(row);
+                Ok(None)
+            } else if later {
+                emptied.push(row);
                 Ok(None)
             } else if ordinary {
                 Err(sdm_request::payload::table_past_nanoseconds(
@@ -2163,6 +2265,7 @@ impl Times {
         }
         Ok(Some(match array.data_type() {
             DataType::Timestamp(_, None) if timed => return blank_far(array, far),
+            DataType::Timestamp(_, None) if later => return blank_far(array, emptied),
             DataType::Timestamp(_, None) => return Ok(None),
             // A zoned column keeps its unit, empty or not, so each of a
             // table's answers reads it alike.
@@ -2175,6 +2278,8 @@ impl Times {
                 };
                 if timed {
                     blank_far(&unzoned, far)?.unwrap_or(unzoned)
+                } else if later {
+                    blank_far(&unzoned, emptied)?.unwrap_or(unzoned)
                 } else {
                     unzoned
                 }
@@ -2651,9 +2756,11 @@ impl Memo<'_> {
 }
 
 /// The stored time values `times` read, kept in the memo the run leaves
-/// where they are new. A SQL source refresh expires them at the next run;
-/// a host provider keeps its E52 lifetime.
+/// where they are new, and the time bounds it read of the tables its
+/// routes walk ([`keep_far_checked`]). A SQL source refresh expires them at
+/// the next run; a host provider keeps its E52 lifetime.
 fn keep_stored_times(memo: &mut Memo<'_>, times: &Times) {
+    keep_far_checked(memo, times);
     let stored = times.stored_times();
     if stored != memo.memo.stored_times {
         memo.memo.stored_times = stored;
@@ -2692,24 +2799,27 @@ async fn time_bounds(
             .time_column
             .clone()
             .ok_or_else(|| internal("a table bounded in time has no time column"))?;
-        let kept = memo
-            .memo
-            .bounds
-            .iter()
-            .any(|b| b.table == table.name && b.column == column);
-        if !kept {
+        if kept_bounds(memo, times, &table.name, &column).is_none() {
             unknown.push((table, column));
         }
     }
     if !unknown.is_empty() {
         let read = read_bounds(memo.asker, times, &unknown).await?;
         for ((table, column), (min, max)) in unknown.into_iter().zip(read) {
-            memo.memo.bounds.push(MemoBounds {
+            let far = times.holds_far(table, &column) == Some(true);
+            let bounds = MemoBounds {
                 table: table.name.clone(),
                 column,
                 min,
                 max,
-            });
+            };
+            // A column holding a far time is read again by a later run,
+            // which so knows the rows it leaves out.
+            if far {
+                lock_far_bounds(times).push((bounds, true));
+            } else {
+                memo.memo.bounds.push(bounds);
+            }
         }
         memo.keep();
     }
@@ -2718,19 +2828,66 @@ async fn time_bounds(
         max: TIME_MIN,
     };
     for table in tables {
-        let column = table.time_column.as_deref();
-        let Some(kept) = memo
+        let column = table.time_column.as_deref().unwrap_or_default();
+        let Some((min, max)) = kept_bounds(memo, times, &table.name, column) else {
+            return Err(internal("a table's time bounds were not kept"));
+        };
+        bounds.min = bounds.min.min(min.unwrap_or(TIME_MAX));
+        bounds.max = bounds.max.max(max.unwrap_or(TIME_MIN));
+    }
+    Ok(bounds)
+}
+
+/// The time bounds of column `column` of `table` the memo keeps, or this
+/// run read and holds apart ([`FarTimes::bounds`]); none where neither
+/// does.
+fn kept_bounds(
+    memo: &Memo<'_>,
+    times: &Times,
+    table: &str,
+    column: &str,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let held = lock_far_bounds(times);
+    memo.memo
+        .bounds
+        .iter()
+        .chain(held.iter().map(|(bounds, _)| bounds))
+        .find(|b| b.table == table && b.column == column)
+        .map(|b| (b.min, b.max))
+}
+
+fn lock_far_bounds(times: &Times) -> std::sync::MutexGuard<'_, Vec<(MemoBounds, bool)>> {
+    times
+        .far
+        .bounds
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The time bounds the run read to know the far times of the tables its
+/// routes walk ([`Labelling::leave_out_far`]), kept in the memo the run
+/// leaves where they hold none.
+fn keep_far_checked(memo: &mut Memo<'_>, times: &Times) {
+    let mut held = lock_far_bounds(times);
+    let before = memo.memo.bounds.len();
+    held.retain(|(bounds, far)| {
+        if *far {
+            return true;
+        }
+        if !memo
             .memo
             .bounds
             .iter()
-            .find(|b| b.table == table.name && Some(b.column.as_str()) == column)
-        else {
-            return Err(internal("a table's time bounds were not kept"));
-        };
-        bounds.min = bounds.min.min(kept.min.unwrap_or(TIME_MAX));
-        bounds.max = bounds.max.max(kept.max.unwrap_or(TIME_MIN));
+            .any(|b| b.table == bounds.table && b.column == bounds.column)
+        {
+            memo.memo.bounds.push(bounds.clone());
+        }
+        false
+    });
+    drop(held);
+    if memo.memo.bounds.len() != before {
+        memo.keep();
     }
-    Ok(bounds)
 }
 
 /// The smallest and largest time of each table's time column, in the
@@ -2800,6 +2957,7 @@ async fn read_bounds(
         .map_err(|_| internal("a column's time bounds do not read together"))?;
         let said = times.said(table, column);
         let read = times.bounds(&pair, &said)?;
+        times.far.check(&table.name, column);
         out[at] = Some(match (read[0], read[1]) {
             // Bounds held only past the source's limits are refused naming
             // the column holding the far time.
@@ -7884,6 +8042,7 @@ impl Labelling<'_> {
         let anchors = &self.examples.anchors;
         let mut folded = BTreeMap::new();
         for fetch in fetches {
+            self.leave_out_far(fetch).await?;
             let starts = shifted_start(anchors, fetch.start, "anchor_time")?;
             let ends = shifted(anchors, fetch.end, "anchor_time")?;
             let mut mine: Vec<&Windowed> = wanted
@@ -7953,6 +8112,56 @@ impl Labelling<'_> {
             }
         }
         Ok(folded)
+    }
+
+    /// Leaves out of every later read of a source table on `fetch`'s route
+    /// its rows whose first date is too far to hold, as its rows with no
+    /// date are ([`crate::kept::Undated`]): each table the route walks
+    /// through, and the aggregated table where a later date windows it. The
+    /// time bounds of such a table the run does not know yet are read
+    /// first, in one request.
+    async fn leave_out_far(&self, fetch: &Fetch<'_>) -> Result<(), CoreError> {
+        if self.times.frames.is_some() {
+            return Ok(());
+        }
+        let aggregated = fetch.tables[0];
+        let later = fetch.table.time_column != aggregated.time_column;
+        let mut walked: Vec<&Table> = fetch.hops()?.iter().map(|hop| hop.read.table).collect();
+        walked.extend(later.then_some(aggregated));
+        walked.sort_by(|a, b| a.name.cmp(&b.name));
+        walked.dedup_by(|a, b| a.name == b.name);
+        let dated: Vec<(&Table, String)> = walked
+            .into_iter()
+            .filter(|table| {
+                self.asker.dates_rows_of(&table.source) && !self.asker.holds(&table.source)
+            })
+            .filter_map(|table| Some((table, table.time_column.clone()?)))
+            .collect();
+        let unknown: Vec<(&Table, String)> = dated
+            .iter()
+            .filter(|(table, column)| self.times.holds_far(table, column).is_none())
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            let read = read_bounds(self.asker, self.times, &unknown).await?;
+            for ((table, column), (min, max)) in unknown.into_iter().zip(read) {
+                let far = self.times.holds_far(table, &column) == Some(true);
+                let bounds = MemoBounds {
+                    table: table.name.clone(),
+                    column,
+                    min,
+                    max,
+                };
+                lock_far_bounds(self.times).push((bounds, far));
+            }
+        }
+        for (table, column) in dated {
+            if self.times.holds_far(table, &column) == Some(true) {
+                self.asker
+                    .leave_out_far(&table.source, self.times.far_dates(table, &column));
+            }
+        }
+        Ok(())
     }
 
     /// The aggregations of `wanted` the source sums itself along `fetch`'s

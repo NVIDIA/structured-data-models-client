@@ -1007,6 +1007,7 @@ sentences! {
     TimeValuesUnread = "time_values_unread", W::TimeValuesUnread;
     LinkedTimeValuesMissing = "linked_time_values_missing", W::TimeValuesUnread;
     TimeValuesFar = "time_values_far", W::TimeValuesUnread;
+    TimeValuesFarEmptied = "time_values_far_emptied", W::TimeValuesUnread;
     DatesReadDayFirst = "dates_read_day_first", W::DatesReadDayFirst;
     BinaryTargetAsQuantity = "binary_target_as_quantity", W::BinaryTargetAsQuantity;
     KeyCandidatesTied = "key_candidates_tied", W::KeyCandidatesTied;

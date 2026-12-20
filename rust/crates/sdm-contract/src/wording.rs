@@ -735,6 +735,9 @@ pub fn template(sentence: Sentence) -> Template {
         S::TimeValuesFar => said(
             r#"{column} holds a date outside the years 1677 to 2262 in {rows:,} row(s) of {table}. The engine cannot hold such a date, so it left those rows out of this run and carried on. Correct those dates to use the rows."#,
         ),
+        S::TimeValuesFarEmptied => said(
+            r#"{column} holds a date outside the years 1677 to 2262 in {rows:,} row(s) of {table}. The engine cannot hold such a date, so it read those dates as empty and kept the rows. Correct those dates to use them."#,
+        ),
         S::DatesReadDayFirst => owned(
             r#"text in {table}.{column} was read as dates in {format} format, which puts the day first"#,
             Owner::HostDates,

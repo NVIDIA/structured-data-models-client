@@ -343,3 +343,31 @@ JOIN "orders" t
         }
     }
 }
+
+/// The report of the rows the route's link leaves unlinked has SQLite count
+/// the link's empty rows, where the run derives the orders' time from its
+/// text: no row is read to count them.
+///
+/// Assumptions:
+/// - base.regression on SQLite, which holds the orders' `ts` as text, so the
+///   run derives their time; SQLite declares `count_rows` with `is_null`.
+#[test]
+fn the_report_has_sqlite_count_a_link_s_empty_rows() {
+    let contract = root().join("contract");
+    let loaded = case::load(&[contract.join("cases/s1/base.regression.json")]).unwrap();
+    let bases = bases::load(&contract.join("bases.yaml")).unwrap();
+    let observed = host::run_sqlite(&loaded[0].case, &bases, &root()).unwrap();
+    let empty: Vec<&Value> = observed
+        .fetches
+        .iter()
+        .filter(|f| f["request"]["filters"] == json!([{"filter": "is_null", "column": "user_id"}]))
+        .collect();
+    assert_eq!(empty.len(), 1, "{empty:?}");
+    assert_eq!(empty[0]["request"]["request"], "count_rows");
+    assert_eq!(
+        empty[0]["plan"]["statements"],
+        json!([{"dialect": "sqlite",
+            "text": r#"SELECT COUNT(*) AS "rows" FROM "orders" WHERE "user_id" IS NULL"#,
+            "params": []}])
+    );
+}
