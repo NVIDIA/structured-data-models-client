@@ -95,6 +95,10 @@ for context products as well as scored products. The client warns with
 categories can be scored. Answers come only from categories represented in
 the usable context, and no usable context produces a client error. A target
 cannot be part of its table's primary key, which would reveal the answer.
+A column on an example's own row that equals the answer on every labelled
+example sent, where the answers hold two values or more, may be a copy of the
+answer: the client warns with `TARGET_COPY`, naming the column, and still
+shows the column to the model.
 
 A query reaches a column of another table through the links. Where more than
 one route reaches it, the query writes the path, such as

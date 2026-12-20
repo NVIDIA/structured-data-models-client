@@ -43,6 +43,8 @@ class RelationalMaterializer:
             'max_groups',
             'context_time_limit',
             'data_coverage',
+            'context_step',
+            'context_sampling',
         }
     )
 

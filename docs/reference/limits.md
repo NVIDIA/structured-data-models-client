@@ -18,6 +18,8 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 | rows scored per call | relational | 10,000 | as many as `rows_per_call` asks for |
 | hops | relational | 2, or as `num_hops` / `num_neighbors` ask | at most 6, including the length of an explicit `num_neighbors` list |
 | time drawing context examples | relational | 5 minutes | as long as `context_time_limit` asks, in seconds (Java `contextTimeLimit`) |
+| step between context dates | relational | one window | as `context_step` asks, such as `{'days': 7}` |
+| context examples a cap keeps | relational | the newest dates first | as many from each date, with `context_sampling='across_dates'` |
 
 For a group, such as `FOR EACH orders.channel`, the model's input holds the newest rows of each group, as many as the first value of `num_neighbors`, so a group with many rows may need a larger first value.
 
@@ -132,7 +134,10 @@ Entities *are* sampled, within each anchor block, and that part does follow
 trades history for recency rather than thinning the whole span. Recency is a
 defensible default for a temporal model; plan for a recency window rather than
 for a representative sample, and gather more context if you need the older
-anchors.
+anchors. Or pass `context_sampling='across_dates'`: a narrowed context then
+keeps as many examples from each anchor date, a date at a time, newest first.
+Three dates of 600 examples each, narrowed to the default 1,000, keep 334, 333
+and 333.
 
 Snowflake samples rows without a warehouse seed.
 `random_seed` is optional, and setting it does not make Snowflake's warehouse row sample reproducible.

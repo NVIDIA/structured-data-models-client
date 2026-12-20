@@ -267,6 +267,12 @@ class PredictiveQuery:
                 timestamp strings with an inclusive start and exclusive end.
                 Temporal context uses complete intervals without changing
                 forecast dates. An incomplete explicit context date is refused.
+                ``context_step``: how far apart the past examples' dates are,
+                one unit and a whole number from 1, such as ``{'days': 7}``
+                or ``{'months': 1}``; one window by default. The newest date
+                does not move. ``context_sampling``: which past examples a
+                cap on their number keeps, ``'newest'`` (the default) or
+                ``'across_dates'``, as many from each date.
 
         Returns:
             A:class:`~sdm_client.Request` carrying the data.

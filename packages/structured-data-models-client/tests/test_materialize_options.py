@@ -352,10 +352,10 @@ def test_a_zoned_anchor_time_is_read_at_its_utc_instant() -> None:
 
 
 class AnchoredShop:
-    """`QUERY` over the shop, in DuckDB or as frames read from it: its
+    """`query` over the shop, in DuckDB or as frames read from it: its
     labels, and the payload it sends, at an anchor time."""
 
-    def __init__(self, route: str) -> None:
+    def __init__(self, route: str, query: str = QUERY) -> None:
         connection = _connection()
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
@@ -369,7 +369,7 @@ class AnchoredShop:
                     }
                 )
             )
-        self.query = PredictiveQuery(QUERY, schema)
+        self.query = PredictiveQuery(query, schema)
 
     def answer(self, call: str, anchor: Any) -> Any:
         """What `call`, `labels` or `materialize`, gives at `anchor`."""

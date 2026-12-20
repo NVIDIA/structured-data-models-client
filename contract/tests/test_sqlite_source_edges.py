@@ -396,10 +396,11 @@ def test_partial_unique_index_refreshes_facts_once(
     assert locate == [7]
     # Twelve description reads, the last the count of the orders with no
     # date in `ts`; then seven refresh and ten gather reads, and the
-    # unlinked-rows report's two reads of the link's columns.
+    # unlinked-rows report's two reads of the link's columns and its read of
+    # the link's empty rows, which it counts.
     # Four scoped clock-bearing reads are replayed after text-time inference;
     # the sampler and root lookup still read once, with no extra refresh.
-    assert got['statements'] == {'from_source': 12, 'materialize': 19}
+    assert got['statements'] == {'from_source': 12, 'materialize': 20}
     assert len(gather) == 1
     _text_clock_replays(gather[0])
     _relational_request(got)
@@ -415,28 +416,32 @@ def test_each_materialize_refreshes_facts_and_keeps_results_stable(
     # Each table's index read is its keys' statement this run, read once.
     # The description then counts the orders with no date in `ts`, once.
     # Text-clock inference replays four scoped gathers, not the catalog.
-    # Each call reads the link's columns for the unlinked-rows report.
-    assert got['statements'] == {'from_source': 11, 'materialize': 18}
+    # Each call reads the link's columns for the unlinked-rows report, and
+    # reads the link's empty rows to count them.
+    assert got['statements'] == {'from_source': 11, 'materialize': 19}
     assert len(gather) == 2
     for queries in gather:
         _text_clock_replays(queries)
     _relational_request(got)
     assert len(got['repeated']) == 1
-    # Both calls refresh source facts; the index checks stay cached.
-    assert got['repeated'][0]['statements'] == 18
+    # Both calls refresh source facts and read the link's empty rows; the
+    # index checks stay cached.
+    assert got['repeated'][0]['statements'] == 19
     assert got['repeated'][0]['payloads'] == got['payloads']
 
 
 def _text_clock_replays(queries: list[str]) -> None:
     """The four extra reads replay the clock-bearing scopes, exactly once;
-    the unlinked-rows report then reads the link's two columns."""
-    assert len(queries) == 12
-    assert queries[-2:] == [
-        'SELECT "user_id" FROM "users"',
-        'SELECT "user_id" FROM "orders"',
+    the unlinked-rows report then reads the link's two columns without their
+    empty rows, and the link's empty rows, which it counts."""
+    assert len(queries) == 13
+    assert queries[-3:] == [
+        'SELECT "user_id" FROM "users" WHERE "user_id" IS NOT NULL',
+        'SELECT "user_id" FROM "orders" WHERE "user_id" IS NOT NULL',
+        'SELECT "user_id" FROM "orders" WHERE "user_id" IS NULL',
     ]
     assert Counter(
-        query.split('\n', 1)[0] for query in queries[:-2] if '"orders"' in query
+        query.split('\n', 1)[0] for query in queries[:-3] if '"orders"' in query
     ) == {
         'SELECT "ts" FROM "orders"': 2,
         'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 2,

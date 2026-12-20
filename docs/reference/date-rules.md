@@ -162,6 +162,13 @@ starts on July 11. Since query windows exclude their start and include their
 end, the historical cutoff is one nanosecond before June 1. Future rows are
 excluded from that example's model inputs.
 
+Past examples are dated one window apart, from the newest date back. Ask
+`context_step` for another step, such as `{'days': 7}` or `{'months': 1}`: one
+unit and a whole number from 1. A month step moves by calendar months, and a
+forecast's every step walks back by the same step. The newest date does not
+move, so an entity or group first seen after it, later than the anchor less the
+window's end, gets no past example whatever the step.
+
 An explicit `context_anchor_time` is preserved if its window is complete and
 refused otherwise. In Python it may be a date as text, such as `'2024-06-01'`,
 read as `anchor_time` is. If no complete period exists, materialization stops. If

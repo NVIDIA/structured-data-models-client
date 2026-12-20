@@ -343,3 +343,4 @@ A window that does not cover it is refused, and the message gives one that does:
 A forecast moves the inner window with the outer one at each step.
 In the entity filter, the inner window need not cover the outer one.
 `ASSUMING` takes no aggregation inside another's filter.
+`ASSUMING` beside `FORECAST n TIMEFRAMES` is refused before anything is read, since each step would be asked without the assumption; ask each step as a query of its own, with one window and the `ASSUMING` clause.
