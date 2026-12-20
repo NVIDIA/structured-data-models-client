@@ -55,7 +55,8 @@ edited schema. Retrieve its setting with `Column.timestampFormat()`.
 
 `time_columns={'Sales': ['OrderDate', 'ShipDate']}` gives a table several
 dates. The first says when a row is known. Each later one is blank on a row
-while it is after the example's anchor. A window over such a table names the
+while it is after the example's anchor. A later date outside the years 1677
+to 2262 is always blank, and its row stays. A window over such a table names the
 date it counts by with `ON`, as in `COUNT(Sales.*, 0, 30, days ON
 Sales.ShipDate)`. In Java, use `FromSourceOptions.builder().timeColumns("Sales",
 "OrderDate", "ShipDate")` or `schema.withTimeColumns("Sales", "OrderDate",
@@ -105,9 +106,14 @@ A number that names no date, such as `20240231`, stops the run with
 `INVALID_REQUEST`, naming the column and the value. Leave the cell empty if
 the row has no date.
 
-The engine holds dates from the years 1677 to 2262. A row dated outside them
-is left out of the run, which goes on, and `TIME_VALUES_UNREAD` says how many
-rows of which table were left out. This holds for the entity's own table too.
+The engine holds dates from the years 1677 to 2262. A row whose first date is
+outside them is left out of the run, which goes on: also out of a window that
+counts by a later date, and out of a path through its table. A later date
+outside them is read as empty, and its row stays. `TIME_VALUES_UNREAD` says how
+many rows of which table were left out, and how many dates were read as empty.
+This holds for the entity's own table too. Where the first date is held as a
+whole number (`YYYYMMDD`), in a set format, or as text that does not read, a
+far first date is not yet left out of a window by a later date or of a path.
 An entity asked for in `indices` whose own date is out of range is refused:
 its row "had no usable time". A table left with no usable date at all is
 refused as `Found no valid rows in table 'Sales'`, with a count of the rows
