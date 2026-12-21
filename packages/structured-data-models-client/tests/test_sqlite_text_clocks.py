@@ -15,6 +15,7 @@ from customer_journeys import (
     PREDICT_AT,
     SUM,
     PartialPartnerSource,
+    assert_past_only,
     described,
     purchases,
 )
@@ -523,3 +524,58 @@ def test_native_neighbor_text_order_uses_later_pages_of_the_same_fetch(
             assert source.neighbors > 0
             results.append(request.payloads)
         assert results[0] == results[1]
+
+
+def test_value_forecast_reads_each_key_once_per_native_fetch(tmp_path):
+    """Share history across dates without sharing their cutoffs or top rows."""
+    tables = purchases()
+    tables['Sales']['PurchasedAt'] = tables['Sales'].PurchasedAt.dt.strftime(
+        '%m/%d/%Y'
+    )
+
+    def forecast(source):
+        with source_schema(source, tables, tmp_path) as schema:
+            query = PredictiveQuery(
+                'PREDICT SUM(Sales.Amount, 0, 30, days) '
+                'FORECAST 3 TIMEFRAMES FOR EACH Sales.ProductKey',
+                schema,
+            )
+            return query.materialize(
+                indices=[101, 202],
+                anchor_time=PREDICT_AT,
+                num_neighbors=[3, 3],
+                random_seed=7,
+            )
+
+    with opened('sqlite', tables, tmp_path) as sqlite:
+
+        class Recording(Source):
+            asked = []
+            keys = []
+
+            def capabilities(self):
+                return sqlite.capabilities()
+
+            def answer(self, request, expected):
+                self.asked.append(request.name)
+                answer = sqlite.answer(request, expected)
+                if not isinstance(request, Neighbors):
+                    return answer
+                seeds = request.seeds.reader.read_all()
+                self.keys.append(seeds['key'].to_pylist())
+                table = pa.table(answer)
+                return pa.RecordBatchReader.from_batches(
+                    table.schema, reversed(table.to_batches(max_chunksize=17))
+                )
+
+        source = Recording()
+        native = forecast(source)
+    scanned = forecast('partial')
+    assert_past_only(native)
+    assert len(native.payloads) == len(scanned.payloads) == 3
+    for actual, expected in zip(native.payloads, scanned.payloads, strict=True):
+        for half in ('context', 'predict'):
+            assert actual[half] == expected[half]
+    assert source.keys
+    for keys in source.keys:
+        assert len(keys) == len(set(keys))

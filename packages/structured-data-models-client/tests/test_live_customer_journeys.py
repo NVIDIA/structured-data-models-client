@@ -100,6 +100,8 @@ def test_customer_query_returns_each_id_and_measures_holdout(
         query = SUM + 'Sales.CustomerKey'
     asked = [23, 20, 22, 19, 21, 18]
     with described(source, tables, tmp_path) as schema:
+        if scenario == 'sales-only':
+            schema['Sales']['CustomerKey'].stype = 'categorical'
         request = materialized(query, schema, asked)
     assert_past_only(request)
     for payload in request.payloads:
