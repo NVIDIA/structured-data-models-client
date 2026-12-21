@@ -1221,11 +1221,8 @@ fn postgres_types_a_membership_relation_s_seeds_by_their_tables() {
     );
 }
 
-/// A membership relation is a join, not an indexed table. Build it once
-/// and rank each seed's matches, breaking tied times by membership key.
-#[test]
-fn sqlite_ranks_memberships_in_one_join_per_read() {
-    let d = dialect("sqlite");
+fn ranked_members(name: &str) -> String {
+    let d = dialect(name);
     let seeds = KeySet {
         attachment: sdm_contract::data::AttachmentId(1),
         columns: vec![
@@ -1233,7 +1230,7 @@ fn sqlite_ranks_memberships_in_one_join_per_read() {
             field("batch", ColumnType::Int64, false),
         ],
     };
-    let mut members = sales_members("sqlite", false);
+    let mut members = sales_members(name, false);
     if let Some(membership) = members.membership.as_mut() {
         membership.columns = names(&["__kumo_member_row", "__kumo_member_group", "sold_at"]);
         membership.parts.truncate(1);
@@ -1253,12 +1250,26 @@ fn sqlite_ranks_memberships_in_one_join_per_read() {
             nulls_last: true,
         }])),
     };
-    let text = &sql::plan(d, &read, &[], 0).unwrap().statements[0].text;
-    assert_eq!(text.matches("SELECT DISTINCT").count(), 1, "{text}");
-    assert!(
-        text.contains(r#"ROW_NUMBER() OVER (PARTITION BY s."batch""#),
-        "{text}"
-    );
+    sql::plan(d, &read, &[], 0).unwrap().statements[0]
+        .text
+        .clone()
+}
+
+/// Rank all seeds in one join. Keep SQLite's rowid tie order and
+/// Postgres's row number in the result.
+#[test]
+fn memberships_are_ranked_in_one_join_per_read() {
+    let text = ranked_members("sqlite");
+    let postgres = ranked_members("postgres");
+    for plan in [&text, &postgres] {
+        assert_eq!(plan.matches("SELECT DISTINCT").count(), 1, "{plan}");
+        assert!(
+            plan.contains(r#"ROW_NUMBER() OVER (PARTITION BY s."batch""#),
+            "{plan}"
+        );
+    }
+    assert!(postgres.contains(r#"n.r AS "__kumo_row__""#), "{postgres}");
+    assert!(postgres.contains("WHERE n.r <= 2"), "{postgres}");
     assert!(
         text.contains(r#"DESC, t."__kumo_member_row", t."__kumo_member_group""#),
         "{text}"
