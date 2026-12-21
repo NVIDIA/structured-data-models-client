@@ -1321,7 +1321,14 @@ impl Asker {
     }
 
     pub(crate) fn holds(&self, relation: &Relation) -> bool {
-        lock(&self.shared).held.contains_key(relation)
+        self.held_rows(relation).is_some()
+    }
+
+    pub(crate) fn held_rows(&self, relation: &Relation) -> Option<usize> {
+        lock(&self.shared)
+            .held
+            .get(relation)
+            .map(RecordBatch::num_rows)
     }
 
     /// The answer to `request` from the relations the run holds, where it

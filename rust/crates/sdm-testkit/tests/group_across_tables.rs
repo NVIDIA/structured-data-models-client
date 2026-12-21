@@ -93,6 +93,29 @@ fn each_group_is_labelled_by_the_sales_it_reaches() {
     }
 }
 
+#[test]
+fn warehouse_sampling_counts_generated_groups_where_they_are_built() {
+    use sdm_testkit::{bases, host, layer, memory::Memory};
+
+    let asked = Asked::genders_and_promotions(&BOTH);
+    let given = asked.case(A_MONTH_LATER, None);
+    let bases = bases::load(&groups::repository().join("contract/bases.yaml")).unwrap();
+    for served in [false, true] {
+        let mut source = groups::grouping_source(&given, &bases);
+        let capabilities = source.declared.as_mut().unwrap();
+        if !served {
+            *capabilities = Memory::capabilities();
+        }
+        capabilities.sample_rows = true;
+        capabilities.neighbor_lookback = true;
+        let run = host::run_memory_over(&given, &source, &layer::root()).unwrap();
+        let result = run
+            .materialized
+            .unwrap_or_else(|| panic!("{:?}", run.answer));
+        assert_eq!(asked.read(&result["payload"]).labels(), base_labels());
+    }
+}
+
 /// The membership table holds one row for each sale and the group it
 /// reaches, dated by the sale; the prediction input of each group holds
 /// its own sales' rows up to the prediction date.
