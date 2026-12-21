@@ -71,6 +71,12 @@ A ranking accepts supplied candidates from a foreign key, an event channel or a 
 A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is read through its membership rows: one row for each summed row and each group it reaches.
 The client holds these rows in memory, whether it builds them or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
 A source that [reads them in full](data-providers.md#groups-across-tables-read-in-full-by-the-source) answers each read of these rows itself, and the client holds only the table of groups.
+The client builds and holds the rows itself for these groups:
+
+- A summed table keyed by several columns, or a path up a link of several columns, on a source that does not declare `group_member_paths`. No built-in source declares it.
+- A path down a link of several columns, on every source.
+- A summed table dated through a link, on SQLite.
+
 A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
 `ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
 A `num_neighbors` entry written as an expression, such as `'1+1'`, is refused for such a group on every source, as in memory.
