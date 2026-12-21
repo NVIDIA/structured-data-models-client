@@ -140,7 +140,11 @@
       "PostgresSource",
       "PredictionResult",
       "PredictiveQuery",
+      "QueryColumn",
+      "QueryEntity",
+      "QueryExpression",
       "QueryValidationResult",
+      "QueryWindow",
       "RelationalTask",
       "Relationship",
       "RelationshipOrigin",
@@ -506,12 +510,40 @@
         },
         "signature": "(query: 'str', data: 'Schema | Mapping[str, pd.DataFrame]') -> 'None'"
       },
+      "QueryColumn": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(table: 'str', name: 'str') -> None"
+      },
+      "QueryEntity": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(columns: 'tuple[QueryColumn, ...]', condition: 'QueryExpression | None') -> None"
+      },
+      "QueryExpression": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(operation: 'str', column: 'QueryColumn | None', value: 'str | None', window: 'QueryWindow | None', condition: 'QueryExpression | None', arguments: 'tuple[QueryExpression, ...]') -> None"
+      },
       "QueryValidationResult": {
         "bases": [],
         "kind": "class",
         "public_attributes": [],
         "public_methods": {},
         "signature": "(valid: 'bool', errors: 'tuple[str, ...]', entity: 'QueryEntity | None', target: 'QueryExpression | None') -> None"
+      },
+      "QueryWindow": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(start: 'int | None', end: 'int', unit: 'str') -> None"
       },
       "RelationalTask": {
         "bases": [],

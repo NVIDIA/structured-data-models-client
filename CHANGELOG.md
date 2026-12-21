@@ -51,6 +51,8 @@ these packages. The three Python distributions share one version.
 - `PredictiveQuery.validate()` in Python and `PredictiveQuery.validate(schema)` in Java
   check relational PQL before scoring. They return ordered entity columns, target
   operations, conditions and windows, or validation errors.
+  Python callers can import `QueryValidationResult`, `QueryEntity`,
+  `QueryExpression`, `QueryColumn` and `QueryWindow` from `sdm_client`.
 
 ### Changed
 

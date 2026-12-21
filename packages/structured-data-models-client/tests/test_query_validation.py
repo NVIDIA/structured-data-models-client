@@ -16,8 +16,15 @@ from test_groups_across_tables import (
 )
 from test_linked_dates import described
 
-from sdm_client import PredictiveQuery, QueryValidationResult, Schema
-from sdm_client.validation import QueryColumn, QueryWindow
+from sdm_client import (
+    PredictiveQuery,
+    QueryColumn,
+    QueryEntity,
+    QueryExpression,
+    QueryValidationResult,
+    QueryWindow,
+    Schema,
+)
 
 
 @pytest.mark.parametrize('source', ['frames', 'sqlite', 'duckdb', 'partial'])
@@ -26,6 +33,8 @@ def test_preview_matches_the_actual_group_ids(source, tmp_path):
         result = PredictiveQuery(SWAPPED, schema).validate()
         assert isinstance(result, QueryValidationResult)
         assert result.valid and not result.errors
+        assert isinstance(result.entity, QueryEntity)
+        assert isinstance(result.target, QueryExpression)
         assert result.entity.columns == (
             QueryColumn('promotions', 'promotion_id'),
             QueryColumn('customers', 'gender'),

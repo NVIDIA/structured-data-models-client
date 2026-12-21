@@ -6422,7 +6422,11 @@
       "apis": {
         "python": [
           "PredictiveQuery.validate",
-          "QueryValidationResult"
+          "QueryColumn",
+          "QueryEntity",
+          "QueryExpression",
+          "QueryValidationResult",
+          "QueryWindow"
         ],
         "java": [
           "PredictiveQuery.validate",
@@ -6465,7 +6469,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "21fa7b1741d02d7fb7070d6941c6cda2708f60b63ef3ee3fb470cd1884c4a68a",
+  "public_api_snapshot_sha256": "2809032d5bca6d82571669b1a40466f8546bd573579d454f2929c0d9ee2aef47",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -10353,6 +10357,42 @@
           {
             "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_matches_the_actual_group_ids",
             "behavior": "Returns the same two columns in the same order as label IDs across frames, SQL and a custom source."
+          }
+        ]
+      },
+      "sdm_client.QueryColumn": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_composite_ids_are_in_scoring_order",
+            "behavior": "Each column identifies its table and field, including both parts of a composite primary key."
+          }
+        ]
+      },
+      "sdm_client.QueryEntity": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_matches_the_actual_group_ids",
+            "behavior": "The entity columns match the order of the scoring IDs across tables."
+          }
+        ]
+      },
+      "sdm_client.QueryExpression": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_validation_never_reads_the_source",
+            "behavior": "Comparisons keep the operation, ordered arguments and the filter on the aggregation."
+          }
+        ]
+      },
+      "sdm_client.QueryWindow": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_matches_the_actual_group_ids",
+            "behavior": "The sum retains its start and end offsets and the unit of days."
           }
         ]
       }
