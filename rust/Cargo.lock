@@ -1762,6 +1762,7 @@ dependencies = [
  "sdm-contract",
  "sdm-engine",
  "sdm-wire",
+ "serde",
  "serde_json",
 ]
 
