@@ -96,8 +96,22 @@ Its two `arguments` are the count and the integer zero.
 Logical operators and lists also keep their arguments in order.
 A literal's operation gives its type and its value is text to preserve numeric precision.
 A direct field uses the operation `COLUMN`.
+Operations reflect how the validator interprets the query. For example,
+`LIKE 'F%'` becomes `STARTS WITH` and the literal `F`.
 
-A rejected query has errors and no entity or target.
+| What to inspect | Where to look |
+| --- | --- |
+| Explicit IDs in `FOR ... IN (...)` | `result.entity.ids` holds the predicate |
+| Date used by an aggregation, including `ON` | `time_column` on that expression |
+| Unbounded history | `window.start` is `None` |
+| `ASSUMING` condition | `result.assuming` |
+| Forecast steps | `result.forecast_steps` is 1 for a single prediction |
+| `RANK TOP` limit | `result.top_k` holds the digits as text |
+| Explicit paths to the same column | `result.resolved_text` shows the paths. A column alone identifies only its table and name. |
+
+Omitted optional clauses have value `None`. A rejected query has errors and no query details.
+Warnings use Python's warnings system. Technical failures raise exceptions.
+This check uses the relational model's rules. At materialization time the selected model's rules apply.
 Validation cannot check whether the requested IDs exist, whether enough history is available,
 or whether the endpoint will accept the prediction.
 

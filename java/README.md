@@ -57,6 +57,11 @@ if (result.valid()) {
 Use the returned column order for scoring IDs. The example groups by gender and promotion.
 An aggregation's `condition()` filters its input rows. A comparison like `COUNT(...) > 0`
 has operation `>` and two `arguments()`, the count and the threshold.
+Use `resolvedText()` for explicit paths and the aggregation's `timeColumn()` for its date.
+The result also exposes `entity().ids()`, `assuming()`, `forecastSteps()` and `topK()`.
+Optional clauses are null when omitted. A single prediction has one forecast step.
+Rejected queries return errors without query details. Technical failures throw exceptions.
+The client logs warnings through SLF4J.
 See [query validation](../docs/reference/queries.md#inspect-a-query-before-choosing-ids)
 for key ordering, literal values and what still needs to be checked at prediction time.
 

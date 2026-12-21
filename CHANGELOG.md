@@ -50,12 +50,20 @@ these packages. The three Python distributions share one version.
 
 - `PredictiveQuery.validate()` in Python and `PredictiveQuery.validate(schema)` in Java
   check relational PQL before scoring. They return ordered entity columns, target
-  operations, conditions and windows, or validation errors.
+  operations, filters, dates, windows, explicit IDs, assumptions, forecast steps,
+  ranking limits and resolved PQL, or validation errors.
   Python callers can import `QueryValidationResult`, `QueryEntity`,
   `QueryExpression`, `QueryColumn` and `QueryWindow` from `sdm_client`.
 
 ### Changed
 
+- SQLite and PostgreSQL rank group members for multiple examples in one join.
+  When a date comes from a linked table, the client fetches each shared key once
+  per read and applies each example's own cutoff and limit. Small pages share
+  parent lookups. A large page keeps its own memory allowance.
+- Sources that size sampling by row counts now count generated groups and
+  memberships locally once they exist. Previously a Source could be asked
+  to count a table that it did not own.
 - `SDMClient.predict_candidates` and Java `SdmClient.predictCandidates` stream
   one candidate payload at a time. The default is 200 distinct candidates,
   explicitly adjustable up to 5,000, with a time budget and a one-million-score
