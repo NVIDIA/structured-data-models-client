@@ -108,6 +108,20 @@ def test_refused_query_returns_only_errors(bad):
         assert 'FORECAST and ASSUMING' in refused.errors[0]
 
 
+def test_validation_reports_an_unsupported_date_link():
+    config = options(False, dated=True)
+    config['primary_keys']['returns'] = 'sale_id'
+    config['time_columns']['sales'] = None
+    result = PredictiveQuery(
+        'PREDICT SUM(sales.amount, 0, 30, days ON returns.returned_at) '
+        'FOR EACH customers.customer_id',
+        Schema.from_data(tables(False, dated=True), **config),
+    ).validate()
+    assert not result.valid and result.target is None
+    assert 'on_date_through_link' in result.errors[0]
+    assert 'materializing' not in result.errors[0]
+
+
 def test_composite_ids_are_in_scoring_order():
     schema = Schema.from_data(
         {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}

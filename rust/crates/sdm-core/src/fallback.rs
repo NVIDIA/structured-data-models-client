@@ -2275,7 +2275,7 @@ fn combine(rows: Vec<Scanned>, empty: Option<Scanned>) -> Result<Scanned, CoreEr
 pub(crate) fn over(request: &DataRequest, limit: &str, most: u64) -> CoreError {
     CoreError::new(
         Sentence::FallbackLimit,
-        "the request is past a limit of the in-memory fallback the provider declares",
+        "the request exceeds the remaining budget for in-memory fallback",
     )
     .with_field("request", Detail::text(request.name()))
     .with_field("limit", Detail::text(limit))

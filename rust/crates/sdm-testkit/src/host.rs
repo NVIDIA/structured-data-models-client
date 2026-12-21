@@ -720,8 +720,9 @@ fn on_sqlite<T>(
 ) -> Result<T> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "sdm-case-{}-{}",
+        "sdm-case-{}-{}-{}",
         std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&directory)?;

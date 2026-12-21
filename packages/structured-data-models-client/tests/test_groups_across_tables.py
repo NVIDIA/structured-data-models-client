@@ -44,7 +44,13 @@ from query_fixtures import (
 )
 from test_groups_of_several_columns import predicted
 from test_max_groups import statements
-from test_per_value_entities import ANCHOR, labels_of, materialize, related
+from test_per_value_entities import (
+    ANCHOR,
+    instances,
+    labels_of,
+    materialize,
+    related,
+)
 
 from sdm_client import (
     PredictionResult,
@@ -435,6 +441,21 @@ def test_a_group_is_an_example_from_its_first_sale_on(shop: Shop) -> None:
 
     assert set(before) == {('F', 1)}
     assert set(on) == {('F', 1), ('M', 2)}
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'postgres', 'partial'])
+def test_neighbor_limit_applies_to_each_pair(
+    source: str, tmp_path: Path
+) -> None:
+    """The newest sales for (F, 1), (F, 2) and (M, 2) are 5, 3 and 2."""
+    with ExitStack() as held:
+        schema = Shop(source, tmp_path, held).schema(bridge=True)
+        request, _ = materialize(BY_BRIDGE, schema, THREE, num_neighbors=[1])
+
+    scored = instances(request, 'predict')
+    sales = related(request, 'predict', 'sales').sort_values('instance_id')
+    assert sales.instance_id.tolist() == scored.instance_id.tolist()
+    assert sales.amount.tolist() == [160, 40, 20]
 
 
 def test_max_groups_counts_combinations(shop: Shop) -> None:

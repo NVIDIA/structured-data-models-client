@@ -209,6 +209,8 @@ def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
 
 
 def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:
+    split = 16
+
     class UnevenPages(PagedClockSource):
         def answer(self, request: Any, expected: Any) -> Any:
             reply = super().answer(request, expected)
@@ -221,19 +223,29 @@ def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:
             return pa.RecordBatchReader.from_batches(
                 table.schema,
                 [
-                    *table.slice(0, 16).combine_chunks().to_batches(),
-                    *table.slice(16).combine_chunks().to_batches(),
+                    *table.slice(0, split).combine_chunks().to_batches(),
+                    *table.slice(split).combine_chunks().to_batches(),
                 ],
             )
 
     data, options = linked_data()
+    data['Customers'] = data['Customers'].head(1)
+    data['Sales']['CustomerKey'] = int(data['Customers']['CustomerKey'].iloc[0])
     data['Sales']['OrderDateKey'] = 110
     source = UnevenPages({n: arrow(t) for n, t in data.items()}, extra=True)
     schema = Schema.from_source(source, **options)
-    source.max_bytes = 68_000
+
+    # The linked-date scan reserves two copies and 64 bytes per row.
+    sales = source.tables['Sales'].select(
+        ['CustomerKey', 'Amount', 'OrderDateKey']
+    )
+    large = sales.slice(split)
+    page_bytes = 2 * large.nbytes + 64 * large.num_rows
+    # Leave room for one seed, but not for both pages at once.
+    source.max_bytes = page_bytes + sales.slice(0, split).nbytes
     pd.testing.assert_frame_equal(
         linked_labels(schema), linked_labels(Schema.from_data(data, **options))
     )
-    source.max_bytes = 64_000
-    with pytest.raises(StructuredDataError, match='max_bytes'):
+    source.max_bytes = page_bytes - 1
+    with pytest.raises(StructuredDataError, match='remaining max_bytes'):
         linked_labels(schema)

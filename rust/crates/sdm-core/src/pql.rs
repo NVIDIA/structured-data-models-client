@@ -237,23 +237,7 @@ pub fn validate_warned(
                 }
                 (Ok(result), validation.warnings)
             }
-            Err(Halted {
-                mut error,
-                warnings,
-            }) => {
-                // A preview reports refusals as validation errors. Preserve the
-                // original diagnostic and let each host render its own wording.
-                if preview
-                    && let Some(Detail::Scalar(Scalar::Utf8(rule))) = error.fields.get("rule")
-                    && matches!(
-                        rule.as_str(),
-                        "forecast_assuming" | "problem_type" | "on_date_through_link"
-                    )
-                {
-                    error.fields.insert("field".into(), Detail::text("query"));
-                }
-                (Err(*error), warnings)
-            }
+            Err(Halted { error, warnings }) => (Err(*error), warnings),
         }
     })
 }
@@ -292,6 +276,11 @@ pub fn normalized(query: &str) -> Option<String> {
     })
 }
 
+/// Mark refusals at the point where we know the query is at fault.
+fn unsupported_query(rule: &'static str) -> CoreError {
+    sdm_engine::not_yet(rule).with_field("field", Detail::text("query"))
+}
+
 /// The refusal of `FORECAST n TIMEFRAMES` asked with `ASSUMING`: each step
 /// is a query of one window, written without the assumption, so the
 /// clause would be dropped.
@@ -300,6 +289,7 @@ fn forecast_assuming() -> CoreError {
         Sentence::ForecastAssuming,
         "a forecast's steps would be asked without its assumption",
     )
+    .with_field("field", Detail::text("query"))
 }
 
 /// Refuses `text` where it asks a forecast with an assumption, before
@@ -855,7 +845,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     }
     let aggregation = validated
         .get_final_target_aggregation()
-        .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
+        .ok_or_else(|| unsupported_query("problem_type"))?;
     // The aggregation's own window, not its merge with the nested ones.
     let window = ast::aggr_time_range(&aggregation)
         .ok_or_else(|| internal("a forecast's aggregation has no window"))?;
@@ -1561,7 +1551,7 @@ fn clocks(
                 match linked_date(planner, hidden, row, &date.column) {
                     Ok(Some(written)) => Some(written),
                     Ok(None) => {
-                        failed.get_or_insert_with(|| sdm_engine::not_yet("on_date_through_link"));
+                        failed.get_or_insert_with(|| unsupported_query("on_date_through_link"));
                         return;
                     }
                     Err(error) => {

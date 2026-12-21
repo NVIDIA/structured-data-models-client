@@ -807,7 +807,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"The route step through {table}.{column} needs {keys:,} keys or key associations, exceeding its limit of {limit:,} from the source's row budget and the run's memory allowance. Filter the entities, narrow the relationship, or increase the source's fallback budget."#,
         ),
         S::FallbackLimit => said(
-            r#"the {request} request is past the {limit} the in-memory fallback of this data source declares, {most:,}"#,
+            r#"The {request} request exceeds the remaining {limit} budget for in-memory fallback ({most:,})."#,
         ),
         S::FallbackUnordered => said(
             r#"the in-memory fallback of this data source does not order {field} of a {request} request, a column of a type it does not order"#,
@@ -1415,7 +1415,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"FORECAST and ASSUMING cannot be asked together: each step would be asked without the assumption. Ask each step as a query of its own, with one window and the ASSUMING clause"#,
         ),
         S::NotYetMaterialize => said(
-            r#"materializing this request needs the {rule!r} rule, which is not one this client's core supports yet"#,
+            r#"This request requires the {rule!r} rule, which this client does not yet support."#,
         ),
         S::MissingIndexTable => said(
             r#"Missing {indices} index in {tables} table for optimal database querying. For improving runtime, we strongly suggest to create indices for primary and foreign keys, e.g., automatically by instantiating Kumo Relational via `{advice:optimize_indices()}`."#,
