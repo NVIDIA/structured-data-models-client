@@ -775,7 +775,7 @@ fn the_label_read_is_seeded_only_with_the_sales_in_the_examples_widest_window() 
     ];
     for asked in &shops {
         for run in asked.runs(A_MONTH_LATER, &["duckdb", "sqlite"]) {
-            let seeds = run.windowed_seeds("sales");
+            let seeds = run.sale_label_seed_counts();
             assert!(
                 !seeds.is_empty() && seeds.iter().all(|&keys| keys == 2),
                 "{} {}: {seeds:?}",
