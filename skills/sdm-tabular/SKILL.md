@@ -1,6 +1,6 @@
 ---
 name: sdm-tabular
-description: "Ask kumo-tabular a question about rows of one table: classification or regression over labelled rows and rows to score, with no relationships and no time windows. Triggers: kumo-tabular, KumoTabular, single table prediction, tabular classification, tabular regression, score these rows, Request(context=, predict=), PredictiveQuery on one table, SDMClient.in_process, run the model in this process, no NIM."
+description: "Ask kumo-tabular a question about rows of one table: classification or regression over labelled rows and rows to score, with no relationships and no time windows. Triggers: kumo-tabular, KumoTabular, single table prediction, tabular classification, tabular regression, score these rows, Request(context=, predict=), PredictiveQuery on one table, SDMClient.in_process, run the model in this process, no NIM, SHAP, Shapley values, waterfall plot, beeswarm, feature contributions."
 ---
 
 # Asking kumo-tabular
@@ -79,6 +79,19 @@ For example, `class: "churned"` and `mean: 0.3` means 30% of the cohort's labell
 Compare means within the same column and class.
 These are associations in the labelled rows, not gradients and not causes.
 A session makes them once, at `fit()`, from the context it pins.
+
+## SHAP and questions about feature contributions
+
+For "which features raised this score?", SHAP values, waterfall or beeswarm
+plots, or comparisons across rows, load [the SHAP reference](references/shap.md).
+It covers a wrapper around ordinary predictions, explicit background and output
+choices, row alignment, budget approval, reconstruction and stability checks,
+and what the analysis does and does not let a stakeholder claim.
+
+Native gradients describe local sensitivity, not additive SHAP contributions.
+Neither gradients nor labelled-context cohorts substitute for SHAP. The local
+`sdm.explain` notebook APIs are not client APIs. Do not start training or assume
+native explanation support is required for the external SHAP workflow.
 
 ## The whole interface
 
