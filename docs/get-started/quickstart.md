@@ -109,6 +109,7 @@ Each is described from the catalog, which on a warehouse costs seconds per table
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
 A schema's tables all come from one source.
+One table can be asked of the tabular model where it is: `materialize(indices=[...], model=KumoTabular())` looks the rows up by key and has the source filter and reduce the context, as [Limits](../reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model) describes.
 A semantic model, such as a Databricks metric view or a Snowflake semantic view, is a source of its own, and brings its tables, keys and relationships: `Schema.from_source(source.semantic_model('sales_metrics'))`.
 Its expressions run as SQL under your credentials, so a column calling anything but a standard built-in SQL function is left out with a message; `semantic_model(name, trust_expressions=True)` keeps it when you trust whoever wrote the model.
 A metric view's `filter` limits every read of its source table; one on a joined table is refused, since only a regular view with that `WHERE` clause can hold it.

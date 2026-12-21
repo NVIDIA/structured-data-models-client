@@ -157,6 +157,11 @@ class PredictiveQuery:
         single-table path samples the context down to what the endpoint
         accepts, and says so when it does.
 
+        One table left in its source and asked of the tabular model is
+        gathered there: the rows to score are looked up by key, and the
+        source filters and reduces the context, so the table is not read
+        whole. ``docs/reference/limits.md`` gives the rows read.
+
         ``model`` chooses between the last two. Left unsaid, the schema's shape
         decides, and the shape that counts is the one
         :attr:`~sdm_client.Request.is_relational` reports: a relationship sends
@@ -182,7 +187,8 @@ class PredictiveQuery:
                 1,000.
             model: The model this request is being gathered for, as a handle
                 such as ``KumoRelational`` or a model id. Defaults to the
-                schema's shape.
+                schema's shape, and to the relational model for a schema
+                over tables in their source.
             candidates: The rows a ranking is over. A ranking is answered as
                 one question per candidate, so the set has to be named rather
                 than assumed, and one call is made for each.
@@ -227,13 +233,16 @@ class PredictiveQuery:
                 'with indices=',
                 code='INVALID_REQUEST',
             )
-        if in_place and not relational:
+        if (
+            in_place
+            and not relational
+            and getattr(self.schema.source, '_view', None) is not None
+        ):
             raise StructuredDataError(
-                'a schema over tables in their source is sampled with SQL, '
-                'which only the relational model reads; the tabular model '
-                'takes rows in memory. Use model=KumoRelational() with '
-                'indices=, or build the schema with Schema.from_data from the '
-                'rows you want',
+                'a semantic model names tables and how they join, which the '
+                'relational model reads, and the tabular model reads one '
+                'table. Use model=KumoRelational() with indices=, or name '
+                'the table itself in Schema.from_source',
                 code='INVALID_REQUEST',
             )
         self._validate_materialize_args(
@@ -268,9 +277,14 @@ class PredictiveQuery:
                     '"RANK TOP k", which is the question they are for',
                     code='INVALID_REQUEST',
                 )
-            from sdm_client._rust.tabular_materialize import materialize
+            from sdm_client._rust import tabular_materialize
 
-            return materialize(
+            gather = (
+                tabular_materialize.from_source
+                if in_place
+                else tabular_materialize.materialize
+            )
+            return gather(
                 self.schema,
                 asked,
                 indices=indices,

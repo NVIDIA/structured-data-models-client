@@ -1,0 +1,795 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+r"""The tabular model asked over one table left in its source.
+
+Each source holds a table of its own, and the oracle is the request the
+same rows give once read whole through the public reader and handed to
+``Schema.from_data``. The warehouse sources are their drivers' stand-ins
+over a DuckDB twin, so the statements they receive are the dialect's.
+"""
+
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import json
+import os
+import sys
+import uuid
+import warnings
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pyarrow as pa
+import pytest
+import test_databricks_from_source as databricks_stub
+from sdm_connectors import read_table
+from sql_source import Engine, SqlSource
+from test_adapter_and_result import envelope
+
+from sdm_client import (
+    DatabricksSource,
+    DuckDBSource,
+    KumoTabular,
+    PostgresSource,
+    PredictiveQuery,
+    Schema,
+    SDMWarning,
+    SnowflakeSource,
+    SQLiteSource,
+    StructuredDataError,
+)
+from sdm_client import provider as p
+
+ROOT = Path(__file__).resolve().parents[3]
+FIXTURES = ROOT / 'tests' / 'compatibility' / 'fixtures'
+
+_driver = databricks_stub._driver
+
+USERS = (
+    'CREATE TABLE users AS SELECT i AS id, 20 + i % 50 AS age, '
+    "['US', 'DE', 'IN'][1 + i % 3] AS country, "
+    'CASE WHEN i % 5 = 0 THEN NULL ELSE i % 2 END AS label '
+    'FROM range(40) t(i)'
+)
+
+
+@dataclass
+class Shop:
+    r"""One table in a source, and the same rows read whole."""
+
+    source: Any
+    rows: Callable[[], pd.DataFrame]
+    table: str = 'users'
+    key: str = 'id'
+    target: str = 'label'
+    task: str = 'classification'
+    scored: tuple[Any, ...] = (1, 2, 5)
+    labelled: int = 2
+    dialect: tuple[str, ...] = ()
+    check_keys: bool = True
+    sql_column: tuple[str, str] | None = None
+
+    @property
+    def query(self) -> str:
+        return f'PREDICT users.{self.target} FOR EACH users.{self.key}'
+
+    def in_source(self) -> Schema:
+        schema = Schema.from_source(
+            self.source,
+            {'users': self.table},
+            primary_keys={'users': self.key},
+            check_keys=self.check_keys,
+        )
+        if self.sql_column is not None:
+            schema = schema.with_sql_column('users', *self.sql_column)
+        return schema
+
+    def in_memory(self, like: Schema) -> Schema:
+        r"""The rows in key order, each column meaning what ``like`` says."""
+        rows = self.rows().sort_values(self.key, ignore_index=True)
+        schema = Schema.from_data(
+            {'users': rows}, primary_keys={'users': self.key}
+        )
+        for name in schema['users'].columns:
+            schema['users'][name].stype = like['users'][name].stype
+        return schema
+
+    def frame(self) -> pd.DataFrame:
+        r"""Rows to score: two the table holds, and one of a new key."""
+        rows = self.rows()
+        held = rows[rows[self.key].isin(self.scored[:2])]
+        fresh = held.head(1).assign(**{self.key: 1000})
+        return pd.concat([held, fresh], ignore_index=True).drop(
+            columns=[self.target]
+        )
+
+
+def _duck(*statements: str) -> Any:
+    import duckdb
+
+    connection = duckdb.connect()
+    for statement in statements:
+        connection.execute(statement)
+    return connection
+
+
+def _duckdb(*statements: str, **how: Any) -> Shop:
+    connection = _duck(*statements or (USERS,))
+    how.setdefault(
+        'dialect',
+        (
+            '"label" IS NOT NULL',
+            'USING SAMPLE reservoir(5 ROWS) REPEATABLE (42)',
+        ),
+    )
+    return Shop(
+        DuckDBSource(connection),
+        lambda: read_table(connection, table=how.get('table', 'users')),
+        **how,
+    )
+
+
+def _module(name: str, path: Path) -> Any:
+    r"""A repository module that is no package's, loaded from its file."""
+    name = f'test_tabular_from_source_{name}'
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        loaded = importlib.util.module_from_spec(spec)
+        sys.modules[name] = loaded
+        spec.loader.exec_module(loaded)
+    return sys.modules[name]
+
+
+def _load(duck: Any, engine: str, target: Any) -> None:
+    databases = _module('databases', ROOT / 'contract/runners/databases.py')
+    databases.load(duck, engine, target)
+
+
+def _sqlite(tmp_path: Path, duck: Any) -> Shop:
+    from adbc_driver_sqlite import dbapi
+
+    _load(duck, 'sqlite', tmp_path / 'shop.sqlite')
+    connection = dbapi.connect(str(tmp_path / 'shop.sqlite'))
+    return Shop(
+        SQLiteSource(connection),
+        lambda: read_table(connection, table='users'),
+        dialect=('"label" IS NOT NULL', 'LIMIT 5'),
+    )
+
+
+def _postgres(request: pytest.FixtureRequest, duck: Any) -> Shop:
+    r"""A database made for the test on the local server, dropped after."""
+    dsn = os.getenv('SDM_POSTGRES_TEST_DSN')
+    if not dsn:
+        if os.getenv('SDM_REQUIRE_POSTGRES'):
+            pytest.fail(
+                'SDM_REQUIRE_POSTGRES is set but SDM_POSTGRES_TEST_DSN is not'
+            )
+        pytest.skip('SDM_POSTGRES_TEST_DSN is not set')
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    name = f'sdm_tabular_{uuid.uuid4().hex[:12]}'
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE {name}')
+
+    def dropped() -> None:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE {name} WITH (FORCE)')
+
+    request.addfinalizer(dropped)
+    server = make_conninfo(dsn, dbname=name)
+    _load(duck, 'postgres', server)
+    connection = psycopg.connect(server, autocommit=True)
+    request.addfinalizer(connection.close)
+    return Shop(
+        PostgresSource(connection),
+        lambda: read_table(connection, table='users'),
+        dialect=(
+            '"label" IS NOT NULL',
+            'setseed',
+            'ORDER BY random()',
+            'LIMIT 5',
+        ),
+    )
+
+
+class _SparkFrame:
+    def __init__(self, table: pa.Table) -> None:
+        self._table = table
+
+    def toArrow(self) -> pa.Table:  # noqa: N802
+        return self._table
+
+
+class _SparkSession:
+    r"""A notebook's Spark session over the Databricks stand-in."""
+
+    __module__ = 'pyspark.sql.session'
+    version = '4.0.0'
+
+    def __init__(self) -> None:
+        self.warehouse = databricks_stub._CompletingWarehouse()
+
+    def sql(self, query: str, args: Any = None) -> _SparkFrame:
+        return _SparkFrame(self.warehouse.answer(query, list(args or [])))
+
+
+_SparkSession.__name__ = 'SparkSession'
+
+_DATABRICKS = (
+    '`age` IS NOT NULL',
+    'TABLESAMPLE (100.0 PERCENT) REPEATABLE (42)',
+    'LIMIT 5',
+)
+
+
+def _databricks(spark: bool) -> Shop:
+    session = _SparkSession() if spark else None
+    warehouse = (
+        session.warehouse
+        if session is not None
+        else databricks_stub._CompletingConnection()
+    )
+    return Shop(
+        DatabricksSource(session or warehouse, catalog='main'),
+        lambda: read_table(warehouse._db, table='users'),
+        key='user_id',
+        target='age',
+        task='regression',
+        scored=(1, 2),
+        dialect=_DATABRICKS,
+    )
+
+
+def _snowflake(snowpark: bool) -> Shop:
+    import duckdb
+    import test_snowflake_from_source as snowflake_stub
+
+    class Twin(snowflake_stub._Warehouse):
+        r"""The recorded warehouse, completing on DuckDB what no
+        recording holds."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.db = duckdb.connect()
+            rows = next(
+                answer
+                for (text, _), answer in self._recording.answers.items()
+                if text.startswith('SELECT ')
+                and text.endswith('LIMIT 1000')
+                and '."users" ' in text
+            )
+            self.db.register('rows', rows)
+            self.db.execute('CREATE TABLE users AS SELECT * FROM rows')
+            self.db.unregister('rows')
+
+        def answer(self, text: str, parameters: list[Any]) -> pa.Table:
+            try:
+                return super().answer(text, parameters)
+            except AssertionError:
+                if not text.lstrip().startswith('SELECT ') or parameters:
+                    raise
+                namespace = f'"{snowflake_stub.DB}"."{snowflake_stub.SCHEMA}".'
+                return self.db.sql(text.replace(namespace, '')).to_arrow_table()
+
+    twin = Twin()
+    return Shop(
+        SnowflakeSource(
+            snowflake_stub.Session(twin) if snowpark else twin,
+            **snowflake_stub._NAMED,
+        ),
+        lambda: read_table(twin.db, table='users'),
+        key='user_id',
+        target='age',
+        task='regression',
+        scored=(1, 2),
+        dialect=(
+            '"age" IS NOT NULL',
+            'ORDER BY HASH("user_id", 42)',
+            'LIMIT 5',
+        ),
+    )
+
+
+def _own(duck: Any, **how: Any) -> Shop:
+    engine = Engine(
+        query=lambda sql: duck.sql(sql).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    return Shop(
+        SqlSource(engine, **how), lambda: read_table(duck, table='users')
+    )
+
+
+_ANSWERED = (
+    p.OptionalRequest.LOOKUP,
+    p.OptionalRequest.COUNT_ROWS,
+    p.OptionalRequest.SAMPLE_ENTITIES,
+)
+
+SOURCES: dict[str, Callable[[pytest.FixtureRequest, Path], Shop]] = {
+    'duckdb': lambda request, tmp_path: _duckdb(),
+    'sqlite': lambda request, tmp_path: _sqlite(tmp_path, _duck(USERS)),
+    'postgres': lambda request, tmp_path: _postgres(request, _duck(USERS)),
+    'databricks-sql': lambda request, tmp_path: _databricks(spark=False),
+    'databricks-spark': lambda request, tmp_path: _databricks(spark=True),
+    'snowflake': lambda request, tmp_path: _snowflake(snowpark=False),
+    'snowpark': lambda request, tmp_path: _snowflake(snowpark=True),
+    'own-source': lambda request, tmp_path: _own(
+        _duck(USERS), optional=_ANSWERED
+    ),
+}
+
+WHOLE: dict[str, Callable[[pytest.FixtureRequest, Path], Shop]] = {
+    **SOURCES,
+    'own-source-of-scans': lambda request, tmp_path: _own(
+        _duck(USERS), optional=(), fallback_text_order=p.TextOrder.BINARY_UTF8
+    ),
+    'view': lambda request, tmp_path: _duckdb(
+        USERS,
+        'CREATE VIEW grown AS SELECT * FROM users WHERE age >= 30',
+        table='grown',
+        scored=(11, 12, 15),
+    ),
+    'sql-column': lambda request, tmp_path: _sql_column(),
+}
+
+
+def _sql_column() -> Shop:
+    connection = _duck(USERS)
+    return Shop(
+        DuckDBSource(connection),
+        lambda: read_table(
+            connection, query='SELECT *, age + 1 AS age_next FROM users'
+        ),
+        sql_column=('age_next', 'age + 1'),
+    )
+
+
+@pytest.fixture
+def asked(monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict[str, Any], int]]:
+    r"""Each request a run asks of its source, and the rows it was
+    answered with."""
+    from sdm_client._rust import run as run_module
+
+    seen: list[tuple[dict[str, Any], int]] = []
+    steps = run_module._steps
+
+    class Recorded:
+        def __init__(self, provider: Any) -> None:
+            self._provider = provider
+
+        def __call__(self, step: dict[str, Any], keys: Any) -> Any:
+            answer = pa.table(self._provider(step, keys))
+            seen.append((step['request'], answer.num_rows))
+            return answer
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._provider, name)
+
+    def recorded(core: Any, handle: Any, provider: Any, *rest: Any) -> Any:
+        wrapped = None if provider is None else Recorded(provider)
+        return steps(core, handle, wrapped, *rest)
+
+    monkeypatch.setattr(run_module, '_steps', recorded)
+    return seen
+
+
+@pytest.fixture
+def statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    r"""Each statement a built-in source's SQL kit runs."""
+    from sdm_client._rust.sql_kit import KitRun
+
+    texts: list[str] = []
+    run = KitRun._run
+
+    def recorded(kit: Any, plan: Any, *rest: Any) -> Any:
+        texts.extend(s['text'] for s in json.loads(plan)['statements'])
+        return run(kit, plan, *rest)
+
+    monkeypatch.setattr(KitRun, '_run', recorded)
+    return texts
+
+
+def _posted(request: Any) -> dict[str, Any]:
+    body = envelope(request)
+    body.get('metadata', {}).pop('request_id', None)
+    return body
+
+
+def _ask(shop: Shop, schema: Schema, **how: Any) -> Any:
+    r"""The request, any warning of the client's an error but the one a
+    small draw of one label gives."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', SDMWarning)
+        warnings.filterwarnings('ignore', 'every context row has the same')
+        return PredictiveQuery(shop.query, schema).materialize(
+            model=KumoTabular(), task=shop.task, **how
+        )
+
+
+FORMS: dict[str, Callable[[Shop], dict[str, Any]]] = {
+    'indices': lambda shop: {'indices': list(shop.scored)},
+    'frame': lambda shop: {'predict': shop.frame()},
+    'frame-without-the-key': lambda shop: {
+        'predict': shop.frame().drop(columns=[shop.key])
+    },
+}
+
+
+@pytest.mark.parametrize('form', FORMS)
+@pytest.mark.parametrize('source', WHOLE)
+def test_a_table_in_its_source_is_asked_as_its_rows_in_memory_are(
+    source: str, form: str, request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    shop = WHOLE[source](request, tmp_path)
+    schema = shop.in_source()
+    there = _ask(shop, schema, **FORMS[form](shop))
+    here = _ask(shop, shop.in_memory(schema), **FORMS[form](shop))
+    assert _posted(there) == _posted(here)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_the_context_is_filtered_and_reduced_where_the_rows_are(
+    source: str,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    asked: list[tuple[dict[str, Any], int]],
+    statements: list[str],
+) -> None:
+    shop = SOURCES[source](request, tmp_path)
+    schema = shop.in_source()
+    del asked[:], statements[:]
+    there = _ask(shop, schema, indices=list(shop.scored), num_context_samples=3)
+    described = ('describe', 'preview')
+    read = [(r, rows) for r, rows in asked if r['request'] not in described]
+    assert [r['request'] for r, _ in read] == [
+        'lookup',
+        'count_rows',
+        'sample_entities',
+    ]
+    (_, looked), (count, counted), (sample, sampled) = read
+    known = [{'filter': 'not_null', 'column': shop.target}]
+    assert count['filters'] == sample['filters'] == known
+    assert sample['n'] == 3 + shop.labelled
+    assert (looked, counted) == (len(shop.scored), 1)
+    assert sampled <= 3 + shop.labelled
+    text = '\n'.join(statements)
+    assert all(part in text for part in shop.dialect), text
+    rows = shop.rows()
+    eligible = rows[
+        rows[shop.target].notna() & ~rows[shop.key].isin(shop.scored)
+    ]
+    context = there.context.instance_table
+    assert len(context) == 3
+    assert set(context[shop.key]) < set(eligible[shop.key])
+    assert context[shop.key].is_monotonic_increasing
+    again = _ask(shop, schema, indices=list(shop.scored), num_context_samples=3)
+    assert _posted(again) == _posted(there)
+
+
+def _column(values: list[Any], kind: str | None) -> pa.Array:
+    r"""A fixture column as the Arrow type the fixture names for it."""
+    if kind is None:
+        return pa.array(values)
+    if kind.startswith('decimal128('):
+        precision, scale = map(int, kind[11:-1].split(','))
+        return pa.array(
+            [None if v is None else Decimal(str(v)) for v in values],
+            pa.decimal128(precision, scale),
+        )
+    if kind.startswith('timestamp['):
+        unit, _, zone = kind[10:-1].partition(',')
+        return pa.array(
+            [None if v is None else pd.Timestamp(v) for v in values],
+            pa.timestamp(unit, tz=zone or None),
+        )
+    if kind == 'date32':
+        return pa.array(
+            [
+                None if v is None else datetime.date.fromisoformat(v)
+                for v in values
+            ],
+            pa.date32(),
+        )
+    return pa.array(values, pa.type_for_alias(kind))
+
+
+def _typed(name: str, table: str, *without: str) -> Any:
+    r"""A typed fixture's table in DuckDB, named ``users``."""
+    fixtures = _module(
+        'shop_fixtures', ROOT / 'tests/compatibility/shop_fixtures.py'
+    )
+    held = fixtures.load_fixture(FIXTURES / f'{name}.json')['tables'][table]
+    kinds = {'event_time': 'timestamp[us]', **held.get('types', {})}
+    rows = pa.table(
+        {
+            column: _column(
+                [row[at] for row in held['rows']], kinds.get(column)
+            )
+            for at, column in enumerate(held['columns'])
+            if column not in without
+        }
+    )
+    connection = _duck()
+    connection.register('rows', rows)
+    connection.execute('CREATE TABLE users AS SELECT * FROM rows')
+    connection.unregister('rows')
+    return connection
+
+
+TYPED = [
+    ('shop-numeric', 'users', 'id', 'value'),
+    ('shop-date', 'users', 'id', 'value'),
+    ('shop-null', 'users', 'id', 'value'),
+    ('shop-text', 'users', 'id', 'value'),
+    ('shop-temporal', 'users', 'id', 'value'),
+    ('shop-temporal-micro', 'users', 'id', 'value'),
+    ('shop', 'events', 'event', 'feature'),
+]
+
+ENGINES: dict[str, Callable[[pytest.FixtureRequest, Path, Any], Shop]] = {
+    'duckdb': lambda request, tmp_path, duck: Shop(
+        DuckDBSource(duck), lambda: read_table(duck, table='users')
+    ),
+    'sqlite': lambda request, tmp_path, duck: _sqlite(tmp_path, duck),
+    'postgres': lambda request, tmp_path, duck: _postgres(request, duck),
+}
+
+LEFT_OUT: dict[tuple[str, str], tuple[tuple[str, ...], str]] = {
+    ('postgres', 'shop-temporal'): (
+        ('observed_at',),
+        'Postgres holds no nanoseconds',
+    ),
+}
+
+
+def _cells() -> Iterator[Any]:
+    for engine in ENGINES:
+        for name, table, key, target in TYPED:
+            without, reason = LEFT_OUT.get((engine, name), ((), ''))
+            label = f'{engine}:{name}:{table}'
+            if without:
+                label += f' without {",".join(without)} ({reason})'
+            yield pytest.param(
+                engine, name, table, key, target, without, id=label
+            )
+
+
+@pytest.mark.parametrize(
+    ('engine', 'name', 'table', 'key', 'target', 'without'), list(_cells())
+)
+def test_each_type_a_source_holds_is_sent_as_its_rows_in_memory_are(
+    engine: str,
+    name: str,
+    table: str,
+    key: str,
+    target: str,
+    without: tuple[str, ...],
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> None:
+    shop = ENGINES[engine](request, tmp_path, _typed(name, table, *without))
+    shop.key, shop.target, shop.task = key, target, 'regression'
+    schema = shop.in_source()
+    there = _ask(shop, schema, indices=[1, 2, 5])
+    here = _ask(shop, shop.in_memory(schema), indices=[1, 2, 5])
+    assert _posted(there) == _posted(here)
+
+
+def _few() -> Shop:
+    r"""Four rows, two of them labelled."""
+    return _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, i * 2 AS age, '
+        'CASE WHEN i IN (1, 2) THEN i - 1 END AS label FROM range(4) t(i)'
+    )
+
+
+REFUSED: dict[
+    str, tuple[Callable[[], Shop], Callable[[Shop], dict[str, Any]]]
+] = {
+    'indices-the-table-lacks': (
+        _duckdb,
+        lambda shop: {'indices': [1, 99, 100]},
+    ),
+    'no-row-left-for-the-context': (
+        _few,
+        lambda shop: {'indices': [1, 2]},
+    ),
+    'frame-with-another-column': (
+        _duckdb,
+        lambda shop: {'predict': shop.frame().assign(extra=1)},
+    ),
+    'frame-without-a-column': (
+        _duckdb,
+        lambda shop: {'predict': shop.frame().drop(columns=['age'])},
+    ),
+    'frame-with-the-target': (
+        _duckdb,
+        lambda shop: {'predict': shop.frame().assign(label=1)},
+    ),
+    'context-size-with-a-frame': (
+        _duckdb,
+        lambda shop: {'predict': shop.frame(), 'num_context_samples': 3},
+    ),
+}
+
+
+@pytest.mark.parametrize('case', REFUSED)
+def test_what_the_rows_in_memory_refuse_is_refused_in_the_same_words(
+    case: str,
+) -> None:
+    build, how = REFUSED[case]
+    shop = build()
+    schema = shop.in_source()
+    with pytest.raises(StructuredDataError) as here:
+        _ask(shop, shop.in_memory(schema), **how(shop))
+    with pytest.raises(StructuredDataError) as there:
+        _ask(shop, schema, **how(shop))
+    assert (there.value.code, str(there.value)) == (
+        here.value.code,
+        str(here.value),
+    )
+
+
+def _unchecked(*extra: str) -> Shop:
+    r"""Ten labelled rows and ``extra``, its keys left unchecked."""
+    return _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, i * 2 AS age, i % 2 AS label '
+        'FROM range(10) t(i)',
+        *extra,
+        check_keys=False,
+    )
+
+
+@pytest.mark.parametrize(
+    'how',
+    [{'indices': [1, 7]}, {'predict': pd.DataFrame({'id': [7], 'age': [3]})}],
+    ids=['indices', 'frame'],
+)
+def test_a_key_several_rows_hold_is_not_scored_and_the_way_out_works(
+    how: dict[str, Any],
+) -> None:
+    shop = _unchecked('INSERT INTO users VALUES (7, 100, 1)')
+    with pytest.raises(StructuredDataError) as refused:
+        _ask(shop, shop.in_source(), **how)
+    assert refused.value.code == 'INVALID_REQUEST'
+    assert str(refused.value) == (
+        '[INVALID_REQUEST] 1 of the rows to score have a key that more than '
+        'one row of users.id holds: [7]. A row is scored and left out of '
+        'the context by its key, so build the schema with Schema.from_data '
+        'from rows in which each key is held once'
+    )
+    once = shop.rows().drop_duplicates('id')
+    kept = Schema.from_data({'users': once}, primary_keys={'users': 'id'})
+    assert _ask(shop, kept, **how).predict_rows == len(next(iter(how.values())))
+
+
+@pytest.mark.parametrize(
+    'extra',
+    [
+        'INSERT INTO users VALUES (NULL, 100, 1)',
+        'INSERT INTO users VALUES (7, 100, 1)',
+    ],
+    ids=['no-key', 'repeated-key'],
+)
+def test_a_context_row_whose_key_is_missing_or_repeated_is_a_row(
+    extra: str,
+) -> None:
+    shop = _unchecked(extra)
+    schema = shop.in_source()
+    whole = _ask(shop, schema, indices=[1]).context.instance_table
+    assert sorted(whole['age']) == sorted(
+        age for age in shop.rows()['age'] if age != 2
+    )
+    fewer = _ask(shop, schema, indices=[1], num_context_samples=4)
+    assert fewer.context_rows == 4
+
+
+def test_a_source_of_scans_alone_is_refused_past_its_fallback() -> None:
+    duck = _duck(USERS)
+    described = _own(duck, optional=()).in_source()
+    shop = _own(duck, optional=(), fallback=p.Fallback(10, 1 << 30))
+    schema = Schema(described.tables, source=shop.source)
+    with pytest.raises(StructuredDataError) as refused:
+        _ask(shop, schema, indices=[1])
+    assert refused.value.code == 'UNSUPPORTED_REQUEST'
+    assert refused.value.details['rule'] == 'fallback_limit'
+
+
+def test_a_semantic_model_is_refused_by_name() -> None:
+    import test_a_metric_view_filter_holds as metric_view
+
+    source = DatabricksSource(
+        metric_view._Warehouse(), catalog='cat', schema='sch'
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UserWarning)
+        schema = Schema.from_source(source.semantic_model('sales_mv'))
+    query = 'PREDICT order_lines.quantity FOR EACH order_lines.line_id'
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(query, schema).materialize(
+            indices=[1], model=KumoTabular()
+        )
+    assert str(refused.value) == (
+        '[INVALID_REQUEST] a semantic model names tables and how they join, '
+        'which the relational model reads, and the tabular model reads one '
+        'table. Use model=KumoRelational() with indices=, or name the table '
+        'itself in Schema.from_source'
+    )
+
+
+def test_the_default_context_size_is_said_when_it_reduces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shop = _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, i % 7 AS age, i % 2 AS label '
+        'FROM range(12000) t(i)'
+    )
+    with pytest.warns(Warning) as said:
+        there = PredictiveQuery(shop.query, shop.in_source()).materialize(
+            indices=[1], model=KumoTabular(), task='classification'
+        )
+    assert [str(w.message) for w in said] == [
+        'users has 11,999 rows that could be context, so 10,000, the '
+        'default, were sampled. Pass num_context_samples to choose how '
+        'many, or select the rows yourself.'
+    ]
+    assert there.context_rows == 10_000
+
+
+@pytest.mark.live_warehouse
+@pytest.mark.parametrize('connector', ['databricks-sql', 'snowflake'])
+def test_live_tabular_request_from_the_shop_warehouse(connector: str) -> None:
+    r"""Read-only, over the maintained shop fixture a warehouse already
+    holds: the source configuration is the labels journeys'."""
+    config_path = os.environ.get('SDM_LABELS_WAREHOUSE_CONFIG')
+    if not config_path:
+        pytest.skip(
+            'set SDM_LABELS_WAREHOUSE_CONFIG to a private source configuration'
+        )
+    settings = json.loads(Path(config_path).read_text())['sources'][connector]
+    driver, source_type = {
+        'databricks-sql': ('databricks.sql', DatabricksSource),
+        'snowflake': ('snowflake.connector', SnowflakeSource),
+    }[connector]
+    held = json.loads((FIXTURES / 'shop.json').read_text())['tables']['users']
+    users = pd.DataFrame(held['rows'], columns=held['columns'])
+    value = dict(zip(users['id'], users['value'], strict=True))
+    with importlib.import_module(driver).connect(
+        **settings['connect']
+    ) as connection:
+        source = source_type(connection, **settings.get('source', {}))
+        schema = Schema.from_source(
+            source, {'users': settings['tables']['users']}
+        )
+        schema['users'].primary_key = 'id'
+        request = PredictiveQuery(
+            'PREDICT users.value FOR EACH users.id', schema
+        ).materialize(
+            indices=[1, 2],
+            num_context_samples=5,
+            model=KumoTabular(),
+            task='regression',
+        )
+    scored = request.predict.instance_table
+    context = request.context.instance_table
+    assert sorted(scored['id']) == [1, 2]
+    assert 'value' not in scored.columns
+    assert len(context) == 5
+    assert not set(context['id']) & {1, 2}
+    assert {
+        key: float(seen)
+        for key, seen in zip(context['id'], context['value'], strict=True)
+    }.items() <= value.items()

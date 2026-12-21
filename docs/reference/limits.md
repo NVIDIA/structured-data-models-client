@@ -44,6 +44,55 @@ A ranking keeps only the count, because an order over some of its candidates is 
 **A question asked in parts is not batched.** A ranking is asked as one call per candidate and a forecast as one per step, and `MOST_PARTS` counts those calls.
 More entities than one call scores is refused for both, before anything is gathered.
 
+## One table in its source, asked of the tabular model
+
+`query.materialize(..., model=KumoTabular())` on a `Schema.from_source` schema of one table gathers the request in the source.
+The table is not read whole.
+Name the model, because a schema over a source goes to the relational model otherwise.
+
+The source answers three requests: a lookup of the rows to score by key, one count of the rows that have a target, and one sample of those rows for the context.
+Rows without a target are filtered out by the source, and the sample is reduced there.
+A source of your own that declares none of the three is answered from its scans, within its `Capabilities.fallback`, and refused with `UNSUPPORTED_REQUEST` past it.
+
+The rows returned for a context of `size` rows:
+
+| Call | Rows returned |
+|---|---|
+| `indices=[...]` | `size`, plus the scored rows that have a target, plus the rows scored, plus one count |
+| `predict=<frame>` | `size`, plus the table's rows that have a target and a key the frame holds, plus the key and target of the rows the frame's keys name, plus one count |
+
+`size` is `num_context_samples`, or 10,000 when it is left out, or every row with a target when the table has fewer.
+A scored row that has a target would otherwise be context for itself.
+The sample is drawn that many rows larger, the scored rows are dropped, and the rest is cut back to `size` by a seeded draw, so no key is likelier to be cut than another.
+Each run also describes the table first, as every run over a source does.
+SQLite keeps a type per value, so its description reads up to 1,000 rows.
+
+The sample is drawn with the seed 42 on every call, and this route takes no `random_seed`.
+The same call returns the same context while the table is unchanged:
+
+| Source | How the sample is drawn |
+|---|---|
+| DuckDB | a reservoir sample of the filtered rows, `REPEATABLE (42)` |
+| SQLite | the filtered rows ordered by a hash of the key and the seed, then `LIMIT` |
+| PostgreSQL and Lakebase | `setseed` from the seed, then `ORDER BY random() LIMIT` in the same session |
+| Databricks | `TABLESAMPLE (p PERCENT) REPEATABLE (42)`, then `LIMIT`. The percentage is sized from the count. A sample that comes back short is asked again, up to three more times, each four times larger |
+| Snowflake | the filtered rows ordered by `HASH(key, 42)`, then `LIMIT`, at most 1,000,000 rows |
+| your own `Source` | as your `sample_entities` answers. From scans, the core orders the rows itself and the draw repeats |
+
+On Databricks the rows kept are the first the sample returns, as on the relational route.
+
+The request is the one the same rows give through `Schema.from_data`, with these differences:
+
+- The context is in key order. `Schema.from_data` keeps the frame's order.
+- A reduced context holds the rows the source drew, not the rows a draw over the frame would pick.
+- `indices` are cast to the key's type, as on the relational route, so `'1'` names the key `1`. In memory `'1'` is not in an integer column.
+- A key that more than one row holds cannot be scored, with `indices` or with a frame that carries the key. The message says to build the schema with `Schema.from_data`. In memory every row holding the key is scored.
+- A context row whose key is missing or repeated is a row like any other. It is counted, it can be drawn, and it is never left out as scored. Such rows reach this route only when the schema was built with `check_keys=False` or the key repeats in at most 1% of rows.
+- `request.schema` describes the gathered rows and says what your schema says each column means. It is not a copy of your schema.
+
+Views and calculated SQL columns are read through the same three requests.
+A semantic model, such as a metric view or a semantic view, is refused, because it names tables and how they join. Ask it of the relational model, or name its table in `Schema.from_source`.
+
 ## Aggregation windows open after the anchor and close on their last day
 
 A window written `0, 30, days` covers `(anchor, anchor + 30 days]`. A row at

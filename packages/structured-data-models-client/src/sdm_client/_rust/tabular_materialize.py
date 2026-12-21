@@ -544,3 +544,167 @@ def materialize(
         ),
         query,
     )
+
+
+def _read(finished: Any, attachment: int) -> Any:
+    import pyarrow as pa
+
+    with pa.RecordBatchReader._import_from_c_capsule(
+        finished.take(attachment).__arrow_c_stream__()
+    ) as reader:
+        return reader.read_all()
+
+
+def _frames(tables: list[Any]) -> list[pd.DataFrame]:
+    r"""Arrow rows as the frames a read of the whole table gives, typed as
+    one: an integer column holding a null keeps a null-aware integer type
+    instead of widening to a float, and one holding none is numpy's."""
+    import pyarrow as pa
+
+    nullable = {
+        pa.int8(): pd.Int8Dtype(),
+        pa.int16(): pd.Int16Dtype(),
+        pa.int32(): pd.Int32Dtype(),
+        pa.int64(): pd.Int64Dtype(),
+        pa.uint8(): pd.UInt8Dtype(),
+        pa.uint16(): pd.UInt16Dtype(),
+        pa.uint32(): pd.UInt32Dtype(),
+        pa.uint64(): pd.UInt64Dtype(),
+    }
+    frame = pa.concat_tables(tables).to_pandas(types_mapper=nullable.get)
+    for position, dtype in enumerate(frame.dtypes):
+        if isinstance(
+            dtype, pd.api.extensions.ExtensionDtype
+        ) and pd.api.types.is_integer_dtype(dtype):
+            column = frame.iloc[:, position]
+            if not column.isna().any():
+                frame.isetitem(position, column.astype(dtype.numpy_dtype))
+    frames, start = [], 0
+    for table in tables:
+        stop = start + table.num_rows
+        frames.append(frame.iloc[start:stop].reset_index(drop=True))
+        start = stop
+    return frames
+
+
+def from_source(
+    schema: Any,
+    query: Any,
+    *,
+    indices: Any = None,
+    predict: pd.DataFrame | None = None,
+    num_context_samples: int | None = None,
+    task: str | None = None,
+) -> Request:
+    r"""The request over one table left in its source.
+
+    The rows to score are looked up by key, and the context is the
+    labelled rows the source keeps after filtering and reducing them
+    itself, so no more than the request carries is read.
+    """
+    from sdm_client._rust import codec, errors, host_providers
+    from sdm_client._rust.materialize import _indices
+    from sdm_client._rust.run import run
+    from sdm_client._rust.spec import held_schema
+
+    if query.columns is None:
+        raise StructuredDataError(
+            'Rust omitted resolved Tabular columns', code='INTERNAL_ERROR'
+        )
+    table = query.columns.entity_table
+    entity = query.columns.entity_name
+    target = query.columns.target_name
+    supplied = predict is not None
+    if predict is None:
+        keys = list(indices)
+        remedy = 'Pass num_context_samples to choose how many, or select the rows yourself.'
+    else:
+        keys = (
+            list(predict[entity].dropna()) if entity in predict.columns else []
+        )
+        remedy = (
+            'This route takes no num_context_samples, so choose the '
+            'context by building the schema from the rows you want.'
+        )
+    choice, provider = host_providers.chosen(schema.source)
+    operation = {
+        'op': 'tabular_source',
+        'provider': choice,
+        'schema': 1,
+        'input': 2,
+    }
+    attachments = {
+        1: codec.attachment(held_schema(schema)),
+        2: codec.attachment(
+            {
+                'query': query.to_string(),
+                'supplied': supplied,
+                'num_context_samples': int(num_context_samples)
+                if isinstance(num_context_samples, np.integer)
+                else num_context_samples,
+            }
+        ),
+    }
+    if keys:
+        operation['scored'] = 3
+        attachments[3] = _indices(keys)
+    with errors.holding(**errors.source_values(schema.source)):
+        finished = run(operation, attachments, provider=provider)
+    found = finished.result
+    entity_label = f'{table}.{entity}'
+    if found['kind'] == 'missing':
+        _missing(keys, found['positions'], entity_label)
+    if found['kind'] == 'repeated':
+        values = list(dict.fromkeys(keys[at] for at in found['positions']))
+        shown = values[:10]
+        tail = '' if len(values) == len(shown) else ', ...'
+        raise StructuredDataError(
+            f'{len(values)} of the rows to score have a key that more than '
+            f'one row of {entity_label} holds: {shown}{tail}. A row is '
+            f'scored and left out of the context by its key, so build the '
+            f'schema with Schema.from_data from rows in which each key is '
+            f'held once',
+            code='INVALID_REQUEST',
+        )
+    tables = [_read(finished, found['context'])]
+    if found['scored'] is not None:
+        tables.append(_read(finished, found['scored']))
+    context, *scored = _frames(tables)
+    if predict is None:
+        rows = scored[0] if scored else context.iloc[:0]
+        predict = rows.drop(columns=[target])
+    if found['default_reduction']:
+        warnings.warn(
+            f'{table} has {found["population"]:,} rows that could be '
+            f'context, so {found["wanted"]:,}, the default, were sampled. '
+            f'{remedy}',
+            category=SDMWarning,
+            stacklevel=caller_stacklevel(),
+        )
+    return _asking(
+        Request(
+            context=context,
+            predict=predict,
+            target=target,
+            task=_task(query, context[target], task),
+            schema=_said(schema[table], context),
+            entity_table=table,
+        ),
+        query,
+    )
+
+
+def _said(table: Any, rows: pd.DataFrame) -> Any:
+    r"""A schema over ``rows`` typed as ``Schema.from_data`` types them,
+    each column meaning what ``table``, left in its source, says it means.
+    No rows, and the request refuses them itself."""
+    from sdm_client._rust.frame_schema import infer_tables
+
+    if rows.empty:
+        return None
+    read = infer_tables({table.name: rows})[0][table.name]
+    read.primary_key = table.primary_key
+    for name, column in table.columns.items():
+        if name in read.columns:
+            read[name].stype = column.stype
+    return read._schema

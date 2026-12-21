@@ -7,6 +7,15 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Added
+
+- **The tabular model reads one table where it is.**
+  `PredictiveQuery.materialize(..., model=KumoTabular())` now takes a `Schema.from_source` schema of one table, in Python.
+  The rows to score are looked up by key, and the source filters out rows without a target and reduces the context itself, so the table is not read whole.
+  It works over DuckDB, SQLite, PostgreSQL and Lakebase, Databricks, Snowflake and a `Source` of your own.
+  Java still refuses it and asks for `kumo-relational`.
+  [Limits](docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model) gives the rows read, the fixed seed and the differences from `Schema.from_data`.
+
 ### Fixed
 
 - **Snowflake samples ignored `random_seed`.**
