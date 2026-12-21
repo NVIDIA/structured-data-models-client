@@ -199,9 +199,13 @@ the whole population is held in memory at once. When that does not fit,
 materialize and predict a slice of the indices at a time; `rows_per_call=`
 changes how many calls are sent, not how much is built. Each slice numbers its
 `row_index` from 0, so join the slices' frames on `id`, or add each slice's
-offset to `row_index` before stacking them. A question asked in parts is not
-batched at all: a ranking is already a call per candidate and a forecast one
-per step, and batching a part would send that many times as many calls.
+offset to `row_index` before stacking them. Give every slice the same
+`context_indices=`, the keys allowed to lend labels, with every entity scored in
+any slice left out: a slice holds only its own rows out of its context, so
+without it one slice learns from the labels of another's. A question asked in
+parts is not batched at all: a ranking is already a call per candidate and a
+forecast one per step, and batching a part would send that many times as many
+calls.
 
 The gathered graph may carry any number of tables; sampling supports at most six hops.
 Gradient explanations follow the model endpoint's supported outputs; the client does not impose a separate one-row or fast-context limit.
