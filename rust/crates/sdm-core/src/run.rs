@@ -2043,10 +2043,9 @@ fn poll_parts(
         }
         if let (Some(remaining), Part::Answered(Reply::Fetch(FetchResult::Data(data)))) =
             (&mut remaining, part)
+            && let Err(error) = remaining.charge(data)
         {
-            if let Err(error) = remaining.charge(data) {
-                return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
-            }
+            return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
         }
     }
     if pending {
