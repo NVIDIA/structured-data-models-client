@@ -552,6 +552,7 @@ def test_value_forecast_reads_each_key_once_per_native_fetch(tmp_path):
         class Recording(Source):
             asked = []
             keys = []
+            unwindowed_columns = set()
 
             def capabilities(self):
                 return sqlite.capabilities()
@@ -562,6 +563,8 @@ def test_value_forecast_reads_each_key_once_per_native_fetch(tmp_path):
                 if not isinstance(request, Neighbors):
                     return answer
                 seeds = request.seeds.reader.read_all()
+                if request.window is None:
+                    self.unwindowed_columns.add(tuple(seeds.column_names))
                 self.keys.append(seeds['key'].to_pylist())
                 table = pa.table(answer)
                 return pa.RecordBatchReader.from_batches(
@@ -576,6 +579,6 @@ def test_value_forecast_reads_each_key_once_per_native_fetch(tmp_path):
     for actual, expected in zip(native.payloads, scanned.payloads, strict=True):
         for half in ('context', 'predict'):
             assert actual[half] == expected[half]
-    assert source.keys
+    assert source.unwindowed_columns == {('key', 'batch')}
     for keys in source.keys:
         assert len(keys) == len(set(keys))

@@ -1596,7 +1596,8 @@ fn distinct_seeds(
     seeds: &RecordBatch,
     width: usize,
 ) -> Result<(RecordBatch, Vec<Vec<u32>>), CoreError> {
-    let columns = seed_key_columns(width)
+    let names = seed_key_columns(width);
+    let columns = names
         .iter()
         .map(|name| seed_column(seeds, name))
         .collect::<Result<Vec<_>, _>>()?;
@@ -1612,15 +1613,27 @@ fn distinct_seeds(
         });
         by_key[index].push(position(row));
     }
-    let distinct = arrow_select::take::take_record_batch(seeds, &UInt32Array::from(first))
-        .map_err(|_| internal("distinct neighbor keys cannot be taken"))?;
-    let mut columns = distinct.columns().to_vec();
-    let batch = distinct
-        .schema_ref()
-        .index_of(SEED_BATCH)
-        .map_err(|_| internal("neighbor seeds have no batch"))?;
-    columns[batch] = Arc::new(Int64Array::from_iter_values(0..distinct.num_rows() as i64));
-    let distinct = RecordBatch::try_new(distinct.schema(), columns)
+    // The source reads unbounded history. Bounds belong to the original
+    // seeds, and different cutoffs can share one key.
+    let first = UInt32Array::from(first);
+    let mut fields = Vec::with_capacity(width + 1);
+    let mut distinct = Vec::with_capacity(width + 1);
+    for (name, column) in names.iter().zip(columns) {
+        let field = seeds
+            .schema_ref()
+            .field_with_name(name)
+            .map_err(|_| internal("neighbor seeds have no key"))?;
+        fields.push(field.clone());
+        distinct.push(
+            take(column.as_ref(), &first, None)
+                .map_err(|_| internal("distinct neighbor keys cannot be taken"))?,
+        );
+    }
+    fields.push(Field::new(SEED_BATCH, DataType::Int64, false));
+    distinct.push(Arc::new(Int64Array::from_iter_values(
+        0..first.len() as i64,
+    )));
+    let distinct = RecordBatch::try_new(Arc::new(Schema::new(fields)), distinct)
         .map_err(|_| internal("distinct neighbor batches do not align"))?;
     Ok((distinct, by_key))
 }
