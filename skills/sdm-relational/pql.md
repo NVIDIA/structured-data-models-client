@@ -5,6 +5,71 @@ an argument: it follows from what the query asks for, and getting the query
 right is the whole job. (On `kumo-tabular`, where a target of whole numbers
 could be either, `materialize(task=...)` settles it.)
 
+## Planning a relational query
+
+Use `PREDICT target FOR EACH table.column`. When the question names
+an entity, group by its primary key even if it has a readable name.
+Two entities can have the same name. Group by a name or another
+attribute only if the user requests that attribute. Quote each identifier containing spaces or punctuation
+with backticks, as in `` `table name`.`field name` ``. The output has one answer
+per distinct group value, even for a non-key on the event table itself.
+A separate entity table is unnecessary. For a complete composite primary
+key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
+grouping dimensions cannot be substituted for that key.
+
+A static attribute of the group itself needs no links or time columns.
+A related static attribute can be the target directly when each entity
+links to a single value, as in `PREDICT parent.label FOR EACH child.id`.
+Use `PREDICT table.attribute FOR EACH table.key`. For a future interval
+use `SUM(table.amount, 0, 7, days)` for a seven-day total or
+`COUNT(table.*, 0, 7, days)` for a row count. Add `> 0` for whether any
+row occurs. `AVG` averages the matching rows over the interval.
+Repeated future steps use
+`FORECAST n TIMEFRAMES` after a supported aggregate. A single total over
+several days is one interval. Only repeat when separate answers for
+successive intervals are requested.
+
+For the distinct values most likely to occur for each group, use
+`LIST_DISTINCT(table.column, 0, 7, days) RANK TOP 5` for five results
+over the next week. The target is the event column holding those values.
+The caller supplies candidates separately at prediction time. The model
+scores each candidate by the probability it occurs at least once in the
+whole window. No stored score column is needed. Return one list per group.
+Ranking by a sum, frequency or stored score is a different task that
+`RANK TOP` cannot express. If the ranking criterion or list size is
+unclear, ask for the missing choice.
+
+Filter events inside the aggregate, for example
+`COUNT(t.* WHERE t.kind IN ('A', 'B') AND t.cost > 0, 0, 7, days)`.
+A filter can use a column of a parent reached by a foreign key.
+Text comparisons are case sensitive. Use `IS NULL` for missing values.
+A `WHERE` after `FOR EACH` selects training examples. Supply the entities
+to score separately.
+
+Choose the relationship and the timestamp independently. Both are options
+on `PredictiveQuery`, outside the PQL text.
+
+- `via` selects the path using its foreign key names. Relationships can be
+  traversed in either direction across several tables. With parallel links,
+  use the requested role, for example `via=['journeys.arrival_port']`.
+  This groups by arrival port even if the only event time is departure.
+  Never infer a role from a default timestamp or the shared parent key.
+  A foreign key with a date in its name is still a join key. Choosing a
+  relationship does not request a new timestamp.
+- `window_on` selects a table by name. Its time column sets the window even
+  when the aggregate counts rows of a different table. An intermediate
+  table can supply that clock. For example, to count linked documents
+  per reader by access time, use
+  `PREDICT COUNT(documents.*, 0, 7, days) FOR EACH readers.id` with
+  `window_on='accesses'`. This works even if documents have a creation
+  time. Keep the named table in `COUNT` across any number of joins.
+  Counting rows of a linking table or distinct identifiers can give a
+  different answer.
+- Omit unnecessary options. If a join or timestamp choice is ambiguous,
+  check the options the SDK allows. Ask only when the requested role or
+  date does not distinguish them. Use the single eligible time column
+  automatically. A timestamp outside the path has no bearing on the choice.
+
 ## The shape
 
 ```
@@ -62,9 +127,11 @@ and each is narrower than it looks:
 | `FORECAST n TIMEFRAMES` | `1` | `10000` |
 
 `k` selects how many scored candidates come back. For example, you can rank
-the top 25 of 30 supplied channels. After removing typed duplicates, the client
-accepts at most 200 candidates. A larger set fails before candidate reads or
-model calls. The model's own `top_k` limit of 20 applies to model-managed top-k.
+the top 25 of 30 supplied channels. Ordinary `materialize` accepts up to 200
+distinct candidates. `SDMClient.predict_candidates` streams them with the
+same default. Set `max_candidates` explicitly for up to 5,000, subject to
+the time budget and one million entity-candidate pairs. The model's own
+`top_k` limit of 20 applies to model-managed top-k.
 
 A forecast takes one call per step, up to the 10,000-step maximum. In Python,
 set `sdm_client.decompose.MOST_PARTS = 30` to limit a forecast to 30 calls.
@@ -155,6 +222,8 @@ over the rows an entity's window holds:
 greatest of rows at the same time. A number's `FIRST` or `LAST` is a
 regression, a category's or a key's a class of its values.
 
+## Precision and input types
+
 `SUM` adds values exactly and `AVG` divides that exact sum by the count, then
 rounds the result once to float32 for the model. Source column types stay
 unchanged. Existing input conversions still apply: floating-point inputs are
@@ -189,6 +258,8 @@ PREDICT LIST_DISTINCT(orders.item, 0, 30, days) FOR EACH users.user_id
 That is what `RANK` is for: it asks the same question as one classification
 per candidate, which the endpoint does serve.
 
+## Window bounds
+
 ```
 AGGR(column, start, end, unit)
 AGGR(column, start, end)
@@ -215,7 +286,7 @@ and so is `30, 0`, which asks backwards.
 
 **The window is the future, and both ends must be non-negative.** `0, 30, days`
 is the thirty days after the anchor — and the anchor is **not today**. Left
-unsaid it is the latest timestamp in the table the target aggregates, so on
+unsaid it is the latest timestamp on the selected event clock, so on
 data that stops in April you are asking about May, whenever you run it. Say
 `materialize(..., anchor_time=pd.Timestamp('2026-09-01'))` to ask from a
 moment of your choosing. A target reaching backwards is refused:

@@ -45,7 +45,8 @@ from sdm_client.request import (
 )
 from sdm_client.result import PredictionResult
 from sdm_client.sanitization import SanitizationReport
-from sdm_client.schema import _as_key_tuple
+from sdm_client.schema import Schema, _as_key_tuple
+from sdm_client.text2pql import Text2PQLResult, generate
 from sdm_client.wire.keys import (
     _named_by,
     without_the_keys,
@@ -448,6 +449,35 @@ class SDMClient:
     def health_ready(self) -> bool:
         r"""Whether the NIM answers ``GET /v1/health/ready`` with 200."""
         return self._transport.health_ready()
+
+    @staticmethod
+    def text2pql(
+        question: str,
+        schema: Schema,
+        *,
+        context: str | None = None,
+        max_steps: int = 5,
+    ) -> Text2PQLResult:
+        """Ask an LLM to draft a relational query. No prediction is run.
+
+        Set SDM_LLM_ENDPOINT (full chat completions URL), SDM_LLM_MODEL
+        and optionally SDM_LLM_API_KEY. The endpoint receives the question,
+        optional business context, schema metadata and validation feedback.
+        The SDK automatically samples relevant filter columns and sends
+        values and counts to that endpoint. Supply only rows and columns
+        approved for the model and the user. Enforce access in your Source
+        or restrict frames before building the schema.
+        Use context for business definitions or units the data cannot explain.
+        The agent infers grouping and asks when the choice is unclear.
+        For a clarification, show result.message and call
+        result.clarify(user_answer, schema). Review a ready query before use.
+        """
+        return generate(
+            question,
+            schema,
+            context=context,
+            max_steps=max_steps,
+        )
 
     def predict(
         self,

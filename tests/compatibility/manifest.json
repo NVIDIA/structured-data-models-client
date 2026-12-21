@@ -6336,9 +6336,51 @@
           "reason": "Focused tests check exact keys and supported amount/date representations, without claiming a new general type-admission rule."
         }
       }
+    },
+    {
+      "id": "text2pql",
+      "apis": {
+        "python": [
+          "SDMClient.text2pql",
+          "Text2PQLResult",
+          "Text2PQLResult.clarify"
+        ],
+        "java": []
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_text2pql.py"
+        ],
+        "java": []
+      },
+      "gate": "local",
+      "note": "Controlled chat exchanges exercise read-only source tools, clarification and correction. The separate opt-in benchmark measures live model quality.",
+      "ownership": {
+        "paths": [
+          "packages/structured-data-models-client/src/sdm_client/text2pql.py",
+          "packages/structured-data-models-client/src/sdm_client/_explore.py"
+        ],
+        "operations": [
+          "validate_query"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Generation ends before prediction. Its focused tests also materialize approved queries."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "The agent takes an existing Schema and uses its bound Source or frames."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "The agent introduces no new data type or type inference rule."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "a6ba79d8064abc5cef3f17513385fa6451fdab74f66410eede54f61188ffab30",
+  "public_api_snapshot_sha256": "1ea0ce16bfd06c173bb6d30d5a1dfc2fa906386f0f72d20e65521fbbd5957913",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9904,6 +9946,49 @@
             "behavior": "Streamed inference preserves ordinary payloads, answers and sampler state across frames, SQL and partial non-SQL Sources."
           }
         ]
+      },
+      "sdm_client.SDMClient.text2pql": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_lookup_repair_and_materialize",
+            "behavior": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_context_supports_a_metric_but_never_grants_reads",
+            "behavior": "Business context reaches screening, drafting and review without triggering lookups for an unfiltered request."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_reviewer_cannot_accept_a_different_forecast",
+            "behavior": "Even an accepted draft cannot return a query for the wrong window or frequency."
+          }
+        ]
+      },
+      "sdm_client.Text2PQLResult": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_denied_preview_cannot_be_bypassed_or_guessed",
+            "behavior": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
+          }
+        ]
+      },
+      "sdm_client.Text2PQLResult.clarify": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_preserves_context_and_rechecks_the_graph",
+            "behavior": "A reply keeps the original question and business definitions and produces a reviewed query on frames, SQL and custom Sources."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_keeps_user_evidence_separate_across_turns",
+            "behavior": "Repeated clarifications preserve each answer and keep model suggestions separate from user evidence."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_text2pql.py::test_clarify_reuses_the_call_limit_and_requires_a_new_review",
+            "behavior": "Each reply inherits the step limit and cannot return a query without review."
+          }
+        ]
       }
     },
     "java": {
@@ -12582,6 +12667,11 @@
       "capability": "schema-notebook-display",
       "language": "java",
       "reason": "Automatic notebook display and BytesIO export are Python-specific; Java provides equivalent source, HTML and explicit file exports."
+    },
+    {
+      "capability": "text2pql",
+      "language": "java",
+      "reason": "This opt-in orchestration uses Python chat and Arrow interfaces. The query validator remains shared across both languages."
     }
   ],
   "contract_changes": [
@@ -13561,6 +13651,41 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/results-merge",
       "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_contracts/text2pql",
+      "reason": "Cover request screening, context, local clarification history, relational query generation, source lookups and independent review."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_exceptions",
+      "reason": "Scope the optional chat adapter to Python callers in this draft."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory",
+      "reason": "Map the new method and its typed result to their behavior tests."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "Record automatic grouping and filter discovery, optional context, a call limit and a method to answer clarifications."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.SDMClient.text2pql",
+      "reason": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult",
+      "reason": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
+    },
+    {
+      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult.clarify",
+      "reason": "Link clarification replies to tests for history, evidence, per-call limits and fresh verification."
     }
   ],
   "capabilities": [
