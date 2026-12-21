@@ -126,17 +126,13 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// A key-set parameter: its attachment, its relation, the key and batch
-/// columns, then `more`.
-fn key_set(attachment: u64, relation: &str, more: &[Value]) -> Value {
-    let mut columns = vec![
-        json!({"name": "key", "type": {"type": "int64"}, "nullable": true}),
-        json!({"name": "batch", "type": {"type": "int64"}, "nullable": false}),
-    ];
-    columns.extend(more.iter().cloned());
+fn key_set(attachment: u64, relation: &str) -> Value {
     json!({
         "param": "key_set",
-        "keys": {"attachment": attachment, "columns": columns},
+        "keys": {"attachment": attachment, "columns": [
+            {"name": "key", "type": {"type": "int64"}, "nullable": true},
+            {"name": "batch", "type": {"type": "int64"}, "nullable": false},
+        ]},
         "relation": relation,
     })
 }
@@ -236,7 +232,7 @@ JOIN "users" t
     WHERE "user_id" == s."key"
     LIMIT 1
 )"#),
-            "params": [key_set(lookup_attachment, lookup_relation, &[])],
+            "params": [key_set(lookup_attachment, lookup_relation)],
         }])
     );
     let instances: usize = ["context", "predict"]
@@ -260,23 +256,21 @@ JOIN "users" t
         assert_eq!(bound[0]["values"]["unencodable"], json!([]));
         bound[0]
     };
-    assert_eq!(bound(lookup)["rows"], instances);
     assert_eq!(
-        bound(lookup)["schema"],
-        json!([{"name": "key", "type": "int64"}, {"name": "batch", "type": "int64"}])
+        instances,
+        8 * 14 + 2,
+        "14 windows per user and two predictions"
     );
-    for (columns, projection, clocks, rows) in [
-        (
-            json!(["price", "ts"]),
-            r#"t."price", t."ts""#,
-            vec!["end", "start"],
-            8,
-        ),
+    assert_eq!(bound(lookup)["rows"], instances);
+    let schema = json!([{"name": "key", "type": "int64"}, {"name": "batch", "type": "int64"}]);
+    assert_eq!(bound(lookup)["schema"], schema);
+    // SQLite reads each of the eight users once per fetch. The SDK applies
+    // the individual label and history windows after parsing the text dates.
+    for (columns, projection) in [
+        (json!(["price", "ts"]), r#"t."price", t."ts""#),
         (
             json!(["order_id", "price", "ts"]),
             r#"t."order_id", t."price", t."ts""#,
-            vec!["time"],
-            instances,
         ),
     ] {
         let reads = fetched(&|r| r["request"] == "neighbors" && r["columns"] == columns);
@@ -294,27 +288,8 @@ JOIN "users" t
             reads[0]["request"]["seeds"]["attachment"],
             reads[1]["request"]["seeds"]["attachment"]
         );
-        // The replay must bind exactly the same keys, batches and cutoffs.
+        // The replay must bind exactly the same keys and batches.
         assert_eq!(bound(reads[0])["values"], bound(reads[1])["values"]);
-        let more: Vec<_> = clocks
-            .iter()
-            .map(|name| {
-                json!({
-                    "name": name,
-                    "type": {"type": "timestamp", "unit": "ns", "zone": null},
-                    "nullable": false,
-                })
-            })
-            .collect();
-        let mut schema = vec![
-            json!({"name": "key", "type": "int64"}),
-            json!({"name": "batch", "type": "int64"}),
-        ];
-        schema.extend(
-            clocks
-                .iter()
-                .map(|name| json!({"name": name, "type": "timestamp[ns]"})),
-        );
         for fetch in reads {
             let request = &fetch["request"];
             assert_eq!(request["table"]["source"], json!(["orders"]));
@@ -335,11 +310,11 @@ JOIN "users" t
 FROM temp."{relation}" s
 JOIN "orders" t
   ON t."user_id" = s."key""#),
-                    "params": [key_set(attachment, relation, &more)],
+                    "params": [key_set(attachment, relation)],
                 }])
             );
-            assert_eq!(bound(fetch)["schema"], json!(schema));
-            assert_eq!(bound(fetch)["rows"], rows);
+            assert_eq!(bound(fetch)["schema"], schema);
+            assert_eq!(bound(fetch)["rows"], 8);
         }
     }
 }
