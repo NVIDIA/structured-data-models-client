@@ -93,6 +93,9 @@ The request is the one the same rows give through `Schema.from_data`, with these
 Views and calculated SQL columns are read through the same three requests.
 A semantic model, such as a metric view or a semantic view, is refused, because it names tables and how they join. Ask it of the relational model, or name its table in `Schema.from_source`.
 
+Java gathers the same rows through the same three requests and then asks them as `Schema.fromData` asks rows in memory.
+Its refusals are the Java in-memory route's words, a table of rows to score must carry the key column, `numContextSamples` is taken with that table, and it does not warn when the default size reduces the context.
+
 ## Aggregation windows open after the anchor and close on their last day
 
 A window written `0, 30, days` covers `(anchor, anchor + 30 days]`. A row at

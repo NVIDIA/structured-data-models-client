@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package com.nvidia.sdm;
+
+import com.nvidia.sdm.internal.ArrowData;
+import com.nvidia.sdm.internal.ArrowTabular;
+import com.nvidia.sdm.internal.Host;
+import com.nvidia.sdm.internal.Indices;
+import com.nvidia.sdm.internal.ReadTables;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.util.Text;
+
+/**
+ * A Tabular request over one table left in its source, as Python's {@code from_source} gathers
+ * it: the core looks the rows to score up by key and has the source filter and reduce the
+ * context, and the rows that arrive are then asked as an in-memory table's are. Not part of the
+ * API.
+ */
+final class TabularSource {
+  private TabularSource() {}
+
+  /**
+   * The request for {@code indices}, or for the rows of {@code predict} when it is given, over
+   * {@code schema}'s one table.
+   */
+  static Request gather(
+      PredictiveQuery query,
+      Schema schema,
+      List<Object> indices,
+      org.apache.arrow.vector.table.Table predict,
+      MaterializeOptions options) {
+    SourceRun chosen = SourceRun.of(schema.source());
+    if (chosen.chosen().readsSemanticModel()) {
+      throw new StructuredDataException(
+          "a semantic model names tables and how they join, which the relational model reads, and"
+              + " the tabular model reads one table. Use kumo-relational with indices, or name the"
+              + " table itself in Schema.fromSource",
+          "INVALID_REQUEST",
+          Map.of(),
+          null);
+    }
+    List<Object> keys = indices != null ? indices : keys(predict, entity(query.text(), schema));
+    Map<String, Object> call = new LinkedHashMap<>();
+    call.put("query", query.text());
+    call.put("supplied", predict != null);
+    call.put("num_context_samples", options.numContextSamples());
+    Map<String, Object> operation = new LinkedHashMap<>();
+    operation.put("op", "tabular_source");
+    operation.put("provider", chosen.choice());
+    operation.put("schema", 1);
+    operation.put("input", 2);
+    Map<Integer, Object> attachments = new LinkedHashMap<>();
+    attachments.put(1, Host.attachment(schema.toHeld()));
+    attachments.put(2, Host.attachment(call));
+    if (!keys.isEmpty()) {
+      operation.put("scored", 3);
+      attachments.put(3, Indices.column(keys, ArrowData.allocator()));
+    }
+    try (Host.Finished finished =
+        Host.run(operation, attachments, new Host.Call(chosen.provider(), null, chosen.held()))) {
+      Map<String, Object> found = finished.result();
+      Table table = schema.tables().get(0);
+      if ("missing".equals(found.get("kind"))) {
+        throw new StructuredDataException(
+            "requested entity keys are not present", "INVALID_REQUEST", Map.of(), null);
+      }
+      if ("repeated".equals(found.get("kind"))) {
+        throw repeated(table.name(), keys, (List<?>) found.get("positions"));
+      }
+      try (org.apache.arrow.vector.table.Table context = rows(finished, found.get("context"));
+          org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
+          org.apache.arrow.vector.table.Table both = scored == null ? null : joined(context, scored)) {
+        Schema typed = Schema.fromData(Map.of(table.name(), both == null ? context : both));
+        return query.inMemory(
+            said(table, typed).toHeld(), typed.data().get(table.name()), indices, predict, options);
+      }
+    } catch (IOException error) {
+      throw new StructuredDataException(
+          "could not read the rows of the source", "INTERNAL_ERROR", Map.of(), error);
+    }
+  }
+
+  /** The entity column {@code text} names over {@code schema}, or none when it resolves to none. */
+  private static String entity(String text, Schema schema) {
+    Map<String, Object> operation =
+        Map.of("op", "validate_query", "query", 1, "schema", 2, "profile", Map.of("name", "TABULAR"));
+    try (Host.Finished finished =
+        Host.run(
+            operation,
+            Map.of(1, Host.attachment(text), 2, Host.attachment(schema.queryShape())))) {
+      return finished.result().get("query") instanceof Map<?, ?> facts
+              && facts.get("columns") instanceof Map<?, ?> columns
+              && columns.get("entity") instanceof Map<?, ?> entity
+          ? (String) entity.get("column")
+          : null;
+    }
+  }
+
+  /** The keys of {@code predict}'s rows that have one, a row without {@code entity} naming none. */
+  private static List<Object> keys(org.apache.arrow.vector.table.Table predict, String entity) {
+    List<Object> keys = new ArrayList<>();
+    try (org.apache.arrow.vector.table.Table plain =
+        ReadTables.collect(
+            ArrowData.reader(ArrowTabular.snapshot(predict), ArrowData.allocator()),
+            ArrowData.allocator())) {
+      for (int at = 0; at < plain.getVectorCount(); at++) {
+        if (!plain.getSchema().getFields().get(at).getName().equals(entity)) continue;
+        try (FieldVector column = plain.getVectorCopy(at)) {
+          for (int row = 0; row < column.getValueCount(); row++) {
+            Object value = column.getObject(row);
+            if (value != null) keys.add(value instanceof Text text ? text.toString() : value);
+          }
+        }
+      }
+    } catch (IOException error) {
+      throw new StructuredDataException(
+          "Arrow table cannot be imported", "INVALID_REQUEST", Map.of(), error);
+    }
+    return keys;
+  }
+
+  private static StructuredDataException repeated(String table, List<Object> keys, List<?> positions) {
+    List<Object> values = new ArrayList<>(new LinkedHashSet<>(
+        positions.stream().map(at -> keys.get(((Number) at).intValue())).toList()));
+    List<Object> shown = values.subList(0, Math.min(10, values.size()));
+    return new StructuredDataException(
+        values.size() + " of the rows to score have a key that more than one row of " + table
+            + " holds: " + shown + (shown.size() == values.size() ? "" : ", ...")
+            + ". A row is scored and left out of the context by its key, so build the schema with"
+            + " Schema.fromData from rows in which each key is held once",
+        "INVALID_REQUEST",
+        Map.of(),
+        null);
+  }
+
+  /** The Arrow attachment {@code id} names as an owned table, or none for no attachment. */
+  private static org.apache.arrow.vector.table.Table rows(Host.Finished finished, Object id)
+      throws IOException {
+    return id == null
+        ? null
+        : ReadTables.collect(
+            finished.arrowReader(((Number) id).intValue(), ArrowData.allocator()),
+            ArrowData.allocator());
+  }
+
+  /** The rows of {@code first}, then those of {@code second}, which has the same columns. */
+  private static org.apache.arrow.vector.table.Table joined(
+      org.apache.arrow.vector.table.Table first, org.apache.arrow.vector.table.Table second) {
+    List<FieldVector> vectors = new ArrayList<>();
+    try {
+      int rows = Math.toIntExact(first.getRowCount() + second.getRowCount());
+      for (int at = 0; at < first.getVectorCount(); at++) {
+        try (FieldVector head = first.getVectorCopy(at);
+            FieldVector tail = second.getVectorCopy(at)) {
+          FieldVector whole = head.getField().createVector(ArrowData.allocator());
+          vectors.add(whole);
+          for (int row = 0; row < head.getValueCount(); row++) whole.copyFromSafe(row, row, head);
+          for (int row = 0; row < tail.getValueCount(); row++) {
+            whole.copyFromSafe(row, head.getValueCount() + row, tail);
+          }
+          whole.setValueCount(rows);
+        }
+      }
+      return new org.apache.arrow.vector.table.Table(vectors, rows);
+    } finally {
+      vectors.forEach(FieldVector::close);
+    }
+  }
+
+  /**
+   * {@code typed}, which {@code Schema.fromData} read of the rows gathered, with each column
+   * meaning what {@code table}, left in its source, says it means. The key is the source's and is
+   * not checked again against the rows, which are a sample.
+   */
+  private static Schema said(Table table, Schema typed) {
+    String name = table.name();
+    Schema read = Schema.held(typed.toHeld(), null);
+    List<String> key = table.primaryKey();
+    if (!read.table(name).primaryKey().equals(key)) {
+      read = key.isEmpty()
+          ? read.withoutPrimaryKey(name)
+          : read.withPrimaryKey(name, key.toArray(String[]::new));
+    }
+    for (Column column : table.columns()) {
+      for (Column inferred : read.table(name).columns()) {
+        if (inferred.name().equals(column.name())
+            && column.stype() != null
+            && !Objects.equals(inferred.stype(), column.stype())) {
+          read = read.withStype(name, column.name(), column.stype());
+        }
+      }
+    }
+    return read;
+  }
+}

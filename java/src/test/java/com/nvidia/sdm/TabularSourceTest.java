@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package com.nvidia.sdm;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.nvidia.sdm.provider.Capabilities;
+import com.nvidia.sdm.provider.DataRequest;
+import com.nvidia.sdm.provider.ProviderFailure;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.ipc.ArrowReader;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * One table left in its source, asked of the tabular model: the request is the one the same rows
+ * make in memory, the source filters and reduces the context, and what the rows in memory refuse
+ * is refused in the same words.
+ */
+class TabularSourceTest {
+  private static final String QUERY = "PREDICT users.age FOR EACH users.user_id";
+
+  /** A caller's source handing each request to {@code source}, keeping the name of each. */
+  private static final class Recording implements Source {
+    private final Source source;
+    private final List<String> asked = new ArrayList<>();
+
+    Recording(Source source) {
+      this.source = source;
+    }
+
+    @Override
+    public Capabilities capabilities() {
+      return source.capabilities();
+    }
+
+    @Override
+    public ArrowReader answer(
+        DataRequest request,
+        Optional<org.apache.arrow.vector.types.pojo.Schema> expected,
+        BufferAllocator allocator)
+        throws Exception {
+      asked.add(request.name());
+      return source.answer(request, expected, allocator);
+    }
+
+    @Override
+    public ProviderFailure failure(Exception failure) {
+      return source.failure(failure);
+    }
+  }
+
+  /** The shop's users in {@code database}, and one more who has no age. */
+  private static Connection users(String database) throws Exception {
+    Connection connection = Shop.open(database);
+    try (Statement statement = connection.createStatement()) {
+      statement.execute("INSERT INTO users VALUES (8, NULL, 'US')");
+    }
+    return connection;
+  }
+
+  private static Schema inSource(Source source) {
+    return Schema.fromSource(
+        source,
+        FromSourceOptions.builder()
+            .table("users")
+            .primaryKey("users", "user_id")
+            .checkKeys(false)
+            .build());
+  }
+
+  /** The same users in memory, each column meaning what {@code source} says it means. */
+  private static Schema inMemory(Connection connection, Schema source, BufferAllocator allocator)
+      throws Exception {
+    try (org.apache.arrow.vector.table.Table rows =
+        Readers.readQuery(connection, "SELECT * FROM users ORDER BY user_id", allocator)) {
+      Schema read = Schema.fromData(Map.of("users", rows)).withPrimaryKey("users", "user_id");
+      for (Column column : source.table("users").columns()) {
+        if (!column.name().equals("user_id")) {
+          read = read.withStype("users", column.name(), column.stype());
+        }
+      }
+      return read;
+    }
+  }
+
+  private static MaterializeOptions.Builder tabular() {
+    return MaterializeOptions.builder().model(SdmClient.KUMO_TABULAR).task("regression");
+  }
+
+  /** The request for {@code indices}, or for the rows {@code scoring} selects when it is given. */
+  private static Request asked(
+      Schema schema, List<Long> indices, String scoring, Connection connection,
+      BufferAllocator allocator)
+      throws Exception {
+    PredictiveQuery query = PredictiveQuery.parse(QUERY);
+    if (scoring == null) {
+      return query.materialize(schema, tabular().indices(indices).build());
+    }
+    try (org.apache.arrow.vector.table.Table rows =
+        Readers.readQuery(connection, scoring, allocator)) {
+      return query.materialize(schema, rows, tabular().build());
+    }
+  }
+
+  /** What asking gave: the rows of the request, or the refusal's code and words. */
+  private static String outcome(
+      Schema schema, List<Long> indices, String scoring, Connection connection,
+      BufferAllocator allocator)
+      throws Exception {
+    try {
+      Request request = asked(schema, indices, scoring, connection, allocator);
+      return request.contextRows() + " context rows, " + request.predictRows() + " to score";
+    } catch (StructuredDataException refused) {
+      return refused.code() + ": " + refused.getMessage();
+    }
+  }
+
+  /** A posted body without the identifier each call is given. */
+  private static Map<String, Object> posted(Map<String, Object> body) {
+    Map<String, Object> kept = new LinkedHashMap<>(body);
+    kept.remove("metadata");
+    return kept;
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "duckdb, indices", "duckdb, table", "sqlite, indices", "sqlite, table",
+    "postgres, indices", "postgres, table"
+  })
+  void aTableInItsSourceIsAskedAsItsRowsInMemoryAre(String database, String form) throws Exception {
+    String scoring =
+        form.equals("table")
+            ? "SELECT user_id, country FROM users WHERE user_id IN (1, 2) ORDER BY user_id"
+            : null;
+    try (Connection connection = users(database);
+        BufferAllocator allocator = new RootAllocator();
+        TabularTest.Endpoint endpoint = new TabularTest.Endpoint();
+        SdmClient client = SdmClient.connect(endpoint.url())) {
+      Schema source = inSource(Shop.source(database, connection));
+      for (Schema schema : List.of(source, inMemory(connection, source, allocator))) {
+        Request request = asked(schema, List.of(1L, 2L), scoring, connection, allocator);
+        assertEquals(6, request.contextRows());
+        client.predict(request, SdmClient.KUMO_TABULAR);
+      }
+      assertEquals(posted(endpoint.calls.get(1)), posted(endpoint.calls.get(0)));
+    }
+  }
+
+  @Test
+  void theContextIsFilteredAndReducedWhereTheRowsAre() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Recording recording = new Recording(DuckDbSource.of(connection));
+      Schema schema = inSource(recording);
+      recording.asked.clear();
+      Request request =
+          PredictiveQuery.parse(QUERY)
+              .materialize(schema, tabular().indices(1L, 2L).numContextSamples(3).build());
+      recording.asked.removeIf(name -> name.equals("describe") || name.equals("preview"));
+      assertEquals(List.of("lookup", "count_rows", "sample_entities"), recording.asked);
+      assertEquals(2, request.predictRows());
+      Set<Long> context = new TreeSet<>();
+      try (ArrowReader reader = request.context().read(allocator)) {
+        while (reader.loadNextBatch()) {
+          for (int row = 0; row < reader.getVectorSchemaRoot().getRowCount(); row++) {
+            context.add(
+                ((Number) reader.getVectorSchemaRoot().getVector("user_id").getObject(row))
+                    .longValue());
+          }
+        }
+      }
+      assertEquals(3, context.size());
+      assertTrue(Set.of(0L, 3L, 4L, 5L, 6L, 7L).containsAll(context), context.toString());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "indices-the-table-lacks | 999 |",
+        "no-row-left-for-the-context | 0,1,2,3,4,5,6,7 |",
+        "table-without-the-key | | SELECT country FROM users WHERE user_id IN (1, 2)",
+        "table-with-the-target | | SELECT * FROM users WHERE user_id IN (1, 2)",
+        "table-with-another-column | | SELECT user_id, country, 1 AS extra FROM users WHERE user_id = 1"
+      })
+  void whatTheRowsInMemoryRefuseIsRefusedInTheSameWords(String name, String keys, String scoring)
+      throws Exception {
+    List<Long> indices =
+        keys == null ? null : List.of(keys.split(",")).stream().map(Long::valueOf).toList();
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      String memory =
+          outcome(inMemory(connection, source, allocator), indices, scoring, connection, allocator);
+      assertTrue(memory.startsWith("INVALID_REQUEST: "), memory);
+      assertEquals(memory, outcome(source, indices, scoring, connection, allocator), name);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"NULL", "5"})
+  void aContextRowWhoseKeyIsMissingOrRepeatedIsARow(String key) throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("INSERT INTO users VALUES (" + key + ", 30, 'US')");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      assertEquals(
+          7, asked(source, List.of(1L, 2L), null, connection, allocator).contextRows());
+    }
+  }
+
+  @Test
+  void aKeySeveralRowsHoldIsNotScoredAndTheWayOutWorks() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("INSERT INTO users VALUES (1, 44, 'DE')");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class,
+              () -> asked(source, List.of(1L, 2L), null, connection, allocator));
+      assertEquals("INVALID_REQUEST", refused.code());
+      assertTrue(
+          refused.getMessage().startsWith("1 of the rows to score have a key that more than one"
+              + " row of users holds: [1]."),
+          refused.getMessage());
+      assertTrue(refused.getMessage().contains("Schema.fromData"), refused.getMessage());
+      try (org.apache.arrow.vector.table.Table once =
+          Readers.readQuery(
+              connection,
+              "SELECT user_id, min(age) AS age, min(country) AS country FROM users"
+                  + " GROUP BY user_id ORDER BY user_id",
+              allocator)) {
+        Schema memory = Schema.fromData(Map.of("users", once)).withPrimaryKey("users", "user_id");
+        assertEquals(2, asked(memory, List.of(1L, 2L), null, connection, allocator).predictRows());
+      }
+    }
+  }
+
+  @Test
+  void aSourceOfScansAloneAnswersFromItsFallback() {
+    Schema schema =
+        Schema.fromSource(
+            new InMemoryProviderExampleTest.InMemorySource(),
+            FromSourceOptions.builder().table("users").primaryKey("users", "id").build());
+    Request request =
+        PredictiveQuery.parse("PREDICT users.age FOR EACH users.id")
+            .materialize(schema, tabular().indices(1L).build());
+    assertEquals(2, request.contextRows());
+    assertEquals(1, request.predictRows());
+  }
+
+  @Test
+  void aSemanticModelIsRefusedByName() throws Exception {
+    Connection none =
+        (Connection)
+            Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, arguments) -> {
+                  throw new UnsupportedOperationException(method.getName());
+                });
+    try (Connection connection = users("duckdb")) {
+      Schema described = inSource(DuckDbSource.of(connection));
+      Schema schema =
+          Schema.held(
+              described.toHeld(),
+              DatabricksSource.of(none, "main", "sales").semanticModel("revenue", false));
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class,
+              () ->
+                  PredictiveQuery.parse(QUERY)
+                      .materialize(schema, tabular().indices(1L).build()));
+      assertTrue(refused.getMessage().startsWith("a semantic model names tables"));
+    }
+  }
+}

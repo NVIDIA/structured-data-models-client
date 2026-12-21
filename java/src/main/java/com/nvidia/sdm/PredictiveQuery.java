@@ -107,7 +107,10 @@ public final class PredictiveQuery {
     }
   }
 
-  /** Materialize one in-memory table using new Arrow rows to score. */
+  /**
+   * Materialize one table using new Arrow rows to score: an in-memory table, or one left in its
+   * source, whose context the source filters and reduces.
+   */
   public Request materialize(Schema schema, org.apache.arrow.vector.table.Table predict) {
     return materialize(schema, predict, MaterializeOptions.builder().build());
   }
@@ -121,15 +124,31 @@ public final class PredictiveQuery {
         || SdmClient.KUMO_RELATIONAL.equals(options.model()))
       throw new StructuredDataException("supplied Tabular rows accept task and context size options",
           "INVALID_REQUEST", Map.of(), null);
+    if (schema.data().isEmpty() && schema.source() != null)
+      return TabularSource.gather(this, schema, null, Objects.requireNonNull(predict, "predict"), options);
     if (schema.data().size() != 1)
       throw new StructuredDataException("Arrow scoring requires one in-memory table", "INVALID_REQUEST", Map.of(), null);
+    return inMemory(schema.toHeld(), schema.data().values().iterator().next(), null, predict, options);
+  }
+
+  /**
+   * The Tabular request the core lays out over one table's rows in memory, which {@code held}
+   * describes: for {@code indices} among them, or for the rows of {@code predict} when it is given.
+   */
+  Request inMemory(Map<String, Object> held, byte[] table, List<Object> indices,
+      org.apache.arrow.vector.table.Table predict, MaterializeOptions options) {
     Map<String, Object> input = new LinkedHashMap<>();
-    input.put("schema", schema.toHeld()); input.put("query", text);
-    input.put("indices", List.of()); input.put("num_context_samples", options.numContextSamples());
+    input.put("schema", held); input.put("query", text);
+    input.put("indices", predict != null ? List.of()
+        : indices.stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+    input.put("num_context_samples", options.numContextSamples());
     input.put("task", options.task());
-    try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run("materialize_predict", input,
-        Map.of("table", schema.data().values().iterator().next(), "predict",
-            com.nvidia.sdm.internal.ArrowTabular.snapshot(predict)), null)) {
+    Map<String, byte[]> tables = new LinkedHashMap<>();
+    tables.put("table", table);
+    if (predict != null) tables.put("predict", com.nvidia.sdm.internal.ArrowTabular.snapshot(predict));
+    else unsampled(options);
+    try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run(
+        predict != null ? "materialize_predict" : "materialize", input, tables, null)) {
       Map<String, Object> result = com.nvidia.sdm.internal.ArrowTabular.value(finished);
       @SuppressWarnings("unchecked") Map<String, Object> description = (Map<String, Object>) result.get("description");
       Map<String, Object> request = com.nvidia.sdm.internal.ArrowTabular.request(
@@ -145,7 +164,9 @@ public final class PredictiveQuery {
    * Python's {@code materialize(indices=...)} gathers it on the core route: the core resolves the
    * query against the schema for the relational model, samples the source and lays out the
    * request, with every option as given. A request of more entities than one call
-   * scores is gathered as several calls, which {@link SdmClient#predict} answers as one.
+   * scores is gathered as several calls, which {@link SdmClient#predict} answers as one. One table
+   * left in its source is asked of the tabular model when {@code model} names it: the rows to
+   * score are looked up by key, and the source filters and reduces the context.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} for a query the core does not accept
    *     or an option it refuses, naming it; {@code UNSUPPORTED_REQUEST} for a capability the core
@@ -170,29 +191,14 @@ public final class PredictiveQuery {
       }
     }
     if (schema.data().isEmpty() && options.model() != null
-        && !SdmClient.KUMO_RELATIONAL.equals(options.model()))
-      throw new StructuredDataException("warehouse materialization requires kumo-relational", "UNSUPPORTED_REQUEST", Map.of(), null);
+        && !SdmClient.KUMO_RELATIONAL.equals(options.model())) {
+      unsampled(options);
+      return TabularSource.gather(this, schema, options.indices(), null, options);
+    }
     if (!schema.data().isEmpty()) {
       if (schema.data().size() != 1) throw new StructuredDataException(
           "Tabular needs one table; choose kumo-relational for related tables", "INVALID_REQUEST", Map.of(), null);
-      Map<String, Object> input = new LinkedHashMap<>();
-      input.put("schema", schema.toHeld()); input.put("query", text);
-      input.put("indices", options.indices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
-      input.put("num_context_samples", options.numContextSamples());
-      input.put("task", options.task());
-      if (options.candidates() != null || !options.options().isEmpty() || options.anchorTime() != null || options.contextAnchorGiven())
-        throw new StructuredDataException("warehouse sampling options do not apply to Tabular",
-            "INVALID_REQUEST", Map.of(), null);
-      try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run("materialize", input,
-          Map.of("table", schema.data().values().iterator().next()), null)) {
-        Map<String, Object> result = com.nvidia.sdm.internal.ArrowTabular.value(finished);
-        @SuppressWarnings("unchecked") Map<String, Object> description = (Map<String, Object>) result.get("description");
-        Map<String, Object> request = com.nvidia.sdm.internal.ArrowTabular.request(
-            (String) description.get("target"), (String) description.get("task"),
-            (String) description.get("entity_table"), description.get("schema"));
-        return new Request(finished.arrow(((Number) result.get("context")).intValue()),
-            finished.arrow(((Number) result.get("predict")).intValue()), request, text);
-      }
+      return inMemory(schema.toHeld(), schema.data().values().iterator().next(), options.indices(), null, options);
     }
     SourceRun chosen = SourceRun.of(schema.source());
     Object anchor = options.anchorTime();
@@ -235,6 +241,13 @@ public final class PredictiveQuery {
               inferenceAsked(options.options().get("inference_config")))
           .withContextReport(ContextReport.reported(finished.result().get("context")));
     }
+  }
+
+  /** Refuses the options that shape a relational sample, which a Tabular request has none of. */
+  private static void unsampled(MaterializeOptions options) {
+    if (options.candidates() != null || !options.options().isEmpty() || options.anchorTime() != null || options.contextAnchorGiven())
+      throw new StructuredDataException("warehouse sampling options do not apply to Tabular",
+          "INVALID_REQUEST", Map.of(), null);
   }
 
   /** Reuse an in-memory graph and its continuing sampler across queries. */
