@@ -353,6 +353,19 @@ class TabularSourceTest {
     }
   }
 
+  @Test
+  void anIndexAskedTwiceIsScoredTwiceAsItsRowsInMemoryAre() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      List<Long> indices = List.of(1L, 2L, 1L);
+      String memory =
+          outcome(inMemory(connection, source, allocator), indices, null, connection, allocator);
+      assertTrue(memory.endsWith("3 to score"), memory);
+      assertEquals(memory, outcome(source, indices, null, connection, allocator));
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"NULL", "5"})
   void aContextRowWhoseKeyIsMissingOrRepeatedIsARow(String key) throws Exception {

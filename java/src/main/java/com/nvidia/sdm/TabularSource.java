@@ -50,7 +50,10 @@ final class TabularSource {
           Map.of(),
           null);
     }
-    List<Object> keys = indices != null ? indices : keys(predict, entity(query.text(), schema));
+    List<Object> keys =
+        new ArrayList<>(
+            new LinkedHashSet<>(
+                indices != null ? indices : keys(predict, entity(query.text(), schema))));
     Map<String, Object> call = new LinkedHashMap<>();
     call.put("query", query.text());
     call.put("supplied", predict != null);
