@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/76",
+  "$id": "sdm-contract/77",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -396,6 +396,9 @@
         "Labels.input": {
           "$ref": "#/$defs/LabelsCall"
         },
+        "TabularSource.input": {
+          "$ref": "#/$defs/TabularSourceCall"
+        },
         "sql_column_input": {
           "$ref": "#/$defs/SqlColumnCall"
         },
@@ -722,6 +725,7 @@
         "AssembleFrameSchema.input",
         "FrameTables.names",
         "Labels.input",
+        "TabularSource.input",
         "sql_column_input",
         "example_input",
         "MaterializeFrames.input",
@@ -7798,6 +7802,31 @@
       "type": "string",
       "pattern": "^(0x0|-?0x[1-9a-f][0-9a-f]*)$"
     },
+    "TabularSourceCall": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "supplied": {
+          "description": "The caller supplies the rows to score, which the table need not hold.",
+          "type": "boolean",
+          "default": false
+        },
+        "num_context_samples": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "query"
+      ]
+    },
     "SqlColumnCall": {
       "type": "object",
       "properties": {
@@ -12794,6 +12823,44 @@
               "$ref": "#/$defs/ProviderChoice"
             },
             "schema": {
+              "description": "A bytes attachment of the held schema as JSON.",
+              "$ref": "#/$defs/AttachmentId"
+            },
+            "input": {
+              "description": "A bytes attachment of a [`TabularSourceCall`] as JSON.",
+              "$ref": "#/$defs/AttachmentId"
+            },
+            "scored": {
+              "description": "One Arrow column: the entities to score, or the keys of supplied rows.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "const": "tabular_source"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "op",
+            "provider",
+            "schema",
+            "input"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "$ref": "#/$defs/ProviderChoice"
+            },
+            "schema": {
               "$ref": "#/$defs/AttachmentId"
             },
             "input": {
@@ -17612,6 +17679,116 @@
           "required": [
             "op",
             "data"
+          ]
+        },
+        {
+          "description": "The rows of a request, or the scored keys the table cannot answer for.",
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "const": "tabular_source"
+            }
+          },
+          "oneOf": [
+            {
+              "description": "Positions of the entities asked for that no row holds.",
+              "type": "object",
+              "properties": {
+                "positions": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "uint64",
+                    "minimum": 0
+                  }
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "missing"
+                }
+              },
+              "required": [
+                "kind",
+                "positions"
+              ]
+            },
+            {
+              "description": "Positions of the scored keys that more than one row holds.",
+              "type": "object",
+              "properties": {
+                "positions": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "uint64",
+                    "minimum": 0
+                  }
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "repeated"
+                }
+              },
+              "required": [
+                "kind",
+                "positions"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "context": {
+                  "description": "Arrow rows with a known target, none of them scored.",
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                "scored": {
+                  "description": "Arrow rows of the entities asked for, in the order asked.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/AttachmentId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "population": {
+                  "description": "How many rows could be context.",
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "wanted": {
+                  "description": "The context size decided, before the source answered.",
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reduced": {
+                  "type": "boolean"
+                },
+                "default_reduction": {
+                  "description": "The default size, not the caller's, reduced the context.",
+                  "type": "boolean"
+                },
+                "kind": {
+                  "type": "string",
+                  "const": "rows"
+                }
+              },
+              "required": [
+                "kind",
+                "context",
+                "population",
+                "wanted",
+                "reduced",
+                "default_reduction"
+              ]
+            }
+          ],
+          "required": [
+            "op"
           ]
         },
         {

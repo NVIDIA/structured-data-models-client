@@ -1,0 +1,372 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tabular rows from a single table left in its source: the rows to score
+//! by lookup, and a context the source filters and reduces.
+use super::*;
+use sdm_contract::tabular_source::{TabularSource, TabularSourceCall, TabularSourceRows};
+use sdm_engine::keys::Key;
+
+/// Draws a provider sizing its sample by row count may be asked again for.
+const REDRAWS: usize = 3;
+
+fn refused(message: &str) -> CoreError {
+    CoreError::new(Sentence::ArrowTabularInput, message).with_field("reason", Detail::text(message))
+}
+
+pub(crate) fn source(
+    root: &crate::compose::CompositionRoot,
+    request: TabularSource,
+    mut attachments: crate::run::Attachments,
+    facts: HostFacts,
+    zones: Arc<dyn sdm_engine::time::Zones>,
+) -> Result<crate::run::Run, CoreError> {
+    let held: sdm_contract::ops::HeldSchema =
+        crate::attached::take_json(&mut attachments, request.schema)?;
+    let call: TabularSourceCall = crate::attached::take_json(&mut attachments, request.input)?;
+    let scored = match request.scored {
+        Some(id) => match attachments.remove(&id) {
+            Some(Attachment::Arrow(data)) => Some(data),
+            _ => return Err(internal("the scored keys are not the Arrow data named")),
+        },
+        None => None,
+    };
+    let access = root.data_access(&request.provider)?;
+    Ok(crate::run::Run::with_data(
+        access,
+        move |asker| async move {
+            gather(&asker, held, call, scored, facts, zones)
+                .await
+                .map(OperationResult::TabularSource)
+        },
+    ))
+}
+
+/// The table and the entity and target columns the query names.
+async fn asked_table(
+    asker: &Asker,
+    held: sdm_contract::ops::HeldSchema,
+    query: &str,
+    facts: &HostFacts,
+    zones: &dyn sdm_engine::time::Zones,
+) -> Result<(Table, String, String), CoreError> {
+    let source_tables = asker
+        .data()
+        .is_some_and(crate::compose::DataAccess::reads_a_source);
+    let lacking = !sdm_schema::held::lacking_facts(&held).is_empty();
+    let read = sdm_schema::held::read(held.clone(), &BTreeMap::new(), lacking)?;
+    meanings_carried(&read.description, Some(&read.types))?;
+    let mut description = read.by_the_source();
+    for table in &description.tables {
+        asker.guard_held(
+            &table.source,
+            table.columns.iter().map(|c| c.name.clone()).collect(),
+        );
+    }
+    consistent(&mut description, &read.types)?;
+    let pending = (source_tables || lacking).then_some(held);
+    if let Some(located) = crate::describe::initialize(asker, pending.as_ref(), facts).await? {
+        description = located;
+        sdm_schema::assemble::mark_keys(&mut description);
+    }
+    kept_checks(&description)?;
+    if description.tables.len() != 1 || !description.links.is_empty() {
+        return Err(refused(
+            "Tabular PQL requires one table without relationships",
+        ));
+    }
+    let validation = crate::pql::resolve(
+        query,
+        &query_schema(&description),
+        &Profile::named(ProfileName::Tabular),
+        facts,
+        zones,
+    )?;
+    for warning in &validation.warnings {
+        asker.warn(warning.clone());
+    }
+    let resolved = validation
+        .query
+        .as_ref()
+        .ok_or_else(|| unresolved(query, &validation.diagnostics))?;
+    let (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) =
+        (&resolved.entity.kind, &resolved.target.kind)
+    else {
+        return Err(refused(
+            "Tabular PQL needs an entity column and a target column",
+        ));
+    };
+    let mut table = Graph::new(&description)?
+        .table(&entity.table)
+        .cloned()
+        .ok_or_else(|| internal("the entity table is absent"))?;
+    table.primary_key = Some(entity.column.clone());
+    Ok((table, entity.column.clone(), target.column.clone()))
+}
+
+/// The one column of `data`, cast to the key's type.
+fn asked_keys(data: &ArrowData, key: &DataType) -> Result<ArrayRef, CoreError> {
+    let batch = one_batch(data)?;
+    if batch.num_columns() != 1 {
+        return Err(internal("the scored keys are not one column"));
+    }
+    keys::cast(batch.column(0), key)
+}
+
+/// What the lookup of the scored keys found.
+struct Looked {
+    /// Each row's position among the keys asked for.
+    positions: Vec<usize>,
+    /// Positions whose key more than one row holds.
+    repeated: Vec<u64>,
+    rows: RecordBatch,
+}
+
+async fn looked_up(
+    asker: &Asker,
+    table: &Table,
+    key: &str,
+    columns: Vec<String>,
+    asked: &ArrayRef,
+) -> Result<Looked, CoreError> {
+    let seeds = key_set(asker, sample::seeds(Arc::clone(asked), vec![])?)?;
+    let rows = one_batch(&ask(asker, sample::by_pkey(table, columns, seeds, true)?).await?)?;
+    let positions = batches(&rows, asked.len())?;
+    let unique = table.column(key).is_some_and(|c| c.unique);
+    let repeated = match rows.column_by_name(MATCHES_COLUMN) {
+        None if unique => Vec::new(),
+        _ => {
+            let matches = named(&rows, MATCHES_COLUMN)?
+                .as_primitive_opt::<Int64Type>()
+                .ok_or_else(|| {
+                    crate::run::schema_mismatch("expected", Some(MATCHES_COLUMN), "not int64")
+                })?;
+            let mut repeated: Vec<u64> = positions
+                .iter()
+                .enumerate()
+                .filter(|&(row, _)| matches.value(row) > 1)
+                .map(|(_, &at)| at as u64)
+                .collect();
+            repeated.sort_unstable();
+            repeated
+        }
+    };
+    Ok(Looked {
+        positions,
+        repeated,
+        rows,
+    })
+}
+
+/// `names` of `batch`, in order, with nothing else.
+fn projected(batch: &RecordBatch, names: &[String]) -> Result<RecordBatch, CoreError> {
+    let columns = names
+        .iter()
+        .map(|name| named(batch, name).map(Arc::clone))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fields = names
+        .iter()
+        .zip(&columns)
+        .map(|(name, column)| arrow_schema::Field::new(name, column.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new_with_options(
+        Arc::new(arrow_schema::Schema::new(fields)),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|_| internal("the rows do not make one batch"))
+}
+
+/// The rows of a draw the context keeps: those no scored key names, in
+/// key order, cut to `wanted` by the seeded draw the in-memory route uses,
+/// so no key is likelier to be cut than another.
+fn kept_rows(
+    keys: &[Option<Key>],
+    scored: &BTreeSet<Key>,
+    wanted: usize,
+) -> Result<Vec<usize>, CoreError> {
+    let mut rows: Vec<usize> = (0..keys.len())
+        .filter(|&row| keys[row].as_ref().is_none_or(|key| !scored.contains(key)))
+        .collect();
+    rows.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    if rows.len() <= wanted {
+        return Ok(rows);
+    }
+    let mut offsets = sdm_engine::tabular::sample_offsets(rows.len(), wanted)
+        .map_err(|_| internal("the context cut exceeds its rows"))?;
+    offsets.sort_unstable();
+    Ok(offsets.into_iter().map(|at| rows[at]).collect())
+}
+
+fn attached(asker: &Asker, batch: RecordBatch) -> Result<AttachmentId, CoreError> {
+    asker.attach(Attachment::Arrow(ArrowData::new(
+        batch.schema(),
+        vec![batch],
+    )))
+}
+
+async fn gather(
+    asker: &Asker,
+    held: sdm_contract::ops::HeldSchema,
+    call: TabularSourceCall,
+    scored: Option<ArrowData>,
+    facts: HostFacts,
+    zones: Arc<dyn sdm_engine::time::Zones>,
+) -> Result<TabularSourceRows, CoreError> {
+    let (table, key, target) = asked_table(asker, held, &call.query, &facts, &*zones).await?;
+    let requested = call
+        .num_context_samples
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|_| refused("context sample count is invalid"))?;
+    let key_type = table
+        .column(&key)
+        .ok_or_else(|| internal("the entity column is absent"))?
+        .received
+        .to_arrow();
+    let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    let asked = scored
+        .as_ref()
+        .map(|data| asked_keys(data, &key_type))
+        .transpose()?
+        .filter(|keys| !keys.is_empty());
+    let looked = match &asked {
+        Some(asked) => {
+            let read = if call.supplied {
+                table.ordered(&BTreeSet::from([key.clone(), target.clone()]))
+            } else {
+                columns.clone()
+            };
+            Some(looked_up(asker, &table, &key, read, asked).await?)
+        }
+        None => None,
+    };
+    let mut scored_keys = BTreeSet::new();
+    let mut labelled = 0u64;
+    let mut scored_rows = None;
+    if let (Some(asked), Some(looked)) = (&asked, looked) {
+        if !call.supplied {
+            let found: BTreeSet<usize> = looked.positions.iter().copied().collect();
+            let missing: Vec<u64> = (0..asked.len())
+                .filter(|at| !found.contains(at))
+                .map(|at| at as u64)
+                .collect();
+            if !missing.is_empty() {
+                return Ok(TabularSourceRows::Missing { positions: missing });
+            }
+        }
+        if !looked.repeated.is_empty() {
+            return Ok(TabularSourceRows::Repeated {
+                positions: looked.repeated,
+            });
+        }
+        let found = crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?;
+        let known = named(&looked.rows, &target)?.logical_nulls();
+        for (row, found) in found.into_iter().enumerate() {
+            let Some(found) = found else { continue };
+            if scored_keys.insert(found) && known.as_ref().is_none_or(|nulls| nulls.is_valid(row)) {
+                labelled += 1;
+            }
+        }
+        if !call.supplied {
+            let mut order: Vec<usize> = (0..looked.positions.len()).collect();
+            order.sort_by_key(|&row| looked.positions[row]);
+            scored_rows = Some(projected(&take_batch(&looked.rows, &order)?, &columns)?);
+        }
+    }
+    let filters = vec![Filter::NotNull {
+        column: target.clone(),
+    }];
+    let known = row_count(
+        &ask(
+            asker,
+            DataRequest::CountRows {
+                table: table.source.clone(),
+                filters: filters.clone(),
+            },
+        )
+        .await?,
+    )?;
+    let population = usize::try_from(known.saturating_sub(labelled))
+        .map_err(|_| refused("the table holds more rows than this platform counts"))?;
+    let decision = sdm_engine::tabular::context_decision(
+        population,
+        requested,
+        sdm_request::predict::CONTEXT_ROWS_DEFAULT,
+    )
+    .map_err(|_| refused("context sample count is invalid"))?;
+    let wanted = decision.wanted.min(population);
+    let n = (wanted as u64).saturating_add(labelled).max(1);
+    let sized = asker.capabilities()?.sample_rows;
+    let mut rows = sized.then_some(known.max(1));
+    let mut redraws = 0;
+    let drawn = loop {
+        let answer = one_batch(
+            &ask(
+                asker,
+                DataRequest::SampleEntities {
+                    table: table.source.clone(),
+                    key: vec![key.clone()],
+                    n,
+                    seed: seed_scalar(&Seed::from(DEFAULT_SEED))?,
+                    columns: columns.clone(),
+                    filters: filters.clone(),
+                    key_dtype: asker
+                        .samples_by_key_dtype()
+                        .then(|| table.column(&key).map(|c| c.dtype))
+                        .flatten(),
+                    rows,
+                },
+            )
+            .await?,
+        )?;
+        let short = (answer.num_rows() as u64) < n.min(known);
+        match rows {
+            Some(sizing) if short && redraws < REDRAWS => {
+                rows = Some((sizing / 4).max(1));
+                redraws += 1;
+            }
+            _ => break answer,
+        }
+    };
+    let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+    let context = take_batch(&drawn, &kept_rows(&keys, &scored_keys, wanted)?)?;
+    Ok(TabularSourceRows::Rows {
+        context: attached(asker, projected(&context, &columns)?)?,
+        scored: scored_rows.map(|rows| attached(asker, rows)).transpose()?,
+        population: population as u64,
+        wanted: wanted as u64,
+        reduced: decision.reduced,
+        default_reduction: decision.advise_default_reduction,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(values: std::ops::Range<i64>) -> Vec<Option<Key>> {
+        let array: ArrayRef = Arc::new(arrow_array::Int64Array::from_iter_values(values));
+        keys::read(&array).unwrap()
+    }
+
+    #[test]
+    fn the_cut_back_to_the_context_size_is_no_prefix_of_the_keys() {
+        let drawn = keys(0..10);
+        let kept = kept_rows(&drawn, &BTreeSet::new(), 3).unwrap();
+        assert_eq!(kept, vec![1, 5, 8]);
+        assert_ne!(kept, vec![0, 1, 2]);
+        assert_eq!(kept, kept_rows(&drawn, &BTreeSet::new(), 3).unwrap());
+    }
+
+    #[test]
+    fn scored_keys_are_dropped_before_the_cut_and_rows_come_in_key_order() {
+        let mut drawn = keys(0..6);
+        drawn.reverse();
+        drawn.push(None);
+        let scored: BTreeSet<Key> = keys(4..6).into_iter().flatten().collect();
+        let kept = kept_rows(&drawn, &scored, 10).unwrap();
+        assert_eq!(kept, vec![6, 5, 4, 3, 2]);
+    }
+}

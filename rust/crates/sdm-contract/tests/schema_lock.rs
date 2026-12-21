@@ -432,6 +432,8 @@ const JSON: &[(&str, &str)] = &[
     ("Operation/labels_frames.input", "Labels.input"),
     ("Operation/labels_source.input", "Labels.input"),
     ("Operation/labels_source.schema", "Materialize.schema"),
+    ("Operation/tabular_source.input", "TabularSource.input"),
+    ("Operation/tabular_source.schema", "Materialize.schema"),
     ("Operation/read_result_items.input", "ReadResultItems.input"),
     ("Operation/merge_results.input", "MergeResults.input"),
     ("Operation/describe_frame_tables.names", "FrameTables.names"),
@@ -994,6 +996,7 @@ const OTHER: &[(&str, &str)] = &[
     ("ModelOutcome/response.body", "the endpoint's bytes"),
     ("ModelAnswer.detail", "the endpoint's or its SDK's text"),
     ("Operation/materialize.indices", "Arrow, with its schema"),
+    ("Operation/tabular_source.scored", "Arrow, with its schema"),
     ("FetchOutcome/data.data", "Arrow, with its schema"),
     ("KeySet.attachment", "Arrow, with its schema"),
     (
@@ -1001,6 +1004,8 @@ const OTHER: &[(&str, &str)] = &[
         "Arrow, with its schema: the request's key sets",
     ),
     ("OperationResult/predict.result", "Arrow, with its schema"),
+    ("OperationResult/rows.context", "Arrow, with its schema"),
+    ("OperationResult/rows.scored", "Arrow, with its schema"),
     ("AnsweredParts.result", "Arrow, with its schema"),
 ];
 
