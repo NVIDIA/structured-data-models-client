@@ -483,10 +483,16 @@ impl DerivedTime {
             past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
             past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
         };
-        let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+        let raw = asker.fetch_within(request.clone(), budget(0))?;
+        let mut scan = self.page_mode().pages(raw);
         let mut rows = 0u64;
         let mut context = sdm_engine::time::text::ColumnContext::default();
-        while let Some(reply) = self.page_mode().read(&mut scan, budget(rows)).await {
+        loop {
+            let mut allowance = budget(rows);
+            let Some(reply) = scan.read(&mut allowance).await else {
+                break;
+            };
+            let buffered = limits.max_bytes - allowance.bytes;
             let data = crate::describe::data(reply, request.name())?;
             let batches = if data.batches.len() > 1 && !self.derived.steps.is_empty() {
                 vec![one_batch(&data)?]
@@ -497,7 +503,10 @@ impl DerivedTime {
                 rows = rows.saturating_add(batch.num_rows() as u64);
                 let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
                 let values = self
-                    .raw_values(&asker.with_retained_memory(retained), &batch)
+                    .raw_values(
+                        &asker.with_retained_memory(retained.saturating_add(buffered)),
+                        &batch,
+                    )
                     .await?;
                 let text = values
                     .as_string_opt::<i32>()

@@ -14,9 +14,17 @@ import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
-from generated_sources import InMemorySource
+from customer_journeys import ANCHOR
+from generated_sources import InMemorySource, arrow
+from linked_dates import linked_data, query
 
-from sdm_client import DuckDBSource, PredictiveQuery, Relationship, Schema
+from sdm_client import (
+    DuckDBSource,
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    StructuredDataError,
+)
 from sdm_client import provider as p
 
 
@@ -164,11 +172,17 @@ def test_sql_derived_clocks_keep_the_same_historical_rows() -> None:
     assert rows['instance_id'].nunique() == 1
 
 
+def linked_labels(schema: Schema, hops: int = 1) -> pd.DataFrame:
+    return (
+        PredictiveQuery(query(hops), schema)
+        .labels(24, anchor_time=ANCHOR, random_seed=2)
+        .set_index('ENTITY')
+        .sort_index()
+    )
+
+
 @pytest.mark.parametrize('hops,text', [(1, False), (2, True)])
 def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
-    from generated_sources import arrow
-    from test_linked_dates import ANCHOR, linked_data, query
-
     data, options = linked_data(hops)
     sales = data['Sales']
     sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
@@ -176,22 +190,14 @@ def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
     if text:
         data['Dates']['Date'] = data['Dates']['Date'].astype(str)
 
-    def labels(schema: Schema) -> pd.DataFrame:
-        return (
-            PredictiveQuery(query(hops), schema)
-            .labels(24, anchor_time=ANCHOR, random_seed=2)
-            .set_index('ENTITY')
-            .sort_index()
-        )
-
     source = PagedClockSource(
         {name: arrow(table) for name, table in data.items()}, extra=True
     )
     schema = Schema.from_source(source, **options)
     source.reads.clear()
-    actual = labels(schema)
+    actual = linked_labels(schema, hops)
     pd.testing.assert_frame_equal(
-        actual, labels(Schema.from_data(data, **options))
+        actual, linked_labels(Schema.from_data(data, **options), hops)
     )
     scans = [r.table.table for r in source.reads if isinstance(r, p.Scan)]
     for parent in ('Dates', 'DateReferences')[:hops]:
@@ -199,4 +205,35 @@ def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
 
     # The same lookup must still stream when the full key set cannot fit.
     source.max_bytes = 48_000
-    pd.testing.assert_frame_equal(labels(schema), actual)
+    pd.testing.assert_frame_equal(linked_labels(schema, hops), actual)
+
+
+def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:
+    class UnevenPages(PagedClockSource):
+        def answer(self, request: Any, expected: Any) -> Any:
+            reply = super().answer(request, expected)
+            if (
+                not isinstance(request, p.Scan)
+                or request.table.table != 'Sales'
+            ):
+                return reply
+            table = reply.read_all()
+            return pa.RecordBatchReader.from_batches(
+                table.schema,
+                [
+                    *table.slice(0, 16).combine_chunks().to_batches(),
+                    *table.slice(16).combine_chunks().to_batches(),
+                ],
+            )
+
+    data, options = linked_data()
+    data['Sales']['OrderDateKey'] = 110
+    source = UnevenPages({n: arrow(t) for n, t in data.items()}, extra=True)
+    schema = Schema.from_source(source, **options)
+    source.max_bytes = 68_000
+    pd.testing.assert_frame_equal(
+        linked_labels(schema), linked_labels(Schema.from_data(data, **options))
+    )
+    source.max_bytes = 64_000
+    with pytest.raises(StructuredDataError, match='max_bytes'):
+        linked_labels(schema)
