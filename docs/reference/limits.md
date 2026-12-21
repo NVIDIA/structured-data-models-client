@@ -11,6 +11,8 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 
 In a forecast, lag *k* of step *s* is the one period that ends *k* × *s* periods before the prediction date, counting lags from 0. Step 1 reads consecutive periods. Step 2 of a weekly forecast with three lags reads the weeks ending 0, 14 and 28 days before the prediction date, so a later step skips periods between its lags. No lag reaches past the prediction date.
 
+With a window in months, a prediction date on the 29th, 30th or 31st can move a lag's period up to three days early, since the lags are counted back through shorter months. Which periods move depends on the number of lags. A date up to the 28th is exact.
+
 ## Defaults
 
 | Setting | Model | Default | Larger values |
