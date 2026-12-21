@@ -449,10 +449,10 @@ Scan(
         parts=('__kumo_members_...',),
         membership=Membership(
             summed=Relation(('orders',)),
-            key='order_id',
+            key_columns=('order_id',),
             parts=(
                 MembershipPart(
-                    steps=(MembershipStep(from_='user_id', table=Relation(('users',)), to='id'),),
+                    steps=(MembershipStep(from_columns=('user_id',), table=Relation(('users',)), to_columns=('id',)),),
                     column='segment',
                 ),
                 MembershipPart(steps=(), column='channel'),
@@ -465,23 +465,27 @@ Scan(
 )
 ```
 
-- `summed` is the table the query aggregates, and `key` is its key.
+- `summed` is the table the query aggregates. Read it as any relation, its `derived_time` included.
+- `key_columns` names the columns of its key, in order. For a key of one column, `key` gives that column.
 - Each `MembershipPart` is one part of the group: follow its `steps` from a summed row, then read its `column`. A part on the summed table itself has no steps.
 - Parts whose steps begin with the same step take it together and read their values on the same rows of it, paired row by row. Parts that share no first step combine every value with every value.
-- A `MembershipStep` goes from the rows so far to the rows of its `table` whose `to` column equals their `from_` column. It goes up a link or down one alike.
+- A `MembershipStep` goes from the rows so far to the rows of its `table` whose `to_columns` equal their `from_columns`, column by column in order. It goes up a link or down one alike. For a link of one column, `from_` and `to` give its two columns.
 - `time` is the summed table's time column, where it has one.
 - `columns` names the answer's columns, in order.
+
+A key or a link of several columns is sent only to a source declaring `group_member_paths` ([below](#groups-across-tables-read-in-full-by-the-source)).
+`key`, `from_` and `to` raise a `ValueError` for several columns.
 
 The answer has one row for each summed row and each combination of part values it reaches, each row once:
 
 | Column | Type | Holds |
 |---|---|---|
-| The first, here `__kumo_member_row` | The key's own | The summed row's key |
+| The first, one per key column, here `__kumo_member_row` | The key column's own | The summed row's key |
 | One per part, here `segment` and `channel` | The part column's own | The part's value |
 | The last, where `time` is given, here `placed` | The time column's own | The summed row's time, as stored |
 
-Each step is an inner join: a null link, or a link naming no row, reaches nothing.
-Leave out a summed row with a null key or, where `time` is given, a null date, and a combination with a null part value.
+Each step is an inner join: a null in a link's column, or a link naming no row, reaches nothing.
+Leave out a summed row with a null in a key column or, where `time` is given, a null date, and a combination with a null part value.
 Then answer the scan as any other.
 
 Paired parts, as an example: if a link table `sale_promotions` holds two rows for sale 1, `(promotion 1, web)` and `(promotion 2, app)`, the parts `sale_promotions.promotion_id` and `sale_promotions.channel` give sale 1 the rows `(1, 1, web)` and `(1, 2, app)`.
@@ -572,8 +576,8 @@ It declares `group_member_reads` beside `group_memberships` and `grouped_relatio
 On the full route the source reads the membership relation as a table of the rows above, and answers each read of it as it answers a table's:
 
 - The table of groups is one `scan` of a `Grouped` whose one side is the membership relation, its rows the members. Its columns are the parts, `__kumo_rows` and `__kumo_first`. Answer one row per combination, with how many membership rows hold it and their earliest date.
-- The rows of given groups come as `neighbors` keyed by the group's columns, and the rows of given summed rows as `neighbors` keyed by `__kumo_member_row`. Each carries its window, `per_seed` and order, as for a dated table.
-- A `lookup` is keyed by `__kumo_member_row` and the group's columns. Answer it as a `lookup` of a table.
+- The rows of given groups come as `neighbors` keyed by the group's columns, and the rows of given summed rows as `neighbors` keyed by the summed row's key columns, here `__kumo_member_row`. Each carries its window, `per_seed` and order, as for a dated table.
+- A `lookup` is keyed by the summed row's key columns and the group's columns. Answer it as a `lookup` of a table.
 - A `scan` of the membership rows with no seeds is never sent.
 
 For example, a shop of sales, customers and promotions, grouped by `(customers.gender, sale_promotions.promotion_id)`:
@@ -598,6 +602,13 @@ A part that is a time stored as text keeps the route above too.
 A source that declares only `group_memberships` keeps the route above: one `scan` of the membership rows, which the client holds.
 The built-in DuckDB, SQLite, Postgres, Databricks and Snowflake sources all declare `group_member_reads`.
 
+A summed table keyed by several columns, or a path up a link of several columns, takes this route only where the source also declares `group_member_paths`.
+The source is then sent such a key or link by its columns: `key_columns`, `from_columns` and `to_columns` hold several names.
+The answer has one column for each key column, named by `columns` in order.
+A path down a link of several columns is not sent: the client builds the rows from its own reads.
+A source that does not declare `group_member_paths` is never sent several columns, and the client builds such rows from its own reads, with the same labels.
+No built-in source declares `group_member_paths`.
+
 ### Fields not sent today
 
 `Grouped.cutoff`, `Grouped.stored` and `Relation.mask` are part of the request types, but the client does not send them today.
@@ -609,9 +620,10 @@ A source declaring `grouped_relations` honours them where they are sent:
 ### In Java
 
 A Java source gets the same requests as records of `DataRequest`: `Grouped`, `GroupedSide`, `GroupedPart`, `Masked`, `Membership`, `MembershipPart` and `MembershipStep`.
-Their fields have the same names in camel case, such as `binaryOrder`, and `MembershipStep`'s `from_` is `from()`.
+Their fields have the same names in camel case, such as `binaryOrder` and `keyColumns`, and `MembershipStep`'s `from_` is `from()`.
+`Membership.key()`, `MembershipStep.from()` and `to()` throw an `IllegalStateException` for several columns.
 `Relation.group()`, `mask()` and `membership()`, `Grouped.stored()` and `Membership.time()` are `Optional`, and `Grouped.cutoff()` is an `OptionalLong`.
-A source declares the capabilities with `Capabilities.builder().groupedRelations(true)`, `.groupedParts(true)`, `.groupMemberships(true)` and `.groupMemberReads(true)`.
+A source declares the capabilities with `Capabilities.builder().groupedRelations(true)`, `.groupedParts(true)`, `.groupMemberships(true)`, `.groupMemberReads(true)` and `.groupMemberPaths(true)`.
 
 ## Describe answers
 
@@ -650,6 +662,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `grouped_parts` | `groupedParts` | With `grouped_relations`, the source also builds a table of groups of several columns (`Grouped.parts`) |
 | `group_memberships` | `groupMemberships` | The source builds the membership rows of a group across tables (`Relation.membership`) |
 | `group_member_reads` | `groupMemberReads` | With `group_memberships` and `grouped_relations`, the source answers every read of the membership rows, so the client never holds them |
+| `group_member_paths` | `groupMemberPaths` | With `group_member_reads`, the source also reads membership rows whose key, or a link a path goes up, has several columns |
 | `derived_times` | `derivedTimes` | The source computes a typed `DerivedTimeColumn`, including links and missing values |
 | `join_paths` | `joinPaths` | The source answers exact `PathTotals` for all hops and each seed's window |
 | `text_times` | `textTimes` | How the client reads a time stored as text |

@@ -9,6 +9,10 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 
 `query.materialize(..., lag_timesteps=3)` requests three historical target-feature columns. Preparation grows with the number of examples and lag columns, before any model call. Choose the history length needed for the task. Input, date-range and overflow validation remain in place, without a separate fixed lag-memory budget.
 
+In a forecast, lag *k* of step *s* is the one period that ends *k* × *s* periods before the prediction date, counting lags from 0. Step 1 reads consecutive periods. Step 2 of a weekly forecast with three lags reads the weeks ending 0, 14 and 28 days before the prediction date, so a later step skips periods between its lags. No lag reaches past the prediction date.
+
+With a window in months, a prediction date on the 29th, 30th or 31st can move a lag's period up to three days early, since the lags are counted back through shorter months. Which periods move depends on the number of lags. A date up to the 28th is exact.
+
 ## Defaults
 
 | Setting | Model | Default | Larger values |
@@ -67,6 +71,12 @@ A ranking accepts supplied candidates from a foreign key, an event channel or a 
 A group across tables, such as `FOR EACH (customers.gender, promotions.promotion_id)`, is read through its membership rows: one row for each summed row and each group it reaches.
 The client holds these rows in memory, whether it builds them or [the source does](data-providers.md#groups-across-tables), so memory grows with the summed rows and the groups each one reaches.
 A source that [reads them in full](data-providers.md#groups-across-tables-read-in-full-by-the-source) answers each read of these rows itself, and the client holds only the table of groups.
+The client builds and holds the rows itself for these groups:
+
+- A summed table keyed by several columns, or a path up a link of several columns, on a source that does not declare `group_member_paths`. No built-in source declares it.
+- A path down a link of several columns, on every source.
+- A summed table dated through a link, on SQLite.
+
 A forecast, `ASSUMING` and `ON` a later date of the summed table work with such a group.
 `ON` a linked table's date is refused where the summed table has a date of its own, as in any query.
 A `num_neighbors` entry written as an expression, such as `'1+1'`, is refused for such a group on every source, as in memory.

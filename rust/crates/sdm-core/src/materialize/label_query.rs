@@ -263,6 +263,7 @@ pub(crate) async fn extract(
             &graph,
             asker.capabilities()?,
             &inputs.description,
+            &folds,
         )?;
     }
     let served = value_tables.iter().any(|t| t.served);

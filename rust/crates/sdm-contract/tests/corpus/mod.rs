@@ -509,6 +509,7 @@ pub fn host() -> ProviderChoice {
         grouped_relations: false,
         group_memberships: false,
         group_member_reads: false,
+        group_member_paths: false,
         grouped_parts: false,
         derived_times: false,
         join_paths: false,

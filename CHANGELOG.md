@@ -40,7 +40,7 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–104 are internal matching-build
+- Native host/core contract versions 76–105 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
@@ -345,6 +345,8 @@ these packages. The three Python distributions share one version.
   The client reads the first time to place each group's first example and the count for the `VALUE_ENTITY` warning, and shows neither to the model.
   Declaring `grouped_parts` (Java `groupedParts`) as well, it is asked for a table of groups of several columns: `Grouped.parts` holds one `GroupedPart` (Java `DataRequest.GroupedPart`) per column.
   Declaring `group_memberships` (Java `groupMemberships`), it is asked for the rows of a group across tables as a `scan` of `Relation.membership`, a `Membership` of `MembershipPart` and `MembershipStep` values (Java `DataRequest.Membership`, `MembershipPart` and `MembershipStep`).
+  Declaring `group_member_paths` (Java `groupMemberPaths`) beside `group_member_reads`, it reads in full a group whose summed table is keyed by several columns, or whose path goes up a link of several columns.
+  `Membership.key_columns`, `MembershipStep.from_columns` and `to_columns` (Java `keyColumns()`, `fromColumns()` and `toColumns()`) hold such columns; `key`, `from_` and `to` give the one column of a key or link of one column.
   A source declaring none of these is read by scans, and the client builds the tables itself, with the same labels.
   `GroupedSide.members` marks the rows to count. `Grouped.cutoff`, `Grouped.stored`, `Masked` and `Relation.mask` stay in the request types, but the client sends none of them, so each group counts all its members.
   Java keeps the `Grouped` constructor without `parts` and the `Relation` constructor without `membership`.

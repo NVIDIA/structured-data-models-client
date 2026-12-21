@@ -175,6 +175,10 @@ forecast's every step walks back by the same step. The newest date does not
 move, so an entity or group first seen after it, later than the anchor less the
 window's end, gets no past example whatever the step.
 
+With `ASSUMING`, the newest past example is also dated the assumption's window
+before the prediction date. So no assumption reads a row after it. Where no
+past example is left, the request is refused as too restrictive.
+
 An explicit `context_anchor_time` is preserved if its window is complete and
 refused otherwise. In Python it may be a date as text, such as `'2024-06-01'`,
 read as `anchor_time` is. If no complete period exists, materialization stops. If

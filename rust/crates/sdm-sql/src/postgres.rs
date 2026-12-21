@@ -181,6 +181,7 @@ impl SqlDialect for Postgres {
             grouped_relations: true,
             group_memberships: true,
             group_member_reads: true,
+            group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
             join_paths: true,
@@ -1215,7 +1216,10 @@ fn member_column(relation: &Relation, column: &str) -> Option<(Relation, String)
     let membership = relation.membership.as_ref()?;
     let at = membership.columns.iter().position(|c| c == column)?;
     let (table, read) = if at == 0 {
-        (membership.summed.clone(), membership.key.clone())
+        (
+            membership.summed.clone(),
+            membership.key.single()?.to_owned(),
+        )
     } else if membership.time.is_some() && at == membership.columns.len() - 1 {
         (membership.summed.clone(), membership.time.clone()?)
     } else {

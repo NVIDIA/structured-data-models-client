@@ -4533,7 +4533,8 @@
           "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_answering_a_group_in_full_gives_the_shop_s_labels",
           "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_the_membership_rows_are_read_only_by_seeds_on_the_full_route",
           "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_building_the_table_of_combinations_gives_the_hand_counts",
-          "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_without_grouped_parts_is_never_sent_parts"
+          "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_without_grouped_parts_is_never_sent_parts",
+          "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py"
         ]
       },
       "gate": "local",
@@ -6469,7 +6470,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "e3591af9fecd39ca1206dee551b8dcb0a8dad83ddfd953041edb005ef5d17a5c",
+  "public_api_snapshot_sha256": "0537c2f86eda91ed6fa18e15c250852046793ce1e4a393ed448b9f41d2717a9b",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -9887,6 +9888,23 @@
           }
         ]
       },
+      "sdm_client.provider.Capabilities.group_member_paths": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_the_membership_paths_are_written_only_where_declared",
+            "behavior": "group_member_paths is written into the capabilities the core reads only where a source declares it, and read back as declared; a source that does not declare it sends what it sent before."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_group_over_lines_keyed_by_two_columns_is_served_alike",
+            "behavior": "A source declaring group_member_paths and derived_times is asked for the membership rows of order lines keyed by two columns and dated through their order, and gives the labels counted by hand, as frames and the same source declaring neither do."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_part_up_a_link_of_two_columns_is_served_alike",
+            "behavior": "Such a source is asked for the membership rows of a group whose path goes up a link of two columns, and gives the labels counted by hand, as frames and the same source declaring neither do."
+          }
+        ]
+      },
       "sdm_client.provider.Capabilities.grouped_parts": {
         "capability": "data-providers",
         "assertions": [
@@ -10044,6 +10062,36 @@
           {
             "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_building_the_membership_rows_gives_the_shop_s_labels",
             "behavior": "A source declaring group_memberships is asked once for the membership rows of a group across tables, builds them itself, and gives the labels counted by hand; the rows name the summed table, its key and date, and each part's steps and column."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_membership_is_read_and_written_back_as_the_core_writes_it",
+            "behavior": "A step the core sends is read with each side of its link as a tuple of its columns (from_columns, to_columns) and written back as the core wrote it: one column as its name, the bytes unchanged; several as a list."
+          }
+        ]
+      },
+      "sdm_client.provider.MembershipStep.from_": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_name_alone_is_one_column",
+            "behavior": "A link's side on the rows so far built from a name alone holds that one column in from_columns, and from_ gives it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_key_or_link_of_several_columns_is_read_from_its_columns",
+            "behavior": "from_ refuses a from_columns of several columns with a ValueError naming from_columns."
+          }
+        ]
+      },
+      "sdm_client.provider.MembershipStep.to": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_name_alone_is_one_column",
+            "behavior": "A link's side on the step's table built from a name alone holds that one column in to_columns, and to gives it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_key_or_link_of_several_columns_is_read_from_its_columns",
+            "behavior": "to refuses a to_columns of several columns with a ValueError naming to_columns."
           }
         ]
       },
@@ -10053,6 +10101,23 @@
           {
             "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_building_the_membership_rows_gives_the_shop_s_labels",
             "behavior": "A source declaring group_memberships is asked once for the membership rows of a group across tables, builds them itself, and gives the labels counted by hand; the rows name the summed table, its key and date, and each part's steps and column."
+          }
+        ]
+      },
+      "sdm_client.provider.Membership.key": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_name_alone_is_one_column",
+            "behavior": "A key built from a name alone holds that one column in key_columns, and key gives it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_key_or_link_of_several_columns_is_read_from_its_columns",
+            "behavior": "key refuses a key_columns of several columns with a ValueError naming key_columns."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_building_the_membership_rows_gives_the_shop_s_labels",
+            "behavior": "A source not declaring group_member_paths reads the summed table's one key column by key, as before."
           }
         ]
       },
@@ -10071,6 +10136,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_a_source_building_the_membership_rows_gives_the_shop_s_labels",
             "behavior": "A source declaring group_memberships is asked once for the membership rows of a group across tables, builds them itself, and gives the labels counted by hand; the rows name the summed table, its key and date, and each part's steps and column."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py::test_a_membership_is_read_and_written_back_as_the_core_writes_it",
+            "behavior": "A membership the core sends is read with its key as a tuple of its columns (key_columns) and written back as the core wrote it: one column as its name, the bytes unchanged; several as a list."
           }
         ]
       },
@@ -15052,12 +15121,12 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key. provider.Masked and Relation.mask are removed: the engine has no member filter any more. The provider API is the base's again, with additions: Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored are back as the base had them; Capabilities.group_memberships (last), Relation.membership (last) and Membership, MembershipPart and MembershipStep are new, for a source that builds a group across tables' membership rows. Grouped gains parts (last) and Capabilities grouped_parts (last), with the new GroupedPart, for a source that builds a table of groups of several columns. Capabilities gains group_member_reads (last), for a source that answers every read of a group across tables' membership rows, with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys: the table has no key."
+      "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key. provider.Masked and Relation.mask are removed: the engine has no member filter any more. The provider API is the base's again, with additions: Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored are back as the base had them; Capabilities.group_memberships (last), Relation.membership (last) and Membership, MembershipPart and MembershipStep are new, for a source that builds a group across tables' membership rows. Grouped gains parts (last) and Capabilities grouped_parts (last), with the new GroupedPart, for a source that builds a table of groups of several columns. Capabilities gains group_member_reads (last), for a source that answers every read of a group across tables' membership rows, with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys: the table has no key. Capabilities gains group_member_paths (last), for a source that reads membership rows whose key or link has several columns. Membership takes key_columns, and MembershipStep from_columns and to_columns, each a tuple of column names, in place of key, from_ and to; a name alone given for one is one column. key, from_ and to stay as properties giving the one column, and raise ValueError naming the tuple where there are several, as Java keyColumns, fromColumns and toColumns."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_inventory",
-      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest. Adds StructuredDataError.reason, the same attribute of each error subclass, ColumnMetadata.stype_inferred and TableMetadata.primary_key_inferred, each with an assertion; StructuredDataError gains an assertion of its own. Removes provider.Grouped.cutoff, provider.Grouped.stored and provider.GroupedSide.members: the table of groups holds only its key, and a source answers a grouped relation with its distinct values alone. Java: adds StructuredDataException.reason() and a constructor that takes the reason, MaterializeOptions.Builder.maxGroups, ColumnMetadata.stypeInferred and TableMetadata.primaryKeyInferred with a constructor each, each with an assertion; the old constructors stay. Schema.metadataReport marks where each type and key came from. Java: adds FromSourceOptions.Builder.timeColumns, Schema.withTimeColumns and Table.laterTimeColumns, each with an assertion in SeveralTimeColumnsTest; timeColumn and withTimeColumn keep declaring one. Removes provider.Masked and provider.Relation.mask: the engine has no member filter, and a condition on another column of the table after FOR EACH is refused, its count form suggested. Restores the base's records of provider.Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored, and adds Capabilities.group_memberships, Relation.membership, Membership, Membership.time, MembershipPart and MembershipStep, each with an assertion. Adds provider.GroupedPart, GroupedPart.binary_order, GroupedPart.floats, Grouped.parts and Capabilities.grouped_parts, each with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys, which then has no key, each with an assertion in test_a_schema_is_what_it_is_now.py."
+      "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest. Adds StructuredDataError.reason, the same attribute of each error subclass, ColumnMetadata.stype_inferred and TableMetadata.primary_key_inferred, each with an assertion; StructuredDataError gains an assertion of its own. Removes provider.Grouped.cutoff, provider.Grouped.stored and provider.GroupedSide.members: the table of groups holds only its key, and a source answers a grouped relation with its distinct values alone. Java: adds StructuredDataException.reason() and a constructor that takes the reason, MaterializeOptions.Builder.maxGroups, ColumnMetadata.stypeInferred and TableMetadata.primaryKeyInferred with a constructor each, each with an assertion; the old constructors stay. Schema.metadataReport marks where each type and key came from. Java: adds FromSourceOptions.Builder.timeColumns, Schema.withTimeColumns and Table.laterTimeColumns, each with an assertion in SeveralTimeColumnsTest; timeColumn and withTimeColumn keep declaring one. Removes provider.Masked and provider.Relation.mask: the engine has no member filter, and a condition on another column of the table after FOR EACH is refused, its count form suggested. Restores the base's records of provider.Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored, and adds Capabilities.group_memberships, Relation.membership, Membership, Membership.time, MembershipPart and MembershipStep, each with an assertion. Adds provider.GroupedPart, GroupedPart.binary_order, GroupedPart.floats, Grouped.parts and Capabilities.grouped_parts, each with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys, which then has no key, each with an assertion in test_a_schema_is_what_it_is_now.py. Capabilities.group_member_paths, Membership.key, MembershipStep.from_ and MembershipStep.to, each with an assertion; Membership and MembershipStep gain an assertion that key_columns, from_columns and to_columns are read and written back as the core writes them."
     },
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
@@ -15107,20 +15176,20 @@
     {
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/data-providers",
-      "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts. A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables in full; test_groups_across_tables.py checks its labels and that it reads the membership rows only by seeds and one grouped scan."
+      "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts. A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables in full; test_groups_across_tables.py checks its labels and that it reads the membership rows only by seeds and one grouped scan. A source declaring group_member_paths reads membership rows whose key or link has several columns; test_a_custom_source_serves_keyed_lines.py checks its labels match frames and the scan route, that no example reads an order placed after its date, and that a source not declaring it sends what it sent before."
     },
     {
-      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "base_commit": "87d2dc3652a30228620b1bb12e83883641a836ab",
       "record": "api_contracts/query-validation",
       "reason": "Check validation before materialization including paths, dates, assumptions, explicit IDs, ranking, forecasts and rejected queries."
     },
     {
-      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "base_commit": "87d2dc3652a30228620b1bb12e83883641a836ab",
       "record": "api_inventory",
       "reason": "Map both validate methods and their result fields to schema-only behavior tests."
     },
     {
-      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "base_commit": "87d2dc3652a30228620b1bb12e83883641a836ab",
       "record": "public_api_snapshot_sha256",
       "reason": "Expose the resolved query and its clauses through the new validation result without changing a released signature."
     }

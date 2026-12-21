@@ -215,6 +215,7 @@ public final class HostProviders {
     optional.put("grouped_relations", declared.groupedRelations());
     optional.put("group_memberships", declared.groupMemberships());
     optional.put("group_member_reads", declared.groupMemberReads());
+    optional.put("group_member_paths", declared.groupMemberPaths());
     optional.put("grouped_parts", declared.groupedParts());
     optional.put("derived_times", declared.derivedTimes());
     optional.put("join_paths", declared.joinPaths());
@@ -299,6 +300,7 @@ public final class HostProviders {
     builder.groupedRelations(Boolean.TRUE.equals(wire.get("grouped_relations")));
     builder.groupMemberships(Boolean.TRUE.equals(wire.get("group_memberships")));
     builder.groupMemberReads(Boolean.TRUE.equals(wire.get("group_member_reads")));
+    builder.groupMemberPaths(Boolean.TRUE.equals(wire.get("group_member_paths")));
     builder.groupedParts(Boolean.TRUE.equals(wire.get("grouped_parts")));
     builder.derivedTimes(Boolean.TRUE.equals(wire.get("derived_times")));
     builder.joinPaths(Boolean.TRUE.equals(wire.get("join_paths")));
@@ -642,13 +644,23 @@ public final class HostProviders {
         var steps = new ArrayList<DataRequest.MembershipStep>();
         for (Object each : (List<?>) part.getOrDefault("steps", List.of())) {
           var step = (Map<String,Object>) each;
-          steps.add(new DataRequest.MembershipStep((String) step.get("from"), relation(step.get("table"), keys),
-              (String) step.get("to")));
+          steps.add(new DataRequest.MembershipStep(columnsRead(step.get("from")), relation(step.get("table"), keys),
+              columnsRead(step.get("to"))));
         }
         parts.add(new DataRequest.MembershipPart(steps, (String) part.get("column")));
       }
-      return new DataRequest.Membership(relation(wire.get("summed"), keys), (String) wire.get("key"),
+      return new DataRequest.Membership(relation(wire.get("summed"), keys), columnsRead(wire.get("key")),
           Optional.ofNullable((String) wire.get("time")), parts, strings(wire.get("columns")));
+    }
+
+    /** A key's or a link's columns: one written as its name, several as a list of names. */
+    private static List<String> columnsRead(Object wire) {
+      return wire instanceof String name ? List.of(name) : strings(wire);
+    }
+
+    /** {@code columns} as the contract writes a key or a link: one as its name, several as a list. */
+    private static Object columnsWritten(List<String> columns) {
+      return columns.size() == 1 ? columns.get(0) : columns;
     }
 
     @SuppressWarnings("unchecked")
@@ -871,12 +883,17 @@ public final class HostProviders {
       });
       relation.membership().ifPresent(m -> {
         var membership = new LinkedHashMap<String,Object>();
-        membership.put("summed", write(m.summed(), sets)); membership.put("key", m.key());
+        membership.put("summed", write(m.summed(), sets)); membership.put("key", columnsWritten(m.keyColumns()));
         m.time().ifPresent(t -> membership.put("time", t));
         membership.put("parts", m.parts().stream().map(part -> {
           var out = new LinkedHashMap<String,Object>();
-          if (!part.steps().isEmpty()) out.put("steps", part.steps().stream().map(step -> Map.of(
-              "from", step.from(), "table", write(step.table(), sets), "to", step.to())).toList());
+          if (!part.steps().isEmpty()) out.put("steps", part.steps().stream().map(step -> {
+            var written = new LinkedHashMap<String,Object>();
+            written.put("from", columnsWritten(step.fromColumns()));
+            written.put("table", write(step.table(), sets));
+            written.put("to", columnsWritten(step.toColumns()));
+            return written;
+          }).toList());
           out.put("column", part.column());
           return out;
         }).toList());

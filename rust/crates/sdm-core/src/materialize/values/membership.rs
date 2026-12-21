@@ -24,7 +24,7 @@
 //! compares them ([`crate::subgraph::key_values`]).
 
 use super::*;
-use sdm_contract::data::{MembershipPart, MembershipStep};
+use sdm_contract::data::{Columns, MembershipPart, MembershipStep};
 use sdm_engine::keys::Key;
 
 /// The group's two tables added to `graph`, typed as the run reads their
@@ -184,12 +184,14 @@ pub(super) fn add(
 /// (by several parts where there are several), the relation can be
 /// written, no part is a time read from text, and the summed table and
 /// each table on the paths hold their keys once, as `description` counted
-/// them.
+/// them. A key or a link of several columns, of the run's `folds`, is
+/// named by its columns where the source reads such relations.
 pub(in crate::materialize) fn serve(
     tables: &mut [ValueTable],
     graph: &Graph,
     can: &sdm_contract::data::ProviderCapabilities,
     description: &sdm_contract::ops::SourceDescription,
+    folds: &[sdm_contract::graph::FoldedKey],
 ) -> Result<(), CoreError> {
     if !(can.group_memberships && can.group_member_reads && can.grouped_relations) {
         return Ok(());
@@ -211,6 +213,13 @@ pub(in crate::materialize) fn serve(
                 .paths
                 .iter()
                 .all(|path| path.tables().iter().all(|t| counted_once(t)));
+        if can.group_member_paths {
+            table.paths = folds
+                .iter()
+                .filter(|f| f.parts.len() > 1)
+                .cloned()
+                .collect();
+        }
         let readable = relation(graph, table, group, &table.parts)?.is_some_and(|(_, answer)| {
             table
                 .parts
@@ -218,6 +227,9 @@ pub(in crate::materialize) fn serve(
                 .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)))
         });
         table.served = once && readable;
+        if !table.served {
+            table.paths.clear();
+        }
     }
     Ok(())
 }
@@ -270,7 +282,16 @@ pub(in crate::materialize) fn member_folds(
                 parts,
             }
         };
-        let mut key = vec![names::MEMBER_ROW.to_owned()];
+        // The summed row's key as the relation names its columns: a key
+        // of several folded as the summed table folds it.
+        let membership = relation
+            .membership
+            .as_deref()
+            .ok_or_else(|| internal("a served group's relation is no membership"))?;
+        let mut key = membership.columns[..membership.key.names().len()].to_vec();
+        if key.len() > 1 {
+            folds.push(fold(names::MEMBER_ROW, key.clone()));
+        }
         key.extend(names.iter().cloned());
         folds.push(fold(names::MEMBER_KEY, key));
         if table.several() {
@@ -1118,8 +1139,9 @@ impl Membership<'_> {
 /// The group's membership relation, where the source can read one, and the
 /// table its rows are read as: the summed row's key, each part's value,
 /// named by `names`, and the summed row's date, each typed as its column.
-/// None where a key, a link or the date is one the run makes itself, which
-/// no source holds.
+/// A key, or a link walked up, of several columns is named by its columns
+/// where the source reads them ([`ValueTable::paths`]). None where a key,
+/// a link or the date is one the run makes itself, which no source holds.
 fn relation(
     graph: &Graph,
     table: &ValueTable,
@@ -1132,11 +1154,17 @@ fn relation(
             .ok_or_else(|| internal("a table of a group's path is not the graph's"))
     };
     let summed = at(&group.summed)?;
-    let Some(key) = summed
-        .primary_key
-        .clone()
-        .filter(|k| !names::is_reserved(k))
-    else {
+    let held = |on: &Table, column: &str| {
+        table.held(&on.name, column).filter(|columns| {
+            // A part the run reads as a time from text is folded as that
+            // time, not as the source holds it.
+            columns.len() == 1
+                || !columns
+                    .iter()
+                    .any(|c| on.column(c).is_some_and(read_as_times))
+        })
+    };
+    let Some(key) = summed.primary_key.as_deref().and_then(|k| held(summed, k)) else {
         return Ok(None);
     };
     let column = |table: &Table, name: &str, as_name: &str| {
@@ -1148,20 +1176,32 @@ fn relation(
             })
             .ok_or_else(|| internal("a column of a group's path is not its table's"))
     };
-    let mut columns = vec![column(summed, &key, names::MEMBER_ROW)?];
+    let mut columns = match key.as_slice() {
+        [one] => vec![column(summed, one, names::MEMBER_ROW)?],
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(at, part)| column(summed, part, &format!("{}_{at}", names::MEMBER_ROW)))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let mut parts = Vec::with_capacity(group.paths.len());
     for ((path, part), name) in group.paths.iter().zip(&table.columns).zip(names) {
         let tables = path.tables();
         let mut steps = Vec::with_capacity(path.steps.len());
-        for (step, next) in path.steps.iter().zip(&tables[1..]) {
+        for (step, (here, next)) in path.steps.iter().zip(tables.iter().zip(&tables[1..])) {
             let (from, to) = (link_column(step)?, reached_column(step)?);
-            if names::is_reserved(&from) || names::is_reserved(&to) {
+            let (Some(from), Some(to)) = (held(at(here)?, &from), held(at(next)?, &to)) else {
+                return Ok(None);
+            };
+            // A link of several columns walked down is counted by filters
+            // naming its folded columns, which the source does not hold.
+            if from.len() != to.len() || (from.len() > 1 && !step.up) {
                 return Ok(None);
             }
             steps.push(MembershipStep {
-                from,
+                from: Columns::of(from),
                 table: at(next)?.source.clone(),
-                to,
+                to: Columns::of(to),
             });
         }
         columns.push(column(at(&part.table)?, &part.column, name)?);
@@ -1195,7 +1235,7 @@ fn relation(
     let relation = Relation {
         membership: Some(Box::new(sdm_contract::data::Membership {
             summed: summed.source.clone(),
-            key,
+            key: Columns::of(key),
             time: time.map(|(read, _)| read),
             parts,
             columns: columns.iter().map(|c| c.name.clone()).collect(),

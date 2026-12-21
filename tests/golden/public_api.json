@@ -1001,6 +1001,7 @@
           "fallback",
           "fallback_text_order",
           "filters",
+          "group_member_paths",
           "group_member_reads",
           "group_memberships",
           "grouped_parts",
@@ -1026,7 +1027,7 @@
           "text_times"
         ],
         "public_methods": {},
-        "signature": "(optional: 'frozenset[OptionalRequest]' = frozenset(), max_keys_per_request: 'int | None' = None, sampling: 'Sampling' = <Sampling.SEEDED_STABLE: 'seeded_stable'>, max_seed: 'int' = 9223372036854775807, null_order: 'NullOrder | None' = <NullOrder.LAST: 'last'>, fallback: 'Fallback | None' = None, filters: 'frozenset[FilterKind]' = frozenset(), fallback_text_order: 'TextOrder | None' = None, text_times: 'TextTimes | None' = None, index_advice: 'IndexAdvice | None' = None, engine: 'str | None' = None, namespace: 'tuple[str, ...]' = (), ask_namespace_first: 'bool' = False, retry_upper_case_names: 'bool' = False, column_types_are_affinities: 'bool' = False, reread_tables_every_run: 'bool' = False, semantic_model: 'SemanticModel | None' = None, derived_relations: 'bool' = False, sample_by_row_count: 'bool' = False, sample_by_key_type: 'bool' = False, neighbor_lookback: 'bool' = False, keys_optional: 'bool' = False, key_enforcement: 'bool' = False, compares_stored_times: 'bool' = False, nan_is_missing: 'bool' = False, opaque_vendor: 'str | None' = None, grouped_relations: 'bool' = False, derived_times: 'bool' = False, join_paths: 'bool' = False, group_memberships: 'bool' = False, grouped_parts: 'bool' = False, group_member_reads: 'bool' = False) -> None"
+        "signature": "(optional: 'frozenset[OptionalRequest]' = frozenset(), max_keys_per_request: 'int | None' = None, sampling: 'Sampling' = <Sampling.SEEDED_STABLE: 'seeded_stable'>, max_seed: 'int' = 9223372036854775807, null_order: 'NullOrder | None' = <NullOrder.LAST: 'last'>, fallback: 'Fallback | None' = None, filters: 'frozenset[FilterKind]' = frozenset(), fallback_text_order: 'TextOrder | None' = None, text_times: 'TextTimes | None' = None, index_advice: 'IndexAdvice | None' = None, engine: 'str | None' = None, namespace: 'tuple[str, ...]' = (), ask_namespace_first: 'bool' = False, retry_upper_case_names: 'bool' = False, column_types_are_affinities: 'bool' = False, reread_tables_every_run: 'bool' = False, semantic_model: 'SemanticModel | None' = None, derived_relations: 'bool' = False, sample_by_row_count: 'bool' = False, sample_by_key_type: 'bool' = False, neighbor_lookback: 'bool' = False, keys_optional: 'bool' = False, key_enforcement: 'bool' = False, compares_stored_times: 'bool' = False, nan_is_missing: 'bool' = False, opaque_vendor: 'str | None' = None, grouped_relations: 'bool' = False, derived_times: 'bool' = False, join_paths: 'bool' = False, group_memberships: 'bool' = False, grouped_parts: 'bool' = False, group_member_reads: 'bool' = False, group_member_paths: 'bool' = False) -> None"
       },
       "ColumnRanges": {
         "bases": [
@@ -1345,10 +1346,11 @@
         "bases": [],
         "kind": "class",
         "public_attributes": [
+          "key",
           "time"
         ],
         "public_methods": {},
-        "signature": "(summed: 'Relation', key: 'str', parts: 'tuple[MembershipPart, ...]', columns: 'tuple[str, ...]', time: 'str | None' = None) -> None"
+        "signature": "(summed: 'Relation', key_columns: 'tuple[str, ...]', parts: 'tuple[MembershipPart, ...]', columns: 'tuple[str, ...]', time: 'str | None' = None) -> None"
       },
       "MembershipPart": {
         "bases": [],
@@ -1360,9 +1362,12 @@
       "MembershipStep": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "from_",
+          "to"
+        ],
         "public_methods": {},
-        "signature": "(from_: 'str', table: 'Relation', to: 'str') -> None"
+        "signature": "(from_columns: 'tuple[str, ...]', table: 'Relation', to_columns: 'tuple[str, ...]') -> None"
       },
       "NeighborLimit": {
         "kind": "Union"

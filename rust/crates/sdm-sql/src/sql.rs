@@ -28,8 +28,8 @@ use crate::plan::{
 use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
-    Filter, Grouped, KeySet, Masked, Membership, MembershipStep, OptionalRequest,
+    BATCH_COLUMN, Columns, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema,
+    FailureFacts, Filter, Grouped, KeySet, Masked, Membership, MembershipStep, OptionalRequest,
     ProviderCapabilities, ProviderError, Relation, RelationColumn, SEED_BATCH, TableColumn,
     TableKey, TieBreak, TieTerm, TimeReading, Window, refuse_derived, refuse_relation, refused,
     seed_key_columns,
@@ -1027,8 +1027,16 @@ pub(crate) fn members(
         "FROM {}",
         aliased(&from(d, request, "summed", &membership.summed)?, &summed)
     );
+    // A key or a link of several columns is asked only of a provider
+    // declaring it; no dialect here does.
+    let one = |columns: &Columns| -> Result<String, CoreError> {
+        columns
+            .single()
+            .map(str::to_owned)
+            .ok_or_else(|| unwritten(request, "a membership relation names several columns"))
+    };
     let named = |at: usize| d.identifier(&membership.columns[at]);
-    let key = format!("{summed}.{}", d.identifier(&membership.key));
+    let key = format!("{summed}.{}", d.identifier(&one(&membership.key)?));
     let mut selects = vec![format!("{key} AS {}", named(0))];
     let mut held = vec![format!("{key} IS NOT NULL")];
     // The joins each part's first steps made: a part whose first steps are
@@ -1046,8 +1054,8 @@ pub(crate) fn members(
             joined.push_str(&format!(
                 "\nJOIN {} ON {alias}.{} = {rows}.{}",
                 aliased(&from(d, request, "table", &link.table)?, &alias),
-                d.identifier(&link.to),
-                d.identifier(&link.from),
+                d.identifier(&one(&link.to)?),
+                d.identifier(&one(&link.from)?),
             ));
             walked.push((prefix, alias.clone()));
             rows = alias;

@@ -102,7 +102,8 @@ class GroupsAcrossTablesMoreTest {
   /** Each example of the payload's {@code half}: its instance, group as its parts' values ("F 1"), day and label. */
   record Example(Object instance, String group, String day, Double label) {}
 
-  static List<Example> examples(Map<String, Object> payload, String half) {
+  /** Each group the payload's {@code half} sends, by its example and key: its parts' values ("F 1"). */
+  static Map<List<Object>, String> shownGroups(Map<String, Object> payload, String half) {
     Map<List<Object>, String> groups = new LinkedHashMap<>();
     for (var row : related(payload, half, "__kumo_groups_")) {
       Object key = row.entrySet().stream()
@@ -111,6 +112,11 @@ class GroupsAcrossTablesMoreTest {
       groups.put(List.of(row.get("instance_id"), key), String.join(" ", row.entrySet().stream()
           .filter(e -> e.getKey().startsWith("__kumo_group_")).map(e -> String.valueOf(e.getValue())).toList()));
     }
+    return groups;
+  }
+
+  static List<Example> examples(Map<String, Object> payload, String half) {
+    Map<List<Object>, String> groups = shownGroups(payload, half);
     List<Example> out = new ArrayList<>();
     for (var row : PerValueEntitiesTest.rows((Map<String, Object>) ((Map<String, Object>) payload.get(half))
         .get("instance_table"))) {

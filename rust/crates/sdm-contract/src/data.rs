@@ -298,16 +298,19 @@ pub struct Relation {
 /// each once: every row of `summed` followed along each part's steps to the
 /// rows they reach, joined on equal values; a row with no `key`, a null or a
 /// link naming no row on a step, or a missing part value gives none. Its
-/// columns, named by `columns` in order: the summed row's `key`, each part's
-/// value, then, where `time` is given, the summed row's `time`, each as the
-/// source holds it.
+/// columns, named by `columns` in order: the summed row's `key`, one name
+/// for each of its columns, each part's value, then, where `time` is given,
+/// the summed row's `time`, each as the source holds it. A key of several
+/// columns is asked only of a provider declaring
+/// [`ProviderCapabilities::group_member_paths`]; a row missing any of them
+/// has no key.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct Membership {
     pub summed: Relation,
-    pub key: String,
+    pub key: Columns,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     pub parts: Vec<MembershipPart>,
@@ -329,15 +332,73 @@ pub struct MembershipPart {
 
 /// One step of a part's path ([`MembershipPart::steps`]): the rows of
 /// `table` whose `to` equals the column `from` of the rows so far, up a
-/// link or down it alike.
+/// link or down it alike. A link of several columns matches each column of
+/// `from` with the one at its place in `to`; asked only of a provider
+/// declaring [`ProviderCapabilities::group_member_paths`].
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct MembershipStep {
-    pub from: String,
+    pub from: Columns,
     pub table: Relation,
-    pub to: String,
+    pub to: Columns,
+}
+
+/// The columns of a key or a link, in order: one written as its name,
+/// several as a list of names.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(untagged)]
+pub enum Columns {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Columns {
+    /// `names`, one written as its name.
+    pub fn of(mut names: Vec<String>) -> Columns {
+        match names.len() {
+            1 => Columns::One(names.remove(0)),
+            _ => Columns::Several(names),
+        }
+    }
+
+    /// The names, in order.
+    pub fn names(&self) -> &[String] {
+        match self {
+            Columns::One(name) => std::slice::from_ref(name),
+            Columns::Several(names) => names,
+        }
+    }
+
+    /// The one column, where there is one.
+    pub fn single(&self) -> Option<&str> {
+        match self.names() {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for Columns {
+    fn from(name: &str) -> Columns {
+        Columns::One(name.to_owned())
+    }
+}
+
+impl From<String> for Columns {
+    fn from(name: String) -> Columns {
+        Columns::One(name)
+    }
+}
+
+/// One column equals its name.
+impl PartialEq<&str> for Columns {
+    fn eq(&self, name: &&str) -> bool {
+        self.single() == Some(*name)
+    }
 }
 
 /// A relation's derived time column ([`Relation::derived_time`]): `column`,
@@ -1877,6 +1938,12 @@ pub struct ProviderCapabilities {
     /// and the core holds the group's rows.
     #[serde(default, skip_serializing_if = "is_false")]
     pub group_member_reads: bool,
+    /// The provider reads membership relations whose key or link steps
+    /// name several columns, matched in order ([`Membership::key`],
+    /// [`MembershipStep`]). Left out, `false`: the core builds such
+    /// tables from its own reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group_member_paths: bool,
     /// The provider reads grouped relations of several columns
     /// ([`Grouped::parts`]) exactly. Left out, `false`: the core builds
     /// such tables itself and never asks the provider for one.

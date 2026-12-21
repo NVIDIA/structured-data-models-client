@@ -74,12 +74,29 @@ pub(super) struct ValueTable {
     /// Whether the source serves the group's membership table on every
     /// read, and groups it into the group's table ([`membership::serve`]).
     pub served: bool,
+    /// The run's keys and links of several columns, each with the columns
+    /// it folds, where the source serves the group naming those columns
+    /// ([`sdm_contract::data::ProviderCapabilities::group_member_paths`]).
+    pub paths: Vec<sdm_contract::graph::FoldedKey>,
 }
 
 impl ValueTable {
     /// Whether the table holds combinations of several columns.
     fn several(&self) -> bool {
         self.parts.len() > 1
+    }
+
+    /// The columns of `table` the source holds `column` as: itself, or the
+    /// columns the run folds into it ([`ValueTable::paths`]); none for
+    /// another column the run makes itself.
+    fn held(&self, table: &str, column: &str) -> Option<Vec<String>> {
+        if !names::is_reserved(column) {
+            return Some(vec![column.to_owned()]);
+        }
+        self.paths
+            .iter()
+            .find(|f| f.table == table && f.column == column)
+            .map(|f| f.parts.clone())
     }
 
     /// The table holding the columns; for a group across tables, the
@@ -141,6 +158,7 @@ pub(super) fn tables(
                 group
             }),
             served: false,
+            paths: Vec::new(),
         })
         .collect()
 }

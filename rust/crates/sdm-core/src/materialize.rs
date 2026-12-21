@@ -546,6 +546,10 @@ struct Asked {
     /// lags keep this far before the predictions' anchor, so no label reads
     /// a row past it.
     reach: Option<Offset>,
+    /// How far after its anchor the assumption (`ASSUMING`) reads rows: the
+    /// end of its windows merged. The context's latest date keeps this far
+    /// before the predictions' anchor too; the lags do not.
+    assumed: Option<Offset>,
     task: Task,
     /// The conditions that choose the examples, each over the entity's row
     /// and its windowed aggregations: the entity filter (`WHERE`), then
@@ -646,12 +650,18 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
         }
         (false, ..) => return Err(internal("a windowed target spans no window")),
     };
+    let assumed = query
+        .assuming
+        .as_ref()
+        .and_then(|condition| condition.range)
+        .map(|merged| Offset::of(merged.end, merged.unit));
     Ok(Asked {
         entity_table: entity.table.clone(),
         entity_column: entity.column.clone(),
         target,
         range,
         reach,
+        assumed,
         task,
         choosing,
     })
@@ -4903,6 +4913,7 @@ pub(crate) async fn one(
             &graph,
             asker.capabilities()?,
             &description,
+            &folds,
         )?;
     }
     let served = value_tables.iter().any(|t| t.served);
@@ -5341,6 +5352,7 @@ pub(crate) async fn one(
             &read_times,
             &bounded,
             asked.reach,
+            asked.assumed,
             anchor_time,
             &context_anchor,
             confirmed_coverage,
@@ -6932,7 +6944,8 @@ fn shared_anchor() -> CoreError {
 /// the anchor given, or the latest time of those tables; the context's
 /// anchor given (`context_anchor_time`), or the window's end
 /// (`end`, a temporal query's) before the anchor, by the calendar for
-/// months, a static query's being the anchor itself. Also the earliest
+/// months, a static query's being the anchor itself, and no later than the
+/// assumption's end (`assumed`) before it. Also the earliest
 /// time of those tables, where it was read. Confirmed recording coverage
 /// replaces observed event bounds when checking context completeness.
 #[allow(
@@ -6945,6 +6958,7 @@ async fn anchors_checked(
     read_times: &Times,
     bounded: &[&Table],
     end: Option<Offset>,
+    assumed: Option<Offset>,
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
     confirmed_coverage: bool,
@@ -6979,10 +6993,17 @@ async fn anchors_checked(
     let context_anchor = match context_given {
         AskedAnchor::Entity => return Err(shared_anchor()),
         AskedAnchor::At(at) => *at,
-        AskedAnchor::Absent => match end {
-            Some(end) => end.negated().add_to(anchor, "anchor_time")?,
-            None => anchor,
-        },
+        AskedAnchor::Absent => {
+            let target = match end {
+                Some(end) => end.negated().add_to(anchor, "anchor_time")?,
+                None => anchor,
+            };
+            // No assumption's window ends after the anchor either.
+            match assumed {
+                Some(assumed) => target.min(assumed.negated().add_to(anchor, "anchor_time")?),
+                None => target,
+            }
+        }
     };
     let bounds = match bounds {
         Some(bounds) => Some(bounds),
@@ -7060,14 +7081,20 @@ async fn anchors_checked(
                 [("context_anchor", context_anchor), ("anchor", anchor)],
             );
         };
+        // Whether a window ending `end` after the context's anchor ends
+        // after the predictions' anchor: the target's, or the assumption's.
+        let passes = |end: Option<Offset>| -> Result<bool, CoreError> {
+            Ok(match end {
+                Some(end) => reaches(end, context_anchor)? > i128::from(anchor),
+                None => false,
+            })
+        };
         if context_anchor > anchor {
             anchored(
                 Sentence::ContextAfterAnchor,
                 "the context's anchor time is after the predictions' anchor time",
             );
-        } else if let Some(end) = end
-            && reaches(end, context_anchor)? > i128::from(anchor)
-        {
+        } else if passes(end)? || passes(assumed)? {
             anchored(
                 Sentence::ContextLeaks,
                 "the context's window reaches past the predictions' anchor time",

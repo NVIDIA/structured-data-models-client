@@ -219,7 +219,7 @@ def test_the_client_writes_the_typed_relations_the_contract_takes() -> None:
         ('__kumo_members',),
         membership=p.Membership(
             summed=p.Relation(('sales',)),
-            key='sale_id',
+            key_columns=('sale_id',),
             parts=(
                 p.MembershipPart(
                     (

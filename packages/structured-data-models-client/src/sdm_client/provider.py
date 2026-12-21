@@ -400,6 +400,10 @@ class Capabilities:
             several parts, the core never holds the group's rows. Left out,
             the source is sent only the one ``scan`` of them
             ``group_memberships`` declares.
+        group_member_paths: Whether the source reads membership relations
+            whose key, or a link a step follows, has several columns
+            (:attr:`Membership.key_columns`, :class:`MembershipStep`). Left
+            out, the core builds such relations from its own reads.
         grouped_parts: Whether the source reads grouped relations of
             several columns exactly (:attr:`Grouped.parts`). Left out, the
             core builds such tables itself and never asks the source for
@@ -468,6 +472,7 @@ class Capabilities:
     group_memberships: bool = False
     grouped_parts: bool = False
     group_member_reads: bool = False
+    group_member_paths: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -517,6 +522,7 @@ class Capabilities:
             'grouped_relations',
             'group_memberships',
             'group_member_reads',
+            'group_member_paths',
             'grouped_parts',
             'derived_times',
             'join_paths',
@@ -763,12 +769,33 @@ class Masked:
 
 @dataclass(frozen=True)
 class MembershipStep:
-    """The rows of ``table`` whose ``to`` equals the column ``from_`` of the
-    rows so far, up a link or down it alike."""
+    """The rows of ``table`` whose ``to_columns`` equal the ``from_columns``
+    of the rows so far, column by column in order, up a link or down it
+    alike.
 
-    from_: str
+    A link of several columns is sent only to a source declaring
+    ``Capabilities.group_member_paths``. A name alone is one column.
+    """
+
+    from_columns: tuple[str, ...]
     table: Relation
-    to: str
+    to_columns: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'from_columns', _names(self.from_columns))
+        object.__setattr__(self, 'to_columns', _names(self.to_columns))
+
+    @property
+    def from_(self) -> str:
+        r"""The link's one column on the rows so far; a ``ValueError``
+        where it has several."""
+        return _only(self.from_columns, 'from_columns')
+
+    @property
+    def to(self) -> str:
+        r"""The link's one column on ``table``; a ``ValueError`` where it
+        has several."""
+        return _only(self.to_columns, 'to_columns')
 
 
 @dataclass(frozen=True)
@@ -789,22 +816,44 @@ class Membership:
     """The membership rows of a group across tables, each once.
 
     Every row of ``summed`` is followed along each part's steps to the rows
-    they reach, joined on equal values; a row with no ``key``, a null or a
-    link naming no row on a step, or a missing part value gives none.
-    ``columns`` names its columns in order: the summed row's ``key``, each
-    part's value, then, where ``time`` is given, the summed row's ``time``,
-    each as the source holds it.
+    they reach, joined on equal values; a row missing any of
+    ``key_columns``, a null or a link naming no row on a step, or a missing
+    part value gives none. ``columns`` names its columns in order: the
+    summed row's ``key_columns``, each part's value, then, where ``time`` is
+    given, the summed row's ``time``, each as the source holds it.
+    ``summed`` is read as any relation is, its derived time included.
+
+    A key of several columns is sent only to a source declaring
+    ``Capabilities.group_member_paths``. A name alone is one column.
     """
 
     summed: Relation
-    key: str
+    key_columns: tuple[str, ...]
     parts: tuple[MembershipPart, ...]
     columns: tuple[str, ...]
     time: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, 'key_columns', _names(self.key_columns))
         object.__setattr__(self, 'parts', tuple(self.parts))
         object.__setattr__(self, 'columns', tuple(self.columns))
+
+    @property
+    def key(self) -> str:
+        r"""The key's one column; a ``ValueError`` where it has several."""
+        return _only(self.key_columns, 'key_columns')
+
+
+def _names(given: str | Iterable[str]) -> tuple[str, ...]:
+    r"""The column names given; a name alone is one column."""
+    return (given,) if isinstance(given, str) else tuple(given)
+
+
+def _only(columns: tuple[str, ...], accessor: str) -> str:
+    r"""The one name of ``columns``; several are read from ``accessor``."""
+    if len(columns) != 1:
+        raise ValueError(f'{len(columns)} columns {columns}: read {accessor}')
+    return columns[0]
 
 
 class KeySet:

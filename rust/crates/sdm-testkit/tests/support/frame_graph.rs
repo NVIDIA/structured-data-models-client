@@ -197,6 +197,16 @@ pub fn materialized(
     ended(graph, call, indices, None)
 }
 
+/// [`materialized`], the call's option `values` given where they are.
+pub fn materialized_given(
+    graph: Attachment,
+    call: &Value,
+    indices: &RecordBatch,
+    values: Option<&Value>,
+) -> Result<(), CoreError> {
+    ended(graph, call, indices, values)
+}
+
 /// [`materialized`], the model options `values` given where they are.
 fn ended(
     graph: Attachment,

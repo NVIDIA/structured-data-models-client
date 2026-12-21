@@ -1017,13 +1017,21 @@ class FullSource(InMemorySource):
     from its own rows; and answers each read of them as of a table:
     `scan`, `neighbors`, `lookup`, `count_rows`, `sample_entities` and
     `time_bounds`. Where `nulls`, it also declares the `is_null`, `any_of`
-    and `all_of` filters. Every request it is sent is kept."""
+    and `all_of` filters. Where `paths`, it also declares
+    `group_member_paths` and `derived_times`: a key or a link of several
+    columns, matched in order, and a time read through links. Every request
+    it is sent is kept."""
 
     def __init__(
-        self, data: dict[str, pd.DataFrame], *, nulls: bool = True
+        self,
+        data: dict[str, pd.DataFrame],
+        *,
+        nulls: bool = True,
+        paths: bool = False,
     ) -> None:
         super().__init__({n: arrow(f) for n, f in data.items()})
         self.nulls = nulls
+        self.paths = paths
         self.requests: list[Any] = []
 
     def capabilities(self) -> p.Capabilities:
@@ -1044,6 +1052,8 @@ class FullSource(InMemorySource):
             group_member_reads=True,
             grouped_relations=True,
             grouped_parts=True,
+            group_member_paths=self.paths,
+            derived_times=self.paths,
         )
 
     def answer(self, request: Any, expected: Any) -> Any:
@@ -1070,12 +1080,36 @@ class FullSource(InMemorySource):
 
     def rows(self, relation: p.Relation) -> pa.Table:
         """The rows of `relation`: a group's membership rows, a table of
-        groups, or a table's own."""
+        groups, or a table's own, with the time it derives where it
+        derives one."""
         if relation.membership is not None:
             return self.members(relation.membership)
         if relation.group is not None:
             return self.grouped(relation.group)
-        return self.tables[relation.table]
+        rows = self.tables[relation.table]
+        if relation.derived_time is not None:
+            rows = self.dated(rows, relation.derived_time)
+        return rows
+
+    def dated(self, rows: pa.Table, time: p.DerivedTimeColumn) -> pa.Table:
+        """`rows` with `time.column` added: the time `time.read` holds on the
+        row each row's links lead to, none where a link is empty or names
+        no row."""
+        assert time.reading is p.TimeReading.TIME, time.reading
+        reached: list[dict[str, Any] | None] = rows.to_pylist()
+        last = rows
+        for step in time.steps:
+            last = self.tables[step.table.table]
+            first: dict[Any, dict[str, Any]] = {}
+            for row in last.to_pylist():
+                first.setdefault(row[step.key], row)
+            reached = [
+                None if row is None else first.get(row[step.link])
+                for row in reached
+            ]
+        values = [None if row is None else row[time.read] for row in reached]
+        kind = last.schema.field(time.read).type
+        return rows.append_column(time.column, pa.array(values, type=kind))
 
     def kept(self, rows: pa.Table, filters: Any) -> pa.Table:
         """The rows meeting every one of `filters`."""
@@ -1108,21 +1142,22 @@ class FullSource(InMemorySource):
         values its paths reach, and its date: parts whose next step is the
         same are read on the same rows of it. A row missing its key, any
         part or its date makes none."""
-        summed = self.tables[rows.summed.table]
+        summed = self.rows(rows.summed)
         parts = [
             (at, tuple(part.steps), part.column)
             for at, part in enumerate(rows.parts)
         ]
         found = set()
         for row in summed.to_pylist():
+            keyed = tuple(row[column] for column in rows.key_columns)
             dated = (row[rows.time],) if rows.time is not None else ()
-            if row[rows.key] is None or None in dated:
+            if None in keyed or None in dated:
                 continue
             for values in self.reached(row, parts):
                 ordered = tuple(values[at] for at, _, _ in parts)
                 if None not in ordered:
-                    found.add((row[rows.key], *ordered, *dated))
-        types = [summed.schema.field(rows.key).type]
+                    found.add((*keyed, *ordered, *dated))
+        types = [summed.schema.field(c).type for c in rows.key_columns]
         for _, steps, column in parts:
             last = self.tables[steps[-1].table.table] if steps else summed
             types.append(last.schema.field(column).type)
@@ -1145,23 +1180,27 @@ class FullSource(InMemorySource):
         inner join; parts of different next steps combine every value with
         every value."""
         here: dict[int, Any] = {}
-        onward: dict[tuple[str, str, str], list[tuple[int, tuple, str]]] = {}
+        onward: dict[
+            tuple[tuple[str, ...], str, tuple[str, ...]],
+            list[tuple[int, tuple, str]],
+        ] = {}
         for at, steps, column in parts:
             if not steps:
                 here[at] = row[column]
                 continue
             step = steps[0]
             onward.setdefault(
-                (step.from_, step.table.table, step.to), []
+                (step.from_columns, step.table.table, step.to_columns), []
             ).append((at, steps[1:], column))
         combinations = [here]
         for (from_, table, to), rest in onward.items():
-            if row[from_] is None:
+            linked = tuple(row[column] for column in from_)
+            if None in linked:
                 return []
             branch = [
                 found
                 for target in self.tables[table].to_pylist()
-                if target[to] == row[from_]
+                if tuple(target[column] for column in to) == linked
                 for found in self.reached(target, rest)
             ]
             combinations = [

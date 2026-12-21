@@ -1487,6 +1487,7 @@ mod tests {
                 &times,
                 &bounded,
                 asked.reach,
+                asked.assumed,
                 None,
                 &AskedAnchor::Absent,
                 false,

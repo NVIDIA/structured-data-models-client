@@ -239,6 +239,7 @@ def capabilities(declared: p.Capabilities) -> dict[str, Any]:
         'grouped_relations': declared.grouped_relations,
         'group_memberships': declared.group_memberships,
         'group_member_reads': declared.group_member_reads,
+        'group_member_paths': declared.group_member_paths,
         'grouped_parts': declared.grouped_parts,
         'derived_times': declared.derived_times,
         'join_paths': declared.join_paths,
@@ -308,6 +309,7 @@ def read_capabilities(wire: Mapping[str, Any]) -> p.Capabilities:
         grouped_relations=wire.get('grouped_relations') is True,
         group_memberships=wire.get('group_memberships') is True,
         group_member_reads=wire.get('group_member_reads') is True,
+        group_member_paths=wire.get('group_member_paths') is True,
         grouped_parts=wire.get('grouped_parts') is True,
         derived_times=wire.get('derived_times') is True,
         join_paths=wire.get('join_paths') is True,
@@ -581,12 +583,14 @@ def _membership(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Membership:
     them (the contract's ``Membership``)."""
     return p.Membership(
         summed=_relation(wire['summed'], keys),
-        key=wire['key'],
+        key_columns=_columns(wire['key']),
         parts=tuple(
             p.MembershipPart(
                 steps=tuple(
                     p.MembershipStep(
-                        step['from'], _relation(step['table'], keys), step['to']
+                        _columns(step['from']),
+                        _relation(step['table'], keys),
+                        _columns(step['to']),
                     )
                     for step in part.get('steps') or ()
                 ),
@@ -597,6 +601,18 @@ def _membership(wire: Mapping[str, Any], keys: _KeySetsRead) -> p.Membership:
         columns=tuple(wire['columns']),
         time=wire.get('time'),
     )
+
+
+def _columns(wire: str | list[str]) -> tuple[str, ...]:
+    r"""A key's or a link's columns, which the contract writes (its
+    ``Columns``) one as its name, several as a list."""
+    return (wire,) if isinstance(wire, str) else tuple(wire)
+
+
+def _write_columns(columns: tuple[str, ...]) -> str | list[str]:
+    r""":func:`_columns` written back: one as its name, several as a
+    list."""
+    return columns[0] if len(columns) == 1 else list(columns)
 
 
 def _derived_time(
@@ -925,7 +941,7 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
         membership = relation.membership
         rows: dict[str, Any] = {
             'summed': _write_relation(membership.summed, keys),
-            'key': membership.key,
+            'key': _write_columns(membership.key_columns),
         }
         if membership.time is not None:
             rows['time'] = membership.time
@@ -935,9 +951,9 @@ def _write_relation(relation: p.Relation, keys: _KeySets) -> dict[str, Any]:
                     {
                         'steps': [
                             {
-                                'from': step.from_,
+                                'from': _write_columns(step.from_columns),
                                 'table': _write_relation(step.table, keys),
-                                'to': step.to,
+                                'to': _write_columns(step.to_columns),
                             }
                             for step in part.steps
                         ]
