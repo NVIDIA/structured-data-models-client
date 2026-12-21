@@ -17,13 +17,13 @@ import numpy as np
 import pandas as pd
 import pytest
 from sdm_api.generated.tfm_api import PredictionItem
-from sdm_client import PredictionResult, Request
+from sdm_client import PredictionResult, Request, Schema
 
 REFERENCE = Path(__file__).parents[1] / 'skills/sdm-tabular/references/shap.md'
 
 
 @pytest.fixture
-def aligned_output():
+def shap_helpers():
     namespace = {}
     blocks = re.findall(
         r'^```python\n(.*?)^```',
@@ -33,7 +33,12 @@ def aligned_output():
     assert blocks, 'The reference must contain its executable alignment helper'
     for block in blocks:
         exec(compile(block, str(REFERENCE), 'exec'), namespace)
-    return namespace['aligned_output']
+    return namespace
+
+
+@pytest.fixture
+def aligned_output(shap_helpers):
+    return shap_helpers['aligned_output']
 
 
 @pytest.mark.parametrize('output', ['probability_malignant', 'prediction'])
@@ -145,3 +150,115 @@ def test_shap_with_sdk_containers_and_simulated_predictions(aligned_output):
     shap.plots.beeswarm(explanation, show=False)
     plt.close('all')
     assert len(calls) > 1
+
+
+def test_shared_dtype_preserves_fractional_query(shap_helpers):
+    shap = pytest.importorskip('shap')
+    background = pd.DataFrame({'value': [10, 20]})
+    rows = pd.DataFrame({'value': [15.75]})
+    bg, query, decode = shap_helpers['masking_inputs'](background, rows, [])
+    assert bg.dtype == query.dtype == np.dtype('float64')
+    observed = []
+
+    def score(masked):
+        values = decode(masked)['value'].to_numpy()
+        observed.extend(values)
+        return values
+
+    explanation = shap.Explainer(
+        score,
+        shap.maskers.Independent(bg),
+        algorithm='permutation',
+        seed=42,
+    )(query, max_evals=12)
+    assert 15.75 in observed
+    np.testing.assert_allclose(
+        explanation.base_values + explanation.values.sum(axis=1),
+        [15.75],
+        rtol=1e-8,
+        atol=1e-10,
+    )
+
+
+def test_categories_decode_and_supplied_schema_survives_masking(shap_helpers):
+    shap = pytest.importorskip('shap')
+    context = pd.DataFrame(
+        {
+            'city': ['north', 'south', 'north'],
+            'zip': [12345, 23456, 34567],
+            'amount': [10.0, 20.0, 30.0],
+            'churn': ['no', 'yes', 'no'],
+        }
+    )
+    schema = Schema.from_data({'customers': context})
+    schema['customers']['zip'].stype = 'categorical'
+    names = ['city', 'zip', 'amount']
+    background = context[names]
+    rows = pd.DataFrame(
+        {
+            'city': ['east'],
+            'zip': [45678],
+            'amount': [15.75],
+        }
+    )
+    bg, query, decode = shap_helpers['masking_inputs'](
+        background,
+        rows,
+        ['city', 'zip'],
+    )
+    pd.testing.assert_frame_equal(decode(query), rows)
+    observed = []
+
+    def score(masked):
+        frame = decode(masked)
+        request = Request(
+            context=context,
+            predict=frame,
+            target='churn',
+            task='classification',
+            schema=schema,
+            entity_table='customers',
+        )
+        assert request.schema['customers']['zip'].stype == 'categorical'
+        assert request.entity_table == 'customers'
+        assert frame['city'].isin(['north', 'south', 'east']).all()
+        assert frame['zip'].isin([12345, 23456, 34567, 45678]).all()
+        assert pd.api.types.is_integer_dtype(frame['zip'].dtype)
+        observed.extend(frame['city'])
+        return (
+            frame['city'].map({'north': 0.1, 'south': 0.2, 'east': 0.3})
+            + frame['amount'] / 1000
+        ).to_numpy()
+
+    explanation = shap.Explainer(
+        score,
+        shap.maskers.Independent(bg, max_samples=len(bg)),
+        algorithm='permutation',
+        seed=42,
+    )(query, max_evals=4 * (2 * len(names) + 1))
+    assert 'east' in observed
+    np.testing.assert_allclose(
+        explanation.base_values + explanation.values.sum(axis=1),
+        [0.31575],
+        rtol=1e-8,
+        atol=1e-10,
+    )
+
+
+def test_masking_rejects_lossy_integer_conversion(shap_helpers):
+    background = pd.DataFrame({'value': [2**53 + 1]})
+    rows = pd.DataFrame({'value': [15.75]})
+    with pytest.raises(ValueError, match='exact float64'):
+        shap_helpers['masking_inputs'](background, rows, [])
+
+
+def test_invalid_masked_category_code_is_refused(shap_helpers):
+    background = pd.DataFrame({'city': ['north', 'south']})
+    _, _, decode = shap_helpers['masking_inputs'](
+        background,
+        background.iloc[:1],
+        ['city'],
+    )
+    for code in (-1, 0.5, 2, np.nan):
+        with pytest.raises(ValueError, match='category code'):
+            decode(np.array([[code]]))

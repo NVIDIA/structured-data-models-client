@@ -56,13 +56,24 @@ return to the explanation section in [the skill](../SKILL.md).
 Write a complete wrapper and SHAP invocation in the requested script. Keep
 these steps together, inside the lifetime of the open client:
 
-1. Save a fixed ordered `feature_names` list. Begin with numerical features.
-   Reconstruct each input array as a DataFrame in that order and reset its
-   index. For mixed types, explicitly preserve the original dtypes and valid
-   categorical/date values; do not present the numerical recipe as universal.
-2. Build `Request(context=context, predict=to_score, target=target,
-   task=task)` for every masked batch. The prediction frame must omit the
-   target. The context must not contain the held-out query rows with answers.
+1. Save a fixed ordered `feature_names` list. Prepare background and query
+   together with `masking_inputs` below. Declare categorical columns from the
+   original schema, including numerical identifiers such as categorical ZIP
+   codes. Encode string categories before masking: `Independent` does not
+   accept raw strings. Decode masked arrays back to original category values
+   before scoring. Keep numerical values in a shared float64 representation,
+   not the background's integer dtype, which can truncate fractional queries.
+   This helper rejects missing values, dates, and integers outside its exact
+   range rather than silently converting them. Extend and test those cases
+   before using it for other data.
+2. Decode each masked array to `to_score`. Build
+   `Request(context=context, predict=to_score, target=target, task=task,
+   schema=original_schema, entity_table=entity_table)` for every masked batch
+   when the caller supplied a schema. Preserve the original entity-table name
+   and semantic types; inferring a replacement loses categorical overrides on
+   numerical columns. Omit `schema` only when none was supplied. The prediction
+   frame must omit the target. The context must not contain the held-out query
+   rows with answers.
 3. Call `client.predict(request, model=KumoTabular(), outputs=['probabilities'])`
    for classification, or request `['prediction']` for regression. Keep model
    and inference settings the same as for the original score.
@@ -71,12 +82,18 @@ these steps together, inside the lifetime of the open client:
    regression. Use the helper below to match every answer by `row_index` and
    return a finite one-dimensional float array in input order. Fail on missing
    or duplicate results, rather than plotting explanations of mismatched rows.
-5. Use `shap.maskers.Independent(background, max_samples=len(background))`,
-   then `shap.Explainer(wrapper, masker, algorithm='permutation', seed=42)`.
+5. Use `shap.maskers.Independent(mask_background,
+   max_samples=len(mask_background))` on the encoded background returned by
+   the helper, then
+   `shap.Explainer(wrapper, masker, algorithm='permutation', seed=42)`.
    With `p` features, start with a budget such as `max_evals=4 * (2 * p + 1)`
    per query row. This is an approximation budget, not proof of convergence.
-6. Call the explainer on the query feature frame while the client is still
-   open. Keep the resulting `shap.Explanation` for plots and checks.
+6. Call the explainer on `mask_rows`, not the original raw frame, while the
+   client is still open. Decode its input inside the wrapper. Keep the resulting
+   `shap.Explanation` for plots and checks. Supply the original feature names;
+   category codes are labels, not numerical magnitudes. For plots, show decoded
+   categories as display data and do not interpret a code's color as an ordered
+   measurement.
 
 A SHAP `batch_size` is not a cap on endpoint query rows. Multiple background
 rows can expand each batch, and some masking paths combine all masks into
@@ -87,12 +104,69 @@ wrapper's frame into requests within those limits, align each chunk's local
 This stateless recipe resends context each time; do not silently create a
 session or call `fit()` as though it trains an explanation model.
 
-This helper only aligns an already returned DataFrame. It makes no prediction,
-requires no endpoint, and contains no claimed model output:
+The following helpers prepare matching masking arrays and align an already
+returned DataFrame. Neither makes predictions or claims model output.
+Call `masking_inputs(background, rows, categorical_columns)` once, keeping
+`mask_background`, `mask_rows`, and `decode` for the wrapper. Encoding is shared
+across both inputs, so a query-only category keeps its identity. The context
+remains unencoded. Float64 exactly represents integers through `2**53`; larger
+integers need another explicitly tested representation, even if categorical.
+No raw category values or high-precision integers are silently rounded:
 
 ```python
 import numpy as np
 import pandas as pd
+
+
+def masking_inputs(background, rows, categorical_columns):
+    names = background.columns.tolist()
+    if names != rows.columns.tolist() or not names:
+        raise ValueError('Expected identical, nonempty feature columns')
+    if not set(categorical_columns) <= set(names):
+        raise ValueError('Unknown categorical column')
+    for source in (background, rows):
+        for name in names:
+            if pd.api.types.is_integer_dtype(source[name].dtype):
+                if any(abs(int(value)) > 2**53 for value in source[name].dropna()):
+                    raise ValueError('Integer exceeds exact float64 range')
+    combined = pd.concat([background, rows], ignore_index=True)
+    if len(background) == 0 or combined.isna().any().any():
+        raise ValueError('Expected nonempty background and no missing values')
+    encoded = combined.copy()
+    categories = {}
+    for name in names:
+        column = combined[name]
+        if pd.api.types.is_integer_dtype(column.dtype):
+            if any(abs(int(value)) > 2**53 for value in column):
+                raise ValueError('Integer exceeds exact float64 range')
+        if name in categorical_columns:
+            codes, labels = pd.factorize(column, sort=False)
+            categories[name] = labels
+            encoded[name] = codes.astype(float)
+        elif pd.api.types.is_numeric_dtype(column.dtype):
+            if pd.api.types.is_complex_dtype(column.dtype):
+                raise ValueError('Complex features need an explicit encoding')
+            encoded[name] = column.astype(float)
+        else:
+            raise ValueError('Declare categories or explicitly encode dates')
+    values = encoded.to_numpy(dtype=np.float64)
+    if not np.isfinite(values).all():
+        raise ValueError('Non-finite masking input')
+
+    def decode(masked):
+        frame = pd.DataFrame(masked, columns=names).reset_index(drop=True)
+        for name, labels in categories.items():
+            codes = frame[name].to_numpy(dtype=float)
+            if (not np.isfinite(codes).all()
+                    or not (codes == np.floor(codes)).all()
+                    or (codes < 0).any() or (codes >= len(labels)).any()):
+                raise ValueError('Invalid masked category code')
+            frame[name] = labels.take(codes.astype(int)).to_numpy()
+            frame[name] = frame[name].astype(combined[name].dtype)
+        return frame
+
+    split = len(background)
+    return values[:split], values[split:], decode
 
 
 def aligned_output(answers: pd.DataFrame, n_rows: int, output: str) -> np.ndarray:
