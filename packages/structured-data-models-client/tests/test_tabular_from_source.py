@@ -479,6 +479,104 @@ def test_the_context_is_filtered_and_reduced_where_the_rows_are(
     assert _posted(again) == _posted(there)
 
 
+NAN = (
+    'CREATE TABLE users AS SELECT i AS id, i % 7 AS age, '
+    "CASE WHEN i < 30 THEN 'nan'::DOUBLE ELSE i END AS label "
+    'FROM range(40) t(i)'
+)
+
+
+def _nan_in_a_stand_in(shop: Shop) -> Shop:
+    r"""The stand-in's users with a float column most rows hold a NaN in:
+    a SQL column, since the recorded description holds integers alone."""
+    shop.sql_column = (
+        'label',
+        "CASE WHEN user_id < 6 THEN CAST('nan' AS DOUBLE) ELSE age END",
+    )
+    shop.target = 'label'
+    return shop
+
+
+NANS: dict[str, tuple[Callable[[pytest.FixtureRequest, Path], Shop], int]] = {
+    'duckdb': (lambda request, tmp_path: _duckdb(NAN), 10),
+    'postgres': (lambda request, tmp_path: _postgres(request, _duck(NAN)), 10),
+    'databricks-sql': (
+        lambda request, tmp_path: _nan_in_a_stand_in(_databricks(spark=False)),
+        2,
+    ),
+    'snowflake': (
+        lambda request, tmp_path: _nan_in_a_stand_in(
+            _snowflake(snowpark=False)
+        ),
+        2,
+    ),
+    'own-source-comparing-nothing': (
+        lambda request, tmp_path: _own(
+            _duck(NAN), optional=_ANSWERED, filters=()
+        ),
+        10,
+    ),
+}
+
+
+@pytest.mark.parametrize('source', NANS)
+def test_a_float_target_holding_a_nan_is_no_label(
+    source: str,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    asked: list[tuple[dict[str, Any], int]],
+    statements: list[str],
+) -> None:
+    r"""SQLite is left out: it stores a NaN as NULL, which is no label."""
+    build, labelled = NANS[source]
+    shop = build(request, tmp_path)
+    shop.task = 'regression'
+    schema = shop.in_source()
+    fresh = (
+        shop.rows().head(1).drop(columns=[shop.key, 'label'], errors='ignore')
+    )
+    del asked[:], statements[:]
+    there = _ask(shop, schema, predict=fresh)
+    context = there.context.instance_table
+    assert len(context) == labelled
+    assert context[shop.target].notna().all()
+    finite = [
+        {
+            'filter': 'compare',
+            'column': shop.target,
+            'op': op,
+            'value': {'t': 'f64', 'v': value},
+        }
+        for op, value in (
+            ('ge', '-1.7976931348623157e308'),
+            ('le', '1.7976931348623157e308'),
+        )
+    ]
+    known = [{'filter': 'not_null', 'column': shop.target}]
+    if 'nothing' not in source:
+        known += finite
+    read = [
+        r for r, _ in asked if r['request'] in ('count_rows', 'sample_entities')
+    ]
+    assert [r['filters'] for r in read] == [known, known]
+    if statements:
+        quoted = '`label`' if 'databricks' in source else '"label"'
+        within = (
+            f'{quoted} IS NOT NULL AND {quoted} >= -1.7976931348623157e308 '
+            f'AND {quoted} <= 1.7976931348623157e308'
+        )
+        assert sum(within in text for text in statements) == 2, statements
+
+
+def test_an_index_asked_twice_is_scored_twice() -> None:
+    shop = _duckdb()
+    schema = shop.in_source()
+    there = _ask(shop, schema, indices=[1, 2, 1])
+    here = _ask(shop, shop.in_memory(schema), indices=[1, 2, 1])
+    assert list(there.predict.instance_table['id']) == [1, 2, 1]
+    assert _posted(there) == _posted(here)
+
+
 def _column(values: list[Any], kind: str | None) -> pa.Array:
     r"""A fixture column as the Arrow type the fixture names for it."""
     if kind is None:

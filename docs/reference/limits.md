@@ -52,6 +52,12 @@ Name the model, because a schema over a source goes to the relational model othe
 
 The source answers three requests: a lookup of the rows to score by key, one count of the rows that have a target, and one sample of those rows for the context.
 Rows without a target are filtered out by the source, and the sample is reduced there.
+A row has a target when the target is not null and, for a float column, is a finite number.
+A NaN is no target, as in rows read into memory, so the count and the sample carry `target >= -1.7976931348623157e308 AND target <= 1.7976931348623157e308` beside `IS NOT NULL` for a float target.
+The count is therefore the number of rows the context can draw from, less the scored rows that have a target.
+An infinite target is left out the same way, where `Schema.from_data` refuses the request.
+SQLite stores a NaN as NULL, so `IS NOT NULL` already leaves it out.
+A source of your own that takes no `Compare` filter is sent `IS NOT NULL` alone. Its count then includes NaN rows, the rows drawn that hold a NaN are dropped, and the context can come back smaller than asked.
 A source of your own that declares none of the three is answered from its scans, within its `Capabilities.fallback`, and refused with `UNSUPPORTED_REQUEST` past it.
 
 The rows returned for a context of `size` rows:

@@ -354,6 +354,22 @@ class TabularSourceTest {
   }
 
   @Test
+  void aFloatTargetHoldingANanIsNoLabel() throws Exception {
+    try (Connection connection = users("duckdb")) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("ALTER TABLE users ADD COLUMN score DOUBLE");
+        statement.execute(
+            "UPDATE users SET score = CASE WHEN user_id < 6 THEN 'nan'::DOUBLE ELSE age END");
+      }
+      Request request =
+          PredictiveQuery.parse("PREDICT users.score FOR EACH users.user_id")
+              .materialize(
+                  inSource(DuckDbSource.of(connection)), tabular().indices(7L).build());
+      assertEquals(1, request.contextRows());
+    }
+  }
+
+  @Test
   void anIndexAskedTwiceIsScoredTwiceAsItsRowsInMemoryAre() throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {

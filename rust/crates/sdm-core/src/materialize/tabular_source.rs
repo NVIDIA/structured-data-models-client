@@ -178,16 +178,69 @@ fn projected(batch: &RecordBatch, names: &[String]) -> Result<RecordBatch, CoreE
     .map_err(|_| internal("the rows do not make one batch"))
 }
 
-/// The rows of a draw the context keeps: those no scored key names, in
-/// key order, cut to `wanted` by the seeded draw the in-memory route uses,
-/// so no key is likelier to be cut than another.
+/// For each row of a target column, whether it holds a label: a value,
+/// and for a float a finite one, since the rows in memory read a NaN as no
+/// value and no request carries an infinity.
+fn labels(target: &ArrayRef) -> Vec<bool> {
+    let finite = target
+        .data_type()
+        .is_floating()
+        .then(|| arrow_cast::cast(target, &DataType::Float64).ok())
+        .flatten();
+    let finite = finite
+        .as_ref()
+        .map(|floats| floats.as_primitive::<arrow_array::types::Float64Type>());
+    (0..target.len())
+        .map(|row| {
+            target.is_valid(row) && finite.is_none_or(|floats| floats.value(row).is_finite())
+        })
+        .collect()
+}
+
+/// The filters a row holding a label meets: its target is held and, for a
+/// float, is within the finite doubles, which leaves a NaN out in every
+/// dialect, where it orders past every number or with none. A provider
+/// that takes no comparison is sent none, and the draw is checked here.
+fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Filter>, CoreError> {
+    let mut filters = vec![Filter::NotNull {
+        column: target.to_owned(),
+    }];
+    let float = table
+        .column(target)
+        .is_some_and(|column| column.received.to_arrow().is_floating());
+    let capabilities = asker.capabilities()?;
+    let compared = !capabilities
+        .optional
+        .contains(&OptionalRequest::SampleEntities)
+        || capabilities
+            .filters
+            .contains(&sdm_contract::data::FilterKind::Compare);
+    if float && compared {
+        for (op, value) in [
+            (sdm_contract::data::CompareOp::Ge, f64::MIN),
+            (sdm_contract::data::CompareOp::Le, f64::MAX),
+        ] {
+            filters.push(Filter::Compare {
+                column: target.to_owned(),
+                op,
+                value: Scalar::Float64(value),
+            });
+        }
+    }
+    Ok(filters)
+}
+
+/// The rows of a draw the context keeps: those holding a label that no
+/// scored key names, in key order, cut to `wanted` by the seeded draw the
+/// in-memory route uses, so no key is likelier to be cut than another.
 fn kept_rows(
     keys: &[Option<Key>],
+    labelled: &[bool],
     scored: &BTreeSet<Key>,
     wanted: usize,
 ) -> Result<Vec<usize>, CoreError> {
     let mut rows: Vec<usize> = (0..keys.len())
-        .filter(|&row| keys[row].as_ref().is_none_or(|key| !scored.contains(key)))
+        .filter(|&row| labelled[row] && keys[row].as_ref().is_none_or(|key| !scored.contains(key)))
         .collect();
     rows.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
     if rows.len() <= wanted {
@@ -262,10 +315,10 @@ async fn gather(
             });
         }
         let found = crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?;
-        let known = named(&looked.rows, &target)?.logical_nulls();
+        let known = labels(named(&looked.rows, &target)?);
         for (row, found) in found.into_iter().enumerate() {
             let Some(found) = found else { continue };
-            if scored_keys.insert(found) && known.as_ref().is_none_or(|nulls| nulls.is_valid(row)) {
+            if scored_keys.insert(found) && known[row] {
                 labelled += 1;
             }
         }
@@ -275,9 +328,7 @@ async fn gather(
             scored_rows = Some(projected(&take_batch(&looked.rows, &order)?, &columns)?);
         }
     }
-    let filters = vec![Filter::NotNull {
-        column: target.clone(),
-    }];
+    let filters = labelled_filters(asker, &table, &target)?;
     let known = row_count(
         &ask(
             asker,
@@ -331,7 +382,8 @@ async fn gather(
         }
     };
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let context = take_batch(&drawn, &kept_rows(&keys, &scored_keys, wanted)?)?;
+    let held = labels(named(&drawn, &target)?);
+    let context = take_batch(&drawn, &kept_rows(&keys, &held, &scored_keys, wanted)?)?;
     Ok(TabularSourceRows::Rows {
         context: attached(asker, projected(&context, &columns)?)?,
         scored: scored_rows.map(|rows| attached(asker, rows)).transpose()?,
@@ -354,19 +406,24 @@ mod tests {
     #[test]
     fn the_cut_back_to_the_context_size_is_no_prefix_of_the_keys() {
         let drawn = keys(0..10);
-        let kept = kept_rows(&drawn, &BTreeSet::new(), 3).unwrap();
+        let kept = kept_rows(&drawn, &[true; 10], &BTreeSet::new(), 3).unwrap();
         assert_eq!(kept, vec![1, 5, 8]);
         assert_ne!(kept, vec![0, 1, 2]);
-        assert_eq!(kept, kept_rows(&drawn, &BTreeSet::new(), 3).unwrap());
+        assert_eq!(
+            kept,
+            kept_rows(&drawn, &[true; 10], &BTreeSet::new(), 3).unwrap()
+        );
     }
 
     #[test]
-    fn scored_keys_are_dropped_before_the_cut_and_rows_come_in_key_order() {
+    fn scored_keys_and_rows_without_a_label_are_dropped_before_the_cut_in_key_order() {
         let mut drawn = keys(0..6);
         drawn.reverse();
         drawn.push(None);
         let scored: BTreeSet<Key> = keys(4..6).into_iter().flatten().collect();
-        let kept = kept_rows(&drawn, &scored, 10).unwrap();
-        assert_eq!(kept, vec![6, 5, 4, 3, 2]);
+        let mut labelled = vec![true; 7];
+        labelled[3] = false;
+        let kept = kept_rows(&drawn, &labelled, &scored, 10).unwrap();
+        assert_eq!(kept, vec![6, 5, 4, 2]);
     }
 }
