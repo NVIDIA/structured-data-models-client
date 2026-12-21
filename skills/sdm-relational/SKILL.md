@@ -14,8 +14,8 @@ An entity, and the records linked to it. The question is written as a
 predictive query, the client gathers each entity's neighbourhood, and the model
 reads that neighbourhood in one pass.
 
-Load [`../sdm-tabular/SKILL.md`](../sdm-tabular/SKILL.md) instead when the question is
-about rows of one table with no links.
+Load [`../sdm-tabular/SKILL.md`](../sdm-tabular/SKILL.md) instead when the
+question is about rows of one table with no links.
 
 Writing the query itself is in [`pql.md`](pql.md).
 
@@ -195,10 +195,17 @@ the order they were asked for. Pass `rows_per_call=` to ask in batches of
 another size.
 
 Every batch is built before the first is sent, each with its own context, so
-the whole population is held in memory at once. A question asked
-in parts is not batched at all: a ranking is already a call per candidate and
-a forecast one per step, and batching a part would send that many times as
-many calls.
+the whole population is held in memory at once. When that does not fit,
+materialize and predict a slice of the indices at a time; `rows_per_call=`
+changes how many calls are sent, not how much is built. Each slice numbers its
+`row_index` from 0, so join the slices' frames on `id`, or add each slice's
+offset to `row_index` before stacking them. Give every slice the same
+`context_indices=`, the keys allowed to lend labels, with every entity scored in
+any slice left out: a slice holds only its own rows out of its context, so
+without it one slice learns from the labels of another's. A question asked in
+parts is not batched at all: a ranking is already a call per candidate and a
+forecast one per step, and batching a part would send that many times as many
+calls.
 
 The gathered graph may carry any number of tables; sampling supports at most six hops.
 Gradient explanations follow the model endpoint's supported outputs; the client does not impose a separate one-row or fast-context limit.
@@ -277,6 +284,11 @@ names which of them differs. Another question over the same tables is another
 
 A session lives in one process's memory on the endpoint, so a deployment
 behind several replicas needs the calls for one session to reach the same one.
+`fit()` is answered by whichever replica takes it, so turn on sticky sessions
+(cookie or client affinity) on the load balancer, or run one replica. A call
+that reaches a replica without the session is refused, since that replica holds
+no such session: fit again, and check the affinity. `fitted.session_id` is the
+id to look for in the endpoint's logs.
 
 The context is chosen once, when it is pinned, so a row scored later is sitting
 in it with its answer already shown. `fit(request, model=..., holdout=ids)`
