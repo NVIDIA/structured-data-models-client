@@ -100,9 +100,9 @@ defensible default for a temporal model; plan for a recency window rather than
 for a representative sample, and gather more context if you need the older
 anchors.
 
-Snowflake samples rows without a warehouse seed.
-`random_seed` is optional, and setting it does not make Snowflake's warehouse row sample reproducible.
-Repeated predictions can therefore differ even with the same seed.
+Snowflake's row sample follows `random_seed`: the draw orders rows by a
+hash of the key and the seed and takes the first `n`, so repeated
+predictions with the same seed draw the same rows.
 
 ## What a deployment serves
 
