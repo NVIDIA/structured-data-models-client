@@ -12,21 +12,29 @@ import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
 import java.lang.reflect.Proxy;
+import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Stream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -160,6 +168,135 @@ class TabularSourceTest {
         assertEquals(6, request.contextRows());
         client.predict(request, SdmClient.KUMO_TABULAR);
       }
+      assertEquals(posted(endpoint.calls.get(1)), posted(endpoint.calls.get(0)));
+    }
+  }
+
+  private static final List<String> TYPED =
+      List.of(
+          "shop-numeric", "shop-date", "shop-null", "shop-text", "shop-temporal",
+          "shop-temporal-micro");
+
+  /** What an engine cannot hold of a fixture: the columns left out, and why. */
+  private static final Map<String, List<String>> LEFT_OUT =
+      Map.of("postgres:shop-temporal", List.of("observed_at", "Postgres holds no nanoseconds"));
+
+  static Stream<Arguments> typed() {
+    return Shop.DATABASES.stream()
+        .flatMap(
+            database ->
+                TYPED.stream()
+                    .map(
+                        fixture -> {
+                          List<String> left = LEFT_OUT.get(database + ":" + fixture);
+                          String label = database + ":" + fixture;
+                          if (left != null) {
+                            label += " without " + left.get(0) + " (" + left.get(1) + ")";
+                          }
+                          return Arguments.of(
+                              label, database, fixture, left == null ? null : left.get(0));
+                        }));
+  }
+
+  /** How {@code database} stores a column DuckDB holds as {@code type}. */
+  private static String stored(String database, String type) {
+    boolean sqlite = database.equals("sqlite");
+    if (type.startsWith("DECIMAL")) return sqlite ? "TEXT" : type.replace("DECIMAL", "numeric");
+    return switch (type) {
+      case "BIGINT" -> sqlite ? "INTEGER" : "bigint";
+      case "SMALLINT" -> sqlite ? "INTEGER" : "smallint";
+      case "DOUBLE" -> sqlite ? "REAL" : "double precision";
+      case "FLOAT" -> sqlite ? "REAL" : "real";
+      case "VARCHAR" -> sqlite ? "TEXT" : "text";
+      case "BOOLEAN" -> sqlite ? "BOOLEAN" : "boolean";
+      case "DATE" -> sqlite ? "DATE" : "date";
+      case "TIMESTAMP" -> sqlite ? "TIMESTAMP" : "timestamp";
+      case "TIMESTAMP_NS" -> sqlite ? "TIMESTAMP" : "timestamp";
+      case "TIMESTAMP WITH TIME ZONE" -> sqlite ? "TIMESTAMPTZ" : "timestamp with time zone";
+      default -> throw new IllegalArgumentException(type);
+    };
+  }
+
+  /**
+   * A typed fixture's users in {@code database}, without the column {@code without}: built on
+   * DuckDB as the parity runner builds them, and copied from there for another engine, a time as
+   * ISO text on SQLite, which has no type for one.
+   */
+  private static Connection typedUsers(String database, String fixture, String without)
+      throws Exception {
+    Connection duck = DriverManager.getConnection("jdbc:duckdb:");
+    ParityRunner.Inputs.create(
+        duck,
+        ShopFixtures.load(Path.of("..", "tests", "compatibility", "fixtures", fixture + ".json")),
+        false);
+    try (Statement statement = duck.createStatement()) {
+      if (without != null) statement.execute("ALTER TABLE users DROP COLUMN " + without);
+      if (database.equals("duckdb")) return duck;
+      Connection connection =
+          database.equals("sqlite")
+              ? DriverManager.getConnection("jdbc:sqlite::memory:")
+              : Shop.open(database);
+      List<String> fields = new ArrayList<>();
+      List<String> read = new ArrayList<>();
+      try (ResultSet columns = statement.executeQuery("DESCRIBE users")) {
+        while (columns.next()) {
+          String name = columns.getString(1);
+          String type = columns.getString(2);
+          fields.add(name + " " + stored(database, type));
+          boolean text =
+              database.equals("sqlite")
+                  && (type.startsWith("DECIMAL") || type.startsWith("TIMESTAMP")
+                      || type.equals("DATE"));
+          read.add(
+              text && type.startsWith("TIMESTAMP")
+                  ? "strftime(" + name + (type.endsWith("ZONE") ? " AT TIME ZONE 'UTC'" : "")
+                      + ", '%Y-%m-%dT%H:%M:%S.%f')" + (type.endsWith("ZONE") ? " || '+00:00'" : "")
+                  : text ? "CAST(" + name + " AS VARCHAR)" : name);
+        }
+      }
+      try (Statement target = connection.createStatement()) {
+        target.execute("DROP TABLE IF EXISTS users");
+        target.execute("CREATE TABLE users (" + String.join(", ", fields) + ")");
+      }
+      try (ResultSet rows = statement.executeQuery("SELECT " + String.join(", ", read) + " FROM users");
+          PreparedStatement insert =
+              connection.prepareStatement(
+                  "INSERT INTO users VALUES ("
+                      + String.join(", ", Collections.nCopies(fields.size(), "?")) + ")")) {
+        while (rows.next()) {
+          for (int at = 1; at <= fields.size(); at++) insert.setObject(at, rows.getObject(at));
+          insert.executeUpdate();
+        }
+      }
+      duck.close();
+      return connection;
+    }
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("typed")
+  void eachTypeASourceHoldsIsSentAsItsRowsInMemoryAre(
+      String label, String database, String fixture, String without) throws Exception {
+    PredictiveQuery query = PredictiveQuery.parse("PREDICT users.value FOR EACH users.id");
+    MaterializeOptions options = tabular().indices(1L, 2L, 5L).build();
+    try (Connection connection = typedUsers(database, fixture, without);
+        BufferAllocator allocator = new RootAllocator();
+        TabularTest.Endpoint endpoint = new TabularTest.Endpoint();
+        SdmClient client = SdmClient.connect(endpoint.url());
+        org.apache.arrow.vector.table.Table rows =
+            Readers.readQuery(connection, "SELECT * FROM users ORDER BY id", allocator)) {
+      Schema source =
+          Schema.fromSource(
+              Shop.source(database, connection),
+              FromSourceOptions.builder().table("users").primaryKey("users", "id").build());
+      Schema memory = Schema.fromData(Map.of("users", rows)).withPrimaryKey("users", "id");
+      for (Column column : source.table("users").columns()) {
+        if (!column.name().equals("id")) {
+          memory = memory.withStype("users", column.name(), column.stype());
+        }
+      }
+      client.predict(query.materialize(source, options), SdmClient.KUMO_TABULAR);
+      client.predict(query.materialize(memory, options), SdmClient.KUMO_TABULAR);
       assertEquals(posted(endpoint.calls.get(1)), posted(endpoint.calls.get(0)));
     }
   }

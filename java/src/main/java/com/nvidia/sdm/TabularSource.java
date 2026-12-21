@@ -8,7 +8,9 @@ import com.nvidia.sdm.internal.ArrowData;
 import com.nvidia.sdm.internal.ArrowTabular;
 import com.nvidia.sdm.internal.Host;
 import com.nvidia.sdm.internal.Indices;
+import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.internal.ReadTables;
+import com.nvidia.sdm.internal.Results;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -80,8 +82,9 @@ final class TabularSource {
           org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
           org.apache.arrow.vector.table.Table both = scored == null ? null : joined(context, scored)) {
         Schema typed = Schema.fromData(Map.of(table.name(), both == null ? context : both));
+        long held = context.getRowCount() + (scored == null ? 0 : scored.getRowCount());
         return query.inMemory(
-            said(table, typed).toHeld(), typed.data().get(table.name()), indices, predict, options);
+            said(table, typed, held), typed.data().get(table.name()), indices, predict, options);
       }
     } catch (IOException error) {
       throw new StructuredDataException(
@@ -177,28 +180,58 @@ final class TabularSource {
   }
 
   /**
-   * {@code typed}, which {@code Schema.fromData} read of the rows gathered, with each column
-   * meaning what {@code table}, left in its source, says it means. The key is the source's and is
-   * not checked again against the rows, which are a sample.
+   * What {@code typed}, which {@code Schema.fromData} read of the rows gathered, holds, with each
+   * column meaning what {@code table}, left in its source, says it means. The key is the source's:
+   * the rows are a sample, so the core is told they hold it once and does not count them again.
    */
-  private static Schema said(Table table, Schema typed) {
+  private static Map<String, Object> said(Table table, Schema typed, long rows) {
     String name = table.name();
-    Schema read = Schema.held(typed.toHeld(), null);
     List<String> key = table.primaryKey();
-    if (!read.table(name).primaryKey().equals(key)) {
-      read = key.isEmpty()
-          ? read.withoutPrimaryKey(name)
-          : read.withPrimaryKey(name, key.toArray(String[]::new));
+    Map<String, Object> held = typed.toHeld();
+    if (!typed.table(name).primaryKey().equals(key)) {
+      held = edited(held, name, rows, "primary_key", "key", key.isEmpty() ? null : key);
     }
     for (Column column : table.columns()) {
-      for (Column inferred : read.table(name).columns()) {
+      for (Column inferred : typed.table(name).columns()) {
         if (inferred.name().equals(column.name())
+            && !key.contains(column.name())
             && column.stype() != null
             && !Objects.equals(inferred.stype(), column.stype())) {
-          read = read.withStype(name, column.name(), column.stype());
+          held = edited(held, name, rows, "stype", "stype", column.stype(), column.name());
         }
       }
     }
-    return read;
+    return held;
+  }
+
+  /** {@code held} after one edit of {@code table}, made by the core as an in-memory schema's is. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> edited(
+      Map<String, Object> held, String table, long rows, String kind, String field, Object value,
+      String... column) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", kind);
+    edit.put("table", table);
+    if (column.length > 0) edit.put("column", column[0]);
+    edit.put(field, FromSourceOptions.given(value));
+    Map<String, Object> count = new LinkedHashMap<>();
+    count.put("rows", rows);
+    count.put("distinct", rows);
+    count.put("missing", 0);
+    count.put("missing_columns", List.of());
+    count.put("example", null);
+    Map<String, Object> operation = Map.of("op", "edit_schema", "schema", 1, "edit", 2, "context", 3);
+    Map<Integer, Object> attachments =
+        Map.of(
+            1, Host.attachment(held),
+            2, Host.attachment(edit),
+            3, Host.attachment(Map.of("kind", "frames", "key_counts", Map.of(table, count))));
+    try (Host.Finished finished = Host.run(operation, attachments)) {
+      Results.Edited made = (Results.Edited) Results.expect(finished.result(), "edit_schema");
+      return (Map<String, Object>) Json.read(finished.bytes(made.schema()));
+    } catch (Json.JsonException error) {
+      throw new StructuredDataException(
+          "the core's schema is not JSON", "INTERNAL_ERROR", Map.of(), error);
+    }
   }
 }
