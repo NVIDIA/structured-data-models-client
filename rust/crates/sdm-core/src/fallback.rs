@@ -1679,7 +1679,7 @@ fn neighbors_of(
     let context = Arc::new(Mutex::new(None));
     let read = held
         .asker
-        .map_pages(inner, budget, move |data, page_budget| {
+        .map_pages(inner, budget, time.page_mode(), move |data, page_budget| {
             let limits = asker.fallback_limits();
             let allowance = limits.as_ref().map_or(0, |limits| {
                 limits.max_bytes.saturating_sub(page_budget.bytes)

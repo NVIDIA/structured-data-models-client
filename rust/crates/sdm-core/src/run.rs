@@ -561,12 +561,15 @@ impl Asker {
             };
             return Ok(match unfold {
                 None => inner,
-                Some(unfold) if budget.is_some() => {
-                    self.map_pages(inner, *budget.expect("matched a budget"), move |data, _| {
+                Some(unfold) if budget.is_some() => self.map_pages(
+                    inner,
+                    *budget.expect("matched a budget"),
+                    PageMode::Single,
+                    move |data, _| {
                         let reply = unfold.apply(Reply::Fetch(FetchResult::Data(data)));
                         Box::pin(async move { (reply, false) })
-                    })
-                }
+                    },
+                ),
                 Some(unfold) => Ask {
                     shared: Arc::clone(&self.shared),
                     state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
@@ -991,7 +994,7 @@ impl Asker {
             })
         };
         match budget {
-            Some(budget) => self.map_pages(inner, *budget, move |data, _| {
+            Some(budget) => self.map_pages(inner, *budget, PageMode::Single, move |data, _| {
                 let kept = keep(data);
                 Box::pin(async move { (kept.await, false) })
             }),
@@ -1468,6 +1471,7 @@ impl Asker {
         &self,
         inner: Ask,
         budget: Budget,
+        mode: PageMode,
         map: impl Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>>
         + Send
         + Sync
@@ -1477,6 +1481,7 @@ impl Asker {
             shared: Arc::clone(&self.shared),
             state: AskState::Mapped(Box::new(Mapped {
                 input: Some(Box::new(inner)),
+                mode,
                 map: Arc::new(map),
                 active: None,
                 pages: None,
@@ -1869,30 +1874,38 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// The error of the limit `data`, the pages read so far, is past.
-    fn exceeded(&self, data: &ArrowData) -> Option<CoreError> {
-        let rows: usize = data.batches.iter().map(RecordBatch::num_rows).sum();
-        if rows as u64 > self.rows {
-            return Some(self.past_rows.clone());
+    fn usage(&self, data: &ArrowData) -> Result<(u64, u64), CoreError> {
+        let rows = data
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>() as u64;
+        if rows > self.rows {
+            return Err(self.past_rows.clone());
         }
         let bytes = data.batches.iter().try_fold(0u64, |bytes, batch| {
             crate::memory::batch_bytes(batch).map(|size| bytes.saturating_add(size))
-        });
-        match bytes {
-            Ok(bytes) => {
-                let held = bytes
-                    .saturating_mul(self.copies)
-                    .saturating_add((rows as u64).saturating_mul(self.per_row));
-                (held > self.bytes).then(|| self.past_bytes.clone())
-            }
-            Err(error) => Some(error),
+        })?;
+        let held = bytes
+            .saturating_mul(self.copies)
+            .saturating_add(rows.saturating_mul(self.per_row));
+        if held > self.bytes {
+            return Err(self.past_bytes.clone());
         }
+        Ok((rows, held))
+    }
+
+    fn charge(&mut self, data: &ArrowData) -> Result<(), CoreError> {
+        let (rows, bytes) = self.usage(data)?;
+        self.rows -= rows;
+        self.bytes -= bytes;
+        Ok(())
     }
 }
 
 /// The error of the limit `data` is past, where `budget` is given.
 fn past(budget: &Option<Box<Budget>>, data: &ArrowData) -> Option<CoreError> {
-    budget.as_ref().and_then(|budget| budget.exceeded(data))
+    budget.as_ref().and_then(|budget| budget.usage(data).err())
 }
 
 /// One fetch of a request the data layer bound into several
@@ -1951,6 +1964,7 @@ type Mapping = Pin<Box<dyn Future<Output = (Box<Ask>, Reply, bool, u64)> + Send>
 
 struct Mapped {
     input: Option<Box<Ask>>,
+    mode: PageMode,
     map: PageMap,
     active: Option<Mapping>,
     pages: Option<ArrowData>,
@@ -2030,23 +2044,9 @@ fn poll_parts(
         if let (Some(remaining), Part::Answered(Reply::Fetch(FetchResult::Data(data)))) =
             (&mut remaining, part)
         {
-            if let Some(error) = remaining.exceeded(data) {
+            if let Err(error) = remaining.charge(data) {
                 return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
             }
-            let rows: u64 = data
-                .batches
-                .iter()
-                .map(|batch| batch.num_rows() as u64)
-                .sum();
-            remaining.rows = remaining.rows.saturating_sub(rows);
-            let mut bytes = rows.saturating_mul(remaining.per_row);
-            for batch in &data.batches {
-                match crate::memory::batch_bytes(batch) {
-                    Ok(size) => bytes = bytes.saturating_add(size.saturating_mul(remaining.copies)),
-                    Err(error) => return Poll::Ready(Reply::Fetch(FetchResult::Refused(error))),
-                }
-            }
-            remaining.bytes = remaining.bytes.saturating_sub(bytes);
         }
     }
     if pending {
@@ -2363,6 +2363,43 @@ impl Chunked {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PageMode {
+    Single,
+    Lookup,
+}
+
+impl PageMode {
+    /// Amortize a parent lookup across small pages. Reserve most of the
+    /// allowance for lookup keys, parent values and the downstream reducer.
+    pub(crate) async fn read(self, input: &mut Ask, mut budget: Budget) -> Option<Reply> {
+        if matches!(self, Self::Single) {
+            return input.next_page(budget).await;
+        }
+        let row_floor = budget.rows.saturating_sub(1024);
+        let byte_floor = budget.bytes - (budget.bytes / 32).min(256 * 1024);
+        let mut pages = None;
+        while let Some(reply) = input.next_page(budget.clone()).await {
+            let Reply::Fetch(FetchResult::Data(data)) = reply else {
+                return Some(reply);
+            };
+            if pages.is_none() && matches!(input.state, AskState::Answered) {
+                return Some(Reply::Fetch(FetchResult::Data(data)));
+            }
+            let before = budget.rows;
+            let joined = budget.charge(&data).and_then(|()| add_page(pages, data));
+            pages = match joined {
+                Ok(data) => Some(data),
+                Err(error) => return Some(Reply::Fetch(FetchResult::Refused(error))),
+            };
+            if budget.rows == before || budget.rows <= row_floor || budget.bytes <= byte_floor {
+                break;
+            }
+        }
+        pages.map(|data| Reply::Fetch(FetchResult::Data(data)))
+    }
+}
+
 impl Mapped {
     fn poll(
         &mut self,
@@ -2395,9 +2432,10 @@ impl Mapped {
                     }
                 }
                 let map = Arc::clone(&self.map);
+                let mode = self.mode;
                 self.active = Some(Box::pin(async move {
-                    let reply = input
-                        .next_page(budget.clone())
+                    let reply = mode
+                        .read(&mut input, budget.clone())
                         .await
                         .expect("a mapped input has another page");
                     let done = matches!(input.state, AskState::Answered);

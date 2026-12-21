@@ -38,7 +38,7 @@ use sdm_engine::time::Instant;
 use sdm_schema::derive::{Derived, Step};
 
 use super::{Times, named, one_batch};
-use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
+use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, PageMode, Reply, internal};
 
 /// The refusal of a time read through links whose parent key `parent.key`
 /// holds `repeats` repeated values, the path named as a query writes it
@@ -324,6 +324,14 @@ impl DerivedTime {
         &self.raw
     }
 
+    pub(crate) fn page_mode(&self) -> PageMode {
+        if self.derived.steps.is_empty() {
+            PageMode::Single
+        } else {
+            PageMode::Lookup
+        }
+    }
+
     fn text_source(&self) -> bool {
         if self
             .table
@@ -478,9 +486,14 @@ impl DerivedTime {
         let mut scan = asker.fetch_within(request.clone(), budget(0))?;
         let mut rows = 0u64;
         let mut context = sdm_engine::time::text::ColumnContext::default();
-        while let Some(reply) = scan.next_page(budget(rows)).await {
+        while let Some(reply) = self.page_mode().read(&mut scan, budget(rows)).await {
             let data = crate::describe::data(reply, request.name())?;
-            for batch in data.batches {
+            let batches = if data.batches.len() > 1 && !self.derived.steps.is_empty() {
+                vec![one_batch(&data)?]
+            } else {
+                data.batches
+            };
+            for batch in batches {
                 rows = rows.saturating_add(batch.num_rows() as u64);
                 let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
                 let values = self
@@ -1414,31 +1427,39 @@ pub(crate) fn scan(
     let raw = asker.fetch_within(raw_request, budget.clone())?;
     let accepted = Arc::new(Mutex::new(0u64));
     let page_asker = asker.clone();
-    Ok(asker.map_pages(raw, budget, move |data, page_budget| {
-        let asker =
-            page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
-        let time = Arc::clone(&time);
-        let kept = kept.clone();
-        let columns = columns.clone();
-        let accepted = Arc::clone(&accepted);
-        let replay = Arc::clone(&replay);
-        Box::pin(async move {
-            match scan_page(
-                &asker,
-                &time,
-                data,
-                &kept,
-                &columns,
-                (limit, &accepted),
-                &replay,
-            )
-            .await
-            {
-                Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
-                Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
-            }
-        })
-    }))
+    // A selective scan can stop as soon as its requested rows are found.
+    let mode = if limit.is_some_and(|n| n <= budget.rows) {
+        PageMode::Single
+    } else {
+        time.page_mode()
+    };
+    Ok(
+        asker.map_pages(raw, budget, mode, move |data, page_budget| {
+            let asker =
+                page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
+            let time = Arc::clone(&time);
+            let kept = kept.clone();
+            let columns = columns.clone();
+            let accepted = Arc::clone(&accepted);
+            let replay = Arc::clone(&replay);
+            Box::pin(async move {
+                match scan_page(
+                    &asker,
+                    &time,
+                    data,
+                    &kept,
+                    &columns,
+                    (limit, &accepted),
+                    &replay,
+                )
+                .await
+                {
+                    Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
+                    Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
+                }
+            })
+        }),
+    )
 }
 
 struct TextScan {

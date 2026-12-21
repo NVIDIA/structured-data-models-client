@@ -162,3 +162,41 @@ def test_sql_derived_clocks_keep_the_same_historical_rows() -> None:
     assert len(rows) == 2
     assert (rows['value'] % 2 == 0).all()
     assert rows['instance_id'].nunique() == 1
+
+
+@pytest.mark.parametrize('hops,text', [(1, False), (2, True)])
+def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
+    from generated_sources import arrow
+    from test_linked_dates import ANCHOR, linked_data, query
+
+    data, options = linked_data(hops)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    sales.loc[sales.index[::37], 'OrderDateKey'] = -1
+    if text:
+        data['Dates']['Date'] = data['Dates']['Date'].astype(str)
+
+    def labels(schema: Schema) -> pd.DataFrame:
+        return (
+            PredictiveQuery(query(hops), schema)
+            .labels(24, anchor_time=ANCHOR, random_seed=2)
+            .set_index('ENTITY')
+            .sort_index()
+        )
+
+    source = PagedClockSource(
+        {name: arrow(table) for name, table in data.items()}, extra=True
+    )
+    schema = Schema.from_source(source, **options)
+    source.reads.clear()
+    actual = labels(schema)
+    pd.testing.assert_frame_equal(
+        actual, labels(Schema.from_data(data, **options))
+    )
+    scans = [r.table.table for r in source.reads if isinstance(r, p.Scan)]
+    for parent in ('Dates', 'DateReferences')[:hops]:
+        assert 0 < scans.count(parent) <= 2 * scans.count('Sales')
+
+    # The same lookup must still stream when the full key set cannot fit.
+    source.max_bytes = 48_000
+    pd.testing.assert_frame_equal(labels(schema), actual)
