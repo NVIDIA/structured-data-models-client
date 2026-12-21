@@ -338,6 +338,7 @@ EVERY_TABLE = {
         (['Refusal', 'Cause'], False),
     ],
     'skills/sdm-tabular/references/in-process.md': [],
+    'skills/sdm-tabular/references/shap.md': [],
     'skills/sdm-tabular/references/pql.md': [
         (['Clause', 'On one table'], True)
     ],
