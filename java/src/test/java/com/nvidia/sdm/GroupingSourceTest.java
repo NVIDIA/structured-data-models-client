@@ -281,14 +281,18 @@ class GroupingSourceTest {
    * table of groups from its own rows, and answers each read of them as of a table: {@code scan},
    * {@code neighbors}, {@code lookup}, {@code count_rows}, {@code sample_entities} and {@code
    * time_bounds}. Where {@code nulls}, it declares the {@code is_null}, {@code any_of} and {@code
-   * all_of} filters. It keeps every request it is sent. The Java twin of the Python tests'
-   * {@code FullSource}.
+   * all_of} filters. Where {@code paths}, it declares membership keys and links of several columns
+   * and times read through links. It keeps every request it is sent. The Java twin of the Python
+   * tests' {@code FullSource}.
    */
   static final class FullSource implements Source, AutoCloseable {
     private final GeneratedCasesTest.TablesSource described;
     private final Map<String, Held> tables = new LinkedHashMap<>();
     private final boolean memberReads;
     private final boolean nulls;
+    private final boolean paths;
+    /** The rows the source declares it reads at most in one fallback read. */
+    static final long FALLBACK_ROWS = 10_000_000;
     /** Every request this source was sent, in order. */
     final List<DataRequest> requests = Collections.synchronizedList(new ArrayList<>());
 
@@ -301,12 +305,21 @@ class GroupingSourceTest {
     /** A part still to read: its position among the parts, its steps still to walk, and its column. */
     record Path(int at, List<DataRequest.MembershipStep> steps, String column) {}
 
+    /** A step's link: its columns on the rows so far, the table it reaches, and its columns there. */
+    record Link(List<String> from, String table, List<String> to) {}
+
     /** Takes {@code given}'s rows; declares every read of the membership rows where {@code memberReads}. */
     FullSource(Map<String, Table> given, boolean memberReads, boolean nulls) {
+      this(given, memberReads, nulls, false);
+    }
+
+    /** As above; declares keys and links of several columns and times read through links where {@code paths}. */
+    FullSource(Map<String, Table> given, boolean memberReads, boolean nulls, boolean paths) {
       given.forEach((name, table) -> tables.put(name, held(table)));
       this.described = new GeneratedCasesTest.TablesSource(given);
       this.memberReads = memberReads;
       this.nulls = nulls;
+      this.paths = paths;
     }
 
     @Override public void close() {
@@ -314,11 +327,12 @@ class GroupingSourceTest {
     }
 
     @Override public Capabilities capabilities() {
-      Capabilities.Builder declared = Capabilities.builder().fallback(10_000_000, 1L << 31)
+      Capabilities.Builder declared = Capabilities.builder().fallback(FALLBACK_ROWS, 1L << 31)
           .textTimes(Capabilities.TextTimes.CLIENT_RULES)
           .answers(OptionalRequest.NEIGHBORS, OptionalRequest.LOOKUP, OptionalRequest.COUNT_ROWS,
               OptionalRequest.SAMPLE_ENTITIES, OptionalRequest.TIME_BOUNDS)
-          .groupMemberships(true).groupMemberReads(memberReads).groupedRelations(true).groupedParts(true);
+          .groupMemberships(true).groupMemberReads(memberReads).groupedRelations(true).groupedParts(true)
+          .groupMemberPaths(paths).derivedTimes(paths);
       if (nulls) declared.filters(DataRequest.FilterKind.IS_NULL, DataRequest.FilterKind.ANY_OF,
           DataRequest.FilterKind.ALL_OF);
       return declared.build();
@@ -351,27 +365,62 @@ class GroupingSourceTest {
       return described.answer(request, expected, allocator);
     }
 
-    /** The rows of {@code relation}: a group's membership rows, a table of groups, or a table's own. */
+    /**
+     * The rows of {@code relation}: a group's membership rows, a table of groups, or a table's own,
+     * with the time its relation derives added.
+     */
     Held rows(DataRequest.Relation relation) {
-      if (relation.mask().isPresent() || relation.derivedTime().isPresent()) {
+      if (relation.mask().isPresent()) {
         throw new UnsupportedOperationException("a relation this source does not read: " + relation);
       }
       if (relation.membership().isPresent()) return members(relation.membership().get());
       if (relation.group().isPresent()) return grouped(relation.group().get());
       Held held = tables.get(relation.table());
       if (held == null) throw new IllegalArgumentException("no table " + relation.table());
-      return held;
+      return relation.derivedTime().isPresent() ? derived(held, relation.derivedTime().get()) : held;
+    }
+
+    /**
+     * {@code held} with {@code time}'s column added: the value its links lead to, the first row each
+     * link names; none where a link is empty or names no row.
+     */
+    private Held derived(Held held, DataRequest.DerivedTimeColumn time) {
+      if (time.reading() != DataRequest.TimeReading.TIME) {
+        throw new UnsupportedOperationException("a time read as " + time.reading());
+      }
+      List<Map<String, Object>> reached = new ArrayList<>(held.rows());
+      Held at = held;
+      for (DataRequest.DerivedTimeStep step : time.steps()) {
+        Held next = tables.get(step.table().table());
+        List<Map<String, Object>> linked = new ArrayList<>();
+        for (Map<String, Object> row : reached) {
+          Object link = row == null ? null : row.get(step.link());
+          linked.add(link == null ? null : next.rows().stream()
+              .filter(target -> link.equals(target.get(step.key()))).findFirst().orElse(null));
+        }
+        reached = linked;
+        at = next;
+      }
+      Map<String, ArrowType> types = new LinkedHashMap<>(held.types());
+      types.put(time.column(), at.types().get(time.read()));
+      List<Map<String, Object>> rows = new ArrayList<>();
+      for (int row = 0; row < held.rows().size(); row++) {
+        Map<String, Object> dated = new LinkedHashMap<>(held.rows().get(row));
+        dated.put(time.column(), reached.get(row) == null ? null : reached.get(row).get(time.read()));
+        rows.add(dated);
+      }
+      return new Held(types, rows);
     }
 
     /**
      * One row per summed row's key, each combination of its parts' values, and its date: parts
-     * whose next step is the same are read on the same rows of it. A row missing its key, any part
-     * or its date makes none.
+     * whose next step is the same are read on the same rows of it. A row missing any key column, any
+     * part or its date makes none.
      */
     private Held members(DataRequest.Membership membership) {
-      Held summed = tables.get(membership.summed().table());
+      Held summed = rows(membership.summed());
       List<Path> parts = new ArrayList<>();
-      List<ArrowType> types = new ArrayList<>(List.of(summed.types().get(membership.key())));
+      List<ArrowType> types = new ArrayList<>(typed(summed, membership.keyColumns()));
       for (int at = 0; at < membership.parts().size(); at++) {
         DataRequest.MembershipPart part = membership.parts().get(at);
         parts.add(new Path(at, part.steps(), part.column()));
@@ -382,11 +431,11 @@ class GroupingSourceTest {
       membership.time().ifPresent(time -> types.add(summed.types().get(time)));
       LinkedHashSet<List<Object>> found = new LinkedHashSet<>();
       for (Map<String, Object> row : summed.rows()) {
-        Object key = row.get(membership.key());
+        List<Object> key = projected(row, membership.keyColumns());
         Object date = membership.time().map(row::get).orElse(null);
-        if (key == null || membership.time().isPresent() && date == null) continue;
+        if (key.contains(null) || membership.time().isPresent() && date == null) continue;
         for (Map<Integer, Object> values : reached(row, parts)) {
-          List<Object> done = new ArrayList<>(List.of(key));
+          List<Object> done = new ArrayList<>(key);
           for (Path part : parts) done.add(values.get(part.at()));
           if (done.contains(null)) continue;
           if (membership.time().isPresent()) done.add(date);
@@ -398,28 +447,29 @@ class GroupingSourceTest {
 
     /**
      * Each combination of {@code parts}' values {@code row} reaches, by part: parts whose next step
-     * is the same read the same rows of it, by an inner join; parts of different next steps combine
-     * every value with every value.
+     * is the same read the same rows of it, by an inner join on every column of its link, in order;
+     * parts of different next steps combine every value with every value.
      */
     private List<Map<Integer, Object>> reached(Map<String, Object> row, List<Path> parts) {
       Map<Integer, Object> here = new HashMap<>();
-      Map<List<String>, List<Path>> onward = new LinkedHashMap<>();
+      Map<Link, List<Path>> onward = new LinkedHashMap<>();
       for (Path part : parts) {
         if (part.steps().isEmpty()) {
           here.put(part.at(), row.get(part.column()));
           continue;
         }
         DataRequest.MembershipStep step = part.steps().get(0);
-        onward.computeIfAbsent(List.of(step.from(), step.table().table(), step.to()), next -> new ArrayList<>())
+        onward.computeIfAbsent(new Link(step.fromColumns(), step.table().table(), step.toColumns()),
+            next -> new ArrayList<>())
             .add(new Path(part.at(), part.steps().subList(1, part.steps().size()), part.column()));
       }
       List<Map<Integer, Object>> combinations = List.of(here);
-      for (Map.Entry<List<String>, List<Path>> step : onward.entrySet()) {
-        Object from = row.get(step.getKey().get(0));
-        if (from == null) return List.of();
+      for (Map.Entry<Link, List<Path>> step : onward.entrySet()) {
+        List<Object> from = projected(row, step.getKey().from());
+        if (from.contains(null)) return List.of();
         List<Map<Integer, Object>> branch = new ArrayList<>();
-        for (Map<String, Object> target : tables.get(step.getKey().get(1)).rows()) {
-          if (from.equals(target.get(step.getKey().get(2)))) branch.addAll(reached(target, step.getValue()));
+        for (Map<String, Object> target : tables.get(step.getKey().table()).rows()) {
+          if (from.equals(projected(target, step.getKey().to()))) branch.addAll(reached(target, step.getValue()));
         }
         List<Map<Integer, Object>> grown = new ArrayList<>();
         for (Map<Integer, Object> done : combinations) {

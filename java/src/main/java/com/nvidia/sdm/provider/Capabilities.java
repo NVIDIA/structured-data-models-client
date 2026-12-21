@@ -101,6 +101,7 @@ public final class Capabilities {
   private final boolean groupedRelations;
   private final boolean groupMemberships;
   private final boolean groupMemberReads;
+  private final boolean groupMemberPaths;
   private final boolean groupedParts;
   private final boolean derivedTimes;
   private final boolean joinPaths;
@@ -135,6 +136,7 @@ public final class Capabilities {
     groupedRelations = b.groupedRelations;
     groupMemberships = b.groupMemberships;
     groupMemberReads = b.groupMemberReads;
+    groupMemberPaths = b.groupMemberPaths;
     groupedParts = b.groupedParts;
     derivedTimes = b.derivedTimes;
     joinPaths = b.joinPaths;
@@ -177,6 +179,7 @@ public final class Capabilities {
     b.groupedRelations = groupedRelations;
     b.groupMemberships = groupMemberships;
     b.groupMemberReads = groupMemberReads;
+    b.groupMemberPaths = groupMemberPaths;
     b.groupedParts = groupedParts;
     b.derivedTimes = derivedTimes;
     b.joinPaths = joinPaths;
@@ -266,6 +269,8 @@ public final class Capabilities {
   public boolean groupMemberships() { return groupMemberships; }
 
   public boolean groupMemberReads() { return groupMemberReads; }
+
+  public boolean groupMemberPaths() { return groupMemberPaths; }
 
   public boolean groupedParts() { return groupedParts; }
 
@@ -360,6 +365,7 @@ public final class Capabilities {
     private boolean groupedRelations;
     private boolean groupMemberships;
     private boolean groupMemberReads;
+    private boolean groupMemberPaths;
     private boolean groupedParts;
     private boolean derivedTimes;
     private boolean joinPaths;
@@ -530,6 +536,14 @@ public final class Capabilities {
      * #groupMemberships} declares. Aggregate answers cannot be repaired locally.
      */
     public Builder groupMemberReads(boolean value) { groupMemberReads = value; return this; }
+
+    /**
+     * Whether the source reads membership relations whose key or link steps name several columns,
+     * matched in order ({@link DataRequest.Membership#keyColumns}, {@link DataRequest.MembershipStep}):
+     * one answer column per key column, no row where any key column is empty. Without it, the core
+     * builds such tables from its own reads. Aggregate answers cannot be repaired locally.
+     */
+    public Builder groupMemberPaths(boolean value) { groupMemberPaths = value; return this; }
 
     /** Whether the source reads grouped relations of several columns ({@link DataRequest.Grouped#parts}) exactly. Aggregate answers cannot be repaired locally. */
     public Builder groupedParts(boolean value) { groupedParts = value; return this; }

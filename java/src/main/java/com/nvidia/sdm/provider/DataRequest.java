@@ -349,17 +349,30 @@ public sealed interface DataRequest {
   }
 
   /**
-   * One row per row of summed and group across tables its parts reach, each once; a row with no
-   * key, a null or a link naming no row on a step, or a missing part value gives none. columns
-   * names, in order: summed's key column, each part's value, then, where given, summed's time.
+   * One row per row of summed and group across tables its parts reach, each once; a row missing any
+   * key column, a null or a link naming no row on a step, or a missing part value gives none.
+   * columns names, in order: summed's key columns, each part's value, then, where given, summed's
+   * time. A key of several columns is sent only to a source declaring {@link
+   * Capabilities#groupMemberPaths}.
    */
-  record Membership(Relation summed, String key, Optional<String> time, List<MembershipPart> parts,
-      List<String> columns) {
+  record Membership(Relation summed, List<String> keyColumns, Optional<String> time,
+      List<MembershipPart> parts, List<String> columns) {
     public Membership {
-      Objects.requireNonNull(key, "key");
+      keyColumns = List.copyOf(keyColumns);
       Objects.requireNonNull(time, "time");
       parts = List.copyOf(parts);
       columns = List.copyOf(columns);
+    }
+
+    /** A membership keyed by one column. */
+    public Membership(Relation summed, String key, Optional<String> time, List<MembershipPart> parts,
+        List<String> columns) {
+      this(summed, List.of(key), time, parts, columns);
+    }
+
+    /** The key's one column. */
+    public String key() {
+      return only(keyColumns, "keyColumns");
     }
   }
 
@@ -368,8 +381,40 @@ public sealed interface DataRequest {
     public MembershipPart { steps = List.copyOf(steps); }
   }
 
-  /** The rows of table whose to equals the column from of the rows so far, up a link or down it. */
-  record MembershipStep(String from, Relation table, String to) {}
+  /**
+   * The rows of table whose toColumns equal the fromColumns of the rows so far, column by column in
+   * order, up a link or down it. A link of several columns is sent only to a source declaring {@link
+   * Capabilities#groupMemberPaths}.
+   */
+  record MembershipStep(List<String> fromColumns, Relation table, List<String> toColumns) {
+    public MembershipStep {
+      fromColumns = List.copyOf(fromColumns);
+      toColumns = List.copyOf(toColumns);
+    }
+
+    /** A step along a link of one column. */
+    public MembershipStep(String from, Relation table, String to) {
+      this(List.of(from), table, List.of(to));
+    }
+
+    /** The link's one column on the rows so far. */
+    public String from() {
+      return only(fromColumns, "fromColumns");
+    }
+
+    /** The link's one column on table. */
+    public String to() {
+      return only(toColumns, "toColumns");
+    }
+  }
+
+  /** The one name of {@code columns}; several are read from {@code accessor}. */
+  private static String only(List<String> columns, String accessor) {
+    if (columns.size() != 1) {
+      throw new IllegalStateException(columns.size() + " columns " + columns + ": read " + accessor + "()");
+    }
+    return columns.get(0);
+  }
 
   /** Append column from read after following steps; missing links yield null times. */
   record DerivedTimeColumn(String column, List<DerivedTimeStep> steps, String read, TimeReading reading) {
