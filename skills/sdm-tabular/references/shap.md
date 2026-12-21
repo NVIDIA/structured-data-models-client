@@ -126,8 +126,11 @@ def masking_inputs(background, rows, categorical_columns):
         raise ValueError('Unknown categorical column')
     for source in (background, rows):
         for name in names:
-            if pd.api.types.is_integer_dtype(source[name].dtype):
-                if any(abs(int(value)) > 2**53 for value in source[name].dropna()):
+            column = source[name]
+            values = (column.cat.categories
+                      if isinstance(column.dtype, pd.CategoricalDtype) else column)
+            if pd.api.types.is_integer_dtype(values.dtype):
+                if any(abs(int(value)) > 2**53 for value in values.dropna()):
                     raise ValueError('Integer exceeds exact float64 range')
     combined = pd.concat([background, rows], ignore_index=True)
     if len(background) == 0 or combined.isna().any().any():

@@ -252,6 +252,19 @@ def test_masking_rejects_lossy_integer_conversion(shap_helpers):
         shap_helpers['masking_inputs'](background, rows, [])
 
 
+@pytest.mark.parametrize('large_input', ['background', 'query'])
+def test_masking_rejects_lossy_integer_categories(shap_helpers, large_input):
+    integers = pd.DataFrame({'category': pd.Categorical([2**53, 2**53 + 1])})
+    floats = pd.DataFrame({'category': pd.Categorical([15.75])})
+    background, rows = (
+        (integers, floats)
+        if large_input == 'background'
+        else (floats, integers)
+    )
+    with pytest.raises(ValueError, match='exact float64'):
+        shap_helpers['masking_inputs'](background, rows, ['category'])
+
+
 def test_invalid_masked_category_code_is_refused(shap_helpers):
     background = pd.DataFrame({'city': ['north', 'south']})
     _, _, decode = shap_helpers['masking_inputs'](
