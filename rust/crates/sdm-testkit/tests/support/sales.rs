@@ -175,7 +175,7 @@ pub struct Run {
     pub steps: Vec<Value>,
     pub warnings: Vec<Value>,
     pub fetches: Vec<Value>,
-    driver: Option<Value>,
+    pub driver: Option<Value>,
 }
 
 impl Run {
@@ -577,15 +577,7 @@ impl Asked {
 
     /// A payload of this query, read back by its group's tables.
     pub fn read<'p>(&self, payload: &'p Value) -> Read<'p> {
-        Read {
-            payload,
-            groups: names::group_table(&self.parts),
-            members: names::member_table(&self.parts),
-            parts: names::group_key_parts(&self.parts)
-                .iter()
-                .map(|part| names::group_attribute(part))
-                .collect(),
-        }
+        Read::of(payload, &self.parts)
     }
 
     /// The groups as a frame's index batch holds them.
@@ -1290,6 +1282,22 @@ pub struct Read<'p> {
     members: String,
     /// The group table's columns holding each part, in order.
     parts: Vec<String>,
+}
+
+impl<'p> Read<'p> {
+    /// `payload`, a group of `parts`, `(table, column)` in the order
+    /// written, read back by its group's tables.
+    pub fn of(payload: &'p Value, parts: &[(String, String)]) -> Read<'p> {
+        Read {
+            payload,
+            groups: names::group_table(parts),
+            members: names::member_table(parts),
+            parts: names::group_key_parts(parts)
+                .iter()
+                .map(|part| names::group_attribute(part))
+                .collect(),
+        }
+    }
 }
 
 impl Read<'_> {

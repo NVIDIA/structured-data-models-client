@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/103",
+  "$id": "sdm-contract/104",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -3467,14 +3467,14 @@
       ]
     },
     "Membership": {
-      "description": "The membership rows of a group across tables ([`Relation::membership`]),\neach once: every row of `summed` followed along each part's steps to the\nrows they reach, joined on equal values; a row with no `key`, a null or a\nlink naming no row on a step, or a missing part value gives none. Its\ncolumns, named by `columns` in order: the summed row's `key`, each part's\nvalue, then, where `time` is given, the summed row's `time`, each as the\nsource holds it.",
+      "description": "The membership rows of a group across tables ([`Relation::membership`]),\neach once: every row of `summed` followed along each part's steps to the\nrows they reach, joined on equal values; a row with no `key`, a null or a\nlink naming no row on a step, or a missing part value gives none. Its\ncolumns, named by `columns` in order: the summed row's `key`, one name\nfor each of its columns, each part's value, then, where `time` is given,\nthe summed row's `time`, each as the source holds it. A key of several\ncolumns is asked only of a provider declaring\n[`ProviderCapabilities::group_member_paths`]; a row missing any of them\nhas no key.",
       "type": "object",
       "properties": {
         "summed": {
           "$ref": "#/$defs/Relation"
         },
         "key": {
-          "type": "string"
+          "$ref": "#/$defs/Columns"
         },
         "time": {
           "type": [
@@ -3503,6 +3503,20 @@
         "columns"
       ]
     },
+    "Columns": {
+      "description": "The columns of a key or a link, in order: one written as its name,\nseveral as a list of names.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "MembershipPart": {
       "description": "One part of a group across tables ([`Membership::parts`]): the steps\nfrom the summed table, none for its own column, and the column read on\nthe rows the last step reaches.",
       "type": "object",
@@ -3523,17 +3537,17 @@
       ]
     },
     "MembershipStep": {
-      "description": "One step of a part's path ([`MembershipPart::steps`]): the rows of\n`table` whose `to` equals the column `from` of the rows so far, up a\nlink or down it alike.",
+      "description": "One step of a part's path ([`MembershipPart::steps`]): the rows of\n`table` whose `to` equals the column `from` of the rows so far, up a\nlink or down it alike. A link of several columns matches each column of\n`from` with the one at its place in `to`; asked only of a provider\ndeclaring [`ProviderCapabilities::group_member_paths`].",
       "type": "object",
       "properties": {
         "from": {
-          "type": "string"
+          "$ref": "#/$defs/Columns"
         },
         "table": {
           "$ref": "#/$defs/Relation"
         },
         "to": {
-          "type": "string"
+          "$ref": "#/$defs/Columns"
         }
       },
       "additionalProperties": false,
@@ -16026,6 +16040,10 @@
         },
         "group_member_reads": {
           "description": "The provider answers every read of a membership relation as of a\ntable: a grouping of it, and its rows by seeds, windows and limits,\nbeside the `scan` [`ProviderCapabilities::group_memberships`]\ndeclares. Left out, `false`: the provider is sent only that `scan`,\nand the core holds the group's rows.",
+          "type": "boolean"
+        },
+        "group_member_paths": {
+          "description": "The provider reads membership relations whose key or link steps\nname several columns, matched in order ([`Membership::key`],\n[`MembershipStep`]). Left out, `false`: the core builds such\ntables from its own reads.",
           "type": "boolean"
         },
         "grouped_parts": {

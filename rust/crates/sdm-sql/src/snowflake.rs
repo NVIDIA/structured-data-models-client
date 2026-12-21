@@ -155,6 +155,7 @@ impl SqlDialect for Snowflake {
             grouped_relations: true,
             group_memberships: true,
             group_member_reads: true,
+            group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
             join_paths: true,

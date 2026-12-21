@@ -17,7 +17,8 @@
 //!   combine every value with every value. A summed row whose key or date
 //!   is null makes no row, and a combination missing a part's value is
 //!   none. Its columns are named by the relation's `columns`, in order: the
-//!   key, each part, the date ([`membership_rows`]);
+//!   key's columns, each part, the date ([`membership_rows`]). A key or a
+//!   step of several columns matches them in order;
 //! - a grouped relation ([`Relation::group`]): one row per distinct
 //!   combination of its sides' values, none of them null, with how many
 //!   member rows hold it (`__kumo_rows`) and the earliest of their dates
@@ -33,16 +34,20 @@ use sdm_contract::data::{Grouped, Membership, MembershipStep};
 
 /// What the memory provider declares where it answers a group across
 /// tables in full: its own ([`Memory::capabilities`]), with the membership
-/// relation read as a table, the groupings of one and of several columns,
-/// and the `is_null`, `any_of` and `all_of` filters, with which the engine
-/// counts the rows of a part's table that hold no value.
+/// relation read as a table, its key and links of one column or several,
+/// the groupings of one and of several columns, a time read through links
+/// ([`Relation::derived_time`]), and the `is_null`, `any_of` and `all_of`
+/// filters, with which the engine counts the rows of a part's table that
+/// hold no value.
 pub fn capabilities() -> ProviderCapabilities {
     use sdm_contract::data::FilterKind;
     ProviderCapabilities {
         group_memberships: true,
         group_member_reads: true,
+        group_member_paths: true,
         grouped_relations: true,
         grouped_parts: true,
+        derived_times: true,
         filters: [FilterKind::IsNull, FilterKind::AnyOf, FilterKind::AllOf]
             .into_iter()
             .collect(),
@@ -57,11 +62,12 @@ pub(super) fn membership_rows(
     membership: &Membership,
 ) -> Result<RecordBatch, ProviderError> {
     let timed = usize::from(membership.time.is_some());
-    if membership.columns.len() != 1 + membership.parts.len() + timed {
+    let key = membership.key.names();
+    if membership.columns.len() != key.len() + membership.parts.len() + timed {
         return Err(not_read());
     }
     let summed = memory.rows(&membership.summed)?;
-    let key = column(&summed, &membership.key)?;
+    let key = named(&summed, key)?;
     let date = membership
         .time
         .as_ref()
@@ -83,7 +89,7 @@ pub(super) fn membership_rows(
     let mut rows: Vec<u32> = Vec::new();
     let mut at: Vec<Vec<u32>> = vec![Vec::new(); membership.parts.len()];
     for row in 0..summed.num_rows() {
-        if !key.is_valid(row) || date.as_ref().is_some_and(|d| !d.is_valid(row)) {
+        if key.iter().any(|k| !k.is_valid(row)) || date.as_ref().is_some_and(|d| !d.is_valid(row)) {
             continue;
         }
         for mut combination in paths.combinations(position(row)?) {
@@ -94,7 +100,10 @@ pub(super) fn membership_rows(
             }
         }
     }
-    let mut arrays = vec![taken_array(&key, &rows)?];
+    let mut arrays = key
+        .iter()
+        .map(|k| taken_array(k, &rows))
+        .collect::<Result<Vec<_>, _>>()?;
     for (values, at) in values.iter().zip(&at) {
         arrays.push(taken_array(values.as_ref().ok_or_else(not_read)?, at)?);
     }
@@ -159,7 +168,8 @@ impl Node {
         for (step, parts) in onward {
             let next = memory.rows(&step.table)?;
             let mut linked: Vec<Vec<u32>> = vec![Vec::new(); rows.num_rows()];
-            for (from, to) in pairs(&[column(&next, &step.to)?], &[column(&rows, &step.from)?])? {
+            let reached = named(&next, step.to.names())?;
+            for (from, to) in pairs(&reached, &named(&rows, step.from.names())?)? {
                 linked[from as usize].push(to);
             }
             steps.push((linked, Node::grown(memory, next, parts)?));

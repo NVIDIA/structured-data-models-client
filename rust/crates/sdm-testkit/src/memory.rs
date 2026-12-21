@@ -226,6 +226,7 @@ impl Memory {
             grouped_relations: false,
             group_memberships: false,
             group_member_reads: false,
+            group_member_paths: false,
             grouped_parts: false,
             derived_times: false,
             join_paths: false,
@@ -274,9 +275,10 @@ impl Memory {
     }
 
     /// The rows of the table `relation` names, with the time its relation
-    /// derives added where the provider declares derived times: a whole
-    /// number written `YYYYMMDD` of its own row read as that date's
-    /// midnight, none where it names no date.
+    /// derives added where the provider declares derived times: the value
+    /// its links lead to, none where a link is null or names no row; a
+    /// whole number written `YYYYMMDD` read as that date's midnight, none
+    /// where it names no date.
     fn rows(&self, relation: &Relation) -> Result<RecordBatch, ProviderError> {
         // The core's own relations, read as tables of the rows they name;
         // a member filter's mask is not read.
@@ -293,29 +295,49 @@ impl Memory {
         let Some(time) = relation.derived_time.as_deref() else {
             return Ok(rows);
         };
-        if time.reading != sdm_contract::data::TimeReading::Yyyymmdd || !time.steps.is_empty() {
-            return Err(not_read());
+        // Each row's row on the last step's table, followed link by link.
+        let mut reached: Vec<Option<u32>> = (0..rows.num_rows())
+            .map(|row| position(row).map(Some))
+            .collect::<Result<_, _>>()?;
+        let mut at = rows.clone();
+        for step in &time.steps {
+            let next = self.table(&step.table)?.rows.clone();
+            let mut linked: Vec<Option<u32>> = vec![None; at.num_rows()];
+            let keys = named(&next, std::slice::from_ref(&step.key))?;
+            for (row, to) in pairs(&keys, &named(&at, std::slice::from_ref(&step.link))?)? {
+                linked[row as usize].get_or_insert(to);
+            }
+            reached = reached
+                .into_iter()
+                .map(|row| row.and_then(|row| linked[row as usize]))
+                .collect();
+            at = next;
         }
-        let read = &named(&rows, std::slice::from_ref(&time.read))?[0];
-        let derived: TimestampMicrosecondArray = read
-            .as_primitive_opt::<Int64Type>()
-            .ok_or_else(not_read)?
-            .iter()
-            .map(|number| number.and_then(midnight_of))
-            .collect();
+        let read = take(
+            &named(&at, std::slice::from_ref(&time.read))?[0],
+            &UInt32Array::from(reached),
+            None,
+        )
+        .map_err(arrow_failed)?;
+        let derived: ArrayRef = match time.reading {
+            sdm_contract::data::TimeReading::Time => read,
+            sdm_contract::data::TimeReading::Yyyymmdd => Arc::new(
+                read.as_primitive_opt::<Int64Type>()
+                    .ok_or_else(not_read)?
+                    .iter()
+                    .map(|number| number.and_then(midnight_of))
+                    .collect::<TimestampMicrosecondArray>(),
+            ),
+        };
         let mut fields: Vec<Field> = rows
             .schema()
             .fields()
             .iter()
             .map(|f| f.as_ref().clone())
             .collect();
-        fields.push(Field::new(
-            &time.column,
-            DataType::Timestamp(TimeUnit::Microsecond, None),
-            true,
-        ));
+        fields.push(Field::new(&time.column, derived.data_type().clone(), true));
         let mut columns = rows.columns().to_vec();
-        columns.push(Arc::new(derived));
+        columns.push(derived);
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_failed)
     }
 

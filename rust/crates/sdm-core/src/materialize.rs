@@ -4905,6 +4905,7 @@ pub(crate) async fn one(
             &graph,
             asker.capabilities()?,
             &description,
+            &folds,
         )?;
     }
     let served = value_tables.iter().any(|t| t.served);

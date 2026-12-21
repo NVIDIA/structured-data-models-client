@@ -35,9 +35,9 @@ mod warehouse;
 use groups::{ANCHOR_NS, DAY_NS, context_labels, frames, labelled, repository, text};
 use warehouse::Warehouse;
 
-/// Every route: frames and the memory provider build the membership rows;
-/// so do DuckDB, SQLite and the memory provider declaring it answers groups
-/// in full, as no source reads a hop of two columns itself.
+/// Every route: frames, the memory provider, DuckDB and SQLite build the
+/// membership rows; the memory provider declaring it answers groups in
+/// full serves them, the hop of two columns named by its columns.
 const SOURCES: [&str; 5] = ["frames", "duckdb", "sqlite", "memory", "memory_full"];
 
 /// Orders, as `(order_id, channel)`.
@@ -644,8 +644,8 @@ fn a_group_with_a_part_through_a_hop_of_two_columns_is_labelled_by_its_own_rows(
 
 /// The reads DuckDB is sent for a group through a hop of two columns plan
 /// for Postgres, Snowflake and Databricks given their namespace, each table
-/// named under it; none reads a membership relation, which holds no hop of
-/// two columns, so the source builds no membership rows itself.
+/// named under it; none reads a membership relation, as no SQL source reads
+/// a hop of two columns, so the source builds no membership rows itself.
 ///
 /// Assumptions:
 /// - Both queries above, asked as above; the catalog reads are left out.
