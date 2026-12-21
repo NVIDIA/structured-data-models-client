@@ -41,6 +41,7 @@ def validate(
     profile: str,
     *,
     defer_refusal_warnings: bool = False,
+    preview: bool = False,
 ) -> tuple[
     bool, list[str], list[dict[str, Any]], QueryFacts | None, str, str | None
 ]:
@@ -61,6 +62,8 @@ def validate(
         'schema': 2,
         'profile': _profile(profile),
     }
+    if preview:
+        operation['preview'] = True
     attachments = {
         1: codec.attachment(codec.question(text)),
         2: codec.attachment(schema),

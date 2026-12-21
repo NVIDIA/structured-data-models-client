@@ -4,6 +4,11 @@
 
 package com.nvidia.sdm.internal;
 
+import com.nvidia.sdm.QueryValidationResult;
+import com.nvidia.sdm.QueryValidationResult.Column;
+import com.nvidia.sdm.QueryValidationResult.Entity;
+import com.nvidia.sdm.QueryValidationResult.Expression;
+import com.nvidia.sdm.QueryValidationResult.Window;
 import com.nvidia.sdm.StructuredDataException;
 import java.util.ArrayList;
 import java.util.List;
@@ -59,15 +64,15 @@ public final class Results {
    */
   public record QueryFacts(
       String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity,
-      Map<String, Object> resultQuery) implements RequestFacts {
+      Map<String, Object> resultQuery, QueryValidationResult preview) implements RequestFacts {
     /** These facts, saying {@code said} of the query: a saved request's, with its anchor. */
     public QueryFacts saying(Object said) {
-      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, saidOfQuery(said));
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, saidOfQuery(said), preview);
     }
 
     /** These facts, saying nothing of the query: a request's that materialize did not describe. */
     public QueryFacts unsaid() {
-      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, null);
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, null, preview);
     }
   }
 
@@ -203,7 +208,53 @@ public final class Results {
         Boolean.TRUE.equals(read.get("windowed")),
         ((Number) read.get("num_forecasts")).longValue(),
         (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")),
-        saidOfQuery(read.get("result_query")));
+        saidOfQuery(read.get("result_query")),
+        read.get("preview") == null ? null : preview(map(read.get("preview"))));
+  }
+
+  private static Column column(Object value) {
+    Map<String, Object> source = map(value);
+    return new Column(text(source, "table"), text(source, "column"));
+  }
+
+  private static int integer(Object value) {
+    if (value instanceof Integer number) return number;
+    if (value instanceof Long number && number.intValue() == number.longValue()) {
+      return number.intValue();
+    }
+    throw new IllegalArgumentException("expected an integer in the query description");
+  }
+
+  private static Expression expression(List<Expression> nodes, Object reference) {
+    int index = integer(reference);
+    if (index < 0 || index >= nodes.size()) {
+      throw new IllegalArgumentException("invalid query expression reference");
+    }
+    return nodes.get(index);
+  }
+
+  private static QueryValidationResult preview(Map<String, Object> data) {
+    List<Expression> nodes = new ArrayList<>();
+    for (Object raw : list(data.get("expressions"))) {
+      Map<String, Object> node = map(raw);
+      Map<String, Object> span = map(node.get("window"));
+      Window window = span == null ? null : new Window(
+          span.get("start") == null ? null : integer(span.get("start")),
+          integer(span.get("end")), text(span, "unit"));
+      Object filter = node.get("condition");
+      nodes.add(new Expression(
+          text(node, "operation"),
+          node.get("column") == null ? null : column(node.get("column")),
+          (String) node.get("value"),
+          window,
+          filter == null ? null : expression(nodes, filter),
+          list(node.get("arguments")).stream().map(i -> expression(nodes, i)).toList()));
+    }
+    Object filter = data.get("entity_filter");
+    Entity entity = new Entity(
+        list(data.get("columns")).stream().map(Results::column).toList(),
+        filter == null ? null : expression(nodes, filter));
+    return new QueryValidationResult(true, List.of(), entity, expression(nodes, data.get("target")));
   }
 
   /** The contract's {@code ResultQuery}, checked field by field. */

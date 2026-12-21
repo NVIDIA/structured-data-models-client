@@ -40,11 +40,17 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–103 are internal matching-build
+- Native host/core contract versions 76–104 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
   required. This internal version change alone is not a public API removal.
+
+### Added
+
+- `PredictiveQuery.validate()` in Python and `PredictiveQuery.validate(schema)` in Java
+  check relational PQL before scoring. They return ordered entity columns, target
+  operations, conditions and windows, or validation errors.
 
 ### Changed
 

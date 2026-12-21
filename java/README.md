@@ -36,6 +36,30 @@ The explicit `ColumnExplanations(payload)` constructor also runs that Rust analy
 
 This pre-2.0 API change replaces the earlier direct gradient accessor: use `result.explanations().gradients()` where previous snapshots used `result.explanations()`.
 
+## Check PQL before choosing IDs
+
+Given an existing schema, validate relational PQL without reading rows or calling a model.
+
+```java
+var result = PredictiveQuery.parse(
+    "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH (customers.gender, sales.promotion_id)"
+).validate(schema);
+if (result.valid()) {
+  for (var column : result.entity().columns()) {
+    System.out.println(column.table() + "." + column.name());
+  }
+  System.out.println(result.target().operation());
+} else {
+  System.out.println(result.errors());
+}
+```
+
+Use the returned column order for scoring IDs. The example groups by gender and promotion.
+An aggregation's `condition()` filters its input rows. A comparison like `COUNT(...) > 0`
+has operation `>` and two `arguments()`, the count and the threshold.
+See [query validation](../docs/reference/queries.md#inspect-a-query-before-choosing-ids)
+for key ordering, literal values and what still needs to be checked at prediction time.
+
 ## Inspect request data
 
 `request.context()` and `request.predict()` return a `RequestSplit` for either model.

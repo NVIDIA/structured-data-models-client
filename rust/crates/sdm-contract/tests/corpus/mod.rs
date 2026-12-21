@@ -90,6 +90,7 @@ pub fn seeds(times: &[&str]) -> KeySet {
 /// One message of every kind, each shape the contract has.
 pub fn messages() -> Vec<ControlMessage> {
     let validate = ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {

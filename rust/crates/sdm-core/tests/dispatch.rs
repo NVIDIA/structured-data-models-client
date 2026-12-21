@@ -135,6 +135,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
 
 fn validate() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {

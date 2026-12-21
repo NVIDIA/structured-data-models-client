@@ -6416,9 +6416,56 @@
           "reason": "No new type admission; the answers compared are those labels() returns."
         }
       }
+    },
+    {
+      "id": "query-validation",
+      "apis": {
+        "python": [
+          "PredictiveQuery.validate",
+          "QueryValidationResult"
+        ],
+        "java": [
+          "PredictiveQuery.validate",
+          "QueryValidationResult"
+        ]
+      },
+      "tests": {
+        "python": [
+          "packages/structured-data-models-client/tests/test_query_validation.py"
+        ],
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java"
+        ]
+      },
+      "gate": "local",
+      "note": "Inspect the ordered scoring columns, operations, filters and windows of a relational query on an existing schema. Rejected queries return errors without a partial result.",
+      "ownership": {
+        "paths": [
+          "rust/crates/sdm-core/src/pql/preview.rs",
+          "packages/structured-data-models-client/src/sdm_client/validation.py",
+          "java/src/main/java/com/nvidia/sdm/QueryValidationResult.java"
+        ],
+        "operations": [
+          "validate_query"
+        ]
+      },
+      "scope": {
+        "scenarios": {
+          "refs": [],
+          "reason": "Schema validation is local and precedes the selection of scoring IDs and prediction."
+        },
+        "input_paths": {
+          "refs": [],
+          "reason": "The operation accepts the schema the caller has already built."
+        },
+        "type_contracts": {
+          "refs": [],
+          "reason": "Uses existing PQL types and does not read or convert source rows."
+        }
+      }
     }
   ],
-  "public_api_snapshot_sha256": "a1263b5611ee9bb33d683a429dbaed5dcb49b5edcb993990ac6ca6b23679bf22",
+  "public_api_snapshot_sha256": "21fa7b1741d02d7fb7070d6941c6cda2708f60b63ef3ee3fb470cd1884c4a68a",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -10290,6 +10337,24 @@
             "behavior": "A forecast and a ranking are refused before any source read or model call."
           }
         ]
+      },
+      "sdm_client.PredictiveQuery.validate": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_validation_never_reads_the_source",
+            "behavior": "Validates a filtered average and rejects invalid PQL without requesting any source rows."
+          }
+        ]
+      },
+      "sdm_client.QueryValidationResult": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_matches_the_actual_group_ids",
+            "behavior": "Returns the same two columns in the same order as label IDs across frames, SQL and a custom source."
+          }
+        ]
       }
     },
     "java": {
@@ -13431,6 +13496,393 @@
             "behavior": "Explicit budgets refuse before source reads and threshold selection preserves labels on partial and scan-only Sources."
           }
         ]
+      },
+      "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.QueryValidationResult validate(com.nvidia.sdm.Schema);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "A query can be checked and inspected without opening a database connection."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Validation succeeds with a closed database and gives the ordered group and predicate."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public boolean valid();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#distinguishesACompositeKeyFromAnInvalidTarget",
+            "behavior": "A missing column returns errors and no metadata. The complete key and direct target are accepted."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult$Entity entity();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Validation succeeds with a closed database and gives the ordered group and predicate."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult$Expression target();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Validation succeeds with a closed database and gives the ordered group and predicate."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult(boolean, java.util.List<java.lang.String>, com.nvidia.sdm.QueryValidationResult$Entity, com.nvidia.sdm.QueryValidationResult$Expression);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Validation succeeds with a closed database and gives the ordered group and predicate."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public final boolean equals(java.lang.Object);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public final int hashCode();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public final java.lang.String toString();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public java.util.List<java.lang.String> errors();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#distinguishesACompositeKeyFromAnInvalidTarget",
+            "behavior": "A missing column returns errors and no metadata. The complete key and direct target are accepted."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Each column preserves its source table and name, including the wildcard in COUNT."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public com.nvidia.sdm.QueryValidationResult$Column(java.lang.String, java.lang.String);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Each column preserves its source table and name, including the wildcard in COUNT."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public final boolean equals(java.lang.Object);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public final int hashCode();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public final java.lang.String toString();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public java.lang.String name();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Each column preserves its source table and name, including the wildcard in COUNT."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Column#public java.lang.String table();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Each column preserves its source table and name, including the wildcard in COUNT."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public com.nvidia.sdm.QueryValidationResult$Entity(java.util.List<com.nvidia.sdm.QueryValidationResult$Column>, com.nvidia.sdm.QueryValidationResult$Expression);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public com.nvidia.sdm.QueryValidationResult$Expression condition();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public final boolean equals(java.lang.Object);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public final int hashCode();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public final java.lang.String toString();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public java.util.List<com.nvidia.sdm.QueryValidationResult$Column> columns();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Column column();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Expression condition();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Expression(java.lang.String, com.nvidia.sdm.QueryValidationResult$Column, java.lang.String, com.nvidia.sdm.QueryValidationResult$Window, com.nvidia.sdm.QueryValidationResult$Expression, java.util.List<com.nvidia.sdm.QueryValidationResult$Expression>);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Window window();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public final boolean equals(java.lang.Object);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public final int hashCode();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public final java.lang.String toString();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public java.lang.String operation();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public java.lang.String value();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public java.util.List<com.nvidia.sdm.QueryValidationResult$Expression> arguments();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The COUNT window starts at 0 and ends at 30 in days."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public com.nvidia.sdm.QueryValidationResult$Window(java.lang.Integer, int, java.lang.String);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The COUNT window starts at 0 and ends at 30 in days."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public final boolean equals(java.lang.Object);": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public final int hashCode();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "Revalidating the same query produces equal immutable records with matching hashes."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public final java.lang.String toString();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public int end();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The COUNT window starts at 0 and ends at 30 in days."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public java.lang.Integer start();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The COUNT window starts at 0 and ends at 30 in days."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Window#public java.lang.String unit();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
+            "behavior": "The COUNT window starts at 0 and ends at 30 in days."
+          }
+        ]
       }
     }
   },
@@ -14508,6 +14960,21 @@
       "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
       "record": "api_contracts/data-providers",
       "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts. A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables in full; test_groups_across_tables.py checks its labels and that it reads the membership rows only by seeds and one grouped scan."
+    },
+    {
+      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "record": "api_contracts/query-validation",
+      "reason": "Check validation before materialization in Java and Python, including grouped IDs, nested filters and rejected queries."
+    },
+    {
+      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "record": "api_inventory",
+      "reason": "Map both validate methods and the public result types to their schema-only behavior tests."
+    },
+    {
+      "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
+      "record": "public_api_snapshot_sha256",
+      "reason": "Export QueryValidationResult and add PredictiveQuery.validate without changing any existing signature."
     }
   ],
   "capabilities": [

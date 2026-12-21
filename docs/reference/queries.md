@@ -63,6 +63,44 @@ schema = Schema.from_data(
 )
 ```
 
+## Inspect a query before choosing IDs
+
+Use `validate()` to check relational PQL against an existing schema.
+It reads no rows and makes no model calls.
+
+```python
+query = PredictiveQuery(
+    "PREDICT SUM(Sales.Amount WHERE Sales.Channel = 'web', 0, 30, days) "
+    "FOR EACH (Sales.CustomerKey -> Customers.CustomerKey -> Customers.Segment, Sales.StoreKey)",
+    schema,
+)
+result = query.validate()
+if result.valid:
+    print([(c.table, c.name) for c in result.entity.columns])
+    print(result.target.operation, result.target.column.name)
+else:
+    print(result.errors)
+```
+
+Here the ID is a pair, such as `('a', 1)`. Each column gives its own table and name.
+Groups follow the order in the query. A composite primary key follows the order in the schema.
+Use that order both for scoring IDs and for matching results back to rows.
+
+The operation is `SUM` and the input is `Sales.Amount`.
+The window starts at 0 and ends at 30 days.
+The filter on web sales is `result.target.condition`.
+A filter after `FOR EACH` is `result.entity.condition`.
+
+For `COUNT(Sales.*, 0, 30, days) > 0`, the target operation is `>`.
+Its two `arguments` are the count and the integer zero.
+Logical operators and lists also keep their arguments in order.
+A literal's operation gives its type and its value is text to preserve numeric precision.
+A direct field uses the operation `COLUMN`.
+
+A rejected query has errors and no entity or target.
+Validation cannot check whether the requested IDs exist, whether enough history is available,
+or whether the endpoint will accept the prediction.
+
 ## Paths
 
 A path is the list of columns a query follows, joined by `->`.

@@ -4,6 +4,8 @@
 
 package com.nvidia.sdm.internal;
 
+import com.nvidia.sdm.QueryValidationResult;
+import com.nvidia.sdm.StructuredDataException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -13,8 +15,7 @@ import java.util.Objects;
 /**
  * The core's validation of a query against a schema, for a profile ({@code validate_query}): what
  * {@code PredictiveQuery.materialize} asks first, as Python's materialize resolves a query on the
- * core route, and the contract runner's S0 leg. Not part of the API: Python has no public
- * validation either (review).
+ * core route, and the contract runner's S0 leg.
  */
 public final class QueryValidation {
   private QueryValidation() {}
@@ -26,7 +27,7 @@ public final class QueryValidation {
    * and the schema travel as attachments, so neither meets the control cap.
    */
   public static Validation validate(String text, Map<String, Object> schema, Profile profile) {
-    try (Host.Finished finished = run(text, schema, profile)) {
+    try (Host.Finished finished = run(text, schema, profile, false)) {
       Results.Validated validated =
           (Results.Validated) Results.expect(finished.result(), "validate_query");
       List<Validation.Diagnostic> diagnostics = new ArrayList<>();
@@ -54,19 +55,46 @@ public final class QueryValidation {
 
   /** What the core resolved of {@code text} over {@code schema}; null where it refuses the query. */
   public static Results.QueryFacts facts(String text, Map<String, Object> schema, Profile profile) {
-    try (Host.Finished finished = run(text, schema, profile)) {
+    try (Host.Finished finished = run(text, schema, profile, false)) {
       Results.Validated validated =
           (Results.Validated) Results.expect(finished.result(), "validate_query");
       return validated.accepted() ? validated.query() : null;
     }
   }
 
-  private static Host.Finished run(String text, Map<String, Object> schema, Profile profile) {
+  /** Validate once, returning only public columns and operations to the caller. */
+  public static QueryValidationResult preview(String text, Map<String, Object> schema) {
+    try (Host.Finished finished = run(text, schema, Profile.RELATIONAL, true)) {
+      Results.Validated result =
+          (Results.Validated) Results.expect(finished.result(), "validate_query");
+      if (!result.accepted()) {
+        List<String> errors = result.diagnostics().stream()
+            .filter(diagnostic -> diagnostic.severity().equals("error"))
+            .map(Results.Diagnostic::message)
+            .toList();
+        return new QueryValidationResult(false, errors, null, null);
+      }
+      if (result.query() == null || result.query().preview() == null) {
+        throw new StructuredDataException(
+            "Missing validated query description", "INTERNAL_ERROR", Map.of(), null);
+      }
+      return result.query().preview();
+    } catch (StructuredDataException error) {
+      if (!"INVALID_REQUEST".equals(error.code()) || !"query".equals(error.details().get("field"))) {
+        throw error;
+      }
+      return new QueryValidationResult(false, List.of(error.getMessage()), null, null);
+    }
+  }
+
+  private static Host.Finished run(
+      String text, Map<String, Object> schema, Profile profile, boolean preview) {
     Objects.requireNonNull(text, "text");
     Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(profile, "profile");
     Map<String, Object> operation = new LinkedHashMap<>();
     operation.put("op", "validate_query");
+    if (preview) operation.put("preview", true);
     operation.put("query", 1);
     operation.put("schema", 2);
     operation.put("profile", Contract.profile(profile));

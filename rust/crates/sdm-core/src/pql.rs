@@ -22,6 +22,8 @@
 //! two filter capabilities resolution consults; and refused for each
 //! capability the resolved query needs and the model lacks.
 
+mod preview;
+
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
@@ -122,6 +124,7 @@ impl Validation {
         let result_query = Box::new(self.result_query.clone()?);
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
+            preview: None,
             composite_entity: self.entity_parts().len() > 1,
             columns: match (&query.entity.kind, &through_join(&query.target).kind) {
                 // Given for an entity of one column.
@@ -198,7 +201,8 @@ pub fn validate(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<(QueryValidation, Vec<CoreWarning>), CoreError> {
-    let (validation, warnings) = validate_warned(query.into(), schema, profile, facts, zones);
+    let (validation, warnings) =
+        validate_warned(query.into(), schema, profile, facts, zones, false);
     validation.map(|validation| (validation, warnings))
 }
 
@@ -213,6 +217,7 @@ pub fn validate_warned(
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
+    preview: bool,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
     let hidden = HiddenKeys(&schema.folds);
     let schema = &validated_graph(schema);
@@ -220,7 +225,18 @@ pub fn validate_warned(
         let query = query.into();
         let resolved = resolve_here(&query, schema, &hidden, profile, facts, zones);
         match resolved {
-            Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
+            Ok(validation) => {
+                let mut result = validation.to_result(schema);
+                if preview
+                    && let (Some(query), Some(facts)) = (&validation.query, &mut result.query)
+                {
+                    match preview::describe(query) {
+                        Ok(description) => facts.preview = Some(Box::new(description)),
+                        Err(error) => return (Err(error), validation.warnings),
+                    }
+                }
+                (Ok(result), validation.warnings)
+            }
             Err(Halted { error, warnings }) => (Err(*error), warnings),
         }
     })
@@ -2910,7 +2926,8 @@ mod tests {
                 1,
             ),
         ] {
-            let (outcome, warnings) = validate_warned(query, &schema, &profile, facts, &NewYork);
+            let (outcome, warnings) =
+                validate_warned(query, &schema, &profile, facts, &NewYork, false);
             let err = outcome.expect_err(query);
             assert_eq!(err.code, ErrorCode::InvalidRequest, "{query}");
             match rule {

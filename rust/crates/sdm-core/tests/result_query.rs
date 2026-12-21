@@ -338,3 +338,55 @@ fn an_entity_of_a_column_s_values_is_written_as_the_column() {
     );
     assert_eq!(said["on"], json!(["orders.ordered_at"]));
 }
+
+#[test]
+fn only_explicit_validation_includes_the_structured_predicate() {
+    let schema = schema("schema-1");
+    let query = "PREDICT COUNT(orders.* WHERE orders.status IN ('paid', 'open'), 0, 30, days) > 0 OR \
+                 COUNT(reviews.*, 0, 7, days) > 2 FOR EACH users.user_id WHERE users.age > 30";
+    let validate = |preview| {
+        sdm_core::pql::validate_warned(
+            query,
+            &schema,
+            &profile("RELATIONAL"),
+            &facts(),
+            &NoZones,
+            preview,
+        )
+        .0
+        .unwrap()
+        .query
+        .unwrap()
+    };
+    let mut described = validate(true);
+    let preview = described.preview.take().unwrap();
+    assert_eq!(described, validate(false));
+    let nodes = &preview.expressions;
+    let target = &nodes[preview.target];
+    assert_eq!(target.operation, "OR");
+    let first = &nodes[target.arguments[0]];
+    assert_eq!(first.operation, ">");
+    let count = &nodes[first.arguments[0]];
+    assert_eq!(count.column.as_ref().unwrap().table, "orders");
+    assert_eq!(count.window.unwrap().end, 30);
+    let filter = &nodes[count.condition.unwrap()];
+    assert_eq!(filter.operation, "IN");
+    let values = &nodes[filter.arguments[1]];
+    assert_eq!(values.operation, "ARRAY");
+    assert_eq!(
+        values
+            .arguments
+            .iter()
+            .map(|&i| nodes[i].value.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["paid", "open"]
+    );
+    let other = &nodes[nodes[target.arguments[1]].arguments[0]];
+    assert_eq!(other.column.as_ref().unwrap().table, "reviews");
+    assert_eq!(other.window.unwrap().end, 7);
+    let entity = &nodes[preview.entity_filter.unwrap()];
+    assert_eq!(
+        nodes[entity.arguments[0]].column.as_ref().unwrap().column,
+        "age"
+    );
+}

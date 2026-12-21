@@ -28,6 +28,13 @@ from sdm_client._rust.codec import CodecError
 from sdm_client.context_report import ContextDraw
 from sdm_client.errors import StructuredDataError
 from sdm_client.sanitization import SanitizationReport, TableSanitizationReport
+from sdm_client.validation import (
+    QueryColumn,
+    QueryEntity,
+    QueryExpression,
+    QueryValidationResult,
+    QueryWindow,
+)
 
 __all__ = [
     'Batch',
@@ -237,6 +244,7 @@ class QueryFacts:
     text: str | None
     columns: QueryColumns | None = None
     composite_entity: bool = False
+    preview: QueryValidationResult | None = None
     #: What a result says of the query (the contract's ``ResultQuery``),
     #: as a plain object: a result's ``metadata['query']``.
     result_query: Mapping[str, Any] | None = dataclasses.field(
@@ -249,7 +257,7 @@ class QueryFacts:
             value,
             "a query's facts",
             ('entity_table', 'windowed', 'num_forecasts', 'result_query'),
-            ('problem_type', 'text', 'columns', 'composite_entity'),
+            ('problem_type', 'text', 'columns', 'composite_entity', 'preview'),
         )
         return cls(
             composite_entity=False
@@ -264,7 +272,78 @@ class QueryFacts:
             if read['columns'] is None
             else QueryColumns.from_contract(read['columns']),
             result_query=_result_query(read['result_query']),
+            preview=None
+            if read['preview'] is None
+            else _preview(read['preview']),
         )
+
+
+def _preview(value: Any) -> QueryValidationResult:
+    data = _fields(
+        value,
+        'query preview',
+        ('columns', 'expressions', 'entity_filter', 'target'),
+    )
+    nodes: list[QueryExpression] = []
+
+    def column(raw: Any) -> QueryColumn:
+        source = _fields(raw, 'query column', ('table', 'column'))
+        return QueryColumn(
+            _text(source['table'], 'table'), _text(source['column'], 'column')
+        )
+
+    def expression(index: Any) -> QueryExpression:
+        if _int(index, 'expression index') >= len(nodes):
+            raise CodecError('invalid query expression reference')
+        return nodes[index]
+
+    def offset(n: Any) -> int:
+        if type(n) is not int:
+            raise CodecError('invalid window offset')
+        return n
+
+    for item in _list(data['expressions'], 'expressions'):
+        node = _fields(
+            item,
+            'expression',
+            (
+                'operation',
+                'column',
+                'value',
+                'window',
+                'condition',
+                'arguments',
+            ),
+        )
+        window = None
+        if node['window'] is not None:
+            fields = _fields(node['window'], 'window', ('start', 'end', 'unit'))
+            window = QueryWindow(
+                None if fields['start'] is None else offset(fields['start']),
+                offset(fields['end']),
+                _text(fields['unit'], 'unit'),
+            )
+        nodes.append(
+            QueryExpression(
+                _text(node['operation'], 'operation'),
+                None if node['column'] is None else column(node['column']),
+                _maybe(node['value'], _text, 'literal'),
+                window,
+                None
+                if node['condition'] is None
+                else expression(node['condition']),
+                tuple(
+                    expression(i) for i in _list(node['arguments'], 'arguments')
+                ),
+            )
+        )
+    entity = QueryEntity(
+        tuple(column(c) for c in _list(data['columns'], 'columns')),
+        None
+        if data['entity_filter'] is None
+        else expression(data['entity_filter']),
+    )
+    return QueryValidationResult(True, (), entity, expression(data['target']))
 
 
 def _result_query(value: Any) -> dict[str, Any]:

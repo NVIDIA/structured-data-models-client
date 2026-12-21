@@ -77,6 +77,7 @@ fn json(value: &impl serde::Serialize) -> Attachment {
 
 fn validate_op() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {

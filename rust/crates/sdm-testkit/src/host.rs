@@ -576,6 +576,7 @@ fn validate(
         contract: CONTRACT_VERSION,
         facts: facts()?,
         operation: Operation::ValidateQuery(ValidateQuery {
+            preview: false,
             query: AttachmentId(1),
             schema: AttachmentId(2),
             profile,

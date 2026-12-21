@@ -72,6 +72,7 @@ from sdm_client.sources import (
 )
 from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
+from sdm_client.validation import QueryValidationResult
 
 __all__ = [
     'AccuracyReport',
@@ -103,6 +104,7 @@ __all__ = [
     'ColumnExplanations',
     'Explanations',
     'PredictiveQuery',
+    'QueryValidationResult',
     'Relationship',
     'RelationshipOrigin',
     'Request',

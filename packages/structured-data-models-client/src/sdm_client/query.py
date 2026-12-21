@@ -46,6 +46,7 @@ from sdm_client.models import Model, spec_for
 from sdm_client.request import Request
 from sdm_client.schema import _MAX_CATEGORICAL_CARDINALITY as _MAX_CATEGORICAL
 from sdm_client.schema import Schema
+from sdm_client.validation import QueryValidationResult
 
 #: Query validation profiles understood by the shared Rust core.
 RELATIONAL = 'RELATIONAL'
@@ -80,7 +81,7 @@ def _alone(asked: Any) -> bool:
 class PredictiveQuery:
     r"""A question expressed in PQL and answered from the tables in its schema.
 
-    The query is resolved and validated when:meth:`materialize` builds a
+    Use :meth:`validate` to inspect a query before :meth:`materialize` builds a
     request.
 
     A window counts by its table's time column. Where the table has
@@ -109,6 +110,37 @@ class PredictiveQuery:
             data if isinstance(data, Schema) else Schema.from_data(dict(data))
         )
         self._relational_materializer = RelationalMaterializer(self.schema)
+
+    def validate(self) -> QueryValidationResult:
+        """Check relational PQL against this schema without reading rows.
+
+        No scoring IDs or endpoint are needed. A valid query still needs
+        suitable data, IDs and prediction options at materialization time.
+        """
+        from sdm_client._rust import errors, s0
+        from sdm_client._rust.spec import held_schema
+
+        try:
+            accepted, messages, warnings, facts, remedy, _ = s0.validate(
+                self.text, held_schema(self.schema), RELATIONAL, preview=True
+            )
+        except StructuredDataError as error:
+            if (
+                error.code != 'INVALID_REQUEST'
+                or error.details.get('field') != 'query'
+            ):
+                raise
+            return QueryValidationResult(False, (error.message,), None, None)
+        errors.warn_held(warnings)
+        if not accepted:
+            if remedy and messages:
+                messages[0] += remedy
+            return QueryValidationResult(False, tuple(messages), None, None)
+        if facts is None or facts.preview is None:
+            raise StructuredDataError(
+                'Missing validated query description', code='INTERNAL_ERROR'
+            )
+        return facts.preview
 
     def labels(
         self,

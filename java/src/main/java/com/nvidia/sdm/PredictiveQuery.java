@@ -43,8 +43,8 @@ public final class PredictiveQuery {
   }
 
   /**
-   * The query {@code text}, kept as given; nothing is resolved until it is materialized, as
-   * Python's constructor keeps it.
+   * The query {@code text}, kept as given; resolution happens in {@link #validate} or
+   * {@link #materialize}.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the text is null or blank
    */
@@ -64,6 +64,14 @@ public final class PredictiveQuery {
   private static boolean blank(String text) {
     return text.codePoints()
         .allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85);
+  }
+
+  /**
+   * Check relational PQL against the schema without reading rows or contacting an endpoint.
+   * A valid query still needs suitable data, IDs and options at materialization time.
+   */
+  public QueryValidationResult validate(Schema schema) {
+    return com.nvidia.sdm.internal.QueryValidation.preview(text, schema.toHeld());
   }
 
   /** The query's text, as given. */
