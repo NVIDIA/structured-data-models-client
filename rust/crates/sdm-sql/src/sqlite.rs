@@ -49,7 +49,7 @@ use sdm_contract::catalog::{
 };
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DescribePart, Determinism, ExpectedSchema, IndexAdvice, KeySet,
-    MARKED, MATCHES_COLUMN, NullOrder, ProviderCapabilities, Relation, SEED_BATCH,
+    MARKED, MATCHES_COLUMN, NeighborLimit, NullOrder, ProviderCapabilities, Relation, SEED_BATCH,
     SEED_COUNT_UNREAD, SEED_KEY_UNIQUE, TextTimes, TieTerm, field, seed_integer, seed_key_columns,
     views_unread,
 };
@@ -403,14 +403,13 @@ impl SqlDialect for Sqlite {
 
     /// The reference's neighbor reads on SQLite (`_by_time` and `_by_fkey`)
     /// with a limit per seed: the first rows of each seed in `order`, read
-    /// by `rowid`, the result in `(batch, order)`.
+    /// by `rowid` for stored tables, the result in `(batch, order)`.
     fn neighbors_per_seed(
         &self,
         read: &SeedRead<'_>,
-        limit: &sdm_contract::data::NeighborLimit,
+        limit: &NeighborLimit,
         terms: &[TieTerm],
     ) -> String {
-        let limit = crate::sql::neighbor_limit(limit);
         let windowed = read.window.map(|w| w.column.as_str());
         let ordered = |alias: &str| {
             terms
@@ -419,6 +418,37 @@ impl SqlDialect for Sqlite {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // A membership has no indexed rowid. Rank its matches in one join,
+        // retaining the old row numbering order for ties. Leave nonstandard
+        // limits to SQLite's LIMIT clause, including its overflow checks.
+        if let (Some(membership), NeighborLimit::Unsigned(n)) = (&read.relation.membership, limit)
+            && i64::try_from(*n).is_ok()
+        {
+            let mut order = ordered("t.");
+            for column in &membership.columns {
+                if !terms
+                    .iter()
+                    .any(|term| term.column == *column && !term.as_timestamp)
+                {
+                    order.push_str(&format!(", t.{}", identifier(column)));
+                }
+            }
+            return format!(
+                "SELECT t.{batch}, {projected}\n\
+                 FROM (\n  SELECT {seed}, t.*, ROW_NUMBER() OVER (PARTITION BY s.{position} ORDER BY {order}) AS {rank}\n  \
+                 FROM {seeds} s JOIN {table} t ON {within}\n\
+                 ) t\nWHERE t.{rank} <= {n}\nORDER BY t.{batch}, t.{rank}",
+                batch = identifier(BATCH_COLUMN),
+                projected = read.projected(),
+                seed = read.batch(),
+                position = identifier(SEED_BATCH),
+                rank = identifier("__kumo_row__"),
+                seeds = read.seeds(),
+                table = read.table,
+                within = read.within("t.").join("\n  AND "),
+            );
+        }
+        let limit = crate::sql::neighbor_limit(limit);
         format!(
             "SELECT {}, {}\nFROM {} s\nJOIN {table} t\nON t.rowid IN (\n  SELECT rowid\n  FROM {table}\n  WHERE {}\n  ORDER BY {}\n  LIMIT {limit}\n)\nORDER BY {}, {}",
             read.batch(),

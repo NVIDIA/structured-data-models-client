@@ -1221,14 +1221,10 @@ fn postgres_types_a_membership_relation_s_seeds_by_their_tables() {
     );
 }
 
-/// SQLite reads a membership relation's rows of each seed, at most as many
-/// as asked, by numbering its rows by all its columns, as a subquery holds
-/// no `rowid`; a table is read by its own.
-///
-/// Assumptions:
-/// - Seeds by the group's one part, newest first, two of each.
+/// A membership relation is a join, not an indexed table. Build it once
+/// and rank each seed's matches, breaking tied times by membership key.
 #[test]
-fn sqlite_numbers_a_membership_relation_s_rows_to_read_them_by_seed() {
+fn sqlite_ranks_memberships_in_one_join_per_read() {
     let d = dialect("sqlite");
     let seeds = KeySet {
         attachment: sdm_contract::data::AttachmentId(1),
@@ -1258,13 +1254,16 @@ fn sqlite_numbers_a_membership_relation_s_rows_to_read_them_by_seed() {
         }])),
     };
     let text = &sql::plan(d, &read, &[], 0).unwrap().statements[0].text;
-    let numbered = format!(
-        "(SELECT ROW_NUMBER() OVER (ORDER BY {}, {}, {}) AS rowid, * FROM (SELECT DISTINCT",
-        d.identifier("__kumo_member_row"),
-        d.identifier("__kumo_member_group"),
-        d.identifier("sold_at")
+    assert_eq!(text.matches("SELECT DISTINCT").count(), 1, "{text}");
+    assert!(
+        text.contains(r#"ROW_NUMBER() OVER (PARTITION BY s."batch""#),
+        "{text}"
     );
-    assert_eq!(text.matches(&numbered).count(), 2, "{text}");
+    assert!(
+        text.contains(r#"DESC, t."__kumo_member_row", t."__kumo_member_group""#),
+        "{text}"
+    );
+    assert!(text.contains(r#"WHERE t."__kumo_row__" <= 2"#), "{text}");
 }
 
 /// Every dialect reads a group's membership relation as one `SELECT
