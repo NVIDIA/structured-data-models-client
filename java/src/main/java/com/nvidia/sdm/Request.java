@@ -4,15 +4,26 @@
 
 package com.nvidia.sdm;
 
-import com.nvidia.sdm.internal.Json;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.filter.FilteringParserDelegate;
+import com.fasterxml.jackson.core.filter.JsonPointerBasedFilter;
+import com.fasterxml.jackson.core.filter.TokenFilter;
 import com.nvidia.sdm.internal.ArrowTabular;
 import com.nvidia.sdm.internal.Host;
+import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.internal.Results;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.RandomAccess;
+import java.util.function.Supplier;
 
 /**
  * A request the core gathered for one query ({@link PredictiveQuery#materialize}), as Python's
@@ -21,6 +32,14 @@ import java.util.Optional;
  * the schema it was gathered from never changes under it.
  */
 public final class Request {
+  private static final JsonFactory JSON = new JsonFactory();
+
+  /** Inspect a field without building object trees for the sampled tables. */
+  private static JsonParser field(byte[] payload, String pointer) throws IOException {
+    return new FilteringParserDelegate(JSON.createParser(payload), new JsonPointerBasedFilter(pointer),
+        TokenFilter.Inclusion.ONLY_INCLUDE_ALL, false);
+  }
+
   private SanitizationReport sanitizationReport = SanitizationReport.unavailable();
 
   /** Row exclusions observed when this request's graph was prepared. */
@@ -112,9 +131,10 @@ public final class Request {
   /** The task the model is asked, such as {@code regression}: as the first call writes it, or the Tabular route's. */
   String taskKind() {
     if (direct()) return (String) direct.get("task");
-    try {
-      return String.valueOf(((Map<?, ?>) ((Map<?, ?>) Json.read(payloads.get(0))).get("task")).get("kind"));
-    } catch (Json.JsonException e) {
+    try (JsonParser parser = field(payloads.get(0), "/task/kind")) {
+      if (parser.nextToken() != JsonToken.VALUE_STRING) throw new IOException("missing task kind");
+      return parser.getText();
+    } catch (IOException e) {
       throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
     }
   }
@@ -326,30 +346,56 @@ public final class Request {
    * {@code client_} keys the client keeps beside a payload for itself, as the Python host shows it.
    */
   public List<String> payloads() {
-    List<String> texts = new ArrayList<>();
-    for (byte[] payload : payloads) {
-      texts.add(new String(sent(payload), StandardCharsets.UTF_8));
-    }
-    return texts;
+    return new PayloadTexts(payloads);
   }
 
-  /** {@code payload} without its client-only keys; the core's text itself where it has none. */
-  private static byte[] sent(byte[] payload) {
-    try {
-      if (Json.read(payload) instanceof Map<?, ?> envelope
-          && envelope.keySet().stream().anyMatch(Request::clientOnly)) {
-        Map<Object, Object> kept = new java.util.LinkedHashMap<>(envelope);
-        kept.keySet().removeIf(Request::clientOnly);
-        return Json.write(kept);
+  /** Decode one call at a time. Edits to the returned list never affect the request. */
+  private static final class PayloadTexts extends AbstractList<String> implements RandomAccess {
+    private final List<Supplier<String>> calls = new ArrayList<>();
+
+    PayloadTexts(List<byte[]> payloads) {
+      for (byte[] payload : payloads) calls.add(() -> sent(payload));
+    }
+
+    @Override public int size() { return calls.size(); }
+    @Override public String get(int index) { return calls.get(index).get(); }
+    @Override public String set(int index, String text) {
+      return calls.set(index, () -> text).get();
+    }
+    @Override public void add(int index, String text) {
+      calls.add(index, () -> text);
+      modCount++;
+    }
+    @Override public String remove(int index) {
+      Supplier<String> removed = calls.remove(index);
+      modCount++;
+      return removed.get();
+    }
+  }
+
+  /** Copy top-level fields verbatim so numeric tokens and nested names are preserved. */
+  private static String sent(byte[] payload) {
+    try (JsonParser parser = JSON.createParser(payload)) {
+      if (parser.nextToken() != JsonToken.START_OBJECT) throw new IOException("invalid payload");
+      ByteArrayOutputStream kept = new ByteArrayOutputStream(payload.length);
+      kept.write('{');
+      while (parser.nextToken() == JsonToken.FIELD_NAME) {
+        int start = Math.toIntExact(parser.currentTokenLocation().getByteOffset());
+        boolean clientOnly = parser.currentName().startsWith("client_");
+        parser.nextToken();
+        parser.skipChildren();
+        parser.finishToken();
+        if (!clientOnly) {
+          if (kept.size() > 1) kept.write(',');
+          int end = Math.toIntExact(parser.currentLocation().getByteOffset());
+          kept.write(payload, start, end - start);
+        }
       }
-    } catch (Json.JsonException e) {
-      return payload;
+      kept.write('}');
+      return kept.toString(StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
     }
-    return payload;
-  }
-
-  private static boolean clientOnly(Object key) {
-    return key instanceof String name && name.startsWith("client_");
   }
 
   /** What a result says of the query that made this request (its {@code metadata["query"]}); null where none made it. */
@@ -409,14 +455,11 @@ public final class Request {
       return true;
     }
     for (byte[] payload : payloads) {
-      try {
-        if (Json.read(payload) instanceof Map<?, ?> envelope
-            && envelope.get("context") instanceof Map<?, ?> context
-            && context.get("related_tables") instanceof Map<?, ?> related
-            && !related.isEmpty()) {
+      try (JsonParser parser = field(payload, "/context/related_tables")) {
+        if (parser.nextToken() == JsonToken.START_OBJECT && parser.nextToken() == JsonToken.FIELD_NAME) {
           return true;
         }
-      } catch (Json.JsonException e) {
+      } catch (IOException e) {
         return false;
       }
     }
@@ -465,18 +508,18 @@ public final class Request {
 
   /** How many instance rows one payload carries in {@code half}, or null when it cannot say. */
   private static Long rows(byte[] payload, String half) {
-    try {
-      Object read = Json.read(payload);
-      if (read instanceof Map<?, ?> envelope
-          && envelope.get(half) instanceof Map<?, ?> part
-          && part.get("instance_table") instanceof Map<?, ?> table
-          && table.get("rows") instanceof List<?> rows) {
-        return (long) rows.size();
+    try (JsonParser parser = field(payload, "/" + half + "/instance_table/rows")) {
+      if (parser.nextToken() != JsonToken.START_ARRAY) return null;
+      long count = 0;
+      while (parser.nextToken() != JsonToken.END_ARRAY) {
+        if (parser.currentToken() == null) return null;
+        parser.skipChildren();
+        count++;
       }
-    } catch (Json.JsonException e) {
+      return count;
+    } catch (IOException e) {
       return null;
     }
-    return null;
   }
 
   List<byte[]> payloadBytes() {

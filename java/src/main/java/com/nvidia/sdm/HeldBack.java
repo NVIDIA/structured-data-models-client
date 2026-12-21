@@ -63,7 +63,7 @@ final class HeldBack {
     }
     boolean number = "regression".equals(request.taskKind());
     // A gathered request is one call per payload; one built from frames, the Tabular route's, is one call.
-    int calls = request.payloads().size();
+    int calls = request.payloadBytes().size();
     return new AccuracyReport(number ? meanAbsoluteError(rows) : shareCorrect(rows),
         number ? AccuracyReport.MEAN_ABSOLUTE_ERROR : AccuracyReport.SHARE_CORRECT, rows.size(),
         windowed ? drawn.anchor() : null, calls == 0 ? 1 : calls, rows);
