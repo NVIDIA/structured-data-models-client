@@ -450,6 +450,25 @@ before it.
   oversized per-example indexes.
 - `COUNT_DISTINCT` merges positive and negative floating-point zero, excludes
   NaN and null, and preserves the precision of distinct finite values.
+- Grouped per-value sizes use bounded client reads when their member clock has
+  a timezone or its catalog type cannot prove wall-time semantics, including
+  bare `TIMESTAMP`. This preserves UTC cutoffs under non-UTC SQL sessions and
+  sources that strip timezone metadata in transport; explicitly unzoned types
+  retain grouped pushdown. Ambiguous types may therefore require more reads.
+- **Snowflake samples ignored `random_seed`.**
+  The draw now orders by a hash of the key and the seed (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`) instead of `SAMPLE ROW`, which takes no seed, so the same seed gives the same rows on Snowflake as on the other sources, and the `SEED_IGNORED` warning is no longer raised for Snowflake sources.
+  The not-null filters on the key/time column now apply before the draw, so a table with nulls in that column returns the requested number of rows instead of fewer.
+  Matching the row-level draws of the other dialects holds for unique keys; with repeated keys, a key's rows are kept or dropped together.
+- **Java Model Serving requests lacked the Databricks partner identifier.**
+  The Java client now names itself `nvidia_structured-data-models-client/<version>` in the User-Agent, as the Python client does, so Databricks attributes its requests to the same partner product.
+- **pandas 3.1.2 refused `Decimal` row labels.**
+  A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
+  The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.
+
+### Security
+
+- **serde_json 1.0.157.**
+  The Rust engine now uses serde_json 1.0.157, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 
 ## 2.0.0 - 2026-11-25
 
