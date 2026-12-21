@@ -9,6 +9,8 @@ A deployment that raises them is not held back. Requests above an endpoint's con
 
 `query.materialize(..., lag_timesteps=3)` requests three historical target-feature columns. Preparation grows with the number of examples and lag columns, before any model call. Choose the history length needed for the task. Input, date-range and overflow validation remain in place, without a separate fixed lag-memory budget.
 
+In a forecast, lag *k* of step *s* is the one period that ends *k* × *s* periods before the prediction date, counting lags from 0. Step 1 reads consecutive periods. Step 2 of a weekly forecast with three lags reads the weeks ending 0, 14 and 28 days before the prediction date, so a later step skips periods between its lags. No lag reaches past the prediction date.
+
 ## Defaults
 
 | Setting | Model | Default | Larger values |
