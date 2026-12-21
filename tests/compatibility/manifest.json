@@ -14519,62 +14519,132 @@
       "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/data-providers",
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Add existing focused Python and Java context-selection tests and their shared native owners. Coverage includes independent allowlists, global static scored-ID exclusion before retries, empty usable-context errors, unchanged default dispatch, supplied Tabular scoring, exact typed context keys and retained temporal history. Existing hosted scenarios and their evidence requirements are unchanged."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/labels-only",
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Preserve explicit missing-value filter choices and exact SUM/AVG calculations across SQL and custom Sources. Remove integer narrowing in optimized SQL totals and refuse finite results outside float32 range without changing input conversions or source types. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/path-choice",
+      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md). Require an explicit choice between parallel relationships. Verify both choices govern labels and filters, invalid or incomplete choices fail, both links remain in model inputs, and unrelated route shapes keep automatic selection."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/relational-materialization",
+      "reason": "Adds confirmed recording intervals through existing generic materialize options. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception. The unreleased undated-filter notice and inferred parent-availability feature are deferred and their dedicated tests and ownership entries are removed. A compact baseline test checks that undated model rows do not infer parent clocks while directly dated parent rows still respect cutoffs."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/results-merge",
+      "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/sanitization-reports",
+      "reason": "Source reports identify original tables whose whole-table counts are unavailable, without extra scans. Legacy construction and saved reports retain their defaults."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/schema-edits",
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/schema-refinement",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/static-range-labels",
+      "reason": "Add explicit bounded static range outcomes and Python/Java public journeys for the approved promotion solution, reusing exact aggregation and the existing static prediction path."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/window-clock",
+      "reason": "Added: window_on (Python PredictiveQuery(window_on=), Java PredictiveQuery.windowOn) picks the table whose time a target window counts by, where several on the path have one (window-clock.md)."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory",
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "live_api_tests",
+      "reason": "Require hosted checks of explicit candidate scoring and independent threshold selection over frames, SQL and a partial non-SQL Source."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
+    },
+    {
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "public_api_snapshot_sha256",
       "reason": "PredictiveQuery no longer takes via or window_on: a query writes the path an aggregation follows in its own text, its columns joined by ->, and names the date a window counts by with ON after the window. time_columns takes a list for a table, and its tables gain later_time_columns. Schema.from_data and Schema.from_source take unique_columns, a list of columns for a table, and tables gain unique_columns; Schema.with_unique_columns replaces Schema.with_unique_relationship. A primary key is a column name or a tuple of names (primary_keys and the tables' primary_key take str | tuple[str, ...]), and Relationship takes column pairs: Relationship(source_table, {source: target, ...}, target_table), its target_column optional. PredictiveQuery gains accuracy_report, and AccuracyReport is exported. Every StructuredDataError has a reason, which its constructor takes; ColumnMetadata gains stype_inferred and TableMetadata primary_key_inferred; provider.Grouped loses cutoff and stored, and provider.GroupedSide members, as the table of groups holds only its key. provider.Masked and Relation.mask are removed: the engine has no member filter any more. The provider API is the base's again, with additions: Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored are back as the base had them; Capabilities.group_memberships (last), Relation.membership (last) and Membership, MembershipPart and MembershipStep are new, for a source that builds a group across tables' membership rows. Grouped gains parts (last) and Capabilities grouped_parts (last), with the new GroupedPart, for a source that builds a table of groups of several columns. Capabilities gains group_member_reads (last), for a source that answers every read of a group across tables' membership rows, with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys: the table has no key. Capabilities gains group_member_paths (last), for a source that reads membership rows whose key or link has several columns. Membership takes key_columns, and MembershipStep from_columns and to_columns, each a tuple of column names, in place of key, from_ and to; a name alone given for one is one column. key, from_ and to stay as properties giving the one column, and raise ValueError naming the tuple where there are several, as Java keyColumns, fromColumns and toColumns."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_inventory",
       "reason": "Removes PredictiveQuery(via=) and PredictiveQuery(window_on=). Migration: write the path in the aggregation, such as COUNT(orders.ship_date_id -> orders.*, 0, 30, days), and the date after its window, such as COUNT(sales.*, 0, 30, days ON sales.shipped_at). The PredictiveQuery assertion states ON, in a test of a table's two dates. Schema.from_data and Schema.from_source take a list of time columns for a table; Table.later_time_columns and SourceTable.later_time_columns name its later ones. Schema.with_unique_relationship and its allow_unlinked modes are removed: a link points at a key or at a column declared unique, which Schema.from_data and Schema.from_source take as unique_columns and Schema.with_unique_columns sets or clears; Table.unique_columns and SourceTable.unique_columns name them. Java: PredictiveQuery.via(List), via(), windowOn(String) and windowOn() are removed; the path and ON are written in the query text, and Request.readFrom refuses a snapshot that saved query_via or query_window_on. Java: removes Schema.withUniqueRelationship; adds Schema.withUniqueColumns, FromSourceOptions.Builder.uniqueColumns and Table.uniqueColumns, each with an assertion in UniqueRelationshipTest. Migration: declare the column unique, then add the link as an ordinary relationship. Relationship gains the pairs form, and Relationship.target_column, now optional, is listed; a list given as a primary key or as an entity of several columns is refused saying to write a tuple. Java: Relationship gains the pairs form, Relationship.of(sourceTable, Map<String, String> columns, targetTable), with the record's own constructor of the same parts and columns(), each with an assertion in RelationshipPairsTest; sourceColumn() and targetColumn() answer for a link of one column and throw IllegalStateException for several. Schema.relationships() lists a link of several columns, and withRelationships leaves out a stored one the list does not name. Adds sdm_client.AccuracyReport and sdm_client.PredictiveQuery.accuracy_report, with assertions in test_accuracy_report.py. Java: adds PredictiveQuery.accuracyReport, AccuracyReport and its Row, and AccuracyOptions and its builder, each with an assertion in AccuracyReportTest. Adds StructuredDataError.reason, the same attribute of each error subclass, ColumnMetadata.stype_inferred and TableMetadata.primary_key_inferred, each with an assertion; StructuredDataError gains an assertion of its own. Removes provider.Grouped.cutoff, provider.Grouped.stored and provider.GroupedSide.members: the table of groups holds only its key, and a source answers a grouped relation with its distinct values alone. Java: adds StructuredDataException.reason() and a constructor that takes the reason, MaterializeOptions.Builder.maxGroups, ColumnMetadata.stypeInferred and TableMetadata.primaryKeyInferred with a constructor each, each with an assertion; the old constructors stay. Schema.metadataReport marks where each type and key came from. Java: adds FromSourceOptions.Builder.timeColumns, Schema.withTimeColumns and Table.laterTimeColumns, each with an assertion in SeveralTimeColumnsTest; timeColumn and withTimeColumn keep declaring one. Removes provider.Masked and provider.Relation.mask: the engine has no member filter, and a condition on another column of the table after FOR EACH is refused, its count form suggested. Restores the base's records of provider.Masked, Relation.mask, GroupedSide.members, Grouped.cutoff and Grouped.stored, and adds Capabilities.group_memberships, Relation.membership, Membership, Membership.time, MembershipPart and MembershipStep, each with an assertion. Adds provider.GroupedPart, GroupedPart.binary_order, GroupedPart.floats, Grouped.parts and Capabilities.grouped_parts, each with an assertion. Schema.from_data and Schema.from_source take None for a table in primary_keys, which then has no key, each with an assertion in test_a_schema_is_what_it_is_now.py. Capabilities.group_member_paths, Membership.key, MembershipStep.from_ and MembershipStep.to, each with an assertion; Membership and MembershipStep gain an assertion that key_columns, from_columns and to_columns are read and written back as the core writes them."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/path-choice",
       "reason": "The Python side moves from via to a path written in the query, and the engine files that check a written path join the owners; a test it lists is renamed for the written path. The planner files that chose a route, choose.rs and ambiguity.rs, are deleted and leave the owners. On the Java side, PredictiveQuery.via is removed and the group names PredictiveQuery; PathChoiceTest writes the path, via_picks_the_bill_to_path and via_picks_the_other_path becoming a_written_link_picks_the_bill_to_path and a_written_link_picks_the_other_path."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/schema-edits",
       "reason": "Python: a key of several columns is a tuple, and a list given as a key is refused saying to write one; a link of several columns is a Relationship of column pairs, Relationship(source_table, {source: target, ...}, target_table), listed with the relationships, compared regardless of pair order, and refused when written as two parallel lists. The group lists test_relationship_pairs.py. Java: the group lists RelationshipPairsTest: a link of several columns is Relationship.of(sourceTable, Map<String, String> columns, targetTable), listed with the relationships, compared regardless of pair order, kept on frames and on DuckDB, removed and added back, and left out by withRelationships when the list does not name it. Python: the group lists test_a_table_given_none_as_its_key_has_no_key, a table given None in primary_keys has no key."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/schema-refinement",
       "reason": "Python: the group names Schema.with_unique_columns in place of Schema.with_unique_relationship, and test_unique_relationships.py returns to it, rewritten on unique columns: the declaration reaches the schema, a link to a declared column is kept, one to an undeclared column is refused, and clearing a declaration or moving a key under a link is refused. A query over a link to a declared unique column waits for the core's joins on it. Java: the group names Schema.withUniqueColumns in place of Schema.withUniqueRelationship, and UniqueRelationshipTest is rewritten on unique columns in the same way; there a query over a link to a declared unique column runs, and a repeated value in the column stops the run."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/labels-only",
       "reason": "The target-path-completeness tests are listed one by one, leaving out three that wait as expected failures: a link to a column that is not a key, and a route of two or more links over a link of several columns, are refused until their replacements land (a link to a column declared unique; hops over links of several columns). The rest write the path they follow. A row that reaches no parent on a route now counts for nobody and is reported instead of refusing the run: test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths becomes test_multi_hop_labels_count_unlinked_rows_for_nobody and test_multi_hop_labels_refuse_an_ambiguous_path, and test_materialization_checks_complete_targets_before_small_graph_samples becomes test_materialization_counts_complete_targets_despite_small_graph_samples."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/window-clock",
       "reason": "ON in the query names the date a window counts by, in place of window_on, and a table may declare several time columns. The group lists the ON and later-time-column tests; test_window_on_picks_the_order_date becomes test_timed_products_are_not_counted_by_their_order_date, since counting timed products by their order's date is refused now. The planner's clock, rust/crates/sdm-plan/src/clock.rs, is deleted and leaves the owners; the query's date check, sdm-pql's time_range.rs, joins them. test_a_written_link_predicts_for_the_table_it_points_at and test_timed_products_are_counted_by_their_own_time stay, renamed earlier for the written path and the middle-table rule. On the Java side, PredictiveQuery.windowOn is removed and the group names PredictiveQuery; twoClocksAreRefusedUntilWindowOnPicksOne becomes timedProductsAreCountedByTheirOwnTime, timedProductsAreNotCountedByTheirOrderDate and onPicksTheProductCreationDate. Java: FromSourceOptions.Builder.timeColumns and Schema.withTimeColumns declare several time columns, and Table.laterTimeColumns names the later ones; the group lists SeveralTimeColumnsTest, the same cases in memory and on DuckDB."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/accuracy-report",
       "reason": "New: PredictiveQuery.accuracy_report holds back rows whose answer is known, predicts them with their answers hidden, and scores them: share correct or mean absolute error. Python only so far; test_accuracy_report.py checks it. Java: PredictiveQuery.accuracyReport(client, schema, AccuracyOptions) mirrors it with the same defaults, refusals and comparison; the group names PredictiveQuery.accuracyReport, AccuracyReport and AccuracyOptions, and lists AccuracyReportTest, the Python cases counted by hand."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_exceptions",
       "reason": "accuracy-report has no Java API yet; the Java client mirrors it in its own pass and removes this exception. Java: the accuracy-report exception is removed, as the Java client now has the report."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/errors",
       "reason": "Every error has a reason, in one word a program acts on: unknown_value, too_many_combinations, not_enough_history or unsupported_theme, or None where none fits; details['reason'] keeps its meaning. test_refusal_reasons.py checks each reason the core gives and the default on every error class. Java: StructuredDataException.reason() gives the same reasons; the group lists RefusalReasonsTest, the same cases."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/relational-materialization",
       "reason": "Java: MaterializeOptions.Builder.maxGroups passes max_groups, the most groups a request for each value of a column predicts for; the group names it and lists MaxGroupsTest, the cases of test_max_groups.py."
     },
     {
-      "base_commit": "42ba58dde01eecf4219f93b5109bf7d0167ab706",
+      "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
       "record": "api_contracts/data-providers",
       "reason": "A source may declare group_memberships and build a group across tables' membership rows itself (Relation.membership); one that does not is never asked for them. test_groups_across_tables.py checks both give the labels counted by hand. The Python tests also gain a non-SQL source that builds a table of groups of several columns itself, and one never sent parts. A non-SQL source declaring group_member_reads beside group_memberships, grouped_relations and grouped_parts answers a group across tables in full; test_groups_across_tables.py checks its labels and that it reads the membership rows only by seeds and one grouped scan. A source declaring group_member_paths reads membership rows whose key or link has several columns; test_a_custom_source_serves_keyed_lines.py checks its labels match frames and the scan route, that no example reads an order placed after its date, and that a source not declaring it sends what it sent before."
     }
