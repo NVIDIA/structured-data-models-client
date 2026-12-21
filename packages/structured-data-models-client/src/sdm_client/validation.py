@@ -31,7 +31,8 @@ class QueryExpression:
 
     Comparisons and logical operations use ordered arguments. An aggregation's
     condition filters its input rows. Literal values are text to retain exact
-    numbers, with their type in operation.
+    numbers, with their type in operation. A windowed aggregation names
+    its effective date column, including a date selected with ON.
     """
 
     operation: str
@@ -40,21 +41,32 @@ class QueryExpression:
     window: QueryWindow | None
     condition: QueryExpression | None
     arguments: tuple[QueryExpression, ...]
+    time_column: QueryColumn | None = None
 
 
 @dataclass(frozen=True)
 class QueryEntity:
-    """Columns in scoring ID order and the optional FOR EACH filter."""
+    """Columns in scoring order, a WHERE filter and any explicit FOR ID predicate."""
 
     columns: tuple[QueryColumn, ...]
     condition: QueryExpression | None
+    ids: QueryExpression | None = None
 
 
 @dataclass(frozen=True)
 class QueryValidationResult:
-    """A rejected query has errors and no entity or target."""
+    """A rejected query has errors and no entity or target.
+
+    For accepted queries, resolved_text shows the paths used by PQL.
+    forecast_steps is one for a single prediction. top_k holds the exact
+    decimal digits of RANK TOP, or None when omitted.
+    """
 
     valid: bool
     errors: tuple[str, ...]
     entity: QueryEntity | None
     target: QueryExpression | None
+    resolved_text: str | None = None
+    forecast_steps: int | None = None
+    top_k: str | None = None
+    assuming: QueryExpression | None = None

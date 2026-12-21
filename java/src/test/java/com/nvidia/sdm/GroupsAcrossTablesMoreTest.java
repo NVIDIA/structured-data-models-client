@@ -38,7 +38,7 @@ class GroupsAcrossTablesMoreTest {
 
   /** The shop of {@link GroupsAcrossTablesTest} in DuckDB, dated as above. */
   static Connection datedShop() throws Exception {
-    Connection connection = GroupsAcrossTablesTest.shop(false);
+    Connection connection = QueryFixtures.shop(false);
     String day = "TIMESTAMP '2024-03-01' + INTERVAL (%d) DAY";
     try (Statement sql = connection.createStatement()) {
       sql.execute("ALTER TABLE sales ADD COLUMN paid_at TIMESTAMP");
@@ -56,7 +56,7 @@ class GroupsAcrossTablesMoreTest {
 
   /** The dated shop's schema on {@code route}: sales timed by sold_at then paid_at. */
   static Schema dated(String route, Connection connection) throws Exception {
-    List<Relationship> links = new ArrayList<>(GroupsAcrossTablesTest.LINKS);
+    List<Relationship> links = new ArrayList<>(QueryFixtures.LINKS);
     links.add(new Relationship("returns", "sale_id", "sales", "sale_id"));
     if (route.equals("duckdb")) {
       return Schema.fromSource(DuckDbSource.of(connection), FromSourceOptions.builder()
@@ -140,9 +140,9 @@ class GroupsAcrossTablesMoreTest {
   @ParameterizedTest
   @ValueSource(strings = {"frames", "duckdb"})
   void eachStepOfAForecastLabelsEachGroupByItsOwnWindow(String route) throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false)) {
+    try (Connection connection = QueryFixtures.shop(false)) {
       Request request = PredictiveQuery.parse(FORECAST)
-          .materialize(GroupsAcrossTablesTest.described(route, connection, false), bothGroups().build());
+          .materialize(QueryFixtures.described(route, connection, false), bothGroups().build());
       List<List<String>> steps = new ArrayList<>();
       for (Request step : request.parts().orElseThrow()) steps.add(labels(payload(step)));
       assertEquals(List.of(
@@ -164,8 +164,8 @@ class GroupsAcrossTablesMoreTest {
   @ParameterizedTest
   @ValueSource(strings = {"frames", "duckdb"})
   void aForecastForGroupsSaysItsCallsAndIsLimitedByItsGroups(String route) throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false)) {
-      Schema schema = GroupsAcrossTablesTest.described(route, connection, false);
+    try (Connection connection = QueryFixtures.shop(false)) {
+      Schema schema = QueryFixtures.described(route, connection, false);
       var said = AmbiguousLinksTest.warningsOf("GROUP_CALLS",
           () -> PredictiveQuery.parse(FORECAST).materialize(schema, bothGroups().build()));
       assertEquals(List.of("[GROUP_CALLS] You are predicting for each value of " + GROUP + ". This request "
@@ -191,10 +191,10 @@ class GroupsAcrossTablesMoreTest {
   @ParameterizedTest
   @ValueSource(strings = {"frames", "duckdb"})
   void anAssumptionKeepsThePastExamplesItHoldsFor(String route) throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false)) {
+    try (Connection connection = QueryFixtures.shop(false)) {
       Request request = PredictiveQuery.parse(GroupsAcrossTablesTest.GENDER_AND_PROMOTION
           + " ASSUMING COUNT(sales.*, 0, 30, days) > 0")
-          .materialize(GroupsAcrossTablesTest.described(route, connection, false), bothGroups().build());
+          .materialize(QueryFixtures.described(route, connection, false), bothGroups().build());
       Map<String, Object> payload = payload(request);
       assertEquals(List.of("F 1 2024-01-31 40.0", "F 1 2024-03-01 160.0"), labels(payload));
       assertEquals(List.of("F 1 2024-03-31", "M 2 2024-03-31"), examples(payload, "predict").stream()

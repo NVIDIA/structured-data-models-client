@@ -114,8 +114,9 @@ class PredictiveQuery:
     def validate(self) -> QueryValidationResult:
         """Check relational PQL against this schema without reading rows.
 
-        No scoring IDs or endpoint are needed. A valid query still needs
-        suitable data, IDs and prediction options at materialization time.
+        This checks the relational profile only. No scoring IDs or endpoint
+        are needed. Query refusals return an invalid result. Technical
+        failures raise. Materialization checks data, IDs and model options.
         """
         from sdm_client._rust import errors, s0
         from sdm_client._rust.spec import held_schema
@@ -126,7 +127,7 @@ class PredictiveQuery:
             )
         except StructuredDataError as error:
             if (
-                error.code != 'INVALID_REQUEST'
+                error.code not in ('INVALID_REQUEST', 'UNSUPPORTED_REQUEST')
                 or error.details.get('field') != 'query'
             ):
                 raise

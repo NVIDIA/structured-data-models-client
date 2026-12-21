@@ -520,23 +520,32 @@
       "QueryEntity": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "ids"
+        ],
         "public_methods": {},
-        "signature": "(columns: 'tuple[QueryColumn, ...]', condition: 'QueryExpression | None') -> None"
+        "signature": "(columns: 'tuple[QueryColumn, ...]', condition: 'QueryExpression | None', ids: 'QueryExpression | None' = None) -> None"
       },
       "QueryExpression": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "time_column"
+        ],
         "public_methods": {},
-        "signature": "(operation: 'str', column: 'QueryColumn | None', value: 'str | None', window: 'QueryWindow | None', condition: 'QueryExpression | None', arguments: 'tuple[QueryExpression, ...]') -> None"
+        "signature": "(operation: 'str', column: 'QueryColumn | None', value: 'str | None', window: 'QueryWindow | None', condition: 'QueryExpression | None', arguments: 'tuple[QueryExpression, ...]', time_column: 'QueryColumn | None' = None) -> None"
       },
       "QueryValidationResult": {
         "bases": [],
         "kind": "class",
-        "public_attributes": [],
+        "public_attributes": [
+          "assuming",
+          "forecast_steps",
+          "resolved_text",
+          "top_k"
+        ],
         "public_methods": {},
-        "signature": "(valid: 'bool', errors: 'tuple[str, ...]', entity: 'QueryEntity | None', target: 'QueryExpression | None') -> None"
+        "signature": "(valid: 'bool', errors: 'tuple[str, ...]', entity: 'QueryEntity | None', target: 'QueryExpression | None', resolved_text: 'str | None' = None, forecast_steps: 'int | None' = None, top_k: 'str | None' = None, assuming: 'QueryExpression | None' = None) -> None"
       },
       "QueryWindow": {
         "bases": [],

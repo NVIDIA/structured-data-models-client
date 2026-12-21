@@ -4,17 +4,17 @@
 """Public PQL metadata is available before choosing the rows to score."""
 
 import pytest
-from customer_journeys import PartialPartnerSource
+from customer_journeys import ANCHOR, PartialPartnerSource
 from generated_sources import arrow
-from test_composite_entities import QUERY, budgets
-from test_groups_across_tables import (
-    ANCHOR,
+from linked_dates import described
+from query_fixtures import (
+    SPEND,
     SWAPPED,
+    budgets,
     labels_at,
     options,
     tables,
 )
-from test_linked_dates import described
 
 from sdm_client import (
     PredictiveQuery,
@@ -54,10 +54,19 @@ def test_validation_never_reads_the_source():
     )
     schema = Schema.from_source(source, **options(False))
     source.asked.clear()
+    query = PredictiveQuery(SWAPPED, schema)
+    result = query.validate()
+    assert result.valid, result.errors
+    assert query.validate() == result
+    assert not PredictiveQuery('PREDICT', schema).validate().valid
+    assert source.asked == []
+
+
+def test_preview_separates_target_and_entity_filters(shop):
     query = PredictiveQuery(
         'PREDICT AVG(sales.amount WHERE sales.amount > 10, 0, 7, days) >= 20 '
         "FOR EACH customers.gender WHERE customers.gender = 'F'",
-        schema,
+        shop,
     )
     result = query.validate()
     assert result.valid, result.errors
@@ -75,17 +84,28 @@ def test_validation_never_reads_the_source():
     )
     assert average.condition.arguments[1].value == '10'
     assert threshold.value == '20'
-    assert query.validate() == result
-    for bad in (
+
+
+@pytest.mark.parametrize(
+    'bad',
+    (
         'PREDICT',
         SWAPPED.replace('sales.amount', 'sales.unknown'),
         'PREDICT COUNT(sales.* WHERE sales.sold_at > 20240101/00/123456, '
         '0, 30, days) FOR EACH customers.customer_id',
-    ):
-        refused = PredictiveQuery(bad, schema).validate()
-        assert not refused.valid and refused.errors
-        assert refused.entity is None and refused.target is None
-    assert source.asked == []
+        'PREDICT SUM(sales.amount, 0, 30, days) FORECAST 3 TIMEFRAMES '
+        'FOR EACH customers.customer_id ASSUMING COUNT(sales.*, 0, 30, days) > 0',
+    ),
+)
+def test_refused_query_returns_only_errors(bad):
+    refused = PredictiveQuery(
+        bad, Schema.from_data(tables(False), **options(False))
+    ).validate()
+    assert not refused.valid and refused.errors
+    assert refused.entity is None and refused.target is None
+    assert refused.resolved_text is None and refused.forecast_steps is None
+    if 'ASSUMING' in bad:
+        assert 'FORECAST and ASSUMING' in refused.errors[0]
 
 
 def test_composite_ids_are_in_scoring_order():
@@ -93,7 +113,7 @@ def test_composite_ids_are_in_scoring_order():
         {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}
     )
     result = PredictiveQuery(
-        QUERY.replace('(StoreKey, Month)', '(Month, StoreKey)'), schema
+        'PREDICT Budget.Target FOR EACH Budget.(Month, StoreKey)', schema
     ).validate()
     assert result.valid, result.errors
     assert result.entity.columns == (
@@ -127,3 +147,96 @@ def test_forecast_group_uses_original_columns_in_the_filter(group, first):
         result.entity.condition.arguments[0].column == result.entity.columns[1]
     )
     assert result.target.window == QueryWindow(0, 30, 'days')
+    assert result.forecast_steps == 3
+
+
+@pytest.fixture
+def shop():
+    return Schema.from_data(tables(False), **options(False))
+
+
+def test_preview_preserves_the_target_path_and_date():
+    shop = Schema.from_data(
+        tables(False, dated=True), **options(False, dated=True)
+    )
+    path = 'customers.customer_id -> sales.customer_id -> sales.amount'
+    text = f'PREDICT SUM({path}, 0, 30, days) FOR EACH customers.customer_id'
+    assert not PredictiveQuery(text, shop).validate().valid
+    normal = PredictiveQuery(
+        text.replace('days)', 'days ON sales.sold_at)'), shop
+    ).validate()
+    paid = PredictiveQuery(
+        text.replace('days)', 'days ON sales.paid_at)'), shop
+    ).validate()
+    assert normal.target.time_column == QueryColumn('sales', 'sold_at')
+    assert paid.target.time_column == QueryColumn('sales', 'paid_at')
+    assert (
+        path in paid.resolved_text and 'ON sales.paid_at' in paid.resolved_text
+    )
+
+
+def test_resolved_text_distinguishes_two_paths_to_the_same_column():
+    schema = Schema.from_data(tables(True), **options(True))
+    direct = 'sales.promotion_id -> promotions.promotion_id -> promotions.name'
+    bridge = (
+        'sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id '
+        '-> promotions.promotion_id -> promotions.name'
+    )
+    query = PredictiveQuery(f'{SPEND}({direct}, {bridge})', schema)
+    result = query.validate()
+    assert result.valid, result.errors
+    assert result.entity.columns == (QueryColumn('promotions', 'name'),) * 2
+    assert result.resolved_text.index(direct) < result.resolved_text.index(
+        bridge
+    )
+
+
+def test_preview_preserves_assumption_and_unbounded_history(shop):
+    query = (
+        SPEND + 'customers.customer_id WHERE COUNT(sales.*, -INF, 0, days) > 0 '
+        'ASSUMING COUNT(sales.*, 0, 30, days) > 0'
+    )
+    result = PredictiveQuery(query, shop).validate()
+    assert result.entity.condition.arguments[0].window == QueryWindow(
+        None, 0, 'days'
+    )
+    assert result.assuming.operation == '>'
+    assert result.assuming.arguments[0].window == QueryWindow(0, 30, 'days')
+
+
+def test_preview_preserves_explicit_scoring_ids(shop):
+    text = 'PREDICT SUM(sales.amount, 0, 30, days) FOR customers.customer_id IN (2, 1)'
+    result = PredictiveQuery(text, shop).validate()
+    assert result.entity.ids.operation == 'IN'
+    assert [x.value for x in result.entity.ids.arguments[1].arguments] == [
+        '2',
+        '1',
+    ]
+
+
+def test_preview_preserves_rank_limit(shop):
+    text = (
+        'PREDICT LIST_DISTINCT(sales.promotion_id, 0, 30, days) '
+        'RANK TOP 2 FOR EACH customers.customer_id'
+    )
+    assert PredictiveQuery(text, shop).validate().top_k == '2'
+
+
+def test_preview_shows_the_normalized_like_condition(shop):
+    query = SPEND.replace(
+        'sales.amount,', "sales.amount WHERE customers.gender LIKE 'F%',"
+    )
+    result = PredictiveQuery(query + 'customers.customer_id', shop).validate()
+    assert result.target.condition.operation == 'STARTS WITH'
+    assert result.target.condition.arguments[1].value == 'F'
+
+
+def test_preview_reports_day_first_literals(shop):
+    query = SPEND.replace(
+        'sales.amount,', 'sales.amount WHERE sales.sold_at > 13/01/2024,'
+    )
+    with pytest.warns(UserWarning, match='DATE_LITERAL_DAY_FIRST'):
+        result = PredictiveQuery(
+            query + 'customers.customer_id', shop
+        ).validate()
+    assert result.target.condition.arguments[1].value == '13/01/2024'

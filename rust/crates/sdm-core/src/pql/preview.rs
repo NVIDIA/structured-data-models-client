@@ -10,9 +10,12 @@ use sdm_contract::pql::{
     Aggregation, CheckedQuery, ConditionOp, HopKey, LogicalOp, NodeKind, PqlLiteral, PqlNode,
 };
 
-use super::internal;
+use super::{WrittenDates, column_key, column_ref, internal};
 
-pub(super) fn describe(query: &CheckedQuery) -> Result<QueryPreview, CoreError> {
+pub(super) fn describe(
+    query: &CheckedQuery,
+    dates: &WrittenDates<'_>,
+) -> Result<QueryPreview, CoreError> {
     let (entity, filter) = unfiltered(&query.entity);
     let NodeKind::Key { key } = &entity.kind else {
         return Err(internal("a validated entity has no key"));
@@ -23,17 +26,31 @@ pub(super) fn describe(query: &CheckedQuery) -> Result<QueryPreview, CoreError> 
         None => columns_of(key),
     };
     let mut builder = Builder {
+        dates,
         key,
         columns,
         expressions: Vec::new(),
     };
     let entity_filter = filter.map(|node| builder.push(node)).transpose()?;
+    let entity_ids = query
+        .entity_ids
+        .as_ref()
+        .map(|node| builder.push(node))
+        .transpose()?;
     let target = builder.push(&query.target)?;
+    let assuming = query
+        .assuming
+        .as_ref()
+        .map(|node| builder.push(node))
+        .transpose()?;
     Ok(QueryPreview {
         columns: builder.columns,
         expressions: builder.expressions,
         entity_filter,
+        entity_ids,
         target,
+        assuming,
+        top_k: query.top_k.clone(),
     })
 }
 
@@ -55,6 +72,7 @@ fn unfiltered(node: &PqlNode) -> (&PqlNode, Option<&PqlNode>) {
 }
 
 struct Builder<'a> {
+    dates: &'a WrittenDates<'a>,
     key: &'a HopKey,
     columns: Vec<ColumnRef>,
     expressions: Vec<QueryExpression>,
@@ -77,6 +95,7 @@ impl Builder<'_> {
         let mut expr = QueryExpression {
             operation: String::new(),
             column: None,
+            time_column: None,
             window: None,
             value: None,
             arguments: Vec::new(),
@@ -92,6 +111,7 @@ impl Builder<'_> {
                 aggregation,
                 target,
                 window,
+                time_column,
                 ..
             } => {
                 let (input, filter) = unfiltered(target);
@@ -100,6 +120,9 @@ impl Builder<'_> {
                 };
                 expr.column = Some(self.source(column));
                 expr.window = *window;
+                expr.time_column = time_column
+                    .as_ref()
+                    .map(|column| column_ref(&self.dates.written(&column_key(column))));
                 expr.condition = filter.map(|n| self.push(n)).transpose()?;
                 match aggregation {
                     Aggregation::Sum => "SUM",

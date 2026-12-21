@@ -6442,7 +6442,7 @@
         ]
       },
       "gate": "local",
-      "note": "Inspect the ordered scoring columns, operations, filters and windows of a relational query on an existing schema. Rejected queries return errors without a partial result.",
+      "note": "Inspect the scoring columns, filters, time windows, paths, IDs, assumptions, forecast steps and ranking limit of a relational query. Rejected queries return errors without a partial result.",
       "ownership": {
         "paths": [
           "rust/crates/sdm-core/src/pql/preview.rs",
@@ -6469,7 +6469,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "2809032d5bca6d82571669b1a40466f8546bd573579d454f2929c0d9ee2aef47",
+  "public_api_snapshot_sha256": "e3591af9fecd39ca1206dee551b8dcb0a8dad83ddfd953041edb005ef5d17a5c",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -10347,7 +10347,7 @@
         "assertions": [
           {
             "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_validation_never_reads_the_source",
-            "behavior": "Validates a filtered average and rejects invalid PQL without requesting any source rows."
+            "behavior": "Validates a grouped query and rejects invalid PQL without requesting any source rows."
           }
         ]
       },
@@ -10382,7 +10382,7 @@
         "capability": "query-validation",
         "assertions": [
           {
-            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_validation_never_reads_the_source",
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_separates_target_and_entity_filters",
             "behavior": "Comparisons keep the operation, ordered arguments and the filter on the aggregation."
           }
         ]
@@ -10393,6 +10393,60 @@
           {
             "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_matches_the_actual_group_ids",
             "behavior": "The sum retains its start and end offsets and the unit of days."
+          }
+        ]
+      },
+      "sdm_client.QueryEntity.ids": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_preserves_explicit_scoring_ids",
+            "behavior": "The IN predicate keeps its explicit IDs in order."
+          }
+        ]
+      },
+      "sdm_client.QueryExpression.time_column": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_preserves_the_target_path_and_date",
+            "behavior": "Changing the ON date changes the aggregation’s resolved time column."
+          }
+        ]
+      },
+      "sdm_client.QueryValidationResult.assuming": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_preserves_assumption_and_unbounded_history",
+            "behavior": "The future assumption is separate from the unbounded history filter."
+          }
+        ]
+      },
+      "sdm_client.QueryValidationResult.resolved_text": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_preserves_the_target_path_and_date",
+            "behavior": "Resolved PQL retains the target path and the selected date."
+          }
+        ]
+      },
+      "sdm_client.QueryValidationResult.top_k": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_preview_preserves_rank_limit",
+            "behavior": "The supplied ranking limit is returned as decimal digits."
+          }
+        ]
+      },
+      "sdm_client.QueryValidationResult.forecast_steps": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_forecast_group_uses_original_columns_in_the_filter",
+            "behavior": "Each grouped forecast retains its three steps."
           }
         ]
       }
@@ -13573,6 +13627,15 @@
           }
         ]
       },
+      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult$Expression assuming();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#separatesHistoricalEligibilityFromTheAssumption",
+            "behavior": "The assumption keeps its own comparison and future window, separate from the history filter."
+          }
+        ]
+      },
       "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult$Expression target();": {
         "capability": "query-validation",
         "assertions": [
@@ -13582,12 +13645,12 @@
           }
         ]
       },
-      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult(boolean, java.util.List<java.lang.String>, com.nvidia.sdm.QueryValidationResult$Entity, com.nvidia.sdm.QueryValidationResult$Expression);": {
+      "com.nvidia.sdm.QueryValidationResult#public com.nvidia.sdm.QueryValidationResult(boolean, java.util.List<java.lang.String>, com.nvidia.sdm.QueryValidationResult$Entity, com.nvidia.sdm.QueryValidationResult$Expression, java.lang.String, java.lang.Long, java.lang.String, com.nvidia.sdm.QueryValidationResult$Expression);": {
         "capability": "query-validation",
         "assertions": [
           {
-            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
-            "behavior": "Validation succeeds with a closed database and gives the ordered group and predicate."
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#keepsForecastStepsAndTheDateOfTheTarget",
+            "behavior": "The preview retains the explicit path, the date chosen by ON and the number of forecast steps."
           }
         ]
       },
@@ -13615,6 +13678,33 @@
           {
             "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
             "behavior": "The validation result renders the nested group and predicate, including the original promotion column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public java.lang.Long forecastSteps();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#keepsForecastStepsAndTheDateOfTheTarget",
+            "behavior": "The preview retains the explicit path, the date chosen by ON and the number of forecast steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public java.lang.String resolvedText();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#keepsForecastStepsAndTheDateOfTheTarget",
+            "behavior": "The preview retains the explicit path, the date chosen by ON and the number of forecast steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult#public java.lang.String topK();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#preservesTheRankLimitAndExplicitScoringIds",
+            "behavior": "The ranking limit retains its exact digits and the explicit ID predicate retains the literal order."
           }
         ]
       },
@@ -13699,12 +13789,12 @@
           }
         ]
       },
-      "com.nvidia.sdm.QueryValidationResult$Entity#public com.nvidia.sdm.QueryValidationResult$Entity(java.util.List<com.nvidia.sdm.QueryValidationResult$Column>, com.nvidia.sdm.QueryValidationResult$Expression);": {
+      "com.nvidia.sdm.QueryValidationResult$Entity#public com.nvidia.sdm.QueryValidationResult$Entity(java.util.List<com.nvidia.sdm.QueryValidationResult$Column>, com.nvidia.sdm.QueryValidationResult$Expression, com.nvidia.sdm.QueryValidationResult$Expression);": {
         "capability": "query-validation",
         "assertions": [
           {
-            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
-            "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#preservesTheRankLimitAndExplicitScoringIds",
+            "behavior": "The ranking limit retains its exact digits and the explicit ID predicate retains the literal order."
           }
         ]
       },
@@ -13714,6 +13804,15 @@
           {
             "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
             "behavior": "Columns follow the requested cross-table order and cannot be mutated. An omitted entity filter is null."
+          }
+        ]
+      },
+      "com.nvidia.sdm.QueryValidationResult$Entity#public com.nvidia.sdm.QueryValidationResult$Expression ids();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#preservesTheRankLimitAndExplicitScoringIds",
+            "behavior": "The ranking limit retains its exact digits and the explicit ID predicate retains the literal order."
           }
         ]
       },
@@ -13771,6 +13870,15 @@
           }
         ]
       },
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Column timeColumn();": {
+        "capability": "query-validation",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#keepsForecastStepsAndTheDateOfTheTarget",
+            "behavior": "The preview retains the explicit path, the date chosen by ON and the number of forecast steps."
+          }
+        ]
+      },
       "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Expression condition();": {
         "capability": "query-validation",
         "assertions": [
@@ -13780,12 +13888,12 @@
           }
         ]
       },
-      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Expression(java.lang.String, com.nvidia.sdm.QueryValidationResult$Column, java.lang.String, com.nvidia.sdm.QueryValidationResult$Window, com.nvidia.sdm.QueryValidationResult$Expression, java.util.List<com.nvidia.sdm.QueryValidationResult$Expression>);": {
+      "com.nvidia.sdm.QueryValidationResult$Expression#public com.nvidia.sdm.QueryValidationResult$Expression(java.lang.String, com.nvidia.sdm.QueryValidationResult$Column, java.lang.String, com.nvidia.sdm.QueryValidationResult$Window, com.nvidia.sdm.QueryValidationResult$Expression, java.util.List<com.nvidia.sdm.QueryValidationResult$Expression>, com.nvidia.sdm.QueryValidationResult$Column);": {
         "capability": "query-validation",
         "assertions": [
           {
-            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#previewsGroupsAndPredicatesWithTheDatabaseClosed",
-            "behavior": "The comparison has a COUNT and zero as operands. A separate input predicate filters sales by amount."
+            "test": "java/src/test/java/com/nvidia/sdm/QueryValidationTest.java#keepsForecastStepsAndTheDateOfTheTarget",
+            "behavior": "The preview retains the explicit path, the date chosen by ON and the number of forecast steps."
           }
         ]
       },
@@ -15004,17 +15112,17 @@
     {
       "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
       "record": "api_contracts/query-validation",
-      "reason": "Check validation before materialization in Java and Python, including grouped IDs, nested filters and rejected queries."
+      "reason": "Check validation before materialization including paths, dates, assumptions, explicit IDs, ranking, forecasts and rejected queries."
     },
     {
       "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
       "record": "api_inventory",
-      "reason": "Map both validate methods and the public result types to their schema-only behavior tests."
+      "reason": "Map both validate methods and their result fields to schema-only behavior tests."
     },
     {
       "base_commit": "36032f481558ce6786db95dfefe5d2701013df01",
       "record": "public_api_snapshot_sha256",
-      "reason": "Export QueryValidationResult and add PredictiveQuery.validate without changing any existing signature."
+      "reason": "Expose the resolved query and its clauses through the new validation result without changing a released signature."
     }
   ],
   "capabilities": [

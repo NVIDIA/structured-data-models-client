@@ -259,6 +259,8 @@ class QueryFacts:
             ('entity_table', 'windowed', 'num_forecasts', 'result_query'),
             ('problem_type', 'text', 'columns', 'composite_entity', 'preview'),
         )
+        resolved = _result_query(read['result_query'])
+        steps = _int(read['num_forecasts'], 'num_forecasts')
         return cls(
             composite_entity=False
             if read['composite_entity'] is None
@@ -266,23 +268,31 @@ class QueryFacts:
             entity_table=_text(read['entity_table'], 'entity_table'),
             problem_type=_maybe(read['problem_type'], _text, 'problem_type'),
             windowed=_flag(read['windowed'], 'windowed'),
-            num_forecasts=_int(read['num_forecasts'], 'num_forecasts'),
+            num_forecasts=steps,
             text=_maybe(read['text'], _text, 'text'),
             columns=None
             if read['columns'] is None
             else QueryColumns.from_contract(read['columns']),
-            result_query=_result_query(read['result_query']),
+            result_query=resolved,
             preview=None
             if read['preview'] is None
-            else _preview(read['preview']),
+            else _preview(read['preview'], resolved['text'], steps),
         )
 
 
-def _preview(value: Any) -> QueryValidationResult:
+def _preview(value: Any, text: str, steps: int) -> QueryValidationResult:
     data = _fields(
         value,
         'query preview',
-        ('columns', 'expressions', 'entity_filter', 'target'),
+        (
+            'columns',
+            'expressions',
+            'entity_filter',
+            'entity_ids',
+            'target',
+            'assuming',
+            'top_k',
+        ),
     )
     nodes: list[QueryExpression] = []
 
@@ -297,6 +307,9 @@ def _preview(value: Any) -> QueryValidationResult:
             raise CodecError('invalid query expression reference')
         return nodes[index]
 
+    def optional(index: Any) -> QueryExpression | None:
+        return None if index is None else expression(index)
+
     def offset(n: Any) -> int:
         if type(n) is not int:
             raise CodecError('invalid window offset')
@@ -309,6 +322,7 @@ def _preview(value: Any) -> QueryValidationResult:
             (
                 'operation',
                 'column',
+                'time_column',
                 'value',
                 'window',
                 'condition',
@@ -329,21 +343,30 @@ def _preview(value: Any) -> QueryValidationResult:
                 None if node['column'] is None else column(node['column']),
                 _maybe(node['value'], _text, 'literal'),
                 window,
-                None
-                if node['condition'] is None
-                else expression(node['condition']),
+                optional(node['condition']),
                 tuple(
                     expression(i) for i in _list(node['arguments'], 'arguments')
                 ),
+                None
+                if node['time_column'] is None
+                else column(node['time_column']),
             )
         )
     entity = QueryEntity(
         tuple(column(c) for c in _list(data['columns'], 'columns')),
-        None
-        if data['entity_filter'] is None
-        else expression(data['entity_filter']),
+        optional(data['entity_filter']),
+        optional(data['entity_ids']),
     )
-    return QueryValidationResult(True, (), entity, expression(data['target']))
+    return QueryValidationResult(
+        True,
+        (),
+        entity,
+        expression(data['target']),
+        text,
+        steps,
+        _maybe(data['top_k'], _text, 'top_k'),
+        optional(data['assuming']),
+    )
 
 
 def _result_query(value: Any) -> dict[str, Any]:

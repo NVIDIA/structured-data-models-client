@@ -19548,10 +19548,32 @@
           "format": "uint",
           "minimum": 0
         },
+        "entity_ids": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
         "target": {
           "type": "integer",
           "format": "uint",
           "minimum": 0
+        },
+        "assuming": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "top_k": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -19569,6 +19591,16 @@
           "type": "string"
         },
         "column": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColumnRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "time_column": {
           "anyOf": [
             {
               "$ref": "#/$defs/ColumnRef"

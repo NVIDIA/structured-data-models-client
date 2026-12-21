@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from customer_journeys import PartialPartnerSource, frame
 from generated_sources import arrow, opened
+from query_fixtures import budgets
 
 from sdm_client import (
     KumoRelational,
@@ -27,13 +28,6 @@ from sdm_client import (
 
 ENTITY = 'Budget.(StoreKey, Month)'
 QUERY = f'PREDICT Budget.Target FOR EACH {ENTITY}'
-
-
-def budgets():
-    return pd.DataFrame(
-        [(f'S{i}', j, float(i * 3 + j)) for i in range(20) for j in range(3)],
-        columns=['StoreKey', 'Month', 'Target'],
-    )
 
 
 def answer(posted, _context):

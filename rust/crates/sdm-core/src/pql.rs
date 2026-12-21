@@ -230,14 +230,30 @@ pub fn validate_warned(
                 if preview
                     && let (Some(query), Some(facts)) = (&validation.query, &mut result.query)
                 {
-                    match preview::describe(query) {
+                    match preview::describe(query, &WrittenDates(schema)) {
                         Ok(description) => facts.preview = Some(Box::new(description)),
                         Err(error) => return (Err(error), validation.warnings),
                     }
                 }
                 (Ok(result), validation.warnings)
             }
-            Err(Halted { error, warnings }) => (Err(*error), warnings),
+            Err(Halted {
+                mut error,
+                warnings,
+            }) => {
+                // A preview reports refusals as validation errors. Preserve the
+                // original diagnostic and let each host render its own wording.
+                if preview
+                    && let Some(Detail::Scalar(Scalar::Utf8(rule))) = error.fields.get("rule")
+                    && matches!(
+                        rule.as_str(),
+                        "forecast_assuming" | "problem_type" | "on_date_through_link"
+                    )
+                {
+                    error.fields.insert("field".into(), Detail::text("query"));
+                }
+                (Err(*error), warnings)
+            }
         }
     })
 }

@@ -68,7 +68,8 @@ public final class PredictiveQuery {
 
   /**
    * Check relational PQL against the schema without reading rows or contacting an endpoint.
-   * A valid query still needs suitable data, IDs and options at materialization time.
+   * Only the relational profile is checked. Query refusals return an invalid result.
+   * Technical failures throw. Materialization checks data, IDs and model options.
    */
   public QueryValidationResult validate(Schema schema) {
     return com.nvidia.sdm.internal.QueryValidation.preview(text, schema.toHeld());

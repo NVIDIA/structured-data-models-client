@@ -1781,7 +1781,10 @@ pub struct QueryPreview {
     pub columns: Vec<ColumnRef>,
     pub expressions: Vec<QueryExpression>,
     pub entity_filter: Option<usize>,
+    pub entity_ids: Option<usize>,
     pub target: usize,
+    pub assuming: Option<usize>,
+    pub top_k: Option<String>,
 }
 
 /// One operation with its source column, literal or operands. Numeric
@@ -1791,6 +1794,7 @@ pub struct QueryPreview {
 pub struct QueryExpression {
     pub operation: String,
     pub column: Option<ColumnRef>,
+    pub time_column: Option<ColumnRef>,
     pub value: Option<String>,
     pub window: Option<crate::pql::Window>,
     pub condition: Option<usize>,

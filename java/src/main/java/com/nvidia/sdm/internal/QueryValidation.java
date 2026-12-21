@@ -62,17 +62,27 @@ public final class QueryValidation {
     }
   }
 
-  /** Validate once, returning only public columns and operations to the caller. */
+  private static QueryValidationResult refused(List<String> errors) {
+    return new QueryValidationResult(false, errors, null, null, null, null, null, null);
+  }
+
+  /** Validate against the schema without reading any source rows. */
   public static QueryValidationResult preview(String text, Map<String, Object> schema) {
     try (Host.Finished finished = run(text, schema, Profile.RELATIONAL, true)) {
       Results.Validated result =
           (Results.Validated) Results.expect(finished.result(), "validate_query");
       if (!result.accepted()) {
-        List<String> errors = result.diagnostics().stream()
-            .filter(diagnostic -> diagnostic.severity().equals("error"))
-            .map(Results.Diagnostic::message)
-            .toList();
-        return new QueryValidationResult(false, errors, null, null);
+        List<String> errors = new ArrayList<>();
+        String remedy = null;
+        for (Results.Diagnostic diagnostic : result.diagnostics()) {
+          if (!diagnostic.severity().equals("error")) continue;
+          errors.add(diagnostic.message());
+          if (remedy == null && diagnostic.remedy() != null) {
+            remedy = Wording.said(diagnostic.remedy());
+          }
+        }
+        if (remedy != null) errors.set(0, errors.get(0) + " " + remedy);
+        return refused(errors);
       }
       if (result.query() == null || result.query().preview() == null) {
         throw new StructuredDataException(
@@ -80,10 +90,11 @@ public final class QueryValidation {
       }
       return result.query().preview();
     } catch (StructuredDataException error) {
-      if (!"INVALID_REQUEST".equals(error.code()) || !"query".equals(error.details().get("field"))) {
+      if (!"query".equals(error.details().get("field"))
+          || !("INVALID_REQUEST".equals(error.code()) || "UNSUPPORTED_REQUEST".equals(error.code()))) {
         throw error;
       }
-      return new QueryValidationResult(false, List.of(error.getMessage()), null, null);
+      return refused(List.of(error.getMessage()));
     }
   }
 

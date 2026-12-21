@@ -76,8 +76,9 @@ public final class Results {
     }
   }
 
-  /** One diagnostic of a query: its code, message and severity. */
-  public record Diagnostic(String code, String message, String severity) {}
+  /** One diagnostic and its suggested correction, when available. */
+  public record Diagnostic(
+      String code, String message, String severity, Map<String, Object> remedy) {}
 
   /** {@code validate_query}'s result. */
   public record Validated(boolean accepted, List<Diagnostic> diagnostics, QueryFacts query) {}
@@ -191,7 +192,10 @@ public final class Results {
       Map<String, Object> each = map(item);
       diagnostics.add(
           new Diagnostic(
-              text(each, "code"), text(each, "message"), text(each, "severity")));
+              text(each, "code"),
+              text(each, "message"),
+              text(each, "severity"),
+              map(each.get("remedy"))));
     }
     return new Validated(
         Boolean.TRUE.equals(read.get("accepted")), List.copyOf(diagnostics), facts(read.get("query")));
@@ -202,14 +206,17 @@ public final class Results {
       return null;
     }
     Map<String, Object> read = map(value);
+    Map<String, Object> resolved = saidOfQuery(read.get("result_query"));
+    long steps = ((Number) read.get("num_forecasts")).longValue();
     return new QueryFacts(
         text(read, "entity_table"),
         (String) read.get("problem_type"),
         Boolean.TRUE.equals(read.get("windowed")),
-        ((Number) read.get("num_forecasts")).longValue(),
+        steps,
         (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")),
-        saidOfQuery(read.get("result_query")),
-        read.get("preview") == null ? null : preview(map(read.get("preview"))));
+        resolved,
+        read.get("preview") == null ? null
+            : preview(map(read.get("preview")), text(resolved, "text"), steps));
   }
 
   private static Column column(Object value) {
@@ -233,7 +240,12 @@ public final class Results {
     return nodes.get(index);
   }
 
-  private static QueryValidationResult preview(Map<String, Object> data) {
+  private static Expression optionalExpression(List<Expression> nodes, Object reference) {
+    return reference == null ? null : expression(nodes, reference);
+  }
+
+  private static QueryValidationResult preview(
+      Map<String, Object> data, String resolvedText, long steps) {
     List<Expression> nodes = new ArrayList<>();
     for (Object raw : list(data.get("expressions"))) {
       Map<String, Object> node = map(raw);
@@ -241,20 +253,22 @@ public final class Results {
       Window window = span == null ? null : new Window(
           span.get("start") == null ? null : integer(span.get("start")),
           integer(span.get("end")), text(span, "unit"));
-      Object filter = node.get("condition");
       nodes.add(new Expression(
           text(node, "operation"),
           node.get("column") == null ? null : column(node.get("column")),
           (String) node.get("value"),
           window,
-          filter == null ? null : expression(nodes, filter),
-          list(node.get("arguments")).stream().map(i -> expression(nodes, i)).toList()));
+          optionalExpression(nodes, node.get("condition")),
+          list(node.get("arguments")).stream().map(i -> expression(nodes, i)).toList(),
+          node.get("time_column") == null ? null : column(node.get("time_column"))));
     }
-    Object filter = data.get("entity_filter");
     Entity entity = new Entity(
         list(data.get("columns")).stream().map(Results::column).toList(),
-        filter == null ? null : expression(nodes, filter));
-    return new QueryValidationResult(true, List.of(), entity, expression(nodes, data.get("target")));
+        optionalExpression(nodes, data.get("entity_filter")),
+        optionalExpression(nodes, data.get("entity_ids")));
+    return new QueryValidationResult(
+        true, List.of(), entity, expression(nodes, data.get("target")), resolvedText, steps,
+        (String) data.get("top_k"), optionalExpression(nodes, data.get("assuming")));
   }
 
   /** The contract's {@code ResultQuery}, checked field by field. */
