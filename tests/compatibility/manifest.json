@@ -13561,6 +13561,76 @@
       "base_commit": "d6fc45fe883a456e7e5e2eebfaa40e7efb1719be",
       "record": "api_contracts/results-merge",
       "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/data-providers",
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Add existing focused Python and Java context-selection tests and their shared native owners. Coverage includes independent allowlists, global static scored-ID exclusion before retries, empty usable-context errors, unchanged default dispatch, supplied Tabular scoring, exact typed context keys and retained temporal history. Existing hosted scenarios and their evidence requirements are unchanged."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/labels-only",
+      "reason": "Check scalar related-value key uniqueness, composite and missing matches, unchanged plural filters and exact nullable integer IDs through public label queries across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. Preserve explicit missing-value filter choices and exact SUM/AVG calculations across SQL and custom Sources. Remove integer narrowing in optimized SQL totals and refuse finite results outside float32 range without changing input conversions or source types. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/path-choice",
+      "reason": "Added: via (Python PredictiveQuery(via=), Java PredictiveQuery.via) names the link columns a query's paths must use (path-choice.md). Require an explicit choice between parallel relationships. Verify both choices govern labels and filters, invalid or incomplete choices fail, both links remain in model inputs, and unrelated route shapes keep automatic selection."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/relational-materialization",
+      "reason": "Adds confirmed recording intervals through existing generic materialize options. Tests cover exact historical labels and input cutoffs, calendar steps, explicit-date validation and representative non-SQL Sources in Python and Java. Validate unique current keys for scalar related-value lookups, preserve missing matches and hidden answers, and protect nullable integer identity without extra conversion reads across SQL and representative custom Sources. Execute correlated COUNT-inside-COUNT entity filters with each example cutoff, coverage checks and bounded recursive reads. Verify chain totals and unbounded filters across SQL and representative custom Sources. The offline API gate selects the filtered-sum journey across local SQL and custom Sources. The full numerical matrix remains in the maintained suite, including optional warehouse runs and the documented SQLite decimal exception. The unreleased undated-filter notice and inferred parent-availability feature are deferred and their dedicated tests and ownership entries are removed. A compact baseline test checks that undated model rows do not infer parent clocks while directly dated parent rows still respect cutoffs."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/results-merge",
+      "reason": "Candidate-scoring merges sum reported work across runs, propagate incomplete results, and preserve unrelated endpoint metadata."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/sanitization-reports",
+      "reason": "Source reports identify original tables whose whole-table counts are unavailable, without extra scans. Legacy construction and saved reports retain their defaults."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/schema-edits",
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/schema-refinement",
+      "reason": "Add explicit unique relationship constraints without changing existing links, with current-row validation and Python/Java behavior coverage."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/static-range-labels",
+      "reason": "Add explicit bounded static range outcomes and Python/Java public journeys for the approved promotion solution, reusing exact aggregation and the existing static prediction path."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/window-clock",
+      "reason": "Added: window_on (Python PredictiveQuery(window_on=), Java PredictiveQuery.windowOn) picks the table whose time a target window counts by, where several on the path have one (window-clock.md)."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory",
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "live_api_tests",
+      "reason": "Require hosted checks of explicit candidate scoring and independent threshold selection over frames, SQL and a partial non-SQL Source."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "public_api_snapshot_sha256",
+      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
     }
   ],
   "capabilities": [
