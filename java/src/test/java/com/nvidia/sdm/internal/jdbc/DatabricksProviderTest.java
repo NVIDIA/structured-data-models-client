@@ -505,6 +505,7 @@ class DatabricksProviderTest {
                             .model(com.nvidia.sdm.SdmClient.KUMO_TABULAR)
                             .indices(2L)
                             .build()));
+    assertEquals("INVALID_REQUEST", refused.code());
     assertEquals(
         "this semantic model gives 2 tables and how they join, which the relational model reads,"
             + " and the tabular model reads one table. Use kumo-relational with indices, or keep"
