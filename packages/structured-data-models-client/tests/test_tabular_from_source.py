@@ -1138,16 +1138,39 @@ def test_a_context_size_is_taken_with_a_frame_over_a_source() -> None:
     assert there.context_rows == 3
 
 
-def test_a_task_the_model_does_not_serve_is_refused_before_the_source_is_asked(
+CALL_ALONE: dict[str, tuple[Callable[[Shop], dict[str, Any]], str]] = {
+    'task-not-served': (
+        lambda shop: {'indices': [1], 'task': 'ranking'},
+        'does not serve',
+    ),
+    'frame-with-the-target': (
+        REFUSED['frame-with-the-target'][1],
+        'carries the target column',
+    ),
+    'frame-with-another-column': (
+        REFUSED['frame-with-another-column'][1],
+        'that context does not',
+    ),
+    'frame-without-a-column': (
+        REFUSED['frame-without-a-column'][1],
+        'is missing column',
+    ),
+}
+
+
+@pytest.mark.parametrize('case', CALL_ALONE)
+def test_what_the_call_alone_refuses_is_refused_before_the_source_is_asked(
+    case: str,
     asked: list[tuple[dict[str, Any], int]],
 ) -> None:
+    how, words = CALL_ALONE[case]
     shop = _duckdb()
     try:
         schema = shop.in_source()
         del asked[:]
-        with pytest.raises(StructuredDataError, match='does not serve'):
+        with pytest.raises(StructuredDataError, match=words):
             PredictiveQuery(shop.query, schema).materialize(
-                indices=[1], model=KumoTabular(), task='ranking'
+                model=KumoTabular(), **how(shop)
             )
     finally:
         shop.source.connection.close()

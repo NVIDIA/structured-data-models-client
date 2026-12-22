@@ -669,7 +669,12 @@ def from_source(
     labelled rows the source keeps after filtering and reducing them
     itself, so no more than the request carries is read.
     """
-    from sdm_client._rust import codec, errors, host_providers
+    from sdm_client._rust import (
+        codec,
+        direct_admission,
+        errors,
+        host_providers,
+    )
     from sdm_client._rust.materialize import _indices
     from sdm_client._rust.run import run
     from sdm_client._rust.spec import held_schema
@@ -688,6 +693,13 @@ def from_source(
     if predict is None:
         keys = list(indices)
     else:
+        direct_admission.scoring_columns(
+            list(schema[table].columns),
+            predict,
+            target,
+            schema[table].primary_key,
+            _call,
+        )
         keys = (
             list(predict[entity].dropna()) if entity in predict.columns else []
         )
