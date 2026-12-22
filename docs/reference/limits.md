@@ -109,6 +109,7 @@ This is tested on the Databricks metric view stand-ins. A Snowflake semantic vie
 
 Java gathers the same rows through the same three requests and scores the rows the lookup returns, one for each index in the order asked, as Python does.
 It sends the key column of a table of rows to score in the type the table holds it in. On a source, Java matches a supplied id to a key by exact value as Python does, where Java's in-memory route also matches text that spells the number.
+A NaN target is no label on a source, where Java's in-memory route takes it as one, so the same table can give a smaller context on a source.
 Its refusals are the Java in-memory route's words, a table of rows to score must carry the key column, `numContextSamples` is taken with that table, and it does not warn when the default size reduces the context.
 
 ## Aggregation windows open after the anchor and close on their last day
