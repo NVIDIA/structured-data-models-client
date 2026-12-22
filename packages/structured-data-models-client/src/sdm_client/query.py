@@ -181,8 +181,9 @@ class PredictiveQuery:
                 call per part and is refused rather than batched.
             predict: Rows supplied directly for scoring. Supported for
                 single-table schemas and mutually exclusive with ``indices``.
-            num_context_samples: For ``indices`` requests, the maximum number
-                of labelled context rows to use. Capped at what the endpoint
+            num_context_samples: For ``indices`` requests, and for ``predict``
+                over a table in its source, the maximum number of labelled
+                context rows to use. Capped at what the endpoint
                 accepts. When omitted, a single-table request uses every
                 eligible row up to that cap, and a relational one uses up to
                 1,000.
@@ -396,7 +397,7 @@ class PredictiveQuery:
                     f'or {instead}',
                     code='INVALID_REQUEST',
                 )
-            if num_context_samples is not None:
+            if num_context_samples is not None and not in_place:
                 raise StructuredDataError(
                     'num_context_samples cannot be used with '
                     'predict=<frame>: the schema table is the context. To '

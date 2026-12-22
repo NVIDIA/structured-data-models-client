@@ -684,14 +684,9 @@ def from_source(
     supplied = predict is not None
     if predict is None:
         keys = list(indices)
-        remedy = 'Pass num_context_samples to choose how many, or select the rows yourself.'
     else:
         keys = (
             list(predict[entity].dropna()) if entity in predict.columns else []
-        )
-        remedy = (
-            'This route takes no num_context_samples, so choose the '
-            'context by building the schema from the rows you want.'
         )
     choice, provider = host_providers.chosen(schema.source)
     operation = {
@@ -744,7 +739,8 @@ def from_source(
         warnings.warn(
             f'{table} has {found["population"]:,} rows that could be '
             f'context, so {found["wanted"]:,}, the default, were sampled. '
-            f'{remedy}',
+            f'Pass num_context_samples to choose how many, or select the '
+            f'rows yourself.',
             category=SDMWarning,
             stacklevel=caller_stacklevel(),
         )

@@ -1107,10 +1107,6 @@ REFUSED: dict[
         _duckdb,
         lambda shop: {'predict': shop.frame().assign(label=1)},
     ),
-    'context-size-with-a-frame': (
-        _duckdb,
-        lambda shop: {'predict': shop.frame(), 'num_context_samples': 3},
-    ),
 }
 
 
@@ -1129,6 +1125,17 @@ def test_what_the_rows_in_memory_refuse_is_refused_in_the_same_words(
         here.value.code,
         str(here.value),
     )
+
+
+def test_a_context_size_is_taken_with_a_frame_over_a_source() -> None:
+    shop = _duckdb()
+    try:
+        there = _ask(
+            shop, shop.in_source(), predict=shop.frame(), num_context_samples=3
+        )
+    finally:
+        shop.source.connection.close()
+    assert there.context_rows == 3
 
 
 def _unchecked(*extra: str) -> Shop:
