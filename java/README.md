@@ -110,7 +110,7 @@ Use `fit(request, model, holdoutKeys)` to exclude entities that will be scored l
 A failed `FittedModel.close()` can be retried; close fitted objects before closing their client.
 
 For single-table PQL, use `Schema.fromData(Map.of("data", table))`, then the existing `PredictiveQuery.parse(...).materialize(schema, options)` workflow.
-Warehouse-backed schemas continue to use the Relational path.
+Warehouse-backed schemas use the Relational path unless a single table is asked of Tabular, as described below.
 Rust owns selection, validation and encoding in both paths; Java owns snapshots, HTTP and presentation.
 
 ## In-memory Relational
@@ -134,7 +134,8 @@ try (RelationalMaterializer sampler = new RelationalMaterializer(schema)) {
 The reusable sampler owns the native graph and continuing RNG; close releases it.
 Its calls and close are serialized, and completed requests survive its closure.
 For a single call, select `.model(SdmClient.KUMO_RELATIONAL)` in the options passed to `materialize(schema, options)`.
-Without an explicit selection, multiple tables or any relationship select Relational; a single unrelated table selects Tabular.
+Without an explicit selection, multiple tables or any relationship select Relational.
+A single unrelated table selects Tabular in memory and Relational when it is left in its source.
 A single table left in its source is asked of Tabular with `.model(SdmClient.KUMO_TABULAR)`, or with `materialize(schema, predict)`; the rows to score are looked up by key and the source filters and reduces the context ([limits](../docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model)).
 On a source, Java matches a supplied id to a key by exact value as Python does, where Java's in-memory route also matches text that spells the number.
 Static/temporal targets, links, ranking and forecasts use Rust sampling; ordinary requests also support `fit`, fitted `predict` and `close`.
