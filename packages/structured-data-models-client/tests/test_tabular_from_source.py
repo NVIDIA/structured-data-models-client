@@ -631,6 +631,24 @@ def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
         assert _posted(there) == _posted(here)
 
 
+@pytest.mark.parametrize(
+    'key',
+    ['i / 2.0', '(i / 4.0)::DECIMAL(10, 2)', '(i - 20)::DOUBLE / 2'],
+    ids=['half-integers', 'decimals', 'negative-halves'],
+)
+def test_the_context_is_in_the_order_of_its_keys_values(key: str) -> None:
+    shop = _duckdb(
+        f'CREATE TABLE users AS SELECT {key} AS id, i % 7 AS age, '
+        'i % 5 AS label FROM range(40) t(i)'
+    )
+    shop.task = 'regression'
+    fresh = shop.rows().head(1).drop(columns=['id', 'label'])
+    context = _ask(shop, shop.in_source(), predict=fresh).context.instance_table
+    keys = [float(value) for value in context['id']]
+    assert len(keys) == 40
+    assert keys == sorted(keys)
+
+
 def _hugeint(*after: str) -> Shop:
     r"""A HUGEINT the driver hands over as a decimal, whatever it holds."""
     return _duckdb(

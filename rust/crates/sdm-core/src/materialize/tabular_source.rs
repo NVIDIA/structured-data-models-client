@@ -229,11 +229,29 @@ fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Fi
     Ok(filters)
 }
 
+/// Each row of `batch` as the row format orders `names`' columns: a number
+/// by its value whatever type holds it, a missing value first.
+fn ordered(batch: &RecordBatch, names: &[String]) -> Result<arrow_row::Rows, CoreError> {
+    let unordered = |_| refused("the rows of the context do not order by their key");
+    let columns = names
+        .iter()
+        .map(|name| named(batch, name).map(Arc::clone))
+        .collect::<Result<Vec<_>, _>>()?;
+    let fields = columns
+        .iter()
+        .map(|column| arrow_row::SortField::new(column.data_type().clone()))
+        .collect();
+    arrow_row::RowConverter::new(fields)
+        .and_then(|converter| converter.convert_columns(&columns))
+        .map_err(unordered)
+}
+
 /// The rows of a draw the context keeps: those holding a label that no
-/// scored key names, in key order, cut to `wanted` by the seeded draw the
+/// scored key names, in `order`, cut to `wanted` by the seeded draw the
 /// in-memory route uses, so no key is likelier to be cut than another.
-fn kept_rows(
+fn kept_rows<O: Ord>(
     keys: &[Option<Key>],
+    order: &[O],
     labelled: &[bool],
     scored: &BTreeSet<Key>,
     wanted: usize,
@@ -241,7 +259,7 @@ fn kept_rows(
     let mut rows: Vec<usize> = (0..keys.len())
         .filter(|&row| labelled[row] && keys[row].as_ref().is_none_or(|key| !scored.contains(key)))
         .collect();
-    rows.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+    rows.sort_by(|&a, &b| order[a].cmp(&order[b]));
     if rows.len() <= wanted {
         return Ok(rows);
     }
@@ -409,12 +427,17 @@ async fn gather(
             held = labels(named(&drawn, &target)?);
         }
         let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-        population = kept_rows(&keys, &held, &scored_keys, usize::MAX)?.len();
+        population = kept_rows(&keys, &keys, &held, &scored_keys, usize::MAX)?.len();
         decision = decided(population)?;
     }
     let wanted = decision.wanted.min(population);
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let context = take_batch(&drawn, &kept_rows(&keys, &held, &scored_keys, wanted)?)?;
+    let order = ordered(&drawn, std::slice::from_ref(&key))?;
+    let order: Vec<_> = order.iter().collect();
+    let context = take_batch(
+        &drawn,
+        &kept_rows(&keys, &order, &held, &scored_keys, wanted)?,
+    )?;
     Ok(TabularSourceRows::Rows {
         context: attached(asker, projected(&context, &columns)?)?,
         scored: scored_rows.map(|rows| attached(asker, rows)).transpose()?,
@@ -437,12 +460,12 @@ mod tests {
     #[test]
     fn the_cut_back_to_the_context_size_is_no_prefix_of_the_keys() {
         let drawn = keys(0..10);
-        let kept = kept_rows(&drawn, &[true; 10], &BTreeSet::new(), 3).unwrap();
+        let kept = kept_rows(&drawn, &drawn, &[true; 10], &BTreeSet::new(), 3).unwrap();
         assert_eq!(kept, vec![1, 5, 8]);
         assert_ne!(kept, vec![0, 1, 2]);
         assert_eq!(
             kept,
-            kept_rows(&drawn, &[true; 10], &BTreeSet::new(), 3).unwrap()
+            kept_rows(&drawn, &drawn, &[true; 10], &BTreeSet::new(), 3).unwrap()
         );
     }
 
@@ -454,7 +477,7 @@ mod tests {
         let scored: BTreeSet<Key> = keys(4..6).into_iter().flatten().collect();
         let mut labelled = vec![true; 7];
         labelled[3] = false;
-        let kept = kept_rows(&drawn, &labelled, &scored, 10).unwrap();
+        let kept = kept_rows(&drawn, &drawn, &labelled, &scored, 10).unwrap();
         assert_eq!(kept, vec![6, 5, 4, 2]);
     }
 }
