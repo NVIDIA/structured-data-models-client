@@ -108,7 +108,7 @@ A schema of several of its tables is refused, because the tabular model reads on
 This is tested on the Databricks metric view stand-ins. A Snowflake semantic view takes the same path in the core and has no test of its own here.
 
 Java gathers the same rows through the same three requests and scores the rows the lookup returns, one for each index in the order asked, as Python does.
-It sends the key column of a table of rows to score in the type the table holds it in, and the rows gathered are then compared once more as the Java in-memory route compares them, so text that spells a number in full leaves that number's row out there too.
+It sends the key column of a table of rows to score in the type the table holds it in. The Java in-memory route also takes text that spells a number in full for that number. When it leaves such a row out of the rows gathered, the rows are gathered again without that key, so a reduced context is as large as the rows allow.
 Its refusals are the Java in-memory route's words, a table of rows to score must carry the key column, `numContextSamples` is taken with that table, and it does not warn when the default size reduces the context.
 
 ## Aggregation windows open after the anchor and close on their last day

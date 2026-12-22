@@ -414,6 +414,9 @@ class TabularSourceTest {
           Map.entry("decimal", "1::DECIMAL(18, 2)"),
           Map.entry("decimal-fraction", "2.5::DECIMAL(18, 2)"),
           Map.entry("text", "'new'"),
+          Map.entry("digits", "'1'"),
+          Map.entry("fraction-digits", "'2.5'"),
+          Map.entry("another-spelling", "'01'"),
           Map.entry("boolean", "true"));
 
   @ParameterizedTest
@@ -444,10 +447,20 @@ class TabularSourceTest {
       Schema memory = inMemory(connection, source, allocator);
       for (Map.Entry<String, String> id : IDS.entrySet()) {
         String scoring = "SELECT " + id.getValue() + " AS user_id, 'US' AS country";
-        assertEquals(
-            outcome(memory, null, scoring, connection, allocator),
-            outcome(source, null, scoring, connection, allocator),
-            type + " key, " + id.getKey() + " id");
+        String cell = type + " key, " + id.getKey() + " id";
+        String whole = outcome(memory, null, scoring, connection, allocator);
+        assertEquals(whole, outcome(source, null, scoring, connection, allocator), cell);
+        if (whole.startsWith("INVALID_REQUEST")) continue;
+        int eligible = Integer.parseInt(whole.substring(0, whole.indexOf(' ')));
+        PredictiveQuery query = PredictiveQuery.parse(QUERY);
+        try (org.apache.arrow.vector.table.Table rows =
+            Readers.readQuery(connection, scoring, allocator)) {
+          for (int wanted : new int[] {1, 7}) {
+            Request reduced =
+                query.materialize(source, rows, tabular().numContextSamples(wanted).build());
+            assertEquals(Math.min(wanted, eligible), reduced.contextRows(), cell + ", " + wanted);
+          }
+        }
       }
     }
   }
