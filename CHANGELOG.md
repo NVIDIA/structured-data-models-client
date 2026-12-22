@@ -62,8 +62,10 @@ these packages. The three Python distributions share one version.
   remaining byte budget.
 - SQLite and PostgreSQL rank group members for multiple examples in one join.
   When a date comes from a linked table, the client fetches each shared key once
-  per read and applies each example's own cutoff and limit. Small pages share
-  parent lookups. A large page keeps its own memory allowance.
+  per read and applies each example's own cutoff and limit. The client combines
+  small pages only when it can budget for the parent lookup. Otherwise it
+  processes each page separately and reuses previously requested values
+  within the same memory limit.
 - Sources that size sampling by row counts now count generated groups and
   memberships locally once they exist. Previously a Source could be asked
   to count a table that it did not own.

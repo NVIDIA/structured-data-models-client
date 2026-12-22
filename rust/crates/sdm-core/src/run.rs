@@ -2369,10 +2369,14 @@ impl Chunked {
 
 pub(crate) enum PageMode {
     Single,
-    Lookup,
+    Lookup { parent_scan_bytes: u64 },
 }
 
 impl PageMode {
+    pub(crate) fn lookup_allowance(bytes: u64) -> u64 {
+        (bytes / 32).min(256 * 1024)
+    }
+
     pub(crate) fn pages(self, ask: Ask) -> PageInput {
         PageInput {
             ask,
@@ -2390,11 +2394,17 @@ pub(crate) struct PageInput {
 
 impl PageInput {
     pub(crate) async fn read(&mut self, budget: &mut Budget) -> Option<Reply> {
-        if matches!(self.mode, PageMode::Single) {
+        let PageMode::Lookup { parent_scan_bytes } = self.mode else {
             return self.ask.next_page(budget.clone()).await;
-        }
+        };
         let mut remaining = budget.clone();
-        let mut bytes_left = (budget.bytes / 32).min(256 * 1024);
+        // A pending page can hold half the allowance. Keep room for a
+        // parent scan even if the source returns every row.
+        let mut bytes_left = PageMode::lookup_allowance(
+            budget
+                .bytes
+                .saturating_sub(parent_scan_bytes.saturating_mul(2)),
+        );
         // Stop after reaching the row target, even if a page straddles it.
         // The source row limit and the byte allowance are hard bounds.
         let row_floor = budget.rows.saturating_sub(1024);

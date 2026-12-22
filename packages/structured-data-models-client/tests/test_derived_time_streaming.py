@@ -45,6 +45,7 @@ class PagedClockSource(InMemorySource):
                 else {p.FilterKind.IN}
             ),
             optional=frozenset({p.OptionalRequest.KEY_COUNTS}),
+            fallback_text_order=p.TextOrder.BINARY_UTF8,
         )
 
     def answer(self, request: Any, expected: Any) -> Any:
@@ -79,7 +80,9 @@ class PagedClockSource(InMemorySource):
             request = replace(request, filters=())
         answer = super().answer(request, expected)
         if isinstance(request, p.Scan):
-            answer = answer.take(pa.array(range(answer.num_rows - 1, -1, -1)))
+            answer = answer.take(
+                pa.array(range(answer.num_rows - 1, -1, -1), type=pa.int64())
+            )
             return pa.RecordBatchReader.from_batches(
                 answer.schema, answer.to_batches(max_chunksize=32)
             )
@@ -206,6 +209,54 @@ def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
     # The same lookup must still stream when the full key set cannot fit.
     source.max_bytes = 48_000
     pd.testing.assert_frame_equal(linked_labels(schema, hops), actual)
+
+
+@pytest.mark.parametrize('wide', ['key', 'date'])
+def test_linked_dates_fit_one_source_page_at_a_time(wide: str) -> None:
+    data, options = linked_data(2)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    if wide == 'key':
+        for name in ('DateReferences', 'Dates'):
+            keys = data[name]['DateKey']
+            data[name]['DateKey'] = keys.astype(str).str.zfill(2048)
+    else:
+        dates = data['Dates']['Date']
+        data['Dates']['Date'] = dates.astype(str).str.ljust(2048)
+
+    source = PagedClockSource(
+        {name: arrow(table) for name, table in data.items()}, extra=True
+    )
+    schema = Schema.from_source(source, **options)
+    # Each page fits, but the next hop expands integer IDs to 2 KiB values.
+    source.max_bytes = 1 << 20
+    pd.testing.assert_frame_equal(
+        linked_labels(schema, 2),
+        linked_labels(Schema.from_data(data, **options), 2),
+    )
+
+
+def test_parent_scan_can_return_extra_rows_in_one_page() -> None:
+    class ExtraDates(PagedClockSource):
+        def answer(self, request: Any, expected: Any) -> Any:
+            reply = super().answer(request, expected)
+            if isinstance(request, p.Scan) and request.table.table == 'Dates':
+                return reply.read_all().combine_chunks()
+            return reply
+
+    data, options = linked_data(2)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    dates = pd.date_range(ANCHOR - pd.Timedelta(days=120), periods=4096)
+    data['Dates'] = pd.DataFrame({'DateKey': range(len(dates)), 'Date': dates})
+    source = ExtraDates({n: arrow(t) for n, t in data.items()}, extra=True)
+    schema = Schema.from_source(source, **options)
+    # Allow the whole parent scan and one child page's lookup keys.
+    source.max_bytes = 80 * len(dates)
+    pd.testing.assert_frame_equal(
+        linked_labels(schema, 2),
+        linked_labels(Schema.from_data(data, **options), 2),
+    )
 
 
 def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:

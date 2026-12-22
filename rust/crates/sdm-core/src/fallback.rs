@@ -1690,9 +1690,11 @@ fn neighbors_of(
     let asker = held.asker.clone();
     let key = key.to_vec();
     let context = Arc::new(Mutex::new(None));
-    let read = held
-        .asker
-        .map_pages(inner, budget, time.page_mode(), move |data, page_budget| {
+    let read = held.asker.map_pages(
+        inner,
+        budget,
+        time.page_mode(&asker)?,
+        move |data, page_budget| {
             let limits = asker.fallback_limits();
             let allowance = limits.as_ref().map_or(0, |limits| {
                 limits.max_bytes.saturating_sub(page_budget.bytes)
@@ -1758,7 +1760,8 @@ fn neighbors_of(
                     false,
                 )
             })
-        });
+        },
+    );
     Ok(NativeNeighbors { read, by_key })
 }
 
