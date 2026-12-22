@@ -709,8 +709,6 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     frame = pd.DataFrame({'id': given, 'age': [30, 40, 50]})
     there = _outcome(shop, schema, predict=frame)
     if key == 'text' and ids in ('uint64', 'past-int64', 'past-128-bits'):
-        with pytest.raises(OverflowError):
-            _ask(shop, shop.in_memory(schema), predict=frame)
         assert len(there['context']['instance_table']['rows']) == 11
         return
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)

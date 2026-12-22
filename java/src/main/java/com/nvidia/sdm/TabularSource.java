@@ -160,7 +160,7 @@ final class TabularSource {
     try (org.apache.arrow.vector.table.Table plain =
             ReadTables.collect(
                 ArrowData.reader(ids, ArrowData.allocator()), ArrowData.allocator())) {
-      for (int row = 0; row < plain.getRowCount(); row++) keys.add(null);
+      for (long row = 0; row < plain.getRowCount(); row++) keys.add(null);
       for (int at = 0; at < plain.getVectorCount(); at++) {
         try (FieldVector column = plain.getVectorCopy(at)) {
           for (int row = 0; row < column.getValueCount(); row++) {
