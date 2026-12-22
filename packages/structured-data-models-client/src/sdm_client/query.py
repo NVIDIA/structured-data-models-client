@@ -169,7 +169,8 @@ class PredictiveQuery:
         that points at itself is gathered as the graph it is. Name a model when
         that default is not what you want. A single table with no
         relationships is a graph of one node, and the relational model answers
-        it.
+        it. A schema over tables in their source goes to the relational model
+        whatever its shape, unless the tabular model is named.
 
         Args:
             indices: Keys of rows already present in the tables. Mutually
