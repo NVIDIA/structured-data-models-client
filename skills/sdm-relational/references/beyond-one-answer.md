@@ -176,5 +176,3 @@ if analysis is not None:
     cohorts = analysis.to_pandas()  # table, hop, column, stype, cohort, class, share, mean, score
     cohorts[cohorts['table'] == 'orders']  # the cohorts of each column of orders
 ```
-
-See [the result contract](https://github.com/NVIDIA/structured-data-models-client/blob/main/docs/reference/prediction-output.md).
