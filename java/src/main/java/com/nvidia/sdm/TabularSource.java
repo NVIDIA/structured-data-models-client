@@ -13,14 +13,11 @@ import com.nvidia.sdm.internal.ReadTables;
 import com.nvidia.sdm.internal.Results;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.util.Text;
 
@@ -54,99 +51,15 @@ final class TabularSource {
           Map.of(),
           null);
     }
-    String entity = predict == null ? null : column(query.text(), schema, "entity");
-    byte[] ids = predict == null ? null : ids(predict, entity);
-    Set<Object> named = new HashSet<>();
-    while (true) {
-      List<Object> keys = indices != null ? indices : keys(ids);
-      try (Gathered gathered =
-          gathered(query, schema, predict, options, chosen, ids == null ? null : entity, keys, ids)) {
-        if (gathered.keys == null
-            || gathered.request.contextRows() == gathered.keys.getValueCount()) {
-          return gathered.request;
-        }
-        ids = with(ids, gathered, entity, named);
-      }
-    }
-  }
-
-  /** A request, and the key column of the rows the core gathered as its context, when ids were. */
-  private record Gathered(Request request, FieldVector keys) implements AutoCloseable {
-    @Override
-    public void close() {
-      if (keys != null) keys.close();
-    }
-  }
-
-  /**
-   * {@code ids} and, each in a row of its own in a column of the key's type, the keys of the rows
-   * gathered that the request does not hold. Those are the rows the in-memory step left out as
-   * scored, by a rule of its own that takes text spelling a number for that number. Asked for by
-   * key, they are left out before the context is counted and drawn, so the next context is whole.
-   */
-  private static byte[] with(byte[] ids, Gathered gathered, String entity, Set<Object> named) {
-    BufferAllocator allocator = ArrowData.allocator();
-    List<FieldVector> vectors = new ArrayList<>();
-    try (org.apache.arrow.vector.table.Table held =
-            ReadTables.collect(ArrowData.reader(ids, allocator), allocator);
-        org.apache.arrow.vector.table.Table kept =
-            ReadTables.collect(
-                ArrowData.reader(gathered.request.contextData(), allocator), allocator);
-        FieldVector keys = kept.getVectorCopy(entity)) {
-      int given = Math.toIntExact(held.getRowCount());
-      List<Integer> left = new ArrayList<>();
-      for (int row = 0, at = 0; row < gathered.keys.getValueCount(); row++) {
-        Object key = gathered.keys.getObject(row);
-        if (at < keys.getValueCount() && Objects.equals(key, keys.getObject(at))) {
-          at++;
-        } else if (named.add(key)) {
-          left.add(row);
-        } else {
-          throw new StructuredDataException(
-              "a row left out of the context by its key was gathered again",
-              "INTERNAL_ERROR",
-              Map.of(),
-              null);
-        }
-      }
-      for (int at = 0; at < held.getVectorCount(); at++) {
-        try (FieldVector column = held.getVectorCopy(at)) {
-          FieldVector longer = column.getField().createVector(allocator);
-          vectors.add(longer);
-          for (int row = 0; row < given; row++) longer.copyFromSafe(row, row, column);
-          for (int row = 0; row < left.size(); row++) longer.setNull(given + row);
-          longer.setValueCount(given + left.size());
-        }
-      }
-      FieldVector added = gathered.keys.getField().createVector(allocator);
-      vectors.add(added);
-      for (int row = 0; row < given; row++) added.setNull(row);
-      for (int row = 0; row < left.size(); row++) {
-        added.copyFromSafe(left.get(row), given + row, gathered.keys);
-      }
-      added.setValueCount(given + left.size());
-      try (org.apache.arrow.vector.table.Table longer =
-          new org.apache.arrow.vector.table.Table(vectors, given + left.size())) {
-        return ArrowTabular.snapshot(longer);
-      }
-    } catch (IOException error) {
+    if (indices != null && indices.stream().anyMatch(Objects::isNull)) {
       throw new StructuredDataException(
-          "could not read the rows of the source", "INTERNAL_ERROR", Map.of(), error);
-    } finally {
-      vectors.forEach(FieldVector::close);
+          "missing entity keys cannot be requested", "INVALID_REQUEST", Map.of(), null);
     }
-  }
-
-  /** One gathering: the rows the core reads of the source, laid out as a request. */
-  private static Gathered gathered(
-      PredictiveQuery query,
-      Schema schema,
-      org.apache.arrow.vector.table.Table predict,
-      MaterializeOptions options,
-      SourceRun chosen,
-      String entity,
-      List<Object> keys,
-      byte[] ids) {
+    byte[] ids = predict == null ? null : ids(predict, column(query.text(), schema, "entity"));
+    if (predict != null && ids == null) {
+      throw new StructuredDataException("entity column absent", "INVALID_REQUEST", Map.of(), null);
+    }
+    List<Object> keys = indices != null ? indices : keys(ids);
     Map<String, Object> call = new LinkedHashMap<>();
     call.put("query", query.text());
     call.put("supplied", predict != null);
@@ -178,24 +91,25 @@ final class TabularSource {
       if ("repeated".equals(found.get("kind"))) {
         throw repeated(table.name(), keys, (List<?>) found.get("positions"));
       }
+      String target = column(query.text(), schema, "target");
       try (org.apache.arrow.vector.table.Table context = rows(finished, found.get("context"));
           org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
+          org.apache.arrow.vector.table.Table none = without(context, 0, target);
           org.apache.arrow.vector.table.Table asked =
-              predict != null
+              predict != null || scored == null
                   ? null
-                  : without(
-                      scored == null ? context : scored,
-                      scored == null ? 0 : Math.toIntExact(scored.getRowCount()),
-                      column(query.text(), schema, "target"))) {
+                  : without(scored, Math.toIntExact(scored.getRowCount()), target)) {
         Schema typed = Schema.fromData(Map.of(table.name(), context));
-        Request request =
+        Request laid =
             query.inMemory(
                 said(table, typed, context.getRowCount()),
                 typed.data().get(table.name()),
                 null,
-                asked == null ? predict : asked,
+                none,
                 options);
-        return new Gathered(request, entity == null ? null : context.getVectorCopy(entity));
+        return predict == null && asked == null
+            ? laid
+            : laid.scoring(ArrowTabular.snapshot(predict != null ? predict : asked));
       }
     } catch (IOException error) {
       throw new StructuredDataException(

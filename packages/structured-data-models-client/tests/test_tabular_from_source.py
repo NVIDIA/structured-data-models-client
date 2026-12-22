@@ -716,6 +716,30 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 
+@pytest.mark.parametrize(
+    'indices', [[None], [1, None]], ids=['missing', 'one-missing']
+)
+def test_an_index_that_is_missing_is_refused_as_it_is_in_memory(
+    indices: list[Any],
+) -> None:
+    shop = _duckdb()
+    schema = shop.in_source()
+    there = _outcome(shop, schema, indices=indices)
+    assert there[0] == 'INVALID_REQUEST'
+    assert there == _outcome(shop, shop.in_memory(schema), indices=indices)
+
+
+def test_a_missing_id_leaves_nothing_out_and_is_not_refused() -> None:
+    shop = _duckdb(
+        USERS, 'UPDATE users SET id = NULL WHERE id = 3', check_keys=False
+    )
+    ids = pd.Series([1, None, 2], dtype='Int64')
+    frame = shop.rows().head(3).drop(columns=['label']).assign(id=ids)
+    context = _ask(shop, shop.in_source(), predict=frame).context.instance_table
+    assert len(context) == 30
+    assert context['id'].isna().sum() == 1
+
+
 def _numeric_key(request: pytest.FixtureRequest) -> Shop:
     r"""A key of numbers Postgres hands over as their exact text."""
     shop = _unbounded_numeric(request)

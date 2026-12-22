@@ -18,6 +18,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +111,11 @@ class TabularSourceTest {
 
   private static MaterializeOptions.Builder tabular() {
     return MaterializeOptions.builder().model(SdmClient.KUMO_TABULAR).task("regression");
+  }
+
+  /** Options asking for a context of {@code wanted} rows, or of every row for none. */
+  private static MaterializeOptions.Builder sized(Integer wanted) {
+    return wanted == null ? tabular() : tabular().numContextSamples(wanted);
   }
 
   /** The request for {@code indices}, or for the rows {@code scoring} selects when it is given. */
@@ -382,7 +388,6 @@ class TabularSourceTest {
       value = {
         "no-index | |",
         "an-id-of-text | | SELECT 'new' AS user_id, 'US' AS country",
-        "digits-as-text | | SELECT '1' AS user_id, 'US' AS country",
         "a-fraction | | SELECT 1.5::DOUBLE AS user_id, 'US' AS country",
         "a-whole-float | | SELECT 1.0::DOUBLE AS user_id, 'US' AS country"
       })
@@ -398,26 +403,37 @@ class TabularSourceTest {
     }
   }
 
-  /** Ids to score, each in a type of its own: row 1's key, row 2's key and one no row holds. */
-  private static final Map<String, String> IDS =
+  /** Ids to score, each in a type of its own, and the number or the text each is. */
+  private static final Map<String, List<String>> IDS =
       Map.ofEntries(
-          Map.entry("tinyint", "1::TINYINT"),
-          Map.entry("bigint", "1::BIGINT"),
-          Map.entry("ubigint", "9223372036854775809::UBIGINT"),
-          Map.entry("hugeint", "170141183460469231731687303715884105727::HUGEINT"),
-          Map.entry("float", "1::FLOAT"),
-          Map.entry("float-fraction", "2.5::FLOAT"),
-          Map.entry("double", "1::DOUBLE"),
-          Map.entry("double-fraction", "2.5::DOUBLE"),
-          Map.entry("double-near", "1.0000000001::DOUBLE"),
-          Map.entry("double-past-float", "16777217::DOUBLE"),
-          Map.entry("decimal", "1::DECIMAL(18, 2)"),
-          Map.entry("decimal-fraction", "2.5::DECIMAL(18, 2)"),
-          Map.entry("text", "'new'"),
-          Map.entry("digits", "'1'"),
-          Map.entry("fraction-digits", "'2.5'"),
-          Map.entry("another-spelling", "'01'"),
-          Map.entry("boolean", "true"));
+          Map.entry("tinyint", List.of("1::TINYINT", "1")),
+          Map.entry("bigint", List.of("1::BIGINT", "1")),
+          Map.entry("ubigint", List.of("9223372036854775809::UBIGINT", "9223372036854775809")),
+          Map.entry("hugeint", List.of("170141183460469231731687303715884105727::HUGEINT", "-1")),
+          Map.entry("float", List.of("1::FLOAT", "1")),
+          Map.entry("float-fraction", List.of("2.5::FLOAT", "2.5")),
+          Map.entry("double", List.of("1::DOUBLE", "1")),
+          Map.entry("double-fraction", List.of("2.5::DOUBLE", "2.5")),
+          Map.entry("double-near", List.of("1.0000000001::DOUBLE", "-1")),
+          Map.entry("double-past-float", List.of("16777217::DOUBLE", "16777217")),
+          Map.entry("decimal", List.of("1::DECIMAL(18, 2)", "1")),
+          Map.entry("decimal-fraction", List.of("2.5::DECIMAL(18, 2)", "2.5")),
+          Map.entry("text", List.of("'new'", "'new'")),
+          Map.entry("digits", List.of("'1'", "'1'")),
+          Map.entry("fraction-digits", List.of("'2.5'", "'2.5'")),
+          Map.entry("another-spelling", List.of("'01'", "'01'")));
+
+  /**
+   * Whether a row holds the id {@code worth} writes, by its exact value: a number among numeric
+   * keys, text among text keys, and text never a number. The keys are 0 to 7 with {@code second}
+   * in place of 2.
+   */
+  private static boolean held(String type, String second, String worth) {
+    boolean text = worth.startsWith("'");
+    if (text != type.equals("VARCHAR")) return false;
+    String value = text ? worth.substring(1, worth.length() - 1) : worth;
+    return value.equals(second) || (value.length() == 1 && "0134567".contains(value));
+  }
 
   @ParameterizedTest
   @CsvSource(
@@ -431,37 +447,110 @@ class TabularSourceTest {
         "FLOAT | 16777216",
         "VARCHAR | 2.5"
       })
-  void aSuppliedIdLeavesOutOfTheContextWhatItDoesInMemory(String type, String second)
+  void aSuppliedIdLeavesOutOfTheContextTheRowHoldingItsExactValue(String type, String second)
       throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       try (Statement statement = connection.createStatement()) {
         statement.execute(
-            "CREATE OR REPLACE TABLE users AS SELECT CASE user_id WHEN 2 THEN "
+            "CREATE OR REPLACE TABLE users AS SELECT CASE user_id WHEN 2 THEN CAST("
                 + second
-                + " ELSE user_id END::"
+                + " AS "
                 + type
-                + " AS user_id, * EXCLUDE (user_id) FROM users");
+                + ") ELSE CAST(user_id AS "
+                + type
+                + ") END AS user_id, * EXCLUDE (user_id) FROM users");
       }
-      Schema source = inSource(DuckDbSource.of(connection));
-      Schema memory = inMemory(connection, source, allocator);
-      for (Map.Entry<String, String> id : IDS.entrySet()) {
-        String scoring = "SELECT " + id.getValue() + " AS user_id, 'US' AS country";
+      Recording recording = new Recording(DuckDbSource.of(connection));
+      Schema source = inSource(recording);
+      PredictiveQuery query = PredictiveQuery.parse(QUERY);
+      for (Map.Entry<String, List<String>> id : IDS.entrySet()) {
         String cell = type + " key, " + id.getKey() + " id";
-        String whole = outcome(memory, null, scoring, connection, allocator);
-        assertEquals(whole, outcome(source, null, scoring, connection, allocator), cell);
-        if (whole.startsWith("INVALID_REQUEST")) continue;
-        int eligible = Integer.parseInt(whole.substring(0, whole.indexOf(' ')));
-        PredictiveQuery query = PredictiveQuery.parse(QUERY);
+        boolean held = held(type, second, id.getValue().get(1));
+        int eligible = held ? 7 : 8;
         try (org.apache.arrow.vector.table.Table rows =
-            Readers.readQuery(connection, scoring, allocator)) {
-          for (int wanted : new int[] {1, 7}) {
-            Request reduced =
-                query.materialize(source, rows, tabular().numContextSamples(wanted).build());
-            assertEquals(Math.min(wanted, eligible), reduced.contextRows(), cell + ", " + wanted);
+            Readers.readQuery(
+                connection,
+                "SELECT " + id.getValue().get(0) + " AS user_id, 'US' AS country",
+                allocator)) {
+          for (Integer wanted : Arrays.asList(null, 1, 7)) {
+            recording.asked.clear();
+            Request request =
+                query.materialize(source, rows, sized(wanted).build());
+            int expected = wanted == null ? eligible : Math.min(wanted, eligible);
+            assertEquals(expected, request.contextRows(), cell + ", " + wanted);
+            assertEquals(1, request.predictRows(), cell);
+            recording.asked.removeIf(name -> name.equals("describe") || name.equals("preview"));
+            assertEquals(
+                held
+                    ? List.of("lookup", "count_rows", "sample_entities")
+                    : List.of("count_rows", "sample_entities"),
+                recording.asked.stream().filter(name -> held || !name.equals("lookup")).toList(),
+                cell + ", " + wanted);
+            assertTrue(Collections.frequency(recording.asked, "lookup") <= 1, cell);
           }
         }
       }
+    }
+  }
+
+  @Test
+  void anIdThatIsNoKeysTypeIsRefusedAsItIsInMemory() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      String scoring = "SELECT true AS user_id, 'US' AS country";
+      String memory =
+          outcome(inMemory(connection, source, allocator), null, scoring, connection, allocator);
+      assertTrue(memory.startsWith("INVALID_REQUEST"), memory);
+      assertEquals(memory, outcome(source, null, scoring, connection, allocator));
+    }
+  }
+
+  @Test
+  void aMissingIdLeavesNothingOutAndIsNotRefused() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("UPDATE users SET user_id = NULL WHERE user_id = 3");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      try (org.apache.arrow.vector.table.Table rows =
+          Readers.readQuery(
+              connection,
+              "SELECT * FROM (VALUES (NULL::BIGINT, 'US'), (1, 'DE')) t(user_id, country)",
+              allocator)) {
+        for (Integer wanted : Arrays.asList(null, 7)) {
+          Request request =
+              PredictiveQuery.parse(QUERY)
+                  .materialize(source, rows, sized(wanted).build());
+          assertEquals(7, request.contextRows());
+          assertEquals(2, request.predictRows());
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"null", "1,null"})
+  void anIndexThatIsMissingIsRefusedAsItIsInMemory(String asked) throws Exception {
+    List<Object> indices = new ArrayList<>();
+    for (String index : asked.split(",")) indices.add(index.equals("null") ? null : Long.valueOf(index));
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Recording recording = new Recording(DuckDbSource.of(connection));
+      Schema source = inSource(recording);
+      recording.asked.clear();
+      PredictiveQuery query = PredictiveQuery.parse(QUERY);
+      MaterializeOptions options = tabular().indices(indices).build();
+      StructuredDataException memory =
+          assertThrows(
+              StructuredDataException.class,
+              () -> query.materialize(inMemory(connection, source, allocator), options));
+      StructuredDataException refused =
+          assertThrows(StructuredDataException.class, () -> query.materialize(source, options));
+      assertEquals(memory.code() + memory.getMessage(), refused.code() + refused.getMessage());
+      assertEquals(List.of(), recording.asked);
     }
   }
 

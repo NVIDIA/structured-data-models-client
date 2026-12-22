@@ -136,6 +136,7 @@ Its calls and close are serialized, and completed requests survive its closure.
 For a single call, select `.model(SdmClient.KUMO_RELATIONAL)` in the options passed to `materialize(schema, options)`.
 Without an explicit selection, multiple tables or any relationship select Relational; a single unrelated table selects Tabular.
 A single table left in its source is asked of Tabular with `.model(SdmClient.KUMO_TABULAR)`, or with `materialize(schema, predict)`; the rows to score are looked up by key and the source filters and reduces the context ([limits](../docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model)).
+On a source, Java matches a supplied id to a key by exact value as Python does, where Java's in-memory route also matches text that spells the number.
 Static/temporal targets, links, ranking and forecasts use Rust sampling; ordinary requests also support `fit`, fitted `predict` and `close`.
 Sessions require a compatible model endpoint and reject rewritten ranking/forecast requests.
 Warehouse requests already gathered by `materialize` also support the same fitted-session lifecycle, without further warehouse reads.
