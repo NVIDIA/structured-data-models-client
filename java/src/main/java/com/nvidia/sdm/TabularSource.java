@@ -55,7 +55,12 @@ final class TabularSource {
       throw new StructuredDataException(
           "missing entity keys cannot be requested", "INVALID_REQUEST", Map.of(), null);
     }
-    byte[] ids = predict == null ? null : ids(predict, column(query.text(), schema, "entity"));
+    String entity = predict == null ? null : column(query.text(), schema, "entity");
+    if (predict != null && entity == null) {
+      throw new StructuredDataException(
+          "PQL is not valid for this table and Tabular model", "INVALID_REQUEST", Map.of(), null);
+    }
+    byte[] ids = predict == null ? null : ids(predict, entity);
     if (predict != null && ids == null) {
       throw new StructuredDataException("entity column absent", "INVALID_REQUEST", Map.of(), null);
     }

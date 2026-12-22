@@ -560,6 +560,30 @@ class TabularSourceTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "PREDICT users.agee FOR EACH users.user_id", "PREDICT users.age FOR EACH users.country"
+      })
+  void aQueryTheTableCannotAnswerIsRefusedForItsRowsAsItIsInMemory(String text) throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator();
+        org.apache.arrow.vector.table.Table rows =
+            Readers.readQuery(
+                connection, "SELECT user_id, country FROM users WHERE user_id = 1", allocator)) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      Schema held = inMemory(connection, source, allocator);
+      PredictiveQuery query = PredictiveQuery.parse(text);
+      MaterializeOptions options = tabular().build();
+      StructuredDataException memory =
+          assertThrows(StructuredDataException.class, () -> query.materialize(held, rows, options));
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class, () -> query.materialize(source, rows, options));
+      assertEquals(memory.code() + memory.getMessage(), refused.code() + refused.getMessage());
+    }
+  }
+
   @Test
   void aMissingIdLeavesNothingOutAndIsNotRefused() throws Exception {
     try (Connection connection = users("duckdb");
