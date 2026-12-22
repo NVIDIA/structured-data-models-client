@@ -173,11 +173,12 @@ def _load(duck: Any, engine: str, target: Any) -> None:
     databases.load(duck, engine, target)
 
 
-def _sqlite(tmp_path: Path, duck: Any) -> Shop:
+def _sqlite(request: pytest.FixtureRequest, tmp_path: Path, duck: Any) -> Shop:
     from adbc_driver_sqlite import dbapi
 
     _load(duck, 'sqlite', tmp_path / 'shop.sqlite')
     connection = dbapi.connect(str(tmp_path / 'shop.sqlite'))
+    request.addfinalizer(connection.close)
     return Shop(
         SQLiteSource(connection),
         lambda: read_table(connection, table='users'),
@@ -340,7 +341,9 @@ _ANSWERED = (
 
 SOURCES: dict[str, Callable[[pytest.FixtureRequest, Path], Shop]] = {
     'duckdb': lambda request, tmp_path: _duckdb(),
-    'sqlite': lambda request, tmp_path: _sqlite(tmp_path, _duck(USERS)),
+    'sqlite': lambda request, tmp_path: _sqlite(
+        request, tmp_path, _duck(USERS)
+    ),
     'postgres': lambda request, tmp_path: _postgres(request, _duck(USERS)),
     'databricks-sql': lambda request, tmp_path: _databricks(spark=False),
     'databricks-spark': lambda request, tmp_path: _databricks(spark=True),
@@ -1028,7 +1031,7 @@ ENGINES: dict[str, Callable[[pytest.FixtureRequest, Path, Any], Shop]] = {
     'duckdb': lambda request, tmp_path, duck: Shop(
         DuckDBSource(duck), lambda: read_table(duck, table='users')
     ),
-    'sqlite': lambda request, tmp_path, duck: _sqlite(tmp_path, duck),
+    'sqlite': lambda request, tmp_path, duck: _sqlite(request, tmp_path, duck),
     'postgres': lambda request, tmp_path, duck: _postgres(request, duck),
 }
 
