@@ -363,13 +363,8 @@ class DatabricksProviderTest {
           "customers",
           List.of(List.of("customer_id", "INT"), List.of("segment", "STRING")));
 
-  /**
-   * A Databricks metric view is a source of the same class in Java, as in Python's {@code
-   * test_semantic_model_source.py}: its source table and each join become tables, each dimension
-   * a column of the table it reads, and its measures are left out.
-   */
-  @Test
-  void aMetricViewIsDescribedAsTheTablesItJoins() {
+  /** The warehouse of the metric view: its catalog, its definition and the rows it keeps. */
+  private static FakeJdbc.Database metricView() {
     FakeJdbc.Database[] held = new FakeJdbc.Database[1];
     FakeJdbc.Database db =
         new FakeJdbc.Database(
@@ -407,6 +402,17 @@ class DatabricksProviderTest {
               if (sql.contains(" AS k, COUNT(*) AS n, COUNT(DISTINCT `")) {
                 return keyCounts(sql);
               }
+              if (sql.contains("TABLESAMPLE")) {
+                String read =
+                    sql.substring(0, sql.indexOf("\nFROM (")) + " FROM `order_lines`";
+                if (read.startsWith("DESCRIBE QUERY ")) {
+                  return viewRows(read);
+                }
+                int limit = Integer.parseInt(sql.substring(sql.lastIndexOf("LIMIT ") + 6).trim());
+                return viewRows(read).stream()
+                    .map(c -> new FakeJdbc.Column(c.name(), c.type(), 0, 0, c.values().subList(0, limit)))
+                    .toList();
+              }
               if (sql.startsWith("DESCRIBE QUERY SELECT ") || sql.startsWith("SELECT `")) {
                 return viewRows(sql);
               }
@@ -420,9 +426,148 @@ class DatabricksProviderTest {
                     FakeJdbc.Column.of("comment", "STRING", null, null, null, null, null, null,
                         null, null, null, null, null));
               }
+              if (sql.startsWith("DESCRIBE QUERY WITH TMP AS")) {
+                List<FakeJdbc.Column> columns = looked(sql, List.of("[]"));
+                return List.of(
+                    FakeJdbc.Column.of(
+                        "col_name", "STRING", columns.stream().map(FakeJdbc.Column::name).toArray()),
+                    FakeJdbc.Column.of(
+                        "data_type",
+                        "STRING",
+                        columns.stream().map(c -> c.type().toLowerCase()).toArray()));
+              }
+              if (sql.startsWith("WITH TMP AS")) {
+                return looked(sql, bound);
+              }
+              if (sql.startsWith("SELECT COUNT(*) FROM (")) {
+                return List.of(
+                    FakeJdbc.Column.of(
+                        "count(1)", "BIGINT", (long) viewRows(inner(sql)).get(0).values().size()));
+              }
               throw new AssertionError("unexpected SQL: " + sql + " " + bound);
             });
     held[0] = db;
+    return db;
+  }
+
+  /** The subquery a count or a sample reads, as a statement of its own. */
+  private static String inner(String sql) {
+    return sql.substring(sql.indexOf("(SELECT ") + 1, sql.indexOf(")", sql.indexOf("'VALID'")) + 1);
+  }
+
+  /** The rows of the view whose key the bound JSON array names, each at its position. */
+  private static List<FakeJdbc.Column> looked(String sql, List<Object> bound) {
+    String list =
+        sql.substring(sql.indexOf("`__kumo_batch__`, ") + 18, sql.indexOf(", COUNT(*) OVER"));
+    List<FakeJdbc.Column> rows = viewRows("SELECT " + list + " FROM `order_lines`");
+    List<Object> held =
+        viewRows("SELECT `line_id` FROM `order_lines`").get(0).values();
+    String keys = bound.stream().map(String::valueOf).filter(b -> b.startsWith("[")).findFirst().orElseThrow();
+    List<Object> batches = new ArrayList<>();
+    List<Integer> at = new ArrayList<>();
+    String[] asked =
+        keys.length() == 2 ? new String[0] : keys.substring(1, keys.length() - 1).split(",");
+    for (int position = 0; position < asked.length; position++) {
+      int row = held.indexOf(Integer.valueOf(asked[position].trim()));
+      if (row < 0) continue;
+      batches.add((long) position);
+      at.add(row);
+    }
+    List<FakeJdbc.Column> found = new ArrayList<>();
+    found.add(new FakeJdbc.Column("__kumo_batch__", "BIGINT", 0, 0, batches));
+    for (FakeJdbc.Column column : rows) {
+      found.add(
+          new FakeJdbc.Column(
+              column.name(), column.type(), 0, 0, at.stream().map(column.values()::get).toList()));
+    }
+    found.add(
+        new FakeJdbc.Column(
+            "__kumo_matches__", "BIGINT", 0, 0, java.util.Collections.nCopies(at.size(), (Object) 1L)));
+    return found;
+  }
+
+  /** A metric view of several tables is refused for the tabular model, with the ways out. */
+  @Test
+  void aMetricViewOfSeveralTablesIsRefusedForTheTabularModelWithTheWaysOut() {
+    Schema schema =
+        Schema.fromSource(
+            DatabricksSource.of(metricView().connection(), "cat", "sch")
+                .semanticModel("sales_metrics"));
+    StructuredDataException refused =
+        assertThrows(
+            StructuredDataException.class,
+            () ->
+                com.nvidia.sdm.PredictiveQuery.parse(
+                        "PREDICT order_lines.quantity FOR EACH order_lines.line_id")
+                    .materialize(
+                        schema,
+                        com.nvidia.sdm.MaterializeOptions.builder()
+                            .model(com.nvidia.sdm.SdmClient.KUMO_TABULAR)
+                            .indices(2L)
+                            .build()));
+    assertEquals(
+        "this semantic model gives 2 tables and how they join, which the relational model reads,"
+            + " and the tabular model reads one table. Use kumo-relational with indices, or keep"
+            + " one table with FromSourceOptions.builder().table(name)",
+        refused.getMessage());
+  }
+
+  /**
+   * One table kept of a metric view is asked of the tabular model through the view's filter: the
+   * lookup, the count and the sample each read the rows the view keeps.
+   */
+  @Test
+  void oneTableOfAMetricViewIsAskedOfTheTabularModelThroughItsFilter() {
+    FakeJdbc.Database db = metricView();
+    Schema schema =
+        Schema.fromSource(
+            DatabricksSource.of(db.connection(), "cat", "sch").semanticModel("sales_metrics"),
+            FromSourceOptions.builder()
+                .table("order_lines")
+                .primaryKey("order_lines", "line_id")
+                .checkKeys(false)
+                .build());
+    int described = db.ran.size();
+    com.nvidia.sdm.Request request =
+        com.nvidia.sdm.PredictiveQuery.parse(
+                "PREDICT order_lines.quantity FOR EACH order_lines.line_id")
+            .materialize(
+                schema,
+                com.nvidia.sdm.MaterializeOptions.builder()
+                    .model(com.nvidia.sdm.SdmClient.KUMO_TABULAR)
+                    .task("regression")
+                    .indices(2L, 3L)
+                    .numContextSamples(3)
+                    .build());
+    assertEquals(2, request.predictRows());
+    assertEquals(3, request.contextRows());
+    List<String> read =
+        db.ran.subList(described, db.ran.size()).stream()
+            .map(FakeJdbc.Ran::text)
+            .filter(text -> text.contains("`order_lines` AS source"))
+            .filter(text -> !text.startsWith("DESCRIBE "))
+            .toList();
+    String kept =
+        "(SELECT source.`line_id`, source.`ordered_at`, source.`quantity`, source.`customer_id`"
+            + " FROM `cat`.`sch`.`order_lines` AS source WHERE (source.status = 'VALID'))";
+    List<String> last = read.subList(read.size() - 3, read.size());
+    assertTrue(last.get(0).startsWith("WITH TMP AS") && last.get(0).contains("JOIN " + kept), last.get(0));
+    assertEquals("SELECT COUNT(*) FROM " + kept + " WHERE `quantity` IS NOT NULL", last.get(1));
+    assertTrue(
+        last.get(2).contains("FROM " + kept + "\nTABLESAMPLE (")
+            && last.get(2).endsWith("REPEATABLE (42)\nWHERE `quantity` IS NOT NULL\nLIMIT 5"),
+        last.get(2));
+    assertEquals(0, db.statementsOpen);
+  }
+
+  /**
+   * A Databricks metric view is a source of the same class in Java, as in Python's {@code
+   * test_semantic_model_source.py}: its source table and each join become tables, each dimension
+   * a column of the table it reads, and its measures are left out.
+   */
+  @Test
+  void aMetricViewIsDescribedAsTheTablesItJoins() {
+    FakeJdbc.Database db = metricView();
     Schema schema =
         Schema.fromSource(
             DatabricksSource.of(db.connection(), "cat", "sch").semanticModel("sales_metrics"));

@@ -236,13 +236,15 @@ class PredictiveQuery:
         if (
             in_place
             and not relational
+            and len(self.schema.tables) != 1
             and getattr(self.schema.source, '_view', None) is not None
         ):
             raise StructuredDataError(
-                'a semantic model names tables and how they join, which the '
-                'relational model reads, and the tabular model reads one '
-                'table. Use model=KumoRelational() with indices=, or name '
-                'the table itself in Schema.from_source',
+                f'this semantic model gives {len(self.schema.tables)} tables '
+                f'and how they join, which the relational model reads, and '
+                f'the tabular model reads one table. Use '
+                f'model=KumoRelational() with indices=, or keep one table '
+                f'with Schema.from_source(source, {{name: name}})',
                 code='INVALID_REQUEST',
             )
         self._validate_materialize_args(

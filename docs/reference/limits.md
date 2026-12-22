@@ -97,7 +97,12 @@ The request is the one the same rows give through `Schema.from_data`, with these
 - `request.schema` describes the gathered rows and says what your schema says each column means. It is not a copy of your schema.
 
 Views and calculated SQL columns are read through the same three requests.
-A semantic model, such as a metric view or a semantic view, is refused, because it names tables and how they join. Ask it of the relational model, or name its table in `Schema.from_source`.
+A semantic model, such as a metric view or a semantic view, is read the same way when its schema holds one table.
+That is a model of one table, or one table kept of a larger model with `Schema.from_source(source, {name: name})`, in Java `FromSourceOptions.builder().table(name)`.
+Each of the three requests reads the table through the model's filter and expressions, so a row the model leaves out is never scored, counted or drawn.
+A semantic model declares no key, so set the table's primary key first.
+A schema of several of its tables is refused, because the tabular model reads one table. The message names both ways out, the relational model or one table kept.
+This is tested on the Databricks metric view stand-ins. A Snowflake semantic view takes the same path in the core and has no test of its own here.
 
 Java gathers the same rows through the same three requests and then asks them as `Schema.fromData` asks rows in memory.
 Its refusals are the Java in-memory route's words, a table of rows to score must carry the key column, `numContextSamples` is taken with that table, and it does not warn when the default size reduces the context.

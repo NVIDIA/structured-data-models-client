@@ -806,26 +806,96 @@ def test_a_source_of_scans_alone_is_refused_past_its_fallback() -> None:
     assert refused.value.details['rule'] == 'fallback_limit'
 
 
-def test_a_semantic_model_is_refused_by_name() -> None:
+def _metric_view(
+    definition: str | None = None, tables: dict[str, str] | None = None
+) -> tuple[Any, Schema]:
+    r"""The metric view warehouse of the filter tests and a schema over the
+    view, or over the ``tables`` of it that are kept."""
     import test_a_metric_view_filter_holds as metric_view
 
-    source = DatabricksSource(
-        metric_view._Warehouse(), catalog='cat', schema='sch'
+    warehouse = (
+        metric_view._Warehouse()
+        if definition is None
+        else metric_view._Warehouse(definition)
     )
+    source = DatabricksSource(warehouse, catalog='cat', schema='sch')
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', UserWarning)
-        schema = Schema.from_source(source.semantic_model('sales_mv'))
+        schema = Schema.from_source(source.semantic_model('sales_mv'), tables)
+    return warehouse, schema
+
+
+def test_a_semantic_model_of_several_tables_is_refused_with_the_ways_out() -> (
+    None
+):
+    _, schema = _metric_view()
     query = 'PREDICT order_lines.quantity FOR EACH order_lines.line_id'
     with pytest.raises(StructuredDataError) as refused:
         PredictiveQuery(query, schema).materialize(
             indices=[1], model=KumoTabular()
         )
     assert str(refused.value) == (
-        '[INVALID_REQUEST] a semantic model names tables and how they join, '
-        'which the relational model reads, and the tabular model reads one '
-        'table. Use model=KumoRelational() with indices=, or name the table '
-        'itself in Schema.from_source'
+        '[INVALID_REQUEST] this semantic model gives 2 tables and how they '
+        'join, which the relational model reads, and the tabular model reads '
+        'one table. Use model=KumoRelational() with indices=, or keep one '
+        'table with Schema.from_source(source, {name: name})'
     )
+
+
+def _one_table_view() -> tuple[Any, Schema, str]:
+    import test_a_metric_view_filter_holds as metric_view
+
+    alone = metric_view._VIEW.split('joins:')[0] + (
+        'dimensions:\n'
+        '  - name: line_id\n    expr: source.line_id\n'
+        '  - name: quantity\n    expr: source.quantity\n'
+        'measures:\n'
+        '  - name: total_quantity\n    expr: SUM(source.quantity)\n'
+    )
+    return *_metric_view(alone), 'source.`line_id`, source.`quantity`'
+
+
+def _one_table_kept() -> tuple[Any, Schema, str]:
+    return (
+        *_metric_view(tables={'order_lines': 'order_lines'}),
+        'source.`line_id`, source.`ordered_at`, source.`quantity`, '
+        'source.`customer_id`',
+    )
+
+
+@pytest.mark.parametrize('view', [_one_table_view, _one_table_kept])
+def test_a_semantic_model_of_one_table_is_read_through_its_filter(
+    view: Callable[[], tuple[Any, Schema, str]],
+) -> None:
+    import test_a_metric_view_filter_holds as metric_view
+
+    warehouse, schema, selected = view()
+    schema['order_lines'].primary_key = 'line_id'
+    described = len(warehouse.statements)
+    request = PredictiveQuery(
+        'PREDICT order_lines.quantity FOR EACH order_lines.line_id', schema
+    ).materialize(
+        indices=[2, 3],
+        num_context_samples=3,
+        model=KumoTabular(),
+        task='regression',
+    )
+    kept = (
+        f'(SELECT {selected} FROM `cat`.`sch`.`order_lines` AS source '
+        f"WHERE (source.status = 'VALID'))"
+    )
+    names = selected.replace('source.', '')
+    lookup, count, sample = warehouse.statements[described:][-3:]
+    assert f'JOIN {kept} t' in lookup
+    assert count == f'SELECT COUNT(*) FROM {kept} WHERE `quantity` IS NOT NULL'
+    assert sample.startswith(f'SELECT {names}\nFROM {kept}\nTABLESAMPLE (')
+    assert sample.endswith(
+        ' PERCENT) REPEATABLE (42)\nWHERE `quantity` IS NOT NULL\nLIMIT 5'
+    )
+    context = request.context.instance_table
+    assert list(request.predict.instance_table['line_id']) == [2, 3]
+    assert len(context) == 3
+    assert set(context['line_id']) <= set(metric_view._KEPT['line_id']) - {2, 3}
 
 
 def test_the_default_context_size_is_said_when_it_reduces(

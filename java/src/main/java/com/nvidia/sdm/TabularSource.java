@@ -41,11 +41,12 @@ final class TabularSource {
       org.apache.arrow.vector.table.Table predict,
       MaterializeOptions options) {
     SourceRun chosen = SourceRun.of(schema.source());
-    if (chosen.chosen().readsSemanticModel()) {
+    if (chosen.chosen().readsSemanticModel() && schema.tables().size() != 1) {
       throw new StructuredDataException(
-          "a semantic model names tables and how they join, which the relational model reads, and"
-              + " the tabular model reads one table. Use kumo-relational with indices, or name the"
-              + " table itself in Schema.fromSource",
+          "this semantic model gives " + schema.tables().size() + " tables and how they join,"
+              + " which the relational model reads, and the tabular model reads one table. Use"
+              + " kumo-relational with indices, or keep one table with"
+              + " FromSourceOptions.builder().table(name)",
           "INVALID_REQUEST",
           Map.of(),
           null);

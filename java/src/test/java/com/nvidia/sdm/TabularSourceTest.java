@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
-import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -439,29 +438,4 @@ class TabularSourceTest {
     assertEquals(1, request.predictRows());
   }
 
-  @Test
-  void aSemanticModelIsRefusedByName() throws Exception {
-    Connection none =
-        (Connection)
-            Proxy.newProxyInstance(
-                getClass().getClassLoader(),
-                new Class<?>[] {Connection.class},
-                (proxy, method, arguments) -> {
-                  throw new UnsupportedOperationException(method.getName());
-                });
-    try (Connection connection = users("duckdb")) {
-      Schema described = inSource(DuckDbSource.of(connection));
-      Schema schema =
-          Schema.held(
-              described.toHeld(),
-              DatabricksSource.of(none, "main", "sales").semanticModel("revenue", false));
-      StructuredDataException refused =
-          assertThrows(
-              StructuredDataException.class,
-              () ->
-                  PredictiveQuery.parse(QUERY)
-                      .materialize(schema, tabular().indices(1L).build()));
-      assertTrue(refused.getMessage().startsWith("a semantic model names tables"));
-    }
-  }
 }
