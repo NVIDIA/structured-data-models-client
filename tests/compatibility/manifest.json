@@ -3857,11 +3857,13 @@
     "warehouse-tabular": {
       "python": [
         "sdm_connectors.read_table",
-        "Schema.from_data"
+        "Schema.from_data",
+        "Schema.from_source"
       ],
       "java": [
         "Readers.readTable",
-        "Schema.fromData"
+        "Schema.fromData",
+        "Schema.fromSource"
       ]
     },
     "files": {
@@ -11879,6 +11881,11 @@
       "base_commit": "33dfa332f45507ae2a814fc5f9f13557c84d449d",
       "record": "api_inventory/python/sdm_connectors.Source.namespace",
       "reason": "Removed with sdm_connectors.Source in 2.0: sdm_client.Source declares a source's traits through capabilities(); connection and namespace are on the built-in classes."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "input_paths",
+      "reason": "A table left in its source now reaches Kumo Tabular through Schema.from_source and Schema.fromSource when the model is named. Reading the table and building the schema from its rows remains a route."
     }
   ],
   "capabilities": [
