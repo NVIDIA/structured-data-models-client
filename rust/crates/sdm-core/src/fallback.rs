@@ -401,12 +401,21 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                     refused(request, "seed", "a sample's seed is a non-negative integer")
                 })?;
             let projected = unique(columns);
-            // The value filters the provider applies go with the scan; the
-            // rest are applied here, before the draw, so the sample is of
-            // the rows that may meet them all.
+            // The value filters the provider declares go with the scan,
+            // and every one is applied here, before the draw, so the
+            // sample is of the rows that may meet them all: a provider
+            // may return more rows than a value filter holds for.
             let declared = &held.asker.capabilities()?.filters;
-            let (sent, kept): (Vec<Filter>, Vec<Filter>) =
-                filters.iter().cloned().partition(|f| f.taken_by(declared));
+            let sent: Vec<Filter> = filters
+                .iter()
+                .filter(|f| f.taken_by(declared))
+                .cloned()
+                .collect();
+            let kept: Vec<Filter> = filters
+                .iter()
+                .filter(|f| f.kind().is_some())
+                .cloned()
+                .collect();
             let mut read = projected.clone();
             for filter in &kept {
                 read.extend(filter.columns().into_iter().map(str::to_owned));
@@ -529,10 +538,18 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                 columns.push(first_column(held, table).await?);
             }
             // As for a sample: the value filters the provider declares go
-            // with the scan, and the rest are applied here.
+            // with the scan, and every one is applied here.
             let declared = &held.asker.capabilities()?.filters;
-            let (sent, kept): (Vec<Filter>, Vec<Filter>) =
-                filters.iter().cloned().partition(|f| f.taken_by(declared));
+            let sent: Vec<Filter> = filters
+                .iter()
+                .filter(|f| f.taken_by(declared))
+                .cloned()
+                .collect();
+            let kept: Vec<Filter> = filters
+                .iter()
+                .filter(|f| f.kind().is_some())
+                .cloned()
+                .collect();
             let scanned = held.scan(table, unique(&columns), sent, None).await?;
             let counted = if kept.is_empty() {
                 scanned.batch.num_rows()

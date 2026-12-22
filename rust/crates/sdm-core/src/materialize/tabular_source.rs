@@ -425,11 +425,27 @@ async fn gather(
     let mut drawn = draw(asker, &table, &key, &columns, &filters, n, known).await?;
     let mut held = labels(named(&drawn, &target)?);
     if held.contains(&false) {
-        // The source counted rows holding no label, having applied no
-        // comparison: every row it counted is read, and those holding a
-        // label are counted here.
-        if n < known {
-            drawn = draw(asker, &table, &key, &columns, &filters, known, known).await?;
+        // The draw holds rows without a label: the source applied no
+        // comparison, or returned more rows than one holds for, as it may.
+        // Every row holding a target is read, which every source filters
+        // by, and those holding a label are counted here.
+        let held_target = &filters[..1];
+        let every = if filters.len() == 1 {
+            known
+        } else {
+            row_count(
+                &ask(
+                    asker,
+                    DataRequest::CountRows {
+                        table: table.source.clone(),
+                        filters: held_target.to_vec(),
+                    },
+                )
+                .await?,
+            )?
+        };
+        if filters.len() > 1 || n < every {
+            drawn = draw(asker, &table, &key, &columns, held_target, every, every).await?;
             held = labels(named(&drawn, &target)?);
         }
         let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;

@@ -143,8 +143,17 @@ fn compared(array: &ArrayRef, value: &Scalar, test: impl Fn(Ordering) -> bool) -
             (_, Some(v)) if numeric_column => match cast(array, &DataType::Float64) {
                 Ok(floats) => {
                     let floats = floats.as_primitive::<Float64Type>().clone();
-                    // A NaN orders with nothing: unsure, kept.
-                    each(&|row| floats.value(row).partial_cmp(&v))
+                    // A NaN orders with no number, or past every number
+                    // as a SQL dialect orders it: it may hold only where
+                    // a greater value does.
+                    each(&|row| {
+                        let value = floats.value(row);
+                        if value.is_nan() {
+                            Some(Ordering::Greater)
+                        } else {
+                            value.partial_cmp(&v)
+                        }
+                    })
                 }
                 Err(_) => unsure(),
             },

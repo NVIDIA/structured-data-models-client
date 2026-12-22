@@ -58,7 +58,7 @@ The count is therefore the number of rows the context can draw from, less the sc
 An infinite target is left out the same way, where `Schema.from_data` refuses the request.
 SQLite stores a NaN as NULL, so `IS NOT NULL` already leaves it out.
 A source of your own that does not declare `Compare` in `Capabilities.filters` is sent `IS NOT NULL` alone, whether it answers the count and the sample itself or the core answers them from its scans.
-Its count then includes NaN rows. When a row it draws holds a NaN, the sample is asked once more for every row counted, and the rows that have a target are counted and reduced in the core.
+Its count then includes NaN rows. A source may also return more rows than a comparison holds for. Whenever a row drawn has no target, the rows with a non-null target are counted and sampled once more in full, and the rows that have a target are counted and reduced in the core, so the context is of labelled rows whatever the source declares.
 A source of your own that declares none of the three is answered from its scans, within its `Capabilities.fallback`, and refused with `UNSUPPORTED_REQUEST` past it.
 
 The rows returned for a context of `size` rows:

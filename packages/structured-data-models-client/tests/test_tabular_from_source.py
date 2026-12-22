@@ -12,6 +12,7 @@ over a DuckDB twin, so the statements they receive are the dialect's.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import importlib.util
 import json
@@ -498,29 +499,6 @@ def _nan_in_a_stand_in(shop: Shop) -> Shop:
     return shop
 
 
-class _Strict(SqlSource):
-    r"""A source that fails on a comparison it did not declare."""
-
-    def answer(self, request: Any, expected: pa.Schema | None) -> pa.Table:
-        for filter in getattr(request, 'filters', ()):
-            assert not isinstance(filter, p.Compare), request
-        return super().answer(request, expected)
-
-
-def _strict(**how: Any) -> Shop:
-    duck = _duck(NAN)
-    engine = Engine(
-        query=lambda sql: duck.sql(sql).to_arrow_table(),
-        table=lambda name: f'"{name}"',
-        hashed=lambda text: f'hash({text})',
-        schema_name='main',
-    )
-    return Shop(
-        _Strict(engine, filters=(), **how),
-        lambda: read_table(duck, table='users'),
-    )
-
-
 NANS: dict[str, tuple[Callable[[pytest.FixtureRequest, Path], Shop], int]] = {
     'duckdb': (lambda request, tmp_path: _duckdb(NAN), 10),
     'postgres': (lambda request, tmp_path: _postgres(request, _duck(NAN)), 10),
@@ -533,16 +511,6 @@ NANS: dict[str, tuple[Callable[[pytest.FixtureRequest, Path], Shop], int]] = {
             _snowflake(snowpark=False)
         ),
         2,
-    ),
-    'own-source-comparing-nothing': (
-        lambda request, tmp_path: _strict(optional=_ANSWERED),
-        10,
-    ),
-    'own-source-of-scans-comparing-nothing': (
-        lambda request, tmp_path: _strict(
-            optional=(), fallback_text_order=p.TextOrder.BINARY_UTF8
-        ),
-        10,
     ),
 }
 
@@ -580,9 +548,7 @@ def test_a_float_target_holding_a_nan_is_no_label(
             ('le', '1.7976931348623157e308'),
         )
     ]
-    known = [{'filter': 'not_null', 'column': shop.target}]
-    if 'nothing' not in source:
-        known += finite
+    known = [{'filter': 'not_null', 'column': shop.target}, *finite]
     read = [
         r['filters']
         for r, _ in asked
@@ -601,6 +567,65 @@ def test_a_float_target_holding_a_nan_is_no_label(
         reduced = fewer.context.instance_table
         assert len(reduced) == 5
         assert reduced[shop.target].notna().all()
+
+
+class _Declaring(SqlSource):
+    r"""A source that fails on a comparison it did not declare and, unless
+    ``exact``, answers a scan or a sample without the comparisons it was
+    sent, returning more rows than they hold for, as a source may."""
+
+    exact = True
+
+    def answer(self, request: Any, expected: pa.Schema | None) -> pa.Table:
+        filters = getattr(request, 'filters', ())
+        compared = [f for f in filters if isinstance(f, p.Compare)]
+        if p.FilterKind.COMPARE not in self._declared.filters:
+            assert not compared, request
+        if not self.exact and isinstance(request, p.Scan | p.SampleEntities):
+            request = dataclasses.replace(
+                request,
+                filters=tuple(f for f in filters if f not in compared),
+            )
+        return super().answer(request, expected)
+
+
+@pytest.mark.parametrize('exact', [True, False], ids=['exact', 'more-rows'])
+@pytest.mark.parametrize(
+    'compare', [True, False], ids=['compare', 'no-compare']
+)
+@pytest.mark.parametrize('sample', [True, False], ids=['sample', 'no-sample'])
+@pytest.mark.parametrize('count', [True, False], ids=['count', 'no-count'])
+def test_whatever_a_source_declares_the_context_is_of_labelled_rows(
+    count: bool, sample: bool, compare: bool, exact: bool
+) -> None:
+    duck = _duck(NAN)
+    engine = Engine(
+        query=lambda sql: duck.sql(sql).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    optional = [p.OptionalRequest.LOOKUP]
+    if count:
+        optional.append(p.OptionalRequest.COUNT_ROWS)
+    if sample:
+        optional.append(p.OptionalRequest.SAMPLE_ENTITIES)
+    source = _Declaring(
+        engine,
+        optional=optional,
+        filters=[p.FilterKind.COMPARE] if compare else [],
+        fallback_text_order=p.TextOrder.BINARY_UTF8,
+    )
+    source.exact = exact
+    shop = Shop(source, lambda: read_table(duck, table='users'))
+    shop.task = 'regression'
+    schema = shop.in_source()
+    for size, held in ((5, 5), (None, 9)):
+        asked = _ask(shop, schema, indices=[39], num_context_samples=size)
+        context = asked.context.instance_table
+        assert len(context) == held
+        assert context['label'].notna().all()
+        assert set(context['id']) <= set(range(30, 39))
 
 
 @pytest.mark.parametrize(
