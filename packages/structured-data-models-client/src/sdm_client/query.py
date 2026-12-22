@@ -259,6 +259,7 @@ class PredictiveQuery:
             num_context_samples=num_context_samples,
             options=options,
             bounded_by_the_core=relational,
+            in_place=in_place,
         )
         asked = self._resolve(RELATIONAL if relational else TABULAR)
         if relational:
@@ -309,6 +310,7 @@ class PredictiveQuery:
         num_context_samples: int | None,
         options: dict[str, Any] | None,
         bounded_by_the_core: bool = False,
+        in_place: bool = False,
     ) -> None:
         r"""Refuse a call that cannot be gathered, in an order that advises.
 
@@ -342,10 +344,16 @@ class PredictiveQuery:
             )
 
         if not relational and len_schema != 1:
+            keep = (
+                ', or keep one table with '
+                'Schema.from_source(schema.source, {name: name})'
+                if in_place
+                else ''
+            )
             raise StructuredDataError(
                 f'{model_id} answers from a single table, and this schema has '
                 f'{len_schema}. Pass model=KumoRelational() to gather them as '
-                f'a graph',
+                f'a graph{keep}',
                 code='INVALID_REQUEST',
             )
 

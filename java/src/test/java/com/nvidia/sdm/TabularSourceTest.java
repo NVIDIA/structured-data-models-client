@@ -755,4 +755,30 @@ class TabularSourceTest {
     }
   }
 
+  @Test
+  void severalTablesInTheirSourceAreRefusedBeforeTheSourceIsRead() throws Exception {
+    try (Connection connection = users("duckdb")) {
+      Recording recording = new Recording(DuckDbSource.of(connection));
+      Schema source =
+          Schema.fromSource(
+              recording,
+              FromSourceOptions.builder()
+                  .table("users")
+                  .table("orders")
+                  .relationships(List.of())
+                  .build());
+      recording.asked.clear();
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class,
+              () ->
+                  PredictiveQuery.parse(QUERY).materialize(source, tabular().indices(1L).build()));
+      assertEquals(List.of(), recording.asked);
+      assertEquals(
+          "INVALID_REQUEST: Tabular needs one table; choose kumo-relational for related tables, or"
+              + " keep one table with FromSourceOptions.builder().table(name)",
+          refused.code() + ": " + refused.getMessage());
+    }
+  }
+
 }

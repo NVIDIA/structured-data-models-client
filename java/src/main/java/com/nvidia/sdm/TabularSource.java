@@ -51,6 +51,14 @@ final class TabularSource {
           Map.of(),
           null);
     }
+    if (schema.tables().size() != 1) {
+      throw new StructuredDataException(
+          "Tabular needs one table; choose kumo-relational for related tables, or keep one table"
+              + " with FromSourceOptions.builder().table(name)",
+          "INVALID_REQUEST",
+          Map.of(),
+          null);
+    }
     if (indices != null && indices.stream().anyMatch(Objects::isNull)) {
       throw new StructuredDataException(
           "missing entity keys cannot be requested", "INVALID_REQUEST", Map.of(), null);

@@ -1196,6 +1196,28 @@ def test_a_source_of_scans_alone_is_refused_past_its_fallback() -> None:
     assert refused.value.details['rule'] == 'fallback_limit'
 
 
+def test_several_tables_in_their_source_are_refused_with_the_ways_out() -> None:
+    duck = _duck(USERS, 'CREATE TABLE notes AS SELECT 1 AS note_id')
+    try:
+        schema = Schema.from_source(
+            DuckDBSource(duck),
+            {'users': 'users', 'notes': 'notes'},
+            relationships=[],
+        )
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(
+                'PREDICT users.label FOR EACH users.id', schema
+            ).materialize(indices=[1], model=KumoTabular())
+    finally:
+        duck.close()
+    assert str(refused.value) == (
+        '[INVALID_REQUEST] kumo-tabular answers from a single table, and '
+        'this schema has 2. Pass model=KumoRelational() to gather them as a '
+        'graph, or keep one table with '
+        'Schema.from_source(schema.source, {name: name})'
+    )
+
+
 def _metric_view(
     definition: str | None = None, tables: dict[str, str] | None = None
 ) -> tuple[Any, Schema]:
