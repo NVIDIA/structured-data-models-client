@@ -1138,6 +1138,22 @@ def test_a_context_size_is_taken_with_a_frame_over_a_source() -> None:
     assert there.context_rows == 3
 
 
+def test_a_task_the_model_does_not_serve_is_refused_before_the_source_is_asked(
+    asked: list[tuple[dict[str, Any], int]],
+) -> None:
+    shop = _duckdb()
+    try:
+        schema = shop.in_source()
+        del asked[:]
+        with pytest.raises(StructuredDataError, match='does not serve'):
+            PredictiveQuery(shop.query, schema).materialize(
+                indices=[1], model=KumoTabular(), task='ranking'
+            )
+    finally:
+        shop.source.connection.close()
+    assert asked == []
+
+
 def _unchecked(*extra: str) -> Shop:
     r"""Ten labelled rows and ``extra``, its keys left unchecked."""
     return _duckdb(

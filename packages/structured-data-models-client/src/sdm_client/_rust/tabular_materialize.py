@@ -681,6 +681,9 @@ def from_source(
     table = query.columns.entity_table
     entity = query.columns.entity_name
     target = query.columns.target_name
+    stated = (
+        None if task is None else _task(query, pd.Series(dtype=object), task)
+    )
     supplied = predict is not None
     if predict is None:
         keys = list(indices)
@@ -749,7 +752,7 @@ def from_source(
             context=context,
             predict=predict,
             target=target,
-            task=_task(query, context[target], task),
+            task=stated or _task(query, context[target], task),
             schema=_said(schema[table], context),
             entity_table=table,
         ),
