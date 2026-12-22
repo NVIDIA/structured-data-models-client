@@ -132,6 +132,7 @@ async fn looked_up(
 ) -> Result<Looked, CoreError> {
     let seeds = key_set(asker, sample::seeds(Arc::clone(asked), vec![])?)?;
     let rows = one_batch(&ask(asker, sample::by_pkey(table, columns, seeds, true)?).await?)?;
+    let (rows, _) = big_integers(table, rows)?;
     let positions = batches(&rows, asked.len())?;
     let unique = table.column(key).is_some_and(|c| c.unique);
     let repeated = match rows.column_by_name(MATCHES_COLUMN) {
@@ -381,6 +382,7 @@ async fn gather(
             _ => break answer,
         }
     };
+    let (drawn, _) = big_integers(&table, drawn)?;
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
     let held = labels(named(&drawn, &target)?);
     let context = take_batch(&drawn, &kept_rows(&keys, &held, &scored_keys, wanted)?)?;

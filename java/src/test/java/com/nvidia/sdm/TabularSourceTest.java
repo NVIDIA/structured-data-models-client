@@ -352,6 +352,30 @@ class TabularSourceTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "duckdb | HUGEINT | user_id * 1000",
+        "postgres | NUMERIC | user_id * 1.5"
+      })
+  void eachFetchHoldsAColumnInTheTypeItWasDescribedIn(String database, String type, String value)
+      throws Exception {
+    try (Connection connection = users(database)) {
+      try (Statement statement = connection.createStatement()) {
+        if (database.equals("duckdb")) statement.execute("SET arrow_lossless_conversion = true");
+        statement.execute("ALTER TABLE users ADD COLUMN wide " + type);
+        statement.execute("UPDATE users SET wide = " + value);
+      }
+      Source source =
+          database.equals("duckdb") ? DuckDbSource.of(connection) : PostgresSource.of(connection);
+      Request request =
+          PredictiveQuery.parse(QUERY).materialize(inSource(source), tabular().indices(1L).build());
+      assertEquals(1, request.predictRows());
+      assertEquals(7, request.contextRows());
+    }
+  }
+
   @Test
   void aFloatTargetHoldingANanIsNoLabel() throws Exception {
     try (Connection connection = users("duckdb")) {

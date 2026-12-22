@@ -590,6 +590,62 @@ def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
         assert _posted(there) == _posted(here)
 
 
+def _hugeint(*after: str) -> Shop:
+    r"""A HUGEINT the driver hands over as a decimal, whatever it holds."""
+    return _duckdb(
+        'SET arrow_lossless_conversion = true',
+        'CREATE TABLE users AS SELECT i AS id, i::HUGEINT * 1000 AS wide, '
+        'i % 5 AS label FROM range(40) t(i)',
+        *after,
+    )
+
+
+def _unbounded_numeric(request: pytest.FixtureRequest) -> Shop:
+    r"""A NUMERIC of no declared scale, which Postgres hands over as text."""
+    shop = _postgres(request, _duck(USERS))
+    connection = shop.source._connection
+    connection.execute('ALTER TABLE users ADD COLUMN wide NUMERIC')
+    connection.execute('UPDATE users SET wide = id * 1.5')
+    return shop
+
+
+CONFORMED: dict[str, tuple[Callable[[pytest.FixtureRequest], Shop], str]] = {
+    'duckdb-hugeint': (lambda request: _hugeint(), 'int64'),
+    'postgres-numeric': (_unbounded_numeric, 'float64'),
+}
+
+
+@pytest.mark.parametrize('source', CONFORMED)
+def test_each_fetch_holds_a_column_in_the_type_it_was_described_in(
+    source: str, request: pytest.FixtureRequest
+) -> None:
+    build, dtype = CONFORMED[source]
+    shop = build(request)
+    shop.task = 'regression'
+    there = _ask(shop, shop.in_source(), indices=[1], num_context_samples=5)
+    context = there.context.instance_table
+    predict = there.predict.instance_table
+    assert (context['wide'].dtype, predict['wide'].dtype) == (dtype, dtype)
+    assert predict['wide'].tolist() == [1000 if dtype == 'int64' else 1.5]
+
+
+@pytest.mark.parametrize('scored', [39, 1], ids=['wide', 'narrow'])
+def test_a_column_wider_in_one_row_is_one_type_in_every_fetch(
+    scored: int,
+) -> None:
+    r"""The wide row makes the column a decimal, which no numerical column
+    of a request carries: both fetches are refused in the same words,
+    whichever holds the wide row."""
+    shop = _hugeint(
+        "UPDATE users SET wide = '1000000000000000000000000000000' "
+        'WHERE id = 39'
+    )
+    shop.task = 'regression'
+    with pytest.raises(StructuredDataError, match="'wide'.*'string'") as told:
+        _ask(shop, shop.in_source(), indices=[scored], num_context_samples=5)
+    assert told.value.code == 'INVALID_REQUEST'
+
+
 def _column(values: list[Any], kind: str | None) -> pa.Array:
     r"""A fixture column as the Arrow type the fixture names for it."""
     if kind is None:
