@@ -705,4 +705,22 @@ class TabularSourceTest {
     assertEquals(1, request.predictRows());
   }
 
+  @Test
+  void aSchemaHoldingNoRowsAndNoSourceIsRefused() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      Schema described =
+          asked(inMemory(connection, source, allocator), List.of(1L), null, connection, allocator)
+              .schema();
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class,
+              () ->
+                  PredictiveQuery.parse(QUERY)
+                      .materialize(described, tabular().indices(1L).build()));
+      assertEquals("UNSUPPORTED_REQUEST", refused.code());
+    }
+  }
+
 }

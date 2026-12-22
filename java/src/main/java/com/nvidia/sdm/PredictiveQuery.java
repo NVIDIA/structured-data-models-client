@@ -192,6 +192,9 @@ public final class PredictiveQuery {
     }
     if (schema.data().isEmpty() && options.model() != null
         && !SdmClient.KUMO_RELATIONAL.equals(options.model())) {
+      if (schema.source() == null) throw new StructuredDataException(
+          "Kumo Tabular needs one table in memory or in its source, and this schema holds neither",
+          "UNSUPPORTED_REQUEST", Map.of(), null);
       unsampled(options);
       return TabularSource.gather(this, schema, options.indices(), null, options);
     }
