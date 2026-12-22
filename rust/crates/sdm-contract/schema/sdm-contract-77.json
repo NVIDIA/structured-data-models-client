@@ -12831,7 +12831,7 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "scored": {
-              "description": "One Arrow column: the entities to score, or the keys of supplied rows.",
+              "description": "Arrow rows: one column of the entities to score, or the ids of\nsupplied rows, a column for each type they are of.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/AttachmentId"
@@ -17760,7 +17760,7 @@
                   "minimum": 0
                 },
                 "wanted": {
-                  "description": "The context size decided, before the source answered.",
+                  "description": "The context size decided, at most `population`.",
                   "type": "integer",
                   "format": "uint64",
                   "minimum": 0

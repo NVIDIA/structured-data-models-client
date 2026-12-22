@@ -15,7 +15,8 @@ pub struct TabularSource {
     pub schema: AttachmentId,
     /// A bytes attachment of a [`TabularSourceCall`] as JSON.
     pub input: AttachmentId,
-    /// One Arrow column: the entities to score, or the keys of supplied rows.
+    /// Arrow rows: one column of the entities to score, or the ids of
+    /// supplied rows, a column for each type they are of.
     pub scored: Option<AttachmentId>,
 }
 
@@ -44,7 +45,7 @@ pub enum TabularSourceRows {
         scored: Option<AttachmentId>,
         /// How many rows could be context.
         population: u64,
-        /// The context size decided, before the source answered.
+        /// The context size decided, at most `population`.
         wanted: u64,
         reduced: bool,
         /// The default size, not the caller's, reduced the context.
