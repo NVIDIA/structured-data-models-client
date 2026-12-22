@@ -2271,13 +2271,19 @@ fn combine(rows: Vec<Scanned>, empty: Option<Scanned>) -> Result<Scanned, CoreEr
     Ok(Scanned { batch, received })
 }
 
-/// The refusal of a request past the fallback's declared `limit`.
+/// Row limits cover the whole scan. Byte limits account for memory already held.
 pub(crate) fn over(request: &DataRequest, limit: &str, most: u64) -> CoreError {
+    let scope = if limit == "max_bytes" {
+        "remaining"
+    } else {
+        "total"
+    };
     CoreError::new(
         Sentence::FallbackLimit,
-        "the request exceeds the remaining budget for in-memory fallback",
+        "the request exceeds the budget for in-memory fallback",
     )
     .with_field("request", Detail::text(request.name()))
+    .with_field("budget_scope", Detail::text(scope))
     .with_field("limit", Detail::text(limit))
     .with_field("most", Detail::Scalar(Scalar::UInt64(most)))
 }

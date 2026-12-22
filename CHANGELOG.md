@@ -57,6 +57,9 @@ these packages. The three Python distributions share one version.
 
 ### Changed
 
+- Errors from describe, predict and materialize now name unsupported rules
+  consistently. In-memory fallback errors show the total row limit or the
+  remaining byte budget.
 - SQLite and PostgreSQL rank group members for multiple examples in one join.
   When a date comes from a linked table, the client fetches each shared key once
   per read and applies each example's own cutoff and limit. Small pages share
