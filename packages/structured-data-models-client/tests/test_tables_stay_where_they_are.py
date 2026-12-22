@@ -434,7 +434,7 @@ def test_a_column_left_out_after_a_question_is_not_sent_by_the_next(
         del schema['users']['nope']
 
 
-def test_the_tabular_model_is_refused_rather_than_fed_nothing(
+def test_the_tabular_model_is_asked_only_when_it_is_named(
     duckdb_source: Any,
 ) -> None:
     schema = Schema.from_source(
