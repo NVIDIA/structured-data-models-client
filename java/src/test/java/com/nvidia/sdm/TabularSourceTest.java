@@ -405,6 +405,7 @@ class TabularSourceTest {
       Schema source = inSource(DuckDbSource.of(connection));
       String memory =
           outcome(inMemory(connection, source, allocator), indices, scoring, connection, allocator);
+      assertTrue(memory.endsWith(" to score"), memory);
       assertEquals(memory, outcome(source, indices, scoring, connection, allocator), name);
     }
   }
