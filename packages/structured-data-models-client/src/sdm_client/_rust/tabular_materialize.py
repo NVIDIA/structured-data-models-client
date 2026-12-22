@@ -728,10 +728,9 @@ def from_source(
         tail = '' if len(values) == len(shown) else ', ...'
         raise StructuredDataError(
             f'{len(values)} of the rows to score have a key that more than '
-            f'one row of {entity_label} holds: {shown}{tail}. A row is '
-            f'scored and left out of the context by its key, so build the '
-            f'schema with Schema.from_data from rows in which each key is '
-            f'held once',
+            f'one row of {table} holds: {shown}{tail}. A row is scored and '
+            f'left out of the context by its key, so keep one row per '
+            f'value, or key the table on a column that identifies a row',
             code='INVALID_REQUEST',
         )
     tables = [_read(finished, found['context'])]

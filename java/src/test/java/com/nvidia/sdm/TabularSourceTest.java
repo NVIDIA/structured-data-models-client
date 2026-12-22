@@ -698,16 +698,21 @@ class TabularSourceTest {
           refused.getMessage().startsWith("1 of the rows to score have a key that more than one"
               + " row of users holds: [1]."),
           refused.getMessage());
-      assertTrue(refused.getMessage().contains("Schema.fromData"), refused.getMessage());
-      try (org.apache.arrow.vector.table.Table once =
-          Readers.readQuery(
-              connection,
-              "SELECT user_id, min(age) AS age, min(country) AS country FROM users"
-                  + " GROUP BY user_id ORDER BY user_id",
-              allocator)) {
-        Schema memory = Schema.fromData(Map.of("users", once)).withPrimaryKey("users", "user_id");
-        assertEquals(2, asked(memory, List.of(1L, 2L), null, connection, allocator).predictRows());
+      assertTrue(refused.getMessage().contains("keep one row per value"), refused.getMessage());
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE VIEW once AS SELECT user_id, min(age) AS age, min(country) AS country"
+                + " FROM users GROUP BY user_id");
       }
+      Schema kept =
+          Schema.fromSource(
+              DuckDbSource.of(connection),
+              FromSourceOptions.builder()
+                  .table("users", "once")
+                  .primaryKey("users", "user_id")
+                  .checkKeys(false)
+                  .build());
+      assertEquals(2, asked(kept, List.of(1L, 2L), null, connection, allocator).predictRows());
     }
   }
 

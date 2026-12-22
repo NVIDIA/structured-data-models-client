@@ -196,8 +196,8 @@ final class TabularSource {
     return new StructuredDataException(
         values.size() + " of the rows to score have a key that more than one row of " + table
             + " holds: " + shown + (shown.size() == values.size() ? "" : ", ...")
-            + ". A row is scored and left out of the context by its key, so build the schema with"
-            + " Schema.fromData from rows in which each key is held once",
+            + ". A row is scored and left out of the context by its key, so keep one row per value,"
+            + " or key the table on a column that identifies a row",
         "INVALID_REQUEST",
         Map.of(),
         null);

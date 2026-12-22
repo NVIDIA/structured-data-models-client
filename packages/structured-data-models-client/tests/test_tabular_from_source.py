@@ -1149,18 +1149,21 @@ def _unchecked(*extra: str) -> Shop:
 def test_a_key_several_rows_hold_is_not_scored_and_the_way_out_works(
     how: dict[str, Any],
 ) -> None:
-    shop = _unchecked('INSERT INTO users VALUES (7, 100, 1)')
+    shop = _unchecked(
+        'INSERT INTO users VALUES (7, 100, 1)',
+        'CREATE VIEW once AS SELECT id, min(age) AS age, min(label) AS label '
+        'FROM users GROUP BY id',
+    )
     with pytest.raises(StructuredDataError) as refused:
         _ask(shop, shop.in_source(), **how)
     assert refused.value.code == 'INVALID_REQUEST'
     assert str(refused.value) == (
         '[INVALID_REQUEST] 1 of the rows to score have a key that more than '
-        'one row of users.id holds: [7]. A row is scored and left out of '
-        'the context by its key, so build the schema with Schema.from_data '
-        'from rows in which each key is held once'
+        'one row of users holds: [7]. A row is scored and left out of the '
+        'context by its key, so keep one row per value, or key the table on '
+        'a column that identifies a row'
     )
-    once = shop.rows().drop_duplicates('id')
-    kept = Schema.from_data({'users': once}, primary_keys={'users': 'id'})
+    kept = dataclasses.replace(shop, table='once').in_source()
     assert _ask(shop, kept, **how).predict_rows == len(next(iter(how.values())))
 
 
