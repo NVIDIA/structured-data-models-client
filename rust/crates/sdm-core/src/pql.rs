@@ -22,6 +22,8 @@
 //! two filter capabilities resolution consults; and refused for each
 //! capability the resolved query needs and the model lacks.
 
+mod preview;
+
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
@@ -122,6 +124,7 @@ impl Validation {
         let result_query = Box::new(self.result_query.clone()?);
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
+            preview: None,
             composite_entity: self.entity_parts().len() > 1,
             columns: match (&query.entity.kind, &through_join(&query.target).kind) {
                 // Given for an entity of one column.
@@ -198,7 +201,8 @@ pub fn validate(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<(QueryValidation, Vec<CoreWarning>), CoreError> {
-    let (validation, warnings) = validate_warned(query.into(), schema, profile, facts, zones);
+    let (validation, warnings) =
+        validate_warned(query.into(), schema, profile, facts, zones, false);
     validation.map(|validation| (validation, warnings))
 }
 
@@ -213,6 +217,7 @@ pub fn validate_warned(
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
+    preview: bool,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
     let hidden = HiddenKeys(&schema.folds);
     let schema = &validated_graph(schema);
@@ -220,7 +225,18 @@ pub fn validate_warned(
         let query = query.into();
         let resolved = resolve_here(&query, schema, &hidden, profile, facts, zones);
         match resolved {
-            Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
+            Ok(validation) => {
+                let mut result = validation.to_result(schema);
+                if preview
+                    && let (Some(query), Some(facts)) = (&validation.query, &mut result.query)
+                {
+                    match preview::describe(query, &WrittenDates(schema)) {
+                        Ok(description) => facts.preview = Some(Box::new(description)),
+                        Err(error) => return (Err(error), validation.warnings),
+                    }
+                }
+                (Ok(result), validation.warnings)
+            }
             Err(Halted { error, warnings }) => (Err(*error), warnings),
         }
     })
@@ -260,6 +276,11 @@ pub fn normalized(query: &str) -> Option<String> {
     })
 }
 
+/// Mark refusals at the point where we know the query is at fault.
+fn unsupported_query(rule: &'static str) -> CoreError {
+    sdm_engine::not_yet(rule).with_field("field", Detail::text("query"))
+}
+
 /// The refusal of `FORECAST n TIMEFRAMES` asked with `ASSUMING`: each step
 /// is a query of one window, written without the assumption, so the
 /// clause would be dropped.
@@ -268,6 +289,7 @@ fn forecast_assuming() -> CoreError {
         Sentence::ForecastAssuming,
         "a forecast's steps would be asked without its assumption",
     )
+    .with_field("field", Detail::text("query"))
 }
 
 /// Refuses `text` where it asks a forecast with an assumption, before
@@ -823,7 +845,7 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     }
     let aggregation = validated
         .get_final_target_aggregation()
-        .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
+        .ok_or_else(|| unsupported_query("problem_type"))?;
     // The aggregation's own window, not its merge with the nested ones.
     let window = ast::aggr_time_range(&aggregation)
         .ok_or_else(|| internal("a forecast's aggregation has no window"))?;
@@ -1529,7 +1551,7 @@ fn clocks(
                 match linked_date(planner, hidden, row, &date.column) {
                     Ok(Some(written)) => Some(written),
                     Ok(None) => {
-                        failed.get_or_insert_with(|| sdm_engine::not_yet("on_date_through_link"));
+                        failed.get_or_insert_with(|| unsupported_query("on_date_through_link"));
                         return;
                     }
                     Err(error) => {
@@ -2910,7 +2932,8 @@ mod tests {
                 1,
             ),
         ] {
-            let (outcome, warnings) = validate_warned(query, &schema, &profile, facts, &NewYork);
+            let (outcome, warnings) =
+                validate_warned(query, &schema, &profile, facts, &NewYork, false);
             let err = outcome.expect_err(query);
             assert_eq!(err.code, ErrorCode::InvalidRequest, "{query}");
             match rule {

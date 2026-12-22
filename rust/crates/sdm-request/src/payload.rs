@@ -58,6 +58,7 @@ use sdm_wire::payload::{
     ClassTarget, ColumnSpec, Dtype, Format, Half, Inference, Metadata, Named, Output,
     PayloadSchema, PrimaryKey, Relationship, Rows, StatePayload, TableSchema, Target, Task,
 };
+use serde::{Serialize, Serializer};
 
 use crate::options::{Kind, Options, RunMode};
 
@@ -560,6 +561,27 @@ struct Frame {
     rows: usize,
 }
 
+/// Write rows directly from the sampled columns without building a second
+/// table of cells for the wire format.
+struct SelectedRows<'a> {
+    columns: Vec<&'a FrameColumn>,
+    indices: Vec<usize>,
+}
+
+impl Serialize for SelectedRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Row<'a>(&'a [&'a FrameColumn], usize);
+
+        impl Serialize for Row<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|column| &column.cells[self.1]))
+            }
+        }
+
+        serializer.collect_seq(self.indices.iter().map(|&i| Row(&self.columns, i)))
+    }
+}
+
 impl Frame {
     fn names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
@@ -569,22 +591,19 @@ impl Frame {
         self.columns.iter().find(|c| c.name == name)
     }
 
-    /// The rows `keep` selects, as `arrays` JSON, under each column's
-    /// dtype; `drop` names a column left out.
-    fn table(&self, keep: impl Fn(usize) -> bool, drop: Option<&str>) -> Rows {
-        let columns: Vec<&FrameColumn> = self
+    fn rows(&self, keep: impl Fn(usize) -> bool, drop: Option<&str>) -> Rows<SelectedRows<'_>> {
+        let columns: Vec<_> = self
             .columns
             .iter()
             .filter(|c| Some(c.name.as_str()) != drop)
             .collect();
-        let rows = (0..self.rows)
-            .filter(|row| keep(*row))
-            .map(|row| columns.iter().map(|c| c.cells[row].clone()).collect())
-            .collect();
         Rows {
             format: Format::Arrays,
             columns: columns.iter().map(|c| c.name.clone()).collect(),
-            rows,
+            rows: SelectedRows {
+                columns,
+                indices: (0..self.rows).filter(|&row| keep(row)).collect(),
+            },
         }
     }
 }
@@ -1317,7 +1336,7 @@ fn build_mode(
                 .1
                 .column(&dst_key)
                 .ok_or_else(|| internal("a table's key column is missing"))?;
-            (frames[dst].1.rows, column.cells.clone(), column.dtype)
+            (frames[dst].1.rows, &column.cells, column.dtype)
         };
         let src_rows = frames[src].1.rows;
         let mut values = vec![None; src_rows];
@@ -1436,22 +1455,18 @@ fn build_mode(
                 .with_field("context_rows", Detail::Scalar(Scalar::UInt64(0))),
         );
     }
-    let half = |context: bool| -> Half {
+    let half = |context: bool| {
         let in_half = |instance: usize| {
             (instance < num_train) == context && !(context && answered.contains(&instance))
         };
-        let instance_table = if context {
-            instance.table(in_half, None)
-        } else {
-            instance.table(in_half, Some(TARGET))
-        };
+        let instance_table = instance.rows(in_half, (!context).then_some(TARGET));
         let related = frames
             .iter()
             .zip(&sampled.tables)
             .map(|((name, frame, ..), table)| {
                 (
                     name.clone(),
-                    frame.table(|row| in_half(table.batch[row]), None),
+                    frame.rows(|row| in_half(table.batch[row]), None),
                 )
             })
             .collect();
@@ -1460,6 +1475,9 @@ fn build_mode(
             related_tables: Named(related),
         }
     };
+
+    let context = half(true);
+    let predict = half(false);
 
     let mut fields: Vec<String> = if link.is_some() {
         vec!["rankings".into()]
@@ -1535,8 +1553,8 @@ fn build_mode(
                 top_k: sampled.top_k,
             },
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(crate::options::frame_link_config(&sampled.options)),
             metadata,
@@ -1555,8 +1573,8 @@ fn build_mode(
                 positive_class: (kind == Kind::Binary).then(|| "true".to_owned()),
             }),
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(sampled.options.classification()),
             metadata,
@@ -1573,8 +1591,8 @@ fn build_mode(
                 dtype: target_dtype,
             }),
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(sampled.options.regression()),
             metadata,

@@ -28,7 +28,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
 use sdm_contract::data::{
     Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
-    MATCHES_COLUMN, Relation, TableKey, TimeReading,
+    MATCHES_COLUMN, OptionalRequest, Relation, TableKey, TimeReading,
 };
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::types::{ColumnType, Unit};
@@ -38,7 +38,7 @@ use sdm_engine::time::Instant;
 use sdm_schema::derive::{Derived, Step};
 
 use super::{Times, named, one_batch};
-use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
+use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, PageMode, Reply, internal};
 
 /// The refusal of a time read through links whose parent key `parent.key`
 /// holds `repeats` repeated values, the path named as a query writes it
@@ -264,8 +264,7 @@ pub(crate) struct DerivedTime {
     /// Each table up the path, and the columns its step reads: its key and
     /// the next link, or the time.
     up: Vec<(Table, Vec<String>)>,
-    /// Only the parent values demanded by the most recent page of each step.
-    /// Missing keys are cached too; unrelated parent rows are never retained.
+    /// Only demanded parent values, including missing keys.
     parents: Mutex<ParentCache>,
     /// The table's own column the time is read from: its first link, or
     /// the column itself.
@@ -279,14 +278,49 @@ type ParentValues = BTreeMap<Vec<u8>, Option<ArrayRef>>;
 #[derive(Default)]
 struct ParentCache {
     groups: BTreeMap<ParentGroup, ParentValues>,
+    spare: BTreeMap<ParentGroup, ParentValues>,
+    spare_bytes: u64,
 }
 
 impl ParentCache {
+    fn clear_spare(&mut self) -> bool {
+        self.spare.clear();
+        std::mem::take(&mut self.spare_bytes) != 0
+    }
+
+    // Reuse already requested keys across small pages without reading ahead.
+    fn select(
+        &mut self,
+        group: &ParentGroup,
+        needed: &BTreeMap<Vec<u8>, usize>,
+        allowance: u64,
+    ) -> Result<ParentValues, CoreError> {
+        if self.spare_bytes > allowance {
+            self.clear_spare();
+        }
+        let current = self.groups.entry(group.clone()).or_default();
+        let spare = self.spare.entry(group.clone()).or_default();
+        for key in needed.keys() {
+            if let Some(value) = spare.remove(key) {
+                self.spare_bytes -= parent_value_bytes(key, value.as_ref())?;
+                current.insert(key.clone(), value);
+            }
+        }
+        for (key, value) in current.extract_if(.., |key, _| !needed.contains_key(key)) {
+            let size = parent_value_bytes(&key, value.as_ref())?;
+            if size <= allowance.saturating_sub(self.spare_bytes) {
+                self.spare_bytes += size;
+                spare.insert(key, value);
+            }
+        }
+        Ok(current.clone())
+    }
+
     fn bytes(&self) -> Result<u64, CoreError> {
         self.groups
             .values()
             .flat_map(|values| values.iter())
-            .try_fold(0u64, |bytes, (key, value)| {
+            .try_fold(self.spare_bytes, |bytes, (key, value)| {
                 Ok(bytes.saturating_add(parent_value_bytes(key, value.as_ref())?))
             })
     }
@@ -322,6 +356,37 @@ impl DerivedTime {
     /// The table's own column the time is read from.
     pub(crate) fn raw(&self) -> &str {
         &self.raw
+    }
+
+    pub(crate) fn page_mode(&self, asker: &Asker) -> Result<PageMode, CoreError> {
+        // A narrow child ID can lead to an arbitrarily wide key or date.
+        // Keep source page boundaries when the lookup width is unknown.
+        let width =
+            |table: &Table, name: &str| table.column(name)?.received.to_arrow().primitive_width();
+        if self.up.is_empty() || width(&self.table, &self.raw).is_none() {
+            return Ok(PageMode::Single);
+        }
+        let mut widest = 0;
+        for (table, columns) in &self.up {
+            let mut bytes = 0;
+            for name in columns {
+                let Some(size) = width(table, name) else {
+                    return Ok(PageMode::Single);
+                };
+                bytes += size as u64 + 1;
+            }
+            widest = widest.max(bytes);
+        }
+        // A fallback lookup may scan every parent row, even with a key filter.
+        let caps = asker.capabilities()?;
+        let parent_scan_bytes = if caps.optional.contains(&OptionalRequest::Lookup) {
+            0
+        } else {
+            let rows = caps.fallback.as_ref().map_or(u64::MAX, |f| f.max_rows);
+            // Match the two copies and per-row workspace in the lookup budget.
+            rows.saturating_mul(2 * widest + 64)
+        };
+        Ok(PageMode::Lookup { parent_scan_bytes })
     }
 
     fn text_source(&self) -> bool {
@@ -450,9 +515,18 @@ impl DerivedTime {
                 .find(|(table, _)| table.name == step.parent)
                 .map(|(table, _)| table)
                 .ok_or_else(|| internal("a time path's table was not planned"))?;
-            values = self
-                .parent_values(asker, parent, &step.parent_column, next, &values)
-                .await?;
+            // Optional cached values must never make a page fail its byte limit.
+            let lookup = || self.parent_values(asker, parent, &step.parent_column, next, &values);
+            values = match lookup().await {
+                Err(error)
+                    if error.sentence == Sentence::FallbackLimit
+                        && error.fields.get("limit") == Some(&Detail::text("max_bytes"))
+                        && lock(&self.parents).clear_spare() =>
+                {
+                    lookup().await?
+                }
+                result => result?,
+            };
         }
         Ok(values)
     }
@@ -475,16 +549,30 @@ impl DerivedTime {
             past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
             past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
         };
-        let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+        let raw = asker.fetch_within(request.clone(), budget(0))?;
+        let mut scan = self.page_mode(asker)?.pages(raw);
         let mut rows = 0u64;
         let mut context = sdm_engine::time::text::ColumnContext::default();
-        while let Some(reply) = scan.next_page(budget(rows)).await {
+        loop {
+            let mut allowance = budget(rows);
+            let Some(reply) = scan.read(&mut allowance).await else {
+                break;
+            };
+            let buffered = limits.max_bytes - allowance.bytes;
             let data = crate::describe::data(reply, request.name())?;
-            for batch in data.batches {
+            let batches = if data.batches.len() > 1 && !self.derived.steps.is_empty() {
+                vec![one_batch(&data)?]
+            } else {
+                data.batches
+            };
+            for batch in batches {
                 rows = rows.saturating_add(batch.num_rows() as u64);
                 let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
                 let values = self
-                    .raw_values(&asker.with_retained_memory(retained), &batch)
+                    .raw_values(
+                        &asker.with_retained_memory(retained.saturating_add(buffered)),
+                        &batch,
+                    )
                     .await?;
                 let text = values
                     .as_string_opt::<i32>()
@@ -560,15 +648,12 @@ impl DerivedTime {
             }
         }
         let group = (parent.name.clone(), key.to_owned(), next.to_owned());
+        let max_bytes = asker.fallback_limits()?.max_bytes;
         let (mut found, cache_bytes) = {
             let mut cache = lock(&self.parents);
-            let cached = cache.groups.entry(group.clone()).or_default();
-            // Eviction follows the demanded keys, rather than an invented
-            // cache-size threshold. Repeated pages still reuse their parents.
-            cached.retain(|key, _| needed.contains_key(key));
-            (cached.clone(), cache.bytes()?)
+            let found = cache.select(&group, &needed, PageMode::lookup_allowance(max_bytes))?;
+            (found, cache.bytes()?)
         };
-        let max_bytes = asker.fallback_limits()?.max_bytes;
         let over = || {
             crate::fallback::over(
                 &DataRequest::Scan {
@@ -1414,31 +1499,39 @@ pub(crate) fn scan(
     let raw = asker.fetch_within(raw_request, budget.clone())?;
     let accepted = Arc::new(Mutex::new(0u64));
     let page_asker = asker.clone();
-    Ok(asker.map_pages(raw, budget, move |data, page_budget| {
-        let asker =
-            page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
-        let time = Arc::clone(&time);
-        let kept = kept.clone();
-        let columns = columns.clone();
-        let accepted = Arc::clone(&accepted);
-        let replay = Arc::clone(&replay);
-        Box::pin(async move {
-            match scan_page(
-                &asker,
-                &time,
-                data,
-                &kept,
-                &columns,
-                (limit, &accepted),
-                &replay,
-            )
-            .await
-            {
-                Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
-                Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
-            }
-        })
-    }))
+    // A selective scan can stop as soon as its requested rows are found.
+    let mode = if limit.is_some_and(|n| n <= budget.rows) {
+        PageMode::Single
+    } else {
+        time.page_mode(&asker)?
+    };
+    Ok(
+        asker.map_pages(raw, budget, mode, move |data, page_budget| {
+            let asker =
+                page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
+            let time = Arc::clone(&time);
+            let kept = kept.clone();
+            let columns = columns.clone();
+            let accepted = Arc::clone(&accepted);
+            let replay = Arc::clone(&replay);
+            Box::pin(async move {
+                match scan_page(
+                    &asker,
+                    &time,
+                    data,
+                    &kept,
+                    &columns,
+                    (limit, &accepted),
+                    &replay,
+                )
+                .await
+                {
+                    Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
+                    Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
+                }
+            })
+        }),
+    )
 }
 
 struct TextScan {

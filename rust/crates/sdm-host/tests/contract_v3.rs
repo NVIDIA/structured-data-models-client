@@ -106,6 +106,7 @@ const EITHER_SIDE: [(usize, bool); 2] = [(CONTROL_CAP, false), (CONTROL_CAP + 1,
 
 fn validate(model: Option<String>) -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {

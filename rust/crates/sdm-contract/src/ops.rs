@@ -480,6 +480,9 @@ pub struct CheckColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateQuery {
+    /// Include the public query description for an explicit validation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
     /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
@@ -1741,6 +1744,9 @@ pub enum ContextStop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryFacts {
+    /// Only returned to callers requesting a preview before materialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Box<QueryPreview>>,
     /// True when the entity is an explicitly named complete composite primary key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub composite_entity: bool,
@@ -1765,6 +1771,34 @@ pub struct QueryFacts {
     /// What a result of this query says of it: the value of a result's
     /// `metadata['query']`, key for key, in every host.
     pub result_query: Box<ResultQuery>,
+}
+
+/// Columns in scoring ID order, and the expressions the user asked about.
+/// Operands precede their parents so even deeply nested PQL has shallow JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryPreview {
+    pub columns: Vec<ColumnRef>,
+    pub expressions: Vec<QueryExpression>,
+    pub entity_filter: Option<usize>,
+    pub entity_ids: Option<usize>,
+    pub target: usize,
+    pub assuming: Option<usize>,
+    pub top_k: Option<String>,
+}
+
+/// One operation with its source column, literal or operands. Numeric
+/// literals travel as text to preserve precision in both hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryExpression {
+    pub operation: String,
+    pub column: Option<ColumnRef>,
+    pub time_column: Option<ColumnRef>,
+    pub value: Option<String>,
+    pub window: Option<crate::pql::Window>,
+    pub condition: Option<usize>,
+    pub arguments: Vec<usize>,
 }
 
 /// What a result says of the query that produced it. A host gives it as

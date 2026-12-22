@@ -1054,7 +1054,7 @@ class GroupingSourceTest {
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   void aSourceBuildingTheMembershipRowsGivesTheLabelsInMemory(boolean declared) throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false); RootAllocator allocator = new RootAllocator()) {
+    try (Connection connection = QueryFixtures.shop(false); RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();
       GroupingSource source;
       try {
@@ -1067,7 +1067,7 @@ class GroupingSourceTest {
       try (source) {
         Schema schema = Schema.fromSource(source, FromSourceOptions.builder().primaryKey("customers", "customer_id")
             .primaryKey("promotions", "promotion_id").primaryKey("sales", "sale_id").noTimeColumn("customers")
-            .noTimeColumn("promotions").timeColumn("sales", "sold_at").relationships(GroupsAcrossTablesTest.LINKS)
+            .noTimeColumn("promotions").timeColumn("sales", "sold_at").relationships(QueryFixtures.LINKS)
             .checkKeys(false).build());
         assertEquals(Map.of(
             "2023-12-02", Map.of("[F, 1]", 0.0),
@@ -1094,7 +1094,7 @@ class GroupingSourceTest {
    */
   @org.junit.jupiter.api.Test
   void aSourceBuildingMembershipRowsThroughTheBridgeGivesTheLabelsInMemory() throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(true); RootAllocator allocator = new RootAllocator()) {
+    try (Connection connection = QueryFixtures.shop(true); RootAllocator allocator = new RootAllocator()) {
       Map<String, Table> tables = new LinkedHashMap<>();
       GroupingSource source;
       try {
@@ -1105,8 +1105,8 @@ class GroupingSourceTest {
         tables.values().forEach(Table::close);
       }
       try (source) {
-        List<Relationship> links = new ArrayList<>(GroupsAcrossTablesTest.LINKS);
-        links.addAll(GroupsAcrossTablesTest.BRIDGE_LINKS);
+        List<Relationship> links = new ArrayList<>(QueryFixtures.LINKS);
+        links.addAll(QueryFixtures.BRIDGE_LINKS);
         Schema schema = Schema.fromSource(source, FromSourceOptions.builder().primaryKey("customers", "customer_id")
             .primaryKey("promotions", "promotion_id").primaryKey("sales", "sale_id")
             .primaryKey("sale_promotions", "link_id").noTimeColumn("customers").noTimeColumn("promotions")
@@ -1118,7 +1118,7 @@ class GroupingSourceTest {
             "2024-01-31", Map.of("[F, 1]", 40.0, "[F, 2]", 40.0));
         String[] days = {"2023-12-02", "2024-01-01", "2024-01-31"};
         assertEquals(byHand, GroupsAcrossTablesTest.labels(schema, GroupsAcrossTablesTest.THROUGH_THE_BRIDGE, days));
-        assertEquals(byHand, GroupsAcrossTablesTest.labels(GroupsAcrossTablesTest.described("frames", connection, true),
+        assertEquals(byHand, GroupsAcrossTablesTest.labels(QueryFixtures.described("frames", connection, true),
             GroupsAcrossTablesTest.THROUGH_THE_BRIDGE, days));
         List<List<Object>> full = List.of(List.of(1L, "F", 1L), List.of(1L, "F", 2L), List.of(2L, "M", 2L),
             List.of(3L, "F", 1L), List.of(3L, "F", 2L), List.of(5L, "F", 1L));
@@ -1152,12 +1152,12 @@ class GroupingSourceTest {
 
   /** The shop's keys, links and dates, the bridge's where {@code bridge}; its keys checked, so counted once. */
   static FromSourceOptions shopOptions(boolean bridge) {
-    List<Relationship> links = new ArrayList<>(GroupsAcrossTablesTest.LINKS);
+    List<Relationship> links = new ArrayList<>(QueryFixtures.LINKS);
     FromSourceOptions.Builder options = FromSourceOptions.builder().primaryKey("customers", "customer_id")
         .primaryKey("promotions", "promotion_id").primaryKey("sales", "sale_id").noTimeColumn("customers")
         .noTimeColumn("promotions").timeColumn("sales", "sold_at");
     if (bridge) {
-      links.addAll(GroupsAcrossTablesTest.BRIDGE_LINKS);
+      links.addAll(QueryFixtures.BRIDGE_LINKS);
       options.primaryKey("sale_promotions", "link_id").noTimeColumn("sale_promotions");
     }
     return options.relationships(links).build();
@@ -1207,7 +1207,7 @@ class GroupingSourceTest {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void aSourceAnsweringAGroupInFullGivesTheShopsLabels(boolean bridge) throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(bridge); RootAllocator allocator = new RootAllocator();
+    try (Connection connection = QueryFixtures.shop(bridge); RootAllocator allocator = new RootAllocator();
         FullSource source = full(connection, allocator, bridge, true, true)) {
       Schema schema = Schema.fromSource(source, shopOptions(bridge));
       if (bridge) {
@@ -1231,7 +1231,7 @@ class GroupingSourceTest {
    */
   @org.junit.jupiter.api.Test
   void theMembershipRowsAreReadOnlyBySeedsOnTheFullRoute() throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false); RootAllocator allocator = new RootAllocator();
+    try (Connection connection = QueryFixtures.shop(false); RootAllocator allocator = new RootAllocator();
         FullSource source = full(connection, allocator, false, true, true)) {
       GroupsAcrossTablesTest.labels(Schema.fromSource(source, shopOptions(false)),
           GroupsAcrossTablesTest.GENDER_AND_PROMOTION, "2024-03-01");
@@ -1257,7 +1257,7 @@ class GroupingSourceTest {
    */
   @org.junit.jupiter.api.Test
   void aSourceDeclaringOnlyGroupMembershipsKeepsTheEarlierRoute() throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false); RootAllocator allocator = new RootAllocator();
+    try (Connection connection = QueryFixtures.shop(false); RootAllocator allocator = new RootAllocator();
         FullSource source = full(connection, allocator, false, false, true)) {
       assertEquals(AT_ANCHOR, GroupsAcrossTablesTest.labels(Schema.fromSource(source, shopOptions(false)),
           GroupsAcrossTablesTest.GENDER_AND_PROMOTION, "2024-03-01"));
@@ -1276,7 +1276,7 @@ class GroupingSourceTest {
 
   /** The bridge shop of {@link GroupsAcrossTablesTest}, each bridge row with its channel: rows 2, 4 and 7 the app, the rest the web. */
   static Connection pairedShop() throws Exception {
-    Connection connection = GroupsAcrossTablesTest.shop(true);
+    Connection connection = QueryFixtures.shop(true);
     try (Statement sql = connection.createStatement()) {
       sql.execute("ALTER TABLE sale_promotions ADD COLUMN channel VARCHAR");
       sql.execute("UPDATE sale_promotions SET channel = CASE WHEN link_id IN (2, 4, 7) THEN 'app' ELSE 'web' END");
@@ -1299,7 +1299,7 @@ class GroupingSourceTest {
     try (Connection connection = pairedShop(); RootAllocator allocator = new RootAllocator()) {
       FullSource source = route.equals("full") ? full(connection, allocator, true, true, true) : null;
       try {
-        Schema schema = source == null ? GroupsAcrossTablesTest.described("frames", connection, true)
+        Schema schema = source == null ? QueryFixtures.described("frames", connection, true)
             : Schema.fromSource(source, shopOptions(true));
         Request request = PredictiveQuery.parse(PAIRED)
             .materialize(schema, GroupsAcrossTablesTest.relational(List.of(List.of(1L, "web"))).build());
@@ -1321,7 +1321,7 @@ class GroupingSourceTest {
    */
   @org.junit.jupiter.api.Test
   void aSourceNotDeclaringIsNullIsSentNoCountOfNulls() throws Exception {
-    try (Connection connection = GroupsAcrossTablesTest.shop(false); RootAllocator allocator = new RootAllocator();
+    try (Connection connection = QueryFixtures.shop(false); RootAllocator allocator = new RootAllocator();
         FullSource source = full(connection, allocator, false, true, false)) {
       assertEquals(AT_ANCHOR, GroupsAcrossTablesTest.labels(Schema.fromSource(source, shopOptions(false)),
           GroupsAcrossTablesTest.GENDER_AND_PROMOTION, "2024-03-01"));

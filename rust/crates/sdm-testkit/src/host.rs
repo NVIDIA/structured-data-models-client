@@ -25,6 +25,7 @@ mod replay_validation_tests;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -576,6 +577,7 @@ fn validate(
         contract: CONTRACT_VERSION,
         facts: facts()?,
         operation: Operation::ValidateQuery(ValidateQuery {
+            preview: false,
             query: AttachmentId(1),
             schema: AttachmentId(2),
             profile,
@@ -716,15 +718,14 @@ fn on_sqlite<T>(
     repository: &std::path::Path,
     run: impl FnOnce(&Sqlite) -> Result<T>,
 ) -> Result<T> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "sdm-case-{}-{}",
+        "sdm-case-{}-{}-{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir_all(&directory)?;
+    std::fs::create_dir(&directory)?;
     let loaded = (|| -> Result<T> {
         // What the loader reads of the case: its base and setup.
         let input = directory.join("case.json");

@@ -337,4 +337,20 @@ class PartialSourceJourneyTest {
       for (var item : items) assertTrue(Double.isFinite(((Number) item.prediction()).doubleValue()));
     }
   }
+
+  @Test
+  void validatesALinkedDateWithoutAskingTheCustomSourceForRows() throws Exception {
+    try (var fixture = new Fixture(true, "details")) {
+      fixture.source.requests.clear();
+      var result = PredictiveQuery.parse(SUM + "Sales.CustomerKey")
+          .validate(fixture.schema);
+      assertTrue(result.valid(), result.errors().toString());
+      assertEquals(List.of(new QueryValidationResult.Column("Sales", "CustomerKey")), result.entity().columns());
+      assertEquals("SUM", result.target().operation());
+      assertEquals(new QueryValidationResult.Column("Sales", "Amount"), result.target().column());
+      assertEquals(new QueryValidationResult.Column("Dates", "Date"), result.target().timeColumn());
+      assertTrue(result.resolvedText().contains(ORDER_DATE));
+      assertTrue(fixture.source.requests.isEmpty());
+    }
+  }
 }

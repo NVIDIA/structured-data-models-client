@@ -63,6 +63,58 @@ schema = Schema.from_data(
 )
 ```
 
+## Inspect a query before choosing IDs
+
+Use `validate()` to check relational PQL against an existing schema.
+It reads no rows and makes no model calls.
+
+```python
+query = PredictiveQuery(
+    "PREDICT SUM(Sales.Amount WHERE Sales.Channel = 'web', 0, 30, days) "
+    "FOR EACH (Sales.CustomerKey -> Customers.CustomerKey -> Customers.Segment, Sales.StoreKey)",
+    schema,
+)
+result = query.validate()
+if result.valid:
+    print([(c.table, c.name) for c in result.entity.columns])
+    print(result.target.operation, result.target.column.name)
+else:
+    print(result.errors)
+```
+
+Here the ID is a pair, such as `('a', 1)`. Each column gives its own table and name.
+Groups follow the order in the query. A composite primary key follows the order in the schema.
+Use that order both for scoring IDs and for matching results back to rows.
+
+The operation is `SUM` and the input is `Sales.Amount`.
+The window starts at 0 and ends at 30 days.
+The filter on web sales is `result.target.condition`.
+A filter after `FOR EACH` is `result.entity.condition`.
+
+For `COUNT(Sales.*, 0, 30, days) > 0`, the target operation is `>`.
+Its two `arguments` are the count and the integer zero.
+Logical operators and lists also keep their arguments in order.
+A literal's operation gives its type and its value is text to preserve numeric precision.
+A direct field uses the operation `COLUMN`.
+Operations reflect how the validator interprets the query. For example,
+`LIKE 'F%'` becomes `STARTS WITH` and the literal `F`.
+
+| What to inspect | Where to look |
+| --- | --- |
+| Explicit IDs in `FOR ... IN (...)` | `result.entity.ids` holds the predicate |
+| Date used by an aggregation, including `ON` | `time_column` on that expression |
+| Unbounded history | `window.start` is `None` |
+| `ASSUMING` condition | `result.assuming` |
+| Forecast steps | `result.forecast_steps` is 1 for a single prediction |
+| `RANK TOP` limit | `result.top_k` holds the digits as text |
+| Explicit paths to the same column | `result.resolved_text` shows the paths. A column alone identifies only its table and name. |
+
+Omitted optional clauses have value `None`. A rejected query has errors and no query details.
+Warnings use Python's warnings system. Technical failures raise exceptions.
+This check uses the relational model's rules. At materialization time the selected model's rules apply.
+Validation cannot check whether the requested IDs exist, whether enough history is available,
+or whether the endpoint will accept the prediction.
+
 ## Paths
 
 A path is the list of columns a query follows, joined by `->`.

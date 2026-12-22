@@ -434,8 +434,14 @@ pub fn start(
             let zones = Arc::clone(&zones);
             Run::new(move |asker| async move {
                 let profile = Profile::resolve(&request.profile);
-                let (validation, warnings) =
-                    crate::pql::validate_warned(&query, &schema, &profile, &facts, &*zones);
+                let (validation, warnings) = crate::pql::validate_warned(
+                    &query,
+                    &schema,
+                    &profile,
+                    &facts,
+                    &*zones,
+                    request.preview,
+                );
                 // D4's warning, on the run's warnings channel, given also
                 // when the run then ends with an error (U1).
                 for warning in warnings {

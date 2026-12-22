@@ -47,6 +47,7 @@ fn start(model: String) -> ControlMessage {
             memory: None,
         },
         operation: Operation::ValidateQuery(ValidateQuery {
+            preview: false,
             query: AttachmentId(1),
             schema: AttachmentId(2),
             profile: ProfileSpec {

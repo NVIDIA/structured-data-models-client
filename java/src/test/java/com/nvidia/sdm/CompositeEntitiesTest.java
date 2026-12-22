@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.nvidia.sdm;
 
+import static com.nvidia.sdm.QueryFixtures.budgets;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.util.*;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.table.Table;
@@ -22,17 +22,6 @@ import org.junit.jupiter.params.provider.ValueSource;
  */
 class CompositeEntitiesTest {
   static final String QUERY = "PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)";
-
-  /** 600 budgets, store Si holding target i in months 0 and 1, then budget (S0, 0) again with {@code target}. */
-  static Connection budgets(double target) throws Exception {
-    Connection connection = DriverManager.getConnection("jdbc:duckdb:");
-    try (var sql = connection.createStatement()) {
-      sql.execute("CREATE TABLE Budget AS SELECT 'S' || i StoreKey, m::BIGINT \"Month\", i::DOUBLE Target "
-          + "FROM range(300) t(i) CROSS JOIN range(2) s(m) ORDER BY i, m");
-      sql.execute("INSERT INTO Budget VALUES ('S0', 0, " + target + ")");
-    }
-    return connection;
-  }
 
   /** Each budget's target, by hand: store Si holds i each month. */
   static Map<Object, Double> targets() {

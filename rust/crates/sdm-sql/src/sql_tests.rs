@@ -1222,15 +1222,8 @@ fn postgres_types_a_membership_relation_s_seeds_by_their_tables() {
     );
 }
 
-/// SQLite reads a membership relation's rows of each seed, at most as many
-/// as asked, by numbering its rows by all its columns, as a subquery holds
-/// no `rowid`; a table is read by its own.
-///
-/// Assumptions:
-/// - Seeds by the group's one part, newest first, two of each.
-#[test]
-fn sqlite_numbers_a_membership_relation_s_rows_to_read_them_by_seed() {
-    let d = dialect("sqlite");
+fn ranked_members(name: &str) -> String {
+    let d = dialect(name);
     let seeds = KeySet {
         attachment: sdm_contract::data::AttachmentId(1),
         columns: vec![
@@ -1238,7 +1231,7 @@ fn sqlite_numbers_a_membership_relation_s_rows_to_read_them_by_seed() {
             field("batch", ColumnType::Int64, false),
         ],
     };
-    let mut members = sales_members("sqlite", false);
+    let mut members = sales_members(name, false);
     if let Some(membership) = members.membership.as_mut() {
         membership.columns = names(&["__kumo_member_row", "__kumo_member_group", "sold_at"]);
         membership.parts.truncate(1);
@@ -1258,14 +1251,31 @@ fn sqlite_numbers_a_membership_relation_s_rows_to_read_them_by_seed() {
             nulls_last: true,
         }])),
     };
-    let text = &sql::plan(d, &read, &[], 0).unwrap().statements[0].text;
-    let numbered = format!(
-        "(SELECT ROW_NUMBER() OVER (ORDER BY {}, {}, {}) AS rowid, * FROM (SELECT DISTINCT",
-        d.identifier("__kumo_member_row"),
-        d.identifier("__kumo_member_group"),
-        d.identifier("sold_at")
+    sql::plan(d, &read, &[], 0).unwrap().statements[0]
+        .text
+        .clone()
+}
+
+/// Rank all seeds in one join. Keep SQLite's rowid tie order and
+/// Postgres's row number in the result.
+#[test]
+fn memberships_are_ranked_in_one_join_per_read() {
+    let text = ranked_members("sqlite");
+    let postgres = ranked_members("postgres");
+    for plan in [&text, &postgres] {
+        assert_eq!(plan.matches("SELECT DISTINCT").count(), 1, "{plan}");
+        assert!(
+            plan.contains(r#"ROW_NUMBER() OVER (PARTITION BY s."batch""#),
+            "{plan}"
+        );
+    }
+    assert!(postgres.contains(r#"n.r AS "__kumo_row__""#), "{postgres}");
+    assert!(postgres.contains("WHERE n.r <= 2"), "{postgres}");
+    assert!(
+        text.contains(r#"DESC, t."__kumo_member_row", t."__kumo_member_group""#),
+        "{text}"
     );
-    assert_eq!(text.matches(&numbered).count(), 2, "{text}");
+    assert!(text.contains(r#"WHERE t."__kumo_row__" <= 2"#), "{text}");
 }
 
 /// Every dialect reads a group's membership relation as one `SELECT

@@ -476,14 +476,7 @@ pub(crate) async fn extract(
     if frames.is_none() {
         sampling_capabilities(asker)?;
         if asker.capabilities()?.sample_rows {
-            table_rows(
-                &mut memo,
-                &Graph {
-                    tables: vec![entity.clone()],
-                    edges: vec![],
-                },
-            )
-            .await?;
+            table_rows(&mut memo, std::slice::from_ref(entity)).await?;
         }
     }
     let mut windows = Vec::new();

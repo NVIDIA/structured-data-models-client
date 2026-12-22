@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType,
 };
 use arrow_array::{
@@ -1229,7 +1229,7 @@ async fn stream_neighbors(
     filters: Vec<Filter>,
     seeds: &RecordBatch,
     limit: Option<u64>,
-    native: Option<Ask>,
+    native: Option<NativeNeighbors>,
 ) -> Result<ArrowData, Failed> {
     let request = held.request;
     let DataRequest::Neighbors {
@@ -1248,15 +1248,18 @@ async fn stream_neighbors(
     let batches = batch_rows(request, seeds)?;
     let limited = limit.zip(order);
     type Rank = (Vec<u8>, u32, u64);
-    struct Kept {
-        seed: u32,
+    // Many anchors may keep the same source row. Store its data once,
+    // but charge every match since the final answer repeats it.
+    struct SharedRow {
+        matches: usize,
         row: Scanned,
         bytes: u64,
     }
-    let mut groups: BTreeMap<Vec<u8>, BTreeMap<Rank, Kept>> = BTreeMap::new();
+    let mut rows: BTreeMap<u64, SharedRow> = BTreeMap::new();
+    let mut groups: BTreeMap<Vec<u8>, BTreeMap<Rank, u64>> = BTreeMap::new();
     let mut empty = None;
     let mut offset = 0u64;
-    let native_rows = native.is_some();
+    let (read, by_key) = native.map(|native| (native.read, native.by_key)).unzip();
     let consume = |held: &mut Held<'_>, scanned: Scanned| {
         if empty.is_none() {
             empty = Some(scanned.empty());
@@ -1351,27 +1354,45 @@ async fn stream_neighbors(
                 {
                     return Ok(());
                 }
-                if let Some((_, removed)) = group.pop_last() {
-                    held.bytes = held.bytes.saturating_sub(removed.bytes);
+                if let Some(((_, _, ordinal), bytes)) = group.pop_last() {
+                    held.bytes = held.bytes.saturating_sub(bytes);
+                    let old = rows
+                        .get_mut(&ordinal)
+                        .ok_or_else(|| internal("a retained neighbor is missing"))?;
+                    old.matches -= 1;
+                    if old.matches == 0 {
+                        rows.remove(&ordinal);
+                    }
                 }
             }
-            let row = scanned.one(row)?;
-            let bytes = crate::memory::batch_bytes(&row.batch)?
+            let kept = match rows.entry(rank.2) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let row = scanned.one(row)?;
+                    let bytes = crate::memory::batch_bytes(&row.batch)?;
+                    entry.insert(SharedRow {
+                        matches: 0,
+                        row,
+                        bytes,
+                    })
+                }
+            };
+            kept.matches += 1;
+            let bytes = kept
+                .bytes
                 .saturating_add(rank.0.len() as u64)
                 .saturating_add(batch.len() as u64)
                 .saturating_add(128);
             held.reserve(bytes)?;
-            group.insert(rank, Kept { seed, row, bytes });
+            group.insert(rank, bytes);
             Ok(())
         };
-        if native_rows {
-            let seed_rows = scanned
-                .batch
-                .column_by_name(NATIVE_SEED)
-                .ok_or_else(|| internal("native neighbors lost their seed positions"))?
-                .as_primitive::<arrow_array::types::UInt32Type>();
-            for row in 0..scanned.batch.num_rows() {
-                visit(seed_rows.value(row), position(row))?;
+        if let Some(by_key) = &by_key {
+            let keys = crate::materialize::batches(&scanned.batch, by_key.len())?;
+            for (row, key) in keys.into_iter().enumerate() {
+                for &seed in &by_key[key] {
+                    visit(seed, position(row))?;
+                }
             }
         } else {
             visit_joined(request, &scanned, key, seeds, visit)?;
@@ -1379,29 +1400,30 @@ async fn stream_neighbors(
         offset += scanned.batch.num_rows() as u64;
         Ok(())
     };
-    match native {
+    match read {
         Some(ask) => held.reduce_ask(ask, Vec::new(), consume).await?,
         None => held.reduce(table, asked, filters, None, consume).await?,
     }
-    let mut retained: Vec<_> = groups.into_values().flat_map(BTreeMap::into_iter).collect();
-    if limited.is_none() {
-        retained.sort_by_key(|((_, seed, row), _)| (*seed, *row));
-    }
-    let pairs: Vec<_> = retained
-        .iter()
+    let (positions, selected): (BTreeMap<_, _>, Vec<_>) = rows
+        .into_iter()
         .enumerate()
-        .map(|(at, (_, kept))| (kept.seed, position(at)))
+        .map(|(at, (ordinal, kept))| ((ordinal, position(at)), kept.row))
+        .unzip();
+    let mut pairs: Vec<_> = groups
+        .into_values()
+        .flat_map(BTreeMap::into_keys)
+        .map(|(_, seed, ordinal)| (seed, positions[&ordinal]))
         .collect();
-    let scanned = combine(
-        retained.into_iter().map(|(_, kept)| kept.row).collect(),
-        empty,
-    )?;
+    if limited.is_none() {
+        pairs.sort_unstable();
+    }
+    let scanned = combine(selected, empty)?;
     let mut out = Out::default();
     out.batch(seeds, &pairs)?;
     out.project(
         &scanned,
         columns,
-        &(0..pairs.len()).map(position).collect::<Vec<_>>(),
+        &pairs.iter().map(|&(_, row)| row).collect::<Vec<_>>(),
     )?;
     held.finish(out)
 }
@@ -1561,14 +1583,60 @@ fn time_range(
     }))
 }
 
-/// The rows of `table`, whose time the run derives (`time`), holding a key
-/// of `seeds`, asked of the source as a `neighbors` of no window, with
-/// an unbounded native negative limit where given, otherwise no limit
-/// or order; `asked` read with the time's own column in place of the
-/// time, and the time read on them; and each seed's rows, as [`visit_joined`]
-/// pairs them, of its own batch. The windows and limits are the caller's
-/// to apply.
-const NATIVE_SEED: &str = "__sdm_fallback_seed__";
+struct NativeNeighbors {
+    read: Ask,
+    /// Original seed positions for each batch in the unwindowed read.
+    by_key: Vec<Vec<u32>>,
+}
+
+/// The source sees no bounds on this read. Ask once per exact key, then
+/// apply every original seed's window and limit independently in the reducer.
+fn distinct_seeds(
+    request: &DataRequest,
+    seeds: &RecordBatch,
+    width: usize,
+) -> Result<(RecordBatch, Vec<Vec<u32>>), CoreError> {
+    let names = seed_key_columns(width);
+    let columns = names
+        .iter()
+        .map(|name| seed_column(seeds, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys = ordered_rows(request, "seeds", &columns)?;
+    let mut first = Vec::new();
+    let mut by_key: Vec<Vec<u32>> = Vec::new();
+    let mut indices = BTreeMap::new();
+    for row in 0..seeds.num_rows() {
+        let index = *indices.entry(keys.row(row)).or_insert_with(|| {
+            first.push(position(row));
+            by_key.push(Vec::new());
+            by_key.len() - 1
+        });
+        by_key[index].push(position(row));
+    }
+    // The source reads unbounded history. Bounds belong to the original
+    // seeds, and different cutoffs can share one key.
+    let first = UInt32Array::from(first);
+    let mut fields = Vec::with_capacity(width + 1);
+    let mut distinct = Vec::with_capacity(width + 1);
+    for (name, column) in names.iter().zip(columns) {
+        let field = seeds
+            .schema_ref()
+            .field_with_name(name)
+            .map_err(|_| internal("neighbor seeds have no key"))?;
+        fields.push(field.clone());
+        distinct.push(
+            take(column.as_ref(), &first, None)
+                .map_err(|_| internal("distinct neighbor keys cannot be taken"))?,
+        );
+    }
+    fields.push(Field::new(SEED_BATCH, DataType::Int64, false));
+    distinct.push(Arc::new(Int64Array::from_iter_values(
+        0..first.len() as i64,
+    )));
+    let distinct = RecordBatch::try_new(Arc::new(Schema::new(fields)), distinct)
+        .map_err(|_| internal("distinct neighbor batches do not align"))?;
+    Ok((distinct, by_key))
+}
 
 fn neighbors_of(
     held: &mut Held<'_>,
@@ -1578,7 +1646,8 @@ fn neighbors_of(
     asked: Vec<String>,
     seeds: &RecordBatch,
     native_bound: Option<(&NeighborLimit, &TieBreak)>,
-) -> Result<Ask, Failed> {
+) -> Result<NativeNeighbors, Failed> {
+    let (seeds, by_key) = distinct_seeds(held.request, seeds, key.len())?;
     let mut columns: Vec<String> = asked
         .into_iter()
         .filter(|c| c != time.column() && !key.contains(c))
@@ -1619,12 +1688,13 @@ fn neighbors_of(
     };
     let inner = held.asker.fetch_within(request.clone(), budget.clone())?;
     let asker = held.asker.clone();
-    let seeds = seeds.clone();
     let key = key.to_vec();
     let context = Arc::new(Mutex::new(None));
-    Ok(held
-        .asker
-        .map_pages(inner, budget, move |data, page_budget| {
+    let read = held.asker.map_pages(
+        inner,
+        budget,
+        time.page_mode(&asker)?,
+        move |data, page_budget| {
             let limits = asker.fallback_limits();
             let allowance = limits.as_ref().map_or(0, |limits| {
                 limits.max_bytes.saturating_sub(page_budget.bytes)
@@ -1642,27 +1712,7 @@ fn neighbors_of(
                     let batches = crate::materialize::batches(&batch, seeds.num_rows())?;
                     // The answer names each row's seed by its batch; the keys, which the
                     // answer leaves out, are the seed's.
-                    let seed_batch =
-                        arrow_cast::cast(&seed_column(&seeds, SEED_BATCH)?, &DataType::Int64)
-                            .map_err(|_| internal("a seed's batch is not an integer"))?;
-                    let seed_batch = seed_batch.as_primitive::<Int64Type>();
-                    let mut of_batch: BTreeMap<i64, u32> = BTreeMap::new();
-                    for row in 0..seeds.num_rows() {
-                        if seed_batch.is_valid(row) {
-                            of_batch
-                                .entry(seed_batch.value(row))
-                                .or_insert(position(row));
-                        }
-                    }
-                    let seed_rows: Vec<u32> = batches
-                        .iter()
-                        .map(|b| {
-                            i64::try_from(*b)
-                                .ok()
-                                .and_then(|b| of_batch.get(&b).copied())
-                                .ok_or_else(|| internal("a neighbors row names no seed's batch"))
-                        })
-                        .collect::<Result<_, _>>()?;
+                    let indices = UInt32Array::from_iter_values(batches.into_iter().map(position));
                     let raw_bytes = crate::memory::batch_bytes(&batch)?;
                     let retained = raw_bytes
                         .saturating_mul(2)
@@ -1689,7 +1739,6 @@ fn neighbors_of(
                         .map(|f| f.as_ref().clone())
                         .collect();
                     let mut arrays = rows.columns().to_vec();
-                    let indices = UInt32Array::from(seed_rows.clone());
                     for (column, name) in key.iter().zip(seed_key_columns(key.len())) {
                         let values = take(seed_column(&seeds, &name)?.as_ref(), &indices, None)
                             .map_err(|_| internal("a seed's key could not be taken"))?;
@@ -1700,17 +1749,6 @@ fn neighbors_of(
                         .map_err(|_| {
                             internal("a neighbors read's keys do not align with its rows")
                         })?;
-                    let mut fields = batch
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| field.as_ref().clone())
-                        .collect::<Vec<_>>();
-                    let mut arrays = batch.columns().to_vec();
-                    fields.push(Field::new(NATIVE_SEED, DataType::UInt32, false));
-                    arrays.push(Arc::new(UInt32Array::from(seed_rows)));
-                    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
-                        .map_err(|_| internal("native neighbor positions do not align"))?;
                     Ok(Reply::Fetch(FetchResult::Data(ArrowData::new(
                         batch.schema(),
                         vec![batch],
@@ -1722,7 +1760,9 @@ fn neighbors_of(
                     false,
                 )
             })
-        }))
+        },
+    );
+    Ok(NativeNeighbors { read, by_key })
 }
 
 /// A request's seeds, as one batch, held against the byte limit.
@@ -2234,13 +2274,19 @@ fn combine(rows: Vec<Scanned>, empty: Option<Scanned>) -> Result<Scanned, CoreEr
     Ok(Scanned { batch, received })
 }
 
-/// The refusal of a request past the fallback's declared `limit`.
+/// Row limits cover the whole scan. Byte limits account for memory already held.
 pub(crate) fn over(request: &DataRequest, limit: &str, most: u64) -> CoreError {
+    let scope = if limit == "max_bytes" {
+        "remaining"
+    } else {
+        "total"
+    };
     CoreError::new(
         Sentence::FallbackLimit,
-        "the request is past a limit of the in-memory fallback the provider declares",
+        "the request exceeds the budget for in-memory fallback",
     )
     .with_field("request", Detail::text(request.name()))
+    .with_field("budget_scope", Detail::text(scope))
     .with_field("limit", Detail::text(limit))
     .with_field("most", Detail::Scalar(Scalar::UInt64(most)))
 }

@@ -209,22 +209,21 @@ impl Run {
         Some((rows, seeds, unseeded))
     }
 
-    /// How many keys each windowed read of `table` was seeded with, in the
-    /// order read: each key set the source's driver bound with a window's
-    /// `end` among its columns, for a statement joining `table`. None on
-    /// frames and the memory provider.
-    pub fn windowed_seeds(&self, table: &str) -> Vec<u64> {
+    /// Label reads fetch amount and date by sale ID. SQLite applies the
+    /// window locally, so its unbounded source read has no time seeds.
+    pub fn sale_label_seed_counts(&self) -> Vec<u64> {
         let Some(capture) = self.driver.as_ref().map(|driver| &driver["capture"]) else {
             return Vec::new();
         };
         let listed = |field: &str| capture[field].as_array().cloned().unwrap_or_default();
-        let joined = format!("JOIN \"{table}\" t");
         let reads: Vec<u64> = listed("statements")
             .iter()
             .filter(|statement| {
-                statement["sql"]
-                    .as_str()
-                    .is_some_and(|sql| sql.contains(&joined))
+                statement["sql"].as_str().is_some_and(|sql| {
+                    sql.contains(r#"JOIN "sales" t"#)
+                        && sql.contains(r#"ON t."sale_id" = s."key""#)
+                        && sql.contains(r#"AS "__kumo_batch__", t."amount", t."sold_at""#)
+                })
             })
             .filter_map(|statement| statement["handle"].as_u64())
             .collect();
@@ -234,9 +233,6 @@ impl Run {
                 bound["handle"]
                     .as_u64()
                     .is_some_and(|handle| reads.contains(&handle))
-                    && bound["values"]["columns"]
-                        .as_array()
-                        .is_some_and(|columns| columns.iter().any(|c| c == "end"))
             })
             .filter_map(|bound| bound["rows"].as_u64())
             .collect()

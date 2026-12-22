@@ -505,7 +505,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"column {column!r} has the Arrow type {arrow_type}, which the core does not take"#,
         ),
         S::NotYetDescribe => said(
-            r#"describing this source needs the {rule!r} rule, which is not one this client's core supports yet"#,
+            r#"Describing this source requires the {rule!r} rule, which this client does not yet support."#,
         ),
         S::ColumnTypeUnsupported => said(
             r#"column {column!r} of table '{source!d}' has the type {column_type}, which a described table does not take. Change the column's type, or remove the column from the table."#,
@@ -807,7 +807,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"The route step through {table}.{column} needs {keys:,} keys or key associations, exceeding its limit of {limit:,} from the source's row budget and the run's memory allowance. Filter the entities, narrow the relationship, or increase the source's fallback budget."#,
         ),
         S::FallbackLimit => said(
-            r#"the {request} request is past the {limit} the in-memory fallback of this data source declares, {most:,}"#,
+            r#"The {request} request exceeds the {budget_scope} {limit} budget for in-memory fallback ({most:,})."#,
         ),
         S::FallbackUnordered => said(
             r#"the in-memory fallback of this data source does not order {field} of a {request} request, a column of a type it does not order"#,
@@ -947,7 +947,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"the endpoint answered the question about candidate {host.candidate!r} without saying how sure it was, and a ranking is only the order of those. It gave back no probabilities, and this client knows a positive class spelled "true", "True", "TRUE" or "1"."#,
         ),
         S::NotYetPredict => said(
-            r#"predicting this request needs the {rule!r} rule, which is not one this client's core supports yet"#,
+            r#"This prediction requires the {rule!r} rule, which this client does not yet support."#,
         ),
         S::ResponseUnread => {
             said(r#"the model endpoint answered with something the core cannot read"#)
@@ -1415,7 +1415,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"FORECAST and ASSUMING cannot be asked together: each step would be asked without the assumption. Ask each step as a query of its own, with one window and the ASSUMING clause"#,
         ),
         S::NotYetMaterialize => said(
-            r#"materializing this request needs the {rule!r} rule, which is not one this client's core supports yet"#,
+            r#"This request requires the {rule!r} rule, which this client does not yet support."#,
         ),
         S::MissingIndexTable => said(
             r#"Missing {indices} index in {tables} table for optimal database querying. For improving runtime, we strongly suggest to create indices for primary and foreign keys, e.g., automatically by instantiating Kumo Relational via `{advice:optimize_indices()}`."#,

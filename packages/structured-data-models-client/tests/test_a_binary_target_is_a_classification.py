@@ -57,7 +57,7 @@ class TestTheDerivation:
     def test_the_warning_names_the_other_reading_and_the_way_out(self):
         with pytest.warns(SDMWarning) as caught:
             materialize([i % 2 for i in range(40)])
-        said = str(caught[0].message)
+        said = str(caught.pop(SDMWarning).message)
         assert 'regression' in said, (
             'the warning must name what it did not pick'
         )

@@ -74,7 +74,7 @@ impl<T: JsonSchema> JsonSchema for Named<T> {
 /// classification's with [`ClassTarget`] and [`ClassificationConfig`].
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields, rename = "StatePayload")]
-pub struct StatePayload<K = Task, C = InferenceConfig> {
+pub struct StatePayload<K = Task, C = InferenceConfig, R = Vec<Vec<Value>>> {
     /// Removed labelled rows only, for client analysis; never sent to a model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_analysis_delta: Option<AnalysisDelta>,
@@ -89,9 +89,9 @@ pub struct StatePayload<K = Task, C = InferenceConfig> {
     pub task: K,
     pub schema: PayloadSchema,
     /// The examples with a label, and the rows sampled for them.
-    pub context: Half,
+    pub context: Half<R>,
     /// The examples to predict, and the rows sampled for them.
-    pub predict: Half,
+    pub predict: Half<R>,
     pub output: Output,
     pub inference: Inference<C>,
     pub metadata: Metadata,
@@ -334,19 +334,19 @@ pub struct Relationship {
 /// sampled for them, table by table.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct Half {
-    pub instance_table: Rows,
-    pub related_tables: Named<Rows>,
+pub struct Half<R = Vec<Vec<Value>>> {
+    pub instance_table: Rows<R>,
+    pub related_tables: Named<Rows<R>>,
 }
 
 /// A table's rows as `arrays` JSON: its columns, then one array of cells
 /// per row, each cell any JSON value its column's dtype gives.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct Rows {
+pub struct Rows<R = Vec<Vec<Value>>> {
     pub format: Format,
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: R,
 }
 
 /// How rows are written: `arrays` alone.
@@ -622,7 +622,7 @@ pub enum AnyConfig {
     Classification(ClassificationConfig),
 }
 
-impl<K: Serialize, C: Serialize> StatePayload<K, C> {
+impl<K: Serialize, C: Serialize, R: Serialize> StatePayload<K, C, R> {
     /// The payload's UTF-8 JSON text: compact, members in the order the
     /// types declare them, open maps in the order written, each cell's
     /// number its token.

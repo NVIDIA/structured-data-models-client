@@ -260,7 +260,7 @@ async fn run(
         memo: SamplerMemo::default(),
     };
     if frames.is_none() {
-        table_rows(&mut memo, &graph).await?;
+        table_rows(&mut memo, &graph.tables).await?;
     }
     let mut times = Times::new(
         crate::describe::text_reader(&facts)?,

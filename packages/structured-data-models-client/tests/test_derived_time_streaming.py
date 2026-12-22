@@ -14,9 +14,17 @@ import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
-from generated_sources import InMemorySource
+from customer_journeys import ANCHOR
+from generated_sources import InMemorySource, arrow
+from linked_dates import linked_data, query
 
-from sdm_client import DuckDBSource, PredictiveQuery, Relationship, Schema
+from sdm_client import (
+    DuckDBSource,
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    StructuredDataError,
+)
 from sdm_client import provider as p
 
 
@@ -37,6 +45,7 @@ class PagedClockSource(InMemorySource):
                 else {p.FilterKind.IN}
             ),
             optional=frozenset({p.OptionalRequest.KEY_COUNTS}),
+            fallback_text_order=p.TextOrder.BINARY_UTF8,
         )
 
     def answer(self, request: Any, expected: Any) -> Any:
@@ -71,7 +80,9 @@ class PagedClockSource(InMemorySource):
             request = replace(request, filters=())
         answer = super().answer(request, expected)
         if isinstance(request, p.Scan):
-            answer = answer.take(pa.array(range(answer.num_rows - 1, -1, -1)))
+            answer = answer.take(
+                pa.array(range(answer.num_rows - 1, -1, -1), type=pa.int64())
+            )
             return pa.RecordBatchReader.from_batches(
                 answer.schema, answer.to_batches(max_chunksize=32)
             )
@@ -162,3 +173,130 @@ def test_sql_derived_clocks_keep_the_same_historical_rows() -> None:
     assert len(rows) == 2
     assert (rows['value'] % 2 == 0).all()
     assert rows['instance_id'].nunique() == 1
+
+
+def linked_labels(schema: Schema, hops: int = 1) -> pd.DataFrame:
+    return (
+        PredictiveQuery(query(hops), schema)
+        .labels(24, anchor_time=ANCHOR, random_seed=2)
+        .set_index('ENTITY')
+        .sort_index()
+    )
+
+
+@pytest.mark.parametrize('hops,text', [(1, False), (2, True)])
+def test_small_pages_share_linked_date_lookups(hops: int, text: bool) -> None:
+    data, options = linked_data(hops)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    sales.loc[sales.index[::37], 'OrderDateKey'] = -1
+    if text:
+        data['Dates']['Date'] = data['Dates']['Date'].astype(str)
+
+    source = PagedClockSource(
+        {name: arrow(table) for name, table in data.items()}, extra=True
+    )
+    schema = Schema.from_source(source, **options)
+    source.reads.clear()
+    actual = linked_labels(schema, hops)
+    pd.testing.assert_frame_equal(
+        actual, linked_labels(Schema.from_data(data, **options), hops)
+    )
+    scans = [r.table.table for r in source.reads if isinstance(r, p.Scan)]
+    for parent in ('Dates', 'DateReferences')[:hops]:
+        assert 0 < scans.count(parent) <= 2 * scans.count('Sales')
+
+    # The same lookup must still stream when the full key set cannot fit.
+    source.max_bytes = 48_000
+    pd.testing.assert_frame_equal(linked_labels(schema, hops), actual)
+
+
+@pytest.mark.parametrize('wide', ['key', 'date'])
+def test_linked_dates_fit_one_source_page_at_a_time(wide: str) -> None:
+    data, options = linked_data(2)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    if wide == 'key':
+        for name in ('DateReferences', 'Dates'):
+            keys = data[name]['DateKey']
+            data[name]['DateKey'] = keys.astype(str).str.zfill(2048)
+    else:
+        dates = data['Dates']['Date']
+        data['Dates']['Date'] = dates.astype(str).str.ljust(2048)
+
+    source = PagedClockSource(
+        {name: arrow(table) for name, table in data.items()}, extra=True
+    )
+    schema = Schema.from_source(source, **options)
+    # Each page fits, but the next hop expands integer IDs to 2 KiB values.
+    source.max_bytes = 1 << 20
+    pd.testing.assert_frame_equal(
+        linked_labels(schema, 2),
+        linked_labels(Schema.from_data(data, **options), 2),
+    )
+
+
+def test_parent_scan_can_return_extra_rows_in_one_page() -> None:
+    class ExtraDates(PagedClockSource):
+        def answer(self, request: Any, expected: Any) -> Any:
+            reply = super().answer(request, expected)
+            if isinstance(request, p.Scan) and request.table.table == 'Dates':
+                return reply.read_all().combine_chunks()
+            return reply
+
+    data, options = linked_data(2)
+    sales = data['Sales']
+    sales['OrderDateKey'] = sales['SaleKey'] % len(data['Dates'])
+    dates = pd.date_range(ANCHOR - pd.Timedelta(days=120), periods=4096)
+    data['Dates'] = pd.DataFrame({'DateKey': range(len(dates)), 'Date': dates})
+    source = ExtraDates({n: arrow(t) for n, t in data.items()}, extra=True)
+    schema = Schema.from_source(source, **options)
+    # Allow the whole parent scan and one child page's lookup keys.
+    source.max_bytes = 80 * len(dates)
+    pd.testing.assert_frame_equal(
+        linked_labels(schema, 2),
+        linked_labels(Schema.from_data(data, **options), 2),
+    )
+
+
+def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:
+    split = 16
+
+    class UnevenPages(PagedClockSource):
+        def answer(self, request: Any, expected: Any) -> Any:
+            reply = super().answer(request, expected)
+            if (
+                not isinstance(request, p.Scan)
+                or request.table.table != 'Sales'
+            ):
+                return reply
+            table = reply.read_all()
+            return pa.RecordBatchReader.from_batches(
+                table.schema,
+                [
+                    *table.slice(0, split).combine_chunks().to_batches(),
+                    *table.slice(split).combine_chunks().to_batches(),
+                ],
+            )
+
+    data, options = linked_data()
+    data['Customers'] = data['Customers'].head(1)
+    data['Sales']['CustomerKey'] = int(data['Customers']['CustomerKey'].iloc[0])
+    data['Sales']['OrderDateKey'] = 110
+    source = UnevenPages({n: arrow(t) for n, t in data.items()}, extra=True)
+    schema = Schema.from_source(source, **options)
+
+    # The linked-date scan reserves two copies and 64 bytes per row.
+    sales = source.tables['Sales'].select(
+        ['CustomerKey', 'Amount', 'OrderDateKey']
+    )
+    large = sales.slice(split)
+    page_bytes = 2 * large.nbytes + 64 * large.num_rows
+    # Leave room for one seed, but not for both pages at once.
+    source.max_bytes = page_bytes + sales.slice(0, split).nbytes
+    pd.testing.assert_frame_equal(
+        linked_labels(schema), linked_labels(Schema.from_data(data, **options))
+    )
+    source.max_bytes = page_bytes - 1
+    with pytest.raises(StructuredDataError, match='remaining max_bytes'):
+        linked_labels(schema)

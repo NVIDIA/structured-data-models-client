@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/104",
+  "$id": "sdm-contract/105",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -14346,6 +14346,10 @@
           "description": "Validate a predictive query against a schema, for a profile.",
           "type": "object",
           "properties": {
+            "preview": {
+              "description": "Include the public query description for an explicit validation.",
+              "type": "boolean"
+            },
             "query": {
               "description": "The query: a bytes attachment of a JSON [`crate::question::Question`].",
               "$ref": "#/$defs/AttachmentId"
@@ -19468,6 +19472,17 @@
       "description": "The facts of a resolved query a host reads: plain values, no tree. Its\ntext, as the core writes it back, is the state's `query`.",
       "type": "object",
       "properties": {
+        "preview": {
+          "description": "Only returned to callers requesting a preview before materialization.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QueryPreview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "composite_entity": {
           "description": "True when the entity is an explicitly named complete composite primary key.",
           "type": "boolean"
@@ -19525,6 +19540,167 @@
         "windowed",
         "num_forecasts",
         "result_query"
+      ]
+    },
+    "QueryPreview": {
+      "description": "Columns in scoring ID order, and the expressions the user asked about.\nOperands precede their parents so even deeply nested PQL has shallow JSON.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ColumnRef"
+          }
+        },
+        "expressions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QueryExpression"
+          }
+        },
+        "entity_filter": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "entity_ids": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "target": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "assuming": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "top_k": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "columns",
+        "expressions",
+        "target"
+      ]
+    },
+    "QueryExpression": {
+      "description": "One operation with its source column, literal or operands. Numeric\nliterals travel as text to preserve precision in both hosts.",
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string"
+        },
+        "column": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColumnRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "time_column": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColumnRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Window2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "condition": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "arguments": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "arguments"
+      ]
+    },
+    "Window2": {
+      "description": "A time window: `start` to `end` units from the anchor time; no `start`\nis `-INF`.",
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "end": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "unit": {
+          "$ref": "#/$defs/TimeUnit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end",
+        "unit"
+      ]
+    },
+    "TimeUnit": {
+      "type": "string",
+      "enum": [
+        "seconds",
+        "minutes",
+        "hours",
+        "days",
+        "weeks",
+        "months"
       ]
     },
     "QueryColumns": {
@@ -19626,17 +19802,6 @@
         "start",
         "end",
         "unit"
-      ]
-    },
-    "TimeUnit": {
-      "type": "string",
-      "enum": [
-        "seconds",
-        "minutes",
-        "hours",
-        "days",
-        "weeks",
-        "months"
       ]
     },
     "ViewNote": {

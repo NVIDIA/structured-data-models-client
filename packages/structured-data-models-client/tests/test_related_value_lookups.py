@@ -292,10 +292,11 @@ def test_lookup_validation_respects_source_scan_limit():
     data, options = world()
     source = Limited({name: arrow(table) for name, table in data.items()})
     schema = Schema.from_source(source, check_keys=False, **options)
-    with pytest.raises(StructuredDataError) as error:
+    with pytest.raises(StructuredDataError, match='total max_rows') as error:
         PredictiveQuery(TARGET, schema).labels(100)
     assert error.value.details['request'] == 'key_counts'
     assert error.value.details['limit'] == 'max_rows'
+    assert error.value.details['most'] == 100
 
 
 def test_lookup_validation_respects_frame_memory(monkeypatch):

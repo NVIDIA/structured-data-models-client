@@ -40,14 +40,35 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–104 are internal matching-build
+- Native host/core contract versions 76–105 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
   required. This internal version change alone is not a public API removal.
 
+### Added
+
+- `PredictiveQuery.validate()` in Python and `PredictiveQuery.validate(schema)` in Java
+  check relational PQL before scoring. They return ordered entity columns, target
+  operations, filters, dates, windows, explicit IDs, assumptions, forecast steps,
+  ranking limits and resolved PQL, or validation errors.
+  Python callers can import `QueryValidationResult`, `QueryEntity`,
+  `QueryExpression`, `QueryColumn` and `QueryWindow` from `sdm_client`.
+
 ### Changed
 
+- Errors from describe, predict and materialize now name unsupported rules
+  consistently. In-memory fallback errors show the total row limit or the
+  remaining byte budget.
+- SQLite and PostgreSQL rank group members for multiple examples in one join.
+  When a date comes from a linked table, the client fetches each shared key once
+  per read and applies each example's own cutoff and limit. The client combines
+  small pages only when it can budget for the parent lookup. Otherwise it
+  processes each page separately and reuses previously requested values
+  within the same memory limit.
+- Sources that size sampling by row counts now count generated groups and
+  memberships locally once they exist. Previously a Source could be asked
+  to count a table that it did not own.
 - `SDMClient.predict_candidates` and Java `SdmClient.predictCandidates` stream
   one candidate payload at a time. The default is 200 distinct candidates,
   explicitly adjustable up to 5,000, with a time budget and a one-million-score

@@ -70,7 +70,7 @@ use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
 use sdm_contract::catalog::{CatalogAnswer, CatalogColumn, CatalogForeignKey, CatalogKey, KeyKind};
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DescribePart, Determinism, ExpectedSchema, MATCHES_COLUMN,
-    NullOrder, ProviderCapabilities, Relation, SEED_BATCH, TextTimes, TieTerm,
+    NeighborLimit, NullOrder, ProviderCapabilities, Relation, SEED_BATCH, TextTimes, TieTerm,
     catalog_columns as c, field, seed_integer, seed_key_columns, views_unread,
 };
 use sdm_contract::types::ColumnType;
@@ -336,10 +336,9 @@ impl SqlDialect for Postgres {
     fn neighbors_per_seed(
         &self,
         read: &SeedRead<'_>,
-        limit: &sdm_contract::data::NeighborLimit,
+        limit: &NeighborLimit,
         terms: &[TieTerm],
     ) -> String {
-        let limit = crate::sql::neighbor_limit(limit);
         let positioned = positioned(read.columns);
         let order = terms
             .iter()
@@ -356,6 +355,27 @@ impl SqlDialect for Postgres {
             .map(|(alias, column)| format!("n.{alias} AS {}", identifier(column)))
             .collect::<Vec<_>>()
             .join(", ");
+        // A lateral read would rebuild the membership join for every seed.
+        // Keep LIMIT for expressions and values outside Postgres's bigint range.
+        if read.relation.membership.is_some()
+            && let NeighborLimit::Unsigned(n) = limit
+            && i64::try_from(*n).is_ok()
+        {
+            return format!(
+                "SELECT n.b AS {batch}, {outer}, n.r AS {row}\nFROM (\n  \
+                 SELECT s.{position} AS b, {inner},\n         \
+                 ROW_NUMBER() OVER (PARTITION BY s.{position} ORDER BY {order}) AS r\n  \
+                 FROM {seeds} s JOIN {table} t ON {within}\n\
+                 ) AS n\nWHERE n.r <= {n}\nORDER BY n.b, n.r",
+                batch = identifier(BATCH_COLUMN),
+                position = identifier(SEED_BATCH),
+                row = identifier(ROW_COLUMN),
+                seeds = read.seeds(),
+                table = read.table,
+                within = read.within("t.").join("\n    AND "),
+            );
+        }
+        let limit = crate::sql::neighbor_limit(limit);
         format!(
             "SELECT {batch}, {outer}, n.r AS {row}\nFROM {seeds} s\nCROSS JOIN LATERAL (\n  SELECT {inner}, ROW_NUMBER() OVER (ORDER BY {order}) AS r\n  FROM {table} t\n  WHERE {within}\n  ORDER BY {order}\n  LIMIT {limit}\n) AS n\nORDER BY s.{batch_column}, n.r",
             batch = read.batch(),

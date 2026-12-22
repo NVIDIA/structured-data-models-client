@@ -3079,25 +3079,29 @@ fn sampling_capabilities(asker: &Asker) -> Result<NullOrder, CoreError> {
 /// built (`num_rows_dict`); kept in the memo, so a later run counts none
 /// again unless the run refreshes its SQL source (plan B), which expires
 /// source-data facts. A provider declaring neither is asked nothing.
-async fn table_rows(memo: &mut Memo<'_>, graph: &Graph) -> Result<(), CoreError> {
+async fn table_rows(memo: &mut Memo<'_>, tables: &[Table]) -> Result<(), CoreError> {
     let capabilities = memo.asker.capabilities()?;
     if !(capabilities.sample_rows || capabilities.neighbor_lookback) {
         return Ok(());
     }
     let mut counted = false;
-    for table in &graph.tables {
+    for table in tables {
         if memo.memo.rows.iter().any(|r| r.table == table.name) {
             continue;
         }
-        let answer = ask(
-            memo.asker,
-            DataRequest::CountRows {
-                table: table.source.clone(),
-                filters: vec![],
-            },
-        )
-        .await?;
-        let rows = row_count(&answer)?;
+        let rows = if let Some(rows) = memo.asker.held_rows(&table.source) {
+            rows as u64
+        } else {
+            let answer = ask(
+                memo.asker,
+                DataRequest::CountRows {
+                    table: table.source.clone(),
+                    filters: vec![],
+                },
+            )
+            .await?;
+            row_count(&answer)?
+        };
         // A table of no rows, as the reference's warehouse table refuses
         // it when its sampler counts it (`databricks/table.py:402-411`).
         if rows == 0 {
@@ -4571,10 +4575,14 @@ fn resolved(
     }
 }
 
-async fn sampler_metadata(memo: &mut Memo<'_>, graph: &Graph) -> Result<(), CoreError> {
+async fn sampler_metadata(
+    memo: &mut Memo<'_>,
+    graph: &Graph,
+    source_tables: usize,
+) -> Result<(), CoreError> {
     let advice = memo.asker.capabilities()?.index_advice;
     missing_indexes(memo, graph, advice).await?;
-    table_rows(memo, graph).await
+    table_rows(memo, &graph.tables[..source_tables]).await
 }
 
 /// One question gathered: the body of `materialize` before fix 21.
@@ -4937,6 +4945,7 @@ pub(crate) async fn one(
         && asker.capabilities()?.grouped_relations
         && !values_drop_rows(asker, &graph, &value_tables);
     let parts = pushdown && asker.capabilities()?.grouped_parts;
+    let source_tables = graph.tables.len();
     let grouped = values::add(&mut graph, &value_tables, pushdown, parts, frames.as_ref())?;
     // Each key of several columns' combinations read from a source: the
     // table holding the columns', its parts the source stores as text read
@@ -5006,7 +5015,7 @@ pub(crate) async fn one(
     // errors may be refused for another of them than the reference's first
     // ((i)).
     if frames.is_none() && limit_after_intersection.is_none() {
-        sampler_metadata(&mut memo, &graph).await?;
+        sampler_metadata(&mut memo, &graph, source_tables).await?;
     }
     // The context's anchor and the candidates per example, read with the
     // task (`_get_task_table`).
@@ -5166,7 +5175,7 @@ pub(crate) async fn one(
         .check(asker)?;
     }
     if limit_after_intersection.is_some() && frames.is_none() {
-        sampler_metadata(&mut memo, &graph).await?;
+        sampler_metadata(&mut memo, &graph, source_tables).await?;
     }
     for warning in routes::read_as_now(&asked, &plan) {
         asker.warn(warning);
@@ -5269,6 +5278,9 @@ pub(crate) async fn one(
         if built.frames.is_some() {
             frames.clone_from(&built.frames);
             read_times.frames = frames.clone();
+        } else {
+            // Generated groups and memberships can be held locally even on a warehouse.
+            table_rows(&mut memo, &graph.tables[source_tables..]).await?;
         }
         let counted: Vec<String> = windows.iter().map(|w| w.table.clone()).collect();
         for table in &built.built {
