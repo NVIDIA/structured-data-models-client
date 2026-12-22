@@ -51,8 +51,8 @@ final class TabularSource {
           Map.of(),
           null);
     }
-    List<Object> keys =
-        indices != null ? indices : keys(predict, column(query.text(), schema, "entity"));
+    byte[] ids = predict == null ? null : ids(predict, column(query.text(), schema, "entity"));
+    List<Object> keys = indices != null ? indices : keys(ids);
     Map<String, Object> call = new LinkedHashMap<>();
     call.put("query", query.text());
     call.put("supplied", predict != null);
@@ -65,9 +65,13 @@ final class TabularSource {
     Map<Integer, Object> attachments = new LinkedHashMap<>();
     attachments.put(1, Host.attachment(schema.toHeld()));
     attachments.put(2, Host.attachment(call));
-    if (!keys.isEmpty()) {
+    if (keys.stream().anyMatch(Objects::nonNull)) {
       operation.put("scored", 3);
-      attachments.put(3, Indices.column(keys, ArrowData.allocator()));
+      attachments.put(
+          3,
+          ids != null
+              ? ArrowData.reader(ids, ArrowData.allocator())
+              : Indices.column(keys, ArrowData.allocator()));
     }
     try (Host.Finished finished =
         Host.run(operation, attachments, new Host.Call(chosen.provider(), null, chosen.held()))) {
@@ -122,21 +126,34 @@ final class TabularSource {
     }
   }
 
-  /** The keys of {@code predict}'s rows that have one, a row without {@code entity} naming none. */
-  private static List<Object> keys(org.apache.arrow.vector.table.Table predict, String entity) {
+  /**
+   * The {@code entity} column of {@code predict} alone, in the type it is held in, so the core
+   * compares each id by its value, or none when {@code predict} has no such column.
+   */
+  private static byte[] ids(org.apache.arrow.vector.table.Table predict, String entity) {
+    for (int at = 0; at < predict.getVectorCount(); at++) {
+      if (!predict.getSchema().getFields().get(at).getName().equals(entity)) continue;
+      try (FieldVector column = predict.getVectorCopy(at);
+          org.apache.arrow.vector.table.Table alone =
+              new org.apache.arrow.vector.table.Table(
+                  List.of(column), column.getValueCount(), predict.getDictionaryProvider())) {
+        return ArrowTabular.snapshot(alone);
+      }
+    }
+    return null;
+  }
+
+  /** The id of each row of {@code ids}, null where the row has none, to name one in a refusal. */
+  private static List<Object> keys(byte[] ids) {
     List<Object> keys = new ArrayList<>();
+    if (ids == null) return keys;
     try (org.apache.arrow.vector.table.Table plain =
-        ReadTables.collect(
-            ArrowData.reader(ArrowTabular.snapshot(predict), ArrowData.allocator()),
-            ArrowData.allocator())) {
-      for (int at = 0; at < plain.getVectorCount(); at++) {
-        if (!plain.getSchema().getFields().get(at).getName().equals(entity)) continue;
-        try (FieldVector column = plain.getVectorCopy(at)) {
-          for (int row = 0; row < column.getValueCount(); row++) {
-            Object value = column.getObject(row);
-            if (value != null) keys.add(value instanceof Text text ? text.toString() : value);
-          }
-        }
+            ReadTables.collect(
+                ArrowData.reader(ids, ArrowData.allocator()), ArrowData.allocator());
+        FieldVector column = plain.getVectorCopy(0)) {
+      for (int row = 0; row < column.getValueCount(); row++) {
+        Object value = column.getObject(row);
+        keys.add(value instanceof Text text ? text.toString() : value);
       }
     } catch (IOException error) {
       throw new StructuredDataException(

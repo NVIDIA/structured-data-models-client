@@ -114,34 +114,87 @@ fn asked_keys(data: &ArrowData, key: &DataType) -> Result<ArrayRef, CoreError> {
     keys::cast(batch.column(0), key)
 }
 
-/// The ids of supplied rows that can be the key's, cast to its type, and
-/// the position each was supplied at. A supplied id only leaves the row
-/// holding it out of the context, as the rows in memory compare it: text
-/// is no number's spelling, and a number the key's type does not hold, or
-/// no id, names no row. None where no id can be the key's.
+/// What an id or a key is worth when two are compared: text, or the number
+/// it holds as the one text every type holding that number gives it.
+#[derive(PartialEq)]
+enum Worth {
+    Text(String),
+    Number(String),
+}
+
+impl Worth {
+    /// The worth of `key`, whose text writes a number where `written`.
+    /// A NaN is worth nothing, being equal to no value.
+    fn of(key: Key, written: bool) -> Option<Worth> {
+        use sdm_contract::data::exact_number_text as number;
+        Some(match key {
+            Key::Text(text) if written => Worth::Number(number(&text)),
+            Key::Text(text) => Worth::Text(text),
+            Key::Int(value) => Worth::Number(number(&value.to_string())),
+            Key::Decimal { value, scale } => Worth::Number(number(&format!("{value}e-{scale}"))),
+            Key::Float(bits) => {
+                let float = f64::from_bits(bits);
+                if float.is_nan() {
+                    return None;
+                }
+                Worth::Number(if float.is_finite() {
+                    number(&format!("{float:.1074}"))
+                } else {
+                    float.to_string()
+                })
+            }
+        })
+    }
+
+    /// The worth of the one id `id` holds, in the type it was supplied in.
+    fn supplied(id: &ArrayRef) -> Option<Worth> {
+        match id.data_type() {
+            DataType::Decimal256(..) => {
+                let text = arrow_cast::cast(id, &DataType::Utf8).ok()?;
+                Worth::of(Key::Text(text.as_string::<i32>().value(0).to_owned()), true)
+            }
+            _ => Worth::of(keys::read(id).ok()?.pop()??, false),
+        }
+    }
+}
+
+/// The ids of supplied rows that are a key's value, each in the key's type,
+/// and the position each was supplied at. A supplied id only leaves the row
+/// holding it out of the context, as the rows in memory compare it, by
+/// value: an id is cast to the key's type and kept only where the key cast
+/// is worth what the id was, so a number is the same number in any type
+/// that holds it exactly, a number the key's type rounds is no key, and
+/// text is no number. Each column holds the ids of one type. None where no
+/// id is a key's value.
 fn supplied_keys(
     data: &ArrowData,
-    key: &DataType,
+    table: &Table,
+    key: &str,
+    key_type: &DataType,
 ) -> Result<Option<(ArrayRef, Vec<usize>)>, CoreError> {
     let batch = one_batch(data)?;
-    if batch.num_columns() != 1 {
-        return Err(internal("the scored keys are not one column"));
-    }
-    let ids = batch.column(0);
-    let text = |held: &DataType| {
-        matches!(
-            held,
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-        )
-    };
-    if text(ids.data_type()) != text(key) {
-        return Ok(None);
-    }
+    let written = crate::subgraph::exact_text(table, key);
     let (mut cast, mut positions) = (Vec::new(), Vec::new());
-    for row in (0..ids.len()).filter(|&row| ids.is_valid(row)) {
-        if let Ok(one) = keys::cast(&ids.slice(row, 1), key) {
-            cast.push(one);
-            positions.push(row);
+    for ids in batch.columns() {
+        let ids = match ids.data_type() {
+            DataType::LargeUtf8 | DataType::Utf8View => arrow_cast::cast(ids, &DataType::Utf8)
+                .map_err(|_| internal("the supplied ids are not text"))?,
+            _ => Arc::clone(ids),
+        };
+        for row in (0..ids.len()).filter(|&row| ids.is_valid(row)) {
+            let id = ids.slice(row, 1);
+            let (Some(supplied), Ok(held)) = (Worth::supplied(&id), keys::cast(&id, key_type))
+            else {
+                continue;
+            };
+            let worth = crate::subgraph::key_values(table, key, &held)?
+                .pop()
+                .flatten()
+                .and_then(|key| Worth::of(key, written));
+            if worth == Some(supplied) {
+                cast.push(held);
+                positions.push(row);
+            }
         }
     }
     if cast.is_empty() {
@@ -388,7 +441,7 @@ async fn gather(
         .to_arrow();
     let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let supplied = match &scored {
-        Some(data) if call.supplied => supplied_keys(data, &key_type)?,
+        Some(data) if call.supplied => supplied_keys(data, &table, &key, &key_type)?,
         _ => None,
     };
     let asked = match (&supplied, &scored) {
@@ -551,5 +604,39 @@ mod tests {
         labelled[3] = false;
         let kept = kept_rows(&drawn, &drawn, &labelled, &scored, 10).unwrap();
         assert_eq!(kept, vec![6, 5, 4, 2]);
+    }
+
+    #[test]
+    fn an_id_is_worth_its_number_whatever_type_holds_it() {
+        use arrow_array::{
+            Decimal128Array, Decimal256Array, Float32Array, Float64Array, StringArray, UInt64Array,
+        };
+        use arrow_buffer::i256;
+        let worth = |id: ArrayRef| Worth::supplied(&id);
+        let double = |value: f64| worth(Arc::new(Float64Array::from(vec![value])));
+        let decimal = |value: i128, scale: i8| {
+            let held = Decimal128Array::from(vec![value]).with_precision_and_scale(38, scale);
+            worth(Arc::new(held.unwrap()))
+        };
+        let wide = |value: i256| {
+            let held = Decimal256Array::from(vec![value]).with_precision_and_scale(76, 0);
+            worth(Arc::new(held.unwrap()))
+        };
+        let single = worth(Arc::new(Float32Array::from(vec![0.1f32])));
+        let past = worth(Arc::new(UInt64Array::from(vec![(1u64 << 63) + 1])));
+        let ten_to_forty = i256::from_i128(10i128.pow(20)) * i256::from_i128(10i128.pow(20));
+        assert!(double(2.5) == decimal(250, 2));
+        assert!(double(1.0) == decimal(100, 2));
+        assert!(double(0.1) != decimal(1, 1));
+        assert!(double(0.1) != single);
+        assert!(double(f64::from(0.1f32)) == single);
+        assert!(double(1.000_000_000_1) != double(1.0));
+        assert!(past == wide(i256::from_i128((1i128 << 63) + 1)));
+        assert!(double(1e40) != wide(ten_to_forty));
+        assert!(
+            double(2f64.powi(130)) == wide(i256::from_i128(1 << 65) * i256::from_i128(1 << 65))
+        );
+        assert!(double(1.0) != worth(Arc::new(StringArray::from(vec!["1"]))));
+        assert!(double(f64::NAN).is_none());
     }
 }

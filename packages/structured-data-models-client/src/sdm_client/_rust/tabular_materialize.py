@@ -8,8 +8,15 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections.abc import Iterable
 from datetime import date, datetime
-from decimal import Context, FloatOperation, InvalidOperation, getcontext
+from decimal import (
+    Context,
+    Decimal,
+    FloatOperation,
+    InvalidOperation,
+    getcontext,
+)
 from typing import Any
 
 import numpy as np
@@ -587,6 +594,66 @@ def _frames(tables: list[Any]) -> list[pd.DataFrame]:
     return frames
 
 
+def _typed(value: Any) -> tuple[Any, Any] | None:
+    r"""A supplied id and the Arrow type that holds it exactly, or None
+    for an id that is neither a number nor text, which is no key."""
+    import pyarrow as pa
+
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, str):
+        return value, pa.string()
+    if isinstance(value, float):
+        return value, pa.float64()
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value == value.to_integral_value():
+            value = int(value)
+    if isinstance(value, int):
+        value = int(value)
+        if -(2**63) <= value < 2**63:
+            return value, pa.int64()
+        if 0 <= value < 2**64:
+            return value, pa.uint64()
+        if abs(value) < 10**76:
+            return Decimal(value), pa.decimal256(76, 0)
+    elif isinstance(value, Decimal):
+        _, digits, exponent = value.as_tuple()
+        assert isinstance(exponent, int)
+        if max(len(digits), -exponent) <= 76:
+            return value, pa.decimal256(76, -exponent)
+    else:
+        return None
+    try:
+        real = float(value)
+    except OverflowError:
+        return None
+    return (real, pa.float64()) if real == value else None
+
+
+def _supplied(ids: Iterable[Any]) -> Any:
+    r"""The ids of supplied rows as one Arrow column for each type they
+    are of, an id in the column of its own type and null in the others,
+    so the core compares each by its value and none by its text: text as
+    text, a float as a double, a whole number as an ``int64``, a
+    ``uint64`` or a ``decimal256`` as it fits, a decimal as a
+    ``decimal256`` of its own scale, and a number past 76 digits as the
+    double it is exactly, or left out when it is none. A boolean is the
+    whole number Python compares it as."""
+    import pyarrow as pa
+
+    values = list(ids)
+    columns: dict[Any, list[Any]] = {}
+    for at, value in enumerate(values):
+        typed = _typed(value)
+        if typed is not None:
+            columns.setdefault(typed[1], [None] * len(values))[at] = typed[0]
+    return pa.table(
+        {str(kind): pa.array(held, kind) for kind, held in columns.items()}
+    )
+
+
 def from_source(
     schema: Any,
     query: Any,
@@ -645,9 +712,10 @@ def from_source(
             }
         ),
     }
-    if keys:
+    ids = _supplied(keys) if supplied else _indices(keys)
+    if keys and ids.num_columns:
         operation['scored'] = 3
-        attachments[3] = _indices(keys)
+        attachments[3] = ids
     with errors.holding(**errors.source_values(schema.source)):
         finished = run(operation, attachments, provider=provider)
     found = finished.result

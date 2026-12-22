@@ -398,6 +398,60 @@ class TabularSourceTest {
     }
   }
 
+  /** Ids to score, each in a type of its own: row 1's key, row 2's key and one no row holds. */
+  private static final Map<String, String> IDS =
+      Map.ofEntries(
+          Map.entry("tinyint", "1::TINYINT"),
+          Map.entry("bigint", "1::BIGINT"),
+          Map.entry("ubigint", "9223372036854775809::UBIGINT"),
+          Map.entry("hugeint", "170141183460469231731687303715884105727::HUGEINT"),
+          Map.entry("float", "1::FLOAT"),
+          Map.entry("float-fraction", "2.5::FLOAT"),
+          Map.entry("double", "1::DOUBLE"),
+          Map.entry("double-fraction", "2.5::DOUBLE"),
+          Map.entry("double-near", "1.0000000001::DOUBLE"),
+          Map.entry("double-past-float", "16777217::DOUBLE"),
+          Map.entry("decimal", "1::DECIMAL(18, 2)"),
+          Map.entry("decimal-fraction", "2.5::DECIMAL(18, 2)"),
+          Map.entry("text", "'new'"),
+          Map.entry("boolean", "true"));
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "BIGINT | 2",
+        "UBIGINT | 9223372036854775809",
+        "FLOAT | 2.5",
+        "DOUBLE | 2.5",
+        "DECIMAL(18, 2) | 2.5",
+        "FLOAT | 16777216",
+        "VARCHAR | 2.5"
+      })
+  void aSuppliedIdLeavesOutOfTheContextWhatItDoesInMemory(String type, String second)
+      throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE OR REPLACE TABLE users AS SELECT CASE user_id WHEN 2 THEN "
+                + second
+                + " ELSE user_id END::"
+                + type
+                + " AS user_id, * EXCLUDE (user_id) FROM users");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      Schema memory = inMemory(connection, source, allocator);
+      for (Map.Entry<String, String> id : IDS.entrySet()) {
+        String scoring = "SELECT " + id.getValue() + " AS user_id, 'US' AS country";
+        assertEquals(
+            outcome(memory, null, scoring, connection, allocator),
+            outcome(source, null, scoring, connection, allocator),
+            type + " key, " + id.getKey() + " id");
+      }
+    }
+  }
+
   @Test
   void aFloatTargetHoldingANanIsNoLabel() throws Exception {
     try (Connection connection = users("duckdb")) {

@@ -477,6 +477,8 @@ def test_the_context_is_filtered_and_reduced_where_the_rows_are(
     assert len(context) == 3
     assert set(context[shop.key]) < set(eligible[shop.key])
     assert context[shop.key].is_monotonic_increasing
+    scored = there.predict.instance_table[shop.key]
+    assert not set(context[shop.key]) & set(scored)
     again = _ask(shop, schema, indices=list(shop.scored), num_context_samples=3)
     assert _posted(again) == _posted(there)
 
@@ -628,20 +630,118 @@ def test_whatever_a_source_declares_the_context_is_of_labelled_rows(
         assert set(context['id']) <= set(range(30, 39))
 
 
+KEYS = {
+    'int64': 'i::BIGINT',
+    'uint64': 'CASE i WHEN 3 THEN 9223372036854775809 ELSE i END::UBIGINT',
+    'float32': 'CASE i WHEN 3 THEN 0.1 WHEN 4 THEN 16777216 ELSE i END::FLOAT',
+    'float64': 'CASE i WHEN 3 THEN 0.1 WHEN 4 THEN 9007199254740992 ELSE i '
+    'END::DOUBLE',
+    'decimal': 'CASE i WHEN 3 THEN 0.1 WHEN 4 THEN 2.5 ELSE i '
+    'END::DECIMAL(18, 2)',
+    'text': 'i::VARCHAR',
+}
+
+IDS: dict[str, Any] = {
+    'ints': [1, 2, 1000],
+    'int8': pd.Series([1, 2, 100], dtype='int8'),
+    'uint64': pd.Series([1, 2**63 + 1, 7], dtype='uint64'),
+    'past-int64': [2**63 + 1, 1, 2**64],
+    'past-128-bits': [10**40, 1, -(10**40)],
+    'floats': [1.0, 2.5, 0.1],
+    'float32': pd.Series([1.0, 0.1, 2.5], dtype='float32'),
+    'near': [1.0000000001, 16777217.0, 2.0],
+    'wide-wholes': [2**53 + 1, 16777217, 2**53],
+    'decimals': [Decimal('1'), Decimal('0.1'), Decimal('2.50')],
+    'long-decimals': [
+        Decimal(0.1),
+        Decimal(float(np.float32(0.1))),
+        Decimal('2.505'),
+    ],
+    'digits': ['1', '2.5', '0.1'],
+    'spellings': ['01', '1.0', ' 1'],
+    'mixed': [1, 'new', 2.5],
+    'mixed-numbers': [np.int8(1), np.float32(0.1), Decimal('2.5')],
+    'booleans': [True, False, 2],
+}
+
+KEYED: dict[str, Callable[[Any], Shop]] = {
+    'duckdb': lambda duck: Shop(
+        DuckDBSource(duck), lambda: read_table(duck, table='users')
+    ),
+    'declared': lambda duck: _own(
+        duck,
+        optional=[
+            p.OptionalRequest.LOOKUP,
+            p.OptionalRequest.COUNT_ROWS,
+            p.OptionalRequest.SAMPLE_ENTITIES,
+        ],
+        fallback_text_order=p.TextOrder.BINARY_UTF8,
+    ),
+    'scans': lambda duck: _own(
+        duck, optional=(), fallback_text_order=p.TextOrder.BINARY_UTF8
+    ),
+}
+
+
+def _outcome(shop: Shop, schema: Schema, **how: Any) -> Any:
+    try:
+        return _posted(_ask(shop, schema, **how))
+    except StructuredDataError as refused:
+        return refused.code, str(refused)
+
+
+@pytest.mark.parametrize('ids', IDS)
+@pytest.mark.parametrize('key', KEYS)
+@pytest.mark.parametrize('source', KEYED)
+def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
+    source: str, key: str, ids: str
+) -> None:
+    duck = _duck(
+        f'CREATE TABLE users AS SELECT {KEYS[key]} AS id, 20 + i AS age, '
+        'CASE WHEN i = 7 THEN NULL ELSE i % 2 END AS label '
+        'FROM range(12) t(i)'
+    )
+    shop = KEYED[source](duck)
+    schema = shop.in_source()
+    given = IDS[ids]
+    if not isinstance(given, pd.Series):
+        given = pd.Series(given, dtype=object).infer_objects()
+    frame = pd.DataFrame({'id': given, 'age': [30, 40, 50]})
+    there = _outcome(shop, schema, predict=frame)
+    if key == 'text' and ids in ('uint64', 'past-int64', 'past-128-bits'):
+        with pytest.raises(OverflowError):
+            _ask(shop, shop.in_memory(schema), predict=frame)
+        assert len(there['context']['instance_table']['rows']) == 11
+        return
+    assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
+
+
 @pytest.mark.parametrize(
     'ids',
-    [['new', 'x', 'y'], ['1', '2', '5'], [1.5, 2.5, 5.5], [1.0, 2.0, 5.0]],
-    ids=['text', 'text-digits', 'fractions', 'whole-floats'],
+    [
+        [Decimal('1.5'), 3, 4.5],
+        ['1.5', '3', '4.5'],
+        [10**40, Decimal('3.0'), 1.5],
+    ],
+    ids=['numbers', 'digits', 'past-128-bits'],
 )
-def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
-    ids: list[Any],
+def test_a_supplied_number_is_the_key_a_source_hands_over_as_text(
+    request: pytest.FixtureRequest, ids: list[Any]
 ) -> None:
-    shop = _duckdb()
+    shop = dataclasses.replace(_unbounded_numeric(request), key='wide')
+    shop.source._connection.execute('UPDATE users SET wide = 1e40 WHERE id = 7')
     schema = shop.in_source()
-    frame = shop.frame().assign(id=ids)
-    there = _ask(shop, schema, predict=frame)
-    here = _ask(shop, shop.in_memory(schema), predict=frame)
-    assert _posted(there) == _posted(here)
+    frame = (
+        shop.rows()
+        .head(3)
+        .drop(columns=['label'])
+        .assign(wide=pd.Series(ids, dtype=object))
+    )
+    there, here = (
+        _outcome(shop, held, predict=frame)['context']['instance_table']
+        for held in (schema, shop.in_memory(schema))
+    )
+    assert {row[0] for row in there['rows']} == {row[0] for row in here['rows']}
 
 
 @pytest.mark.parametrize(
