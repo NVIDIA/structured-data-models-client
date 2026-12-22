@@ -990,6 +990,20 @@ def test_a_column_wider_in_one_row_is_one_type_in_every_fetch(
     assert told.value.code == 'INVALID_REQUEST'
 
 
+def test_a_column_of_no_value_in_the_context_is_typed_as_its_source_types_it() -> (
+    None
+):
+    shop = _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, '
+        'CASE WHEN i % 5 = 0 THEN i * 1.01 END::DECIMAL(10, 2) AS spend, '
+        'CASE WHEN i % 5 = 0 THEN NULL ELSE i % 2 END AS label '
+        'FROM range(400) t(i)'
+    )
+    schema = shop.in_source()
+    there = _outcome(shop, schema, indices=[5, 10])
+    assert there == _outcome(shop, shop.in_memory(schema), indices=[5, 10])
+
+
 def _column(values: list[Any], kind: str | None) -> pa.Array:
     r"""A fixture column as the Arrow type the fixture names for it."""
     if kind is None:

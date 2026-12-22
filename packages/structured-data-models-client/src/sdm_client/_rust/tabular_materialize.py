@@ -782,7 +782,9 @@ def from_source(
 def _said(table: Any, rows: pd.DataFrame) -> Any:
     r"""A schema over ``rows`` typed as ``Schema.from_data`` types them,
     each column meaning what ``table``, left in its source, says it means.
-    No rows, and the request refuses them itself."""
+    A column of objects holding none in ``rows``, a decimal's among them,
+    has no type of its own, so it is of the type ``table`` says. No rows,
+    and the request refuses them itself."""
     from sdm_client._rust.frame_schema import infer_tables
 
     if rows.empty:
@@ -791,5 +793,7 @@ def _said(table: Any, rows: pd.DataFrame) -> Any:
     read.primary_key = table.primary_key
     for name, column in table.columns.items():
         if name in read.columns:
+            if rows[name].dtype == object and rows[name].isna().all():
+                read[name].dtype = column.dtype
             read[name].stype = column.stype
     return read._schema
