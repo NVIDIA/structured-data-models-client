@@ -176,7 +176,7 @@ class TabularSourceTest {
         SdmClient client = SdmClient.connect(endpoint.url())) {
       Schema source = inSource(Shop.source(database, connection));
       for (Schema schema : List.of(source, inMemory(connection, source, allocator))) {
-        Request request = asked(schema, List.of(1L, 2L), scoring, connection, allocator);
+        Request request = asked(schema, List.of(2L, 1L), scoring, connection, allocator);
         assertEquals(6, request.contextRows());
         client.predict(request, SdmClient.KUMO_TABULAR);
       }
