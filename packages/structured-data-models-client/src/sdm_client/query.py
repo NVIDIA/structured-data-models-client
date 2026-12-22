@@ -230,8 +230,9 @@ class PredictiveQuery:
         if in_place and predict is not None and relational:
             raise StructuredDataError(
                 'predict= carries rows, and a schema over tables in their '
-                'source is sampled there instead; name the entities to score '
-                'with indices=',
+                'source is sampled there instead. Name the entities to score '
+                'with indices=, or name model=KumoTabular() to score rows '
+                'over one table',
                 code='INVALID_REQUEST',
             )
         if (
