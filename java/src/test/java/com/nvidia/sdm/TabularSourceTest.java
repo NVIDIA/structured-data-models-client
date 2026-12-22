@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -29,7 +30,13 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryEncoder;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -489,6 +496,44 @@ class TabularSourceTest {
                 cell + ", " + wanted);
             assertTrue(Collections.frequency(recording.asked, "lookup") <= 1, cell);
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  void anIdHeldAsADictionaryLeavesItsRowOut() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE OR REPLACE TABLE users AS SELECT 'u' || user_id AS user_id, * EXCLUDE"
+                + " (user_id) FROM users");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      DictionaryProvider.MapDictionaryProvider dictionaries =
+          new DictionaryProvider.MapDictionaryProvider();
+      try (VarCharVector values = new VarCharVector("values", allocator);
+          VarCharVector plain = new VarCharVector("user_id", allocator);
+          VarCharVector country = new VarCharVector("country", allocator)) {
+        values.allocateNew();
+        values.setSafe(0, "u1".getBytes(StandardCharsets.UTF_8));
+        values.setValueCount(1);
+        plain.allocateNew();
+        plain.setSafe(0, "u1".getBytes(StandardCharsets.UTF_8));
+        plain.setValueCount(1);
+        country.allocateNew();
+        country.setSafe(0, "US".getBytes(StandardCharsets.UTF_8));
+        country.setValueCount(1);
+        Dictionary dictionary =
+            new Dictionary(values, new DictionaryEncoding(1L, false, null));
+        dictionaries.put(dictionary);
+        try (FieldVector encoded = (FieldVector) DictionaryEncoder.encode(plain, dictionary);
+            org.apache.arrow.vector.table.Table rows =
+                new org.apache.arrow.vector.table.Table(
+                    List.of(encoded, country), 1, dictionaries)) {
+          Request request = PredictiveQuery.parse(QUERY).materialize(source, rows, tabular().build());
+          assertEquals(7, request.contextRows());
         }
       }
     }

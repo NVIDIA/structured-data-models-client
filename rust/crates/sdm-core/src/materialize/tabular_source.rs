@@ -236,7 +236,8 @@ impl Worth {
 /// numbers handed over as text, and kept only where the key that gives
 /// is worth what the id was, so a number is the same number in any type
 /// that holds it exactly, a number the key's type rounds is no key, and
-/// text is no number. Each column holds the ids of one type. None where no
+/// text is no number. Each column holds the ids of one type, a dictionary's
+/// as the values it encodes. None where no
 /// id is a key's value.
 fn supplied_keys(
     data: &ArrowData,
@@ -249,9 +250,14 @@ fn supplied_keys(
     let (mut cast, mut positions) = (Vec::new(), Vec::new());
     for ids in batch.columns() {
         let ids = match ids.data_type() {
-            DataType::LargeUtf8 | DataType::Utf8View => arrow_cast::cast(ids, &DataType::Utf8)
-                .map_err(|_| internal("the supplied ids are not text"))?,
+            DataType::Dictionary(_, values) => arrow_cast::cast(ids, values)
+                .map_err(|_| internal("the supplied ids do not decode"))?,
             _ => Arc::clone(ids),
+        };
+        let ids = match ids.data_type() {
+            DataType::LargeUtf8 | DataType::Utf8View => arrow_cast::cast(&ids, &DataType::Utf8)
+                .map_err(|_| internal("the supplied ids are not text"))?,
+            _ => ids,
         };
         for row in (0..ids.len()).filter(|&row| ids.is_valid(row)) {
             let id = ids.slice(row, 1);
