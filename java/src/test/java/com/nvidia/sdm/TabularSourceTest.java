@@ -369,12 +369,13 @@ class TabularSourceTest {
   @CsvSource(
       delimiter = '|',
       value = {
-        "duckdb | HUGEINT | user_id * 1000",
-        "postgres | NUMERIC | user_id * 1.5"
+        "duckdb | HUGEINT | user_id * 1000 | Int(64, true)",
+        "postgres | NUMERIC | user_id * 1.5 | FloatingPoint(DOUBLE)"
       })
-  void eachFetchHoldsAColumnInTheTypeItWasDescribedIn(String database, String type, String value)
-      throws Exception {
-    try (Connection connection = users(database)) {
+  void eachFetchHoldsAColumnInTheTypeItWasDescribedIn(
+      String database, String type, String value, String held) throws Exception {
+    try (Connection connection = users(database);
+        BufferAllocator allocator = new RootAllocator()) {
       try (Statement statement = connection.createStatement()) {
         if (database.equals("duckdb")) statement.execute("SET arrow_lossless_conversion = true");
         statement.execute("ALTER TABLE users ADD COLUMN wide " + type);
@@ -386,6 +387,13 @@ class TabularSourceTest {
           PredictiveQuery.parse(QUERY).materialize(inSource(source), tabular().indices(1L).build());
       assertEquals(1, request.predictRows());
       assertEquals(7, request.contextRows());
+      try (ArrowReader context = request.context().read(allocator);
+          ArrowReader predict = request.predict().read(allocator)) {
+        for (ArrowReader rows : List.of(context, predict)) {
+          assertEquals(
+              held, rows.getVectorSchemaRoot().getSchema().findField("wide").getType().toString());
+        }
+      }
     }
   }
 
