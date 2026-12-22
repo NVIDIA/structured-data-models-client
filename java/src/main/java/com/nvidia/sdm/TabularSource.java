@@ -13,11 +13,13 @@ import com.nvidia.sdm.internal.ReadTables;
 import com.nvidia.sdm.internal.Results;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.util.Text;
 
@@ -51,10 +53,7 @@ final class TabularSource {
           Map.of(),
           null);
     }
-    List<Object> keys =
-        new ArrayList<>(
-            new LinkedHashSet<>(
-                indices != null ? indices : keys(predict, entity(query.text(), schema))));
+    List<Object> keys = indices != null ? indices : keys(predict, entity(query.text(), schema));
     Map<String, Object> call = new LinkedHashMap<>();
     call.put("query", query.text());
     call.put("supplied", predict != null);
@@ -84,9 +83,9 @@ final class TabularSource {
       }
       try (org.apache.arrow.vector.table.Table context = rows(finished, found.get("context"));
           org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
-          org.apache.arrow.vector.table.Table both = scored == null ? null : joined(context, scored)) {
+          org.apache.arrow.vector.table.Table both = scored == null ? null : joined(context, scored, table.primaryKey())) {
         Schema typed = Schema.fromData(Map.of(table.name(), both == null ? context : both));
-        long held = context.getRowCount() + (scored == null ? 0 : scored.getRowCount());
+        long held = (both == null ? context : both).getRowCount();
         return query.inMemory(
             said(table, typed, held), typed.data().get(table.name()), indices, predict, options);
       }
@@ -159,20 +158,42 @@ final class TabularSource {
             ArrowData.allocator());
   }
 
-  /** The rows of {@code first}, then those of {@code second}, which has the same columns. */
+  /**
+   * The rows of {@code first}, then those of {@code second}, which has the same columns, each
+   * {@code key} of {@code second} once: the core answers a key asked twice with its row twice, in
+   * the key's own type, so equal cells are the keys it holds equal.
+   */
   private static org.apache.arrow.vector.table.Table joined(
-      org.apache.arrow.vector.table.Table first, org.apache.arrow.vector.table.Table second) {
+      org.apache.arrow.vector.table.Table first,
+      org.apache.arrow.vector.table.Table second,
+      List<String> key) {
+    List<Integer> once = new ArrayList<>();
+    Set<List<Object>> seen = new HashSet<>();
+    List<FieldVector> cells = new ArrayList<>();
+    try {
+      for (String name : key) cells.add(second.getVectorCopy(name));
+      for (int row = 0; row < second.getRowCount(); row++) {
+        List<Object> held = new ArrayList<>();
+        for (FieldVector cell : cells) {
+          Object value = cell.getObject(row);
+          held.add(value instanceof Text text ? text.toString() : value);
+        }
+        if (seen.add(held)) once.add(row);
+      }
+    } finally {
+      cells.forEach(FieldVector::close);
+    }
     List<FieldVector> vectors = new ArrayList<>();
     try {
-      int rows = Math.toIntExact(first.getRowCount() + second.getRowCount());
+      int rows = Math.toIntExact(first.getRowCount() + once.size());
       for (int at = 0; at < first.getVectorCount(); at++) {
         try (FieldVector head = first.getVectorCopy(at);
             FieldVector tail = second.getVectorCopy(at)) {
           FieldVector whole = head.getField().createVector(ArrowData.allocator());
           vectors.add(whole);
           for (int row = 0; row < head.getValueCount(); row++) whole.copyFromSafe(row, row, head);
-          for (int row = 0; row < tail.getValueCount(); row++) {
-            whole.copyFromSafe(row, head.getValueCount() + row, tail);
+          for (int kept = 0; kept < once.size(); kept++) {
+            whole.copyFromSafe(once.get(kept), head.getValueCount() + kept, tail);
           }
           whole.setValueCount(rows);
         }

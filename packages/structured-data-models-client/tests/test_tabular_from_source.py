@@ -25,6 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -568,13 +569,25 @@ def test_a_float_target_holding_a_nan_is_no_label(
         assert sum(within in text for text in statements) == 2, statements
 
 
-def test_an_index_asked_twice_is_scored_twice() -> None:
+@pytest.mark.parametrize(
+    'indices',
+    [
+        [1, 2, 1],
+        [1, 1.0],
+        [1, '1'],
+        [np.int32(1), np.int64(1)],
+    ],
+    ids=['same', 'int-and-float', 'int-and-text', 'two-numpy-widths'],
+)
+def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
     shop = _duckdb()
     schema = shop.in_source()
-    there = _ask(shop, schema, indices=[1, 2, 1])
-    here = _ask(shop, shop.in_memory(schema), indices=[1, 2, 1])
-    assert list(there.predict.instance_table['id']) == [1, 2, 1]
-    assert _posted(there) == _posted(here)
+    there = _ask(shop, schema, indices=indices)
+    scored = list(there.predict.instance_table['id'])
+    assert scored == [int(index) for index in indices]
+    if '1' not in indices:
+        here = _ask(shop, shop.in_memory(schema), indices=indices)
+        assert _posted(there) == _posted(here)
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:
