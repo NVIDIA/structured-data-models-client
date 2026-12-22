@@ -615,7 +615,7 @@ class TabularSourceTest {
   }
 
   @Test
-  void anIndexAskedTwiceIsScoredTwiceAsItsRowsInMemoryAre() throws Exception {
+  void anIndexAskedTwiceIsScoredTwice() throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       Schema source = inSource(DuckDbSource.of(connection));
