@@ -12,7 +12,6 @@
 //! compare plainly here (a decimal, a time, text against a number), the row
 //! is kept, never left out.
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 
 use arrow_array::cast::AsArray;
@@ -27,45 +26,24 @@ use crate::run::internal;
 
 /// For each row of `rows`, whether every one of `filters` may hold for it.
 pub(crate) fn may_hold(rows: &RecordBatch, filters: &[Filter]) -> Result<Vec<bool>, CoreError> {
-    all(rows, filters, &Cell::new(false))
-}
-
-/// Whether every one of `filters` is checked here for the rows of `rows`,
-/// so the rows that may hold are the rows that do: false where one reads
-/// another table's rows, or compares values that do not compare plainly.
-pub(crate) fn checked(rows: &RecordBatch, filters: &[Filter]) -> Result<bool, CoreError> {
-    let unsure = Cell::new(false);
-    all(rows, filters, &unsure)?;
-    Ok(!unsure.get())
-}
-
-fn all(
-    rows: &RecordBatch,
-    filters: &[Filter],
-    unsure: &Cell<bool>,
-) -> Result<Vec<bool>, CoreError> {
     let mut kept = vec![true; rows.num_rows()];
     for filter in filters {
-        for (kept, holds) in kept.iter_mut().zip(holds(rows, filter, unsure)?) {
+        for (kept, holds) in kept.iter_mut().zip(holds(rows, filter)?) {
             *kept &= holds;
         }
     }
     Ok(kept)
 }
 
-/// For each row, whether `filter` may hold for it, `unsure` set where it
-/// is not checked.
-fn holds(rows: &RecordBatch, filter: &Filter, unsure: &Cell<bool>) -> Result<Vec<bool>, CoreError> {
+/// For each row, whether `filter` may hold for it.
+fn holds(rows: &RecordBatch, filter: &Filter) -> Result<Vec<bool>, CoreError> {
     let n = rows.num_rows();
     Ok(match filter {
         // Not a value filter: the core sends none to the fallback's sample
         // and checks it itself.
         Filter::KeyIn { .. } | Filter::TimeRange { .. } => vec![true; n],
         // Another table's rows are not read here: every row may meet it.
-        Filter::HasRows { .. } => {
-            unsure.set(true);
-            vec![true; n]
-        }
+        Filter::HasRows { .. } => vec![true; n],
         Filter::NotNull { column } => {
             let array = column_of(rows, column)?;
             (0..n).map(|row| array.is_valid(row)).collect()
@@ -75,13 +53,13 @@ fn holds(rows: &RecordBatch, filter: &Filter, unsure: &Cell<bool>) -> Result<Vec
             (0..n).map(|row| array.is_null(row)).collect()
         }
         Filter::Compare { column, op, value } => {
-            compared(column_of(rows, column)?, value, |o| meets(*op, o), unsure)
+            compared(column_of(rows, column)?, value, |o| meets(*op, o))
         }
         Filter::In { column, values } => {
             let array = column_of(rows, column)?;
             let mut kept = vec![false; n];
             for value in values {
-                let equal = compared(array, value, |o| o == Ordering::Equal, unsure);
+                let equal = compared(array, value, |o| o == Ordering::Equal);
                 for (kept, equal) in kept.iter_mut().zip(equal) {
                     *kept |= equal;
                 }
@@ -91,13 +69,13 @@ fn holds(rows: &RecordBatch, filter: &Filter, unsure: &Cell<bool>) -> Result<Vec
         Filter::AnyOf { filters } => {
             let mut kept = vec![false; n];
             for filter in filters {
-                for (kept, holds) in kept.iter_mut().zip(holds(rows, filter, unsure)?) {
+                for (kept, holds) in kept.iter_mut().zip(holds(rows, filter)?) {
                     *kept |= holds;
                 }
             }
             kept
         }
-        Filter::AllOf { filters } => all(rows, filters, unsure)?,
+        Filter::AllOf { filters } => may_hold(rows, filters)?,
     })
 }
 
@@ -120,17 +98,9 @@ fn meets(op: CompareOp, ordering: Ordering) -> bool {
 /// For each row of `array`, whether its value compared with `value`
 /// passes `test`: false for a null, true where the two do not compare
 /// plainly here.
-fn compared(
-    array: &ArrayRef,
-    value: &Scalar,
-    test: impl Fn(Ordering) -> bool,
-    undecided: &Cell<bool>,
-) -> Vec<bool> {
+fn compared(array: &ArrayRef, value: &Scalar, test: impl Fn(Ordering) -> bool) -> Vec<bool> {
     let n = array.len();
-    let unsure = || {
-        undecided.set(true);
-        vec![true; n]
-    };
+    let unsure = || vec![true; n];
     let each = |ordering: &dyn Fn(usize) -> Option<Ordering>| -> Vec<bool> {
         (0..n)
             .map(|row| array.is_valid(row) && ordering(row).is_none_or(&test))
