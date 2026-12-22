@@ -18,6 +18,13 @@ these packages. The three Python distributions share one version.
   Java takes the same schema through `materialize(schema, options)` with `.model(SdmClient.KUMO_TABULAR)`, or with an Arrow table of rows to score.
   [Limits](docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model) gives the rows read, the fixed seed and the differences from `Schema.from_data`.
 
+### Changed
+
+- **A sample or count answered from scans applies every value filter in the core.**
+  For a `Source` of your own whose samples and counts the core answers from its scans, the core now applies every value filter to the rows it scans, the ones the source declares included.
+  A NaN there orders past every number, so it fails `<`, `<=`, `=` and `IN`, where it was kept before.
+  A Kumo Relational draw over such a source can pick different rows for the same seed.
+
 ### Fixed
 
 - **Snowflake samples ignored `random_seed`.**

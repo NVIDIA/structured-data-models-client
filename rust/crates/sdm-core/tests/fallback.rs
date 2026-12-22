@@ -713,6 +713,43 @@ fn a_host_declaring_a_value_filter_gets_it_on_its_scan() {
 }
 
 #[test]
+fn a_sample_draws_no_nan_and_no_row_a_scan_let_past_a_comparison() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user", DataType::Int64, true),
+        Field::new("score", DataType::Float64, true),
+    ]));
+    let nan = f64::NAN;
+    let scores = arrow_array::Float64Array::from(vec![1.0, nan, 2.0, nan, 3.0, 9.0, 4.0, nan]);
+    let users = Int64Array::from((1..=8).collect::<Vec<i64>>());
+    let rows = RecordBatch::try_new(schema, vec![Arc::new(users), Arc::new(scores)]).unwrap();
+    let request = DataRequest::SampleEntities {
+        rows: None,
+        table: "users".into(),
+        key: vec!["user".into()],
+        n: 10,
+        seed: Scalar::UInt64(7),
+        columns: vec!["user".into()],
+        filters: vec![Filter::Compare {
+            column: "score".into(),
+            op: sdm_contract::data::CompareOp::Lt,
+            value: Scalar::Float64(5.0),
+        }],
+        key_dtype: None,
+    };
+    // The scan applies no comparison, whether or not the host declares it.
+    for declared in [false, true] {
+        let mut provider = host(&[], Some(limits(1_000, 1 << 30)));
+        if declared {
+            provider.capabilities.filters = [sdm_contract::data::FilterKind::Compare].into();
+        }
+        let ran = run_with(provider, request.clone(), None, scan_of(rows.clone()));
+        let mut users = int64(&ran.answer.unwrap(), "user");
+        users.sort_unstable();
+        assert_eq!(users, [Some(1), Some(3), Some(5), Some(7)], "{declared}");
+    }
+}
+
+#[test]
 fn rows_past_the_limit_fail_by_name_and_no_scan_moves_more() {
     let ran = run_with(
         host(&[], Some(limits(4, 1 << 30))),
