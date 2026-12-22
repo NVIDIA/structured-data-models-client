@@ -17,7 +17,9 @@ from decimal import (
     InvalidOperation,
     getcontext,
 )
+from ipaddress import IPv4Address, IPv6Address
 from typing import Any
+from uuid import UUID
 
 import numpy as np
 import pandas as pd
@@ -596,11 +598,15 @@ def _frames(tables: list[Any]) -> list[pd.DataFrame]:
 
 def _typed(value: Any) -> tuple[Any, Any] | None:
     r"""A supplied id and the Arrow type that holds it exactly, or None
-    for an id that is neither a number nor text, which is no key."""
+    for an id that is neither a number nor text, which is no key. A UUID
+    or an IP address is the text of it, which a source hands its key
+    over as."""
     import pyarrow as pa
 
     if isinstance(value, np.generic):
         value = value.item()
+    if isinstance(value, (UUID, IPv4Address, IPv6Address)):
+        value = str(value)
     if isinstance(value, str):
         return value, pa.string()
     if isinstance(value, float):
@@ -640,7 +646,8 @@ def _supplied(ids: Iterable[Any]) -> Any:
     ``uint64`` or a ``decimal256`` as it fits, a decimal as a
     ``decimal256`` of its own scale, and a number past 76 digits as the
     double it is exactly, or left out when it is none. A boolean is the
-    whole number Python compares it as."""
+    whole number Python compares it as, and a UUID or an IP address is
+    the text of it."""
     import pyarrow as pa
 
     values = list(ids)

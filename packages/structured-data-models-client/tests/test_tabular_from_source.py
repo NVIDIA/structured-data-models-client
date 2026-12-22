@@ -805,6 +805,29 @@ def test_a_supplied_number_is_the_key_a_source_hands_over_as_text(
 
 
 @pytest.mark.parametrize(
+    ('kind', 'value'),
+    [
+        ('uuid', 'gen_random_uuid()'),
+        ('inet', "('10.0.0.' || (100 + id))::inet"),
+    ],
+    ids=['uuid', 'inet'],
+)
+def test_an_id_the_driver_reads_as_an_object_is_the_text_of_its_key(
+    request: pytest.FixtureRequest, kind: str, value: str
+) -> None:
+    shop = _postgres(request, _duck(USERS))
+    connection = shop.source._connection
+    connection.execute(f'ALTER TABLE users ADD COLUMN uid {kind}')
+    connection.execute(f'UPDATE users SET uid = {value}')
+    shop = dataclasses.replace(shop, key='uid')
+    schema = shop.in_source()
+    rows = shop.rows()
+    frame = rows[rows['id'].isin([1, 2, 3])].drop(columns=['label'])
+    there = _kept(shop, schema, predict=frame)
+    assert there == _kept(shop, shop.in_memory(schema), predict=frame)
+
+
+@pytest.mark.parametrize(
     'indices',
     [
         [Decimal('2.5'), -10, 1, Decimal('3.50')],
