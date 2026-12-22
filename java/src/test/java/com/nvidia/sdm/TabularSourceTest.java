@@ -393,13 +393,12 @@ class TabularSourceTest {
   @CsvSource(
       delimiter = '|',
       value = {
-        "no-index | |",
-        "an-id-of-text | | SELECT 'new' AS user_id, 'US' AS country",
-        "a-fraction | | SELECT 1.5::DOUBLE AS user_id, 'US' AS country",
-        "a-whole-float | | SELECT 1.0::DOUBLE AS user_id, 'US' AS country"
+        "no-index |",
+        "an-id-of-text | SELECT 'new' AS user_id, 'US' AS country",
+        "a-fraction | SELECT 1.5::DOUBLE AS user_id, 'US' AS country",
+        "a-whole-float | SELECT 1.0::DOUBLE AS user_id, 'US' AS country"
       })
-  void whatTheRowsInMemoryScoreIsScoredTheSame(String name, String keys, String scoring)
-      throws Exception {
+  void whatTheRowsInMemoryScoreIsScoredTheSame(String name, String scoring) throws Exception {
     List<Long> indices = scoring == null ? List.of() : null;
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
