@@ -51,7 +51,8 @@ The internal protocol lets Rust request host I/O without embedding Python or Jav
 
 A request is prepared for one model and must be sent to that model.
 Tabular uses a single table; Relational supports linked tables and relational queries.
-For a Tabular table stored externally, read it into supported in-memory input first; source-backed schema sampling belongs to Relational.
+A single table stored externally can be asked of Tabular where it is, see [one table in its source](../reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model).
+Other source-backed schema sampling belongs to Relational.
 Session support also depends on the deployment; a transport that cannot serve sessions reports `SESSIONS_UNSUPPORTED`.
 See the [quickstart](../get-started/quickstart.md), [prediction output](../reference/prediction-output.md) and [public API contract](../reference/stability.md) for user-facing details.
 
