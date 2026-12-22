@@ -551,6 +551,22 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
                 .cloned()
                 .collect();
             let scanned = held.scan(table, unique(&columns), sent, None).await?;
+            // A count is of the rows the filters keep, not of those they
+            // may keep: a filter the provider was not sent has to be one
+            // that is checked here.
+            let unsent: Vec<Filter> = kept
+                .iter()
+                .filter(|f| !f.taken_by(declared))
+                .cloned()
+                .collect();
+            if !crate::value_filter::checked(&scanned.batch, &unsent)? {
+                return Err(refused(
+                    request,
+                    "filters",
+                    "the in-memory fallback does not check one of these filters",
+                )
+                .into());
+            }
             let counted = if kept.is_empty() {
                 scanned.batch.num_rows()
             } else {

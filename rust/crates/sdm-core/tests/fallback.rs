@@ -577,6 +577,24 @@ fn a_count_reads_the_rows_its_filters_keep() {
     assert_eq!(columns, &["at"]);
 }
 
+#[test]
+fn a_count_by_a_filter_the_fallback_does_not_check_is_refused() {
+    let ran = fallback(
+        DataRequest::CountRows {
+            table: "events".into(),
+            filters: vec![Filter::HasRows {
+                column: "user".into(),
+                table: "events".into(),
+                key: "user".into(),
+                filters: vec![],
+                at_least: 1,
+            }],
+        },
+        None,
+    );
+    assert!(ran.answer.is_err());
+}
+
 fn sample(n: u64, seed: u64) -> DataRequest {
     DataRequest::SampleEntities {
         rows: None,
