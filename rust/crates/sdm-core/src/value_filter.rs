@@ -256,13 +256,26 @@ mod tests {
     }
 
     #[test]
-    fn a_nan_is_kept_since_it_orders_with_nothing() {
-        let kept = may_hold(
-            &rows(),
-            &[compare("score", CompareOp::Gt, Scalar::Float64(1.0))],
-        )
-        .unwrap();
-        assert_eq!(kept, [true, true, false, false]);
+    fn a_nan_holds_only_where_a_value_past_every_number_does() {
+        for (op, kept) in [
+            (CompareOp::Gt, [true, true, false, false]),
+            (CompareOp::Ge, [true, true, false, false]),
+            (CompareOp::Ne, [true, true, false, true]),
+            (CompareOp::Lt, [false, false, false, true]),
+            (CompareOp::Le, [false, false, false, true]),
+            (CompareOp::Eq, [false, false, false, false]),
+        ] {
+            let filter = compare("score", op, Scalar::Float64(1.0));
+            assert_eq!(may_hold(&rows(), &[filter]).unwrap(), kept, "{op:?}");
+        }
+        let among = Filter::In {
+            column: "score".into(),
+            values: vec![Scalar::Float64(1.5), Scalar::Float64(0.0)],
+        };
+        assert_eq!(
+            may_hold(&rows(), &[among]).unwrap(),
+            [true, false, false, true]
+        );
     }
 
     #[test]
