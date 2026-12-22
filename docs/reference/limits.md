@@ -90,7 +90,7 @@ On Databricks the rows kept are the first the sample returns, as on the relation
 
 The request is the one the same rows give through `Schema.from_data`, with these differences:
 
-- The context is in key order. `Schema.from_data` keeps the frame's order.
+- The context is in key order, a number by its value. Rows that share a key or have none are ordered by their other columns, so the order does not depend on how the source returned them. `Schema.from_data` keeps the frame's order.
 - A reduced context holds the rows the source drew, not the rows a draw over the frame would pick.
 - `indices` are cast to the key's type, as on the relational route, so `'1'` names the key `1`. In memory `'1'` is not in an integer column.
 - A key that more than one row holds cannot be scored, with `indices` or with a frame that carries the key. The message says to build the schema with `Schema.from_data`. In memory every row holding the key is scored.
@@ -105,7 +105,7 @@ A semantic model declares no key, so set the table's primary key first.
 A schema of several of its tables is refused, because the tabular model reads one table. The message names both ways out, the relational model or one table kept.
 This is tested on the Databricks metric view stand-ins. A Snowflake semantic view takes the same path in the core and has no test of its own here.
 
-Java gathers the same rows through the same three requests and then asks them as `Schema.fromData` asks rows in memory.
+Java gathers the same rows through the same three requests and scores the rows the lookup returns, one for each index in the order asked, as Python does.
 Its refusals are the Java in-memory route's words, a table of rows to score must carry the key column, `numContextSamples` is taken with that table, and it does not warn when the default size reduces the context.
 
 ## Aggregation windows open after the anchor and close on their last day

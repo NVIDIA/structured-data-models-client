@@ -229,14 +229,20 @@ fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Fi
     Ok(filters)
 }
 
-/// Each row of `batch` as the row format orders `names`' columns: a number
-/// by its value whatever type holds it, a missing value first.
-fn ordered(batch: &RecordBatch, names: &[String]) -> Result<arrow_row::Rows, CoreError> {
+/// Each row of `batch` as the row format orders it by `key`, then by each
+/// other of `names`' columns the format orders: a number by its value
+/// whatever type holds it, a missing value first. Rows sharing a key, or
+/// lacking one, are so in one order however the source returned them.
+fn ordered(batch: &RecordBatch, key: &str, names: &[String]) -> Result<arrow_row::Rows, CoreError> {
     let unordered = |_| refused("the rows of the context do not order by their key");
-    let columns = names
-        .iter()
-        .map(|name| named(batch, name).map(Arc::clone))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut columns = vec![Arc::clone(named(batch, key)?)];
+    for name in names.iter().filter(|name| name.as_str() != key) {
+        let column = named(batch, name)?;
+        let field = arrow_row::SortField::new(column.data_type().clone());
+        if arrow_row::RowConverter::supports_fields(&[field]) {
+            columns.push(Arc::clone(column));
+        }
+    }
     let fields = columns
         .iter()
         .map(|column| arrow_row::SortField::new(column.data_type().clone()))
@@ -432,7 +438,7 @@ async fn gather(
     }
     let wanted = decision.wanted.min(population);
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let order = ordered(&drawn, std::slice::from_ref(&key))?;
+    let order = ordered(&drawn, &key, &columns)?;
     let order: Vec<_> = order.iter().collect();
     let context = take_batch(
         &drawn,

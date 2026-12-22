@@ -649,6 +649,46 @@ def test_the_context_is_in_the_order_of_its_keys_values(key: str) -> None:
     assert keys == sorted(keys)
 
 
+class _Turned(SqlSource):
+    r"""A source that hands a sample over in the reverse of its order
+    when ``turned``."""
+
+    turned = False
+
+    def answer(self, request: Any, expected: pa.Schema | None) -> pa.Table:
+        answered = super().answer(request, expected)
+        if self.turned and isinstance(request, p.SampleEntities):
+            return answered.take(list(range(answered.num_rows - 1, -1, -1)))
+        return answered
+
+
+def test_rows_sharing_a_key_are_cut_the_same_however_the_source_orders_them() -> (
+    None
+):
+    duck = _duck(
+        'CREATE TABLE users AS SELECT CASE WHEN i = 4 THEN 1 ELSE 7 END '
+        'AS id, i AS age, i % 2 AS label FROM range(5) t(i)'
+    )
+    engine = Engine(
+        query=lambda sql: duck.sql(sql).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    source = _Turned(engine, optional=_ANSWERED)
+    shop = Shop(
+        source, lambda: read_table(duck, table='users'), check_keys=False
+    )
+    shop.task = 'regression'
+    schema = shop.in_source()
+    contexts = []
+    for source.turned in (False, True):
+        asked = _ask(shop, schema, indices=[1], num_context_samples=3)
+        contexts.append(asked.context.instance_table['age'].tolist())
+    assert len(contexts[0]) == 3
+    assert contexts[0] == contexts[1]
+
+
 def _hugeint(*after: str) -> Shop:
     r"""A HUGEINT the driver hands over as a decimal, whatever it holds."""
     return _duckdb(
