@@ -1274,11 +1274,11 @@ def test_the_default_context_size_is_said_when_it_reduces(
         'CREATE TABLE users AS SELECT i AS id, i % 7 AS age, i % 2 AS label '
         'FROM range(12000) t(i)'
     )
-    with pytest.warns(Warning) as said:
+    with pytest.warns(SDMWarning) as said:
         there = PredictiveQuery(shop.query, shop.in_source()).materialize(
             indices=[1], model=KumoTabular(), task='classification'
         )
-    assert [str(w.message) for w in said] == [
+    assert [str(w.message) for w in said if w.category is SDMWarning] == [
         'users has 11,999 rows that could be context, so 10,000, the '
         'default, were sampled. Pass num_context_samples to choose how '
         'many, or select the rows yourself.'
