@@ -14,7 +14,7 @@ these packages. The three Python distributions share one version.
   The rows to score are looked up by key, and the source filters out rows without a target and reduces the context itself, so the table is not read whole.
   It works over DuckDB, SQLite, PostgreSQL and Lakebase, Databricks, Snowflake and a `Source` of your own.
   A `Source` of your own that declares no `Compare` filter is the exception. When a float target among the rows it draws holds a NaN, every row with a non-null target is read.
-  A float target holding a NaN counts as no target, as it does in memory.
+  A float target holding a NaN counts as no target. Python treats rows in memory the same way, and Java's in-memory route takes a NaN as a label.
   One table of a semantic model is read the same way, through the model's filter. A schema of several of its tables is refused with the ways out.
   Java takes the same schema through `materialize(schema, options)` with `.model(SdmClient.KUMO_TABULAR)`, or with an Arrow table of rows to score.
   [Limits](docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model) gives the rows read, the fixed seed and the differences from `Schema.from_data`.
