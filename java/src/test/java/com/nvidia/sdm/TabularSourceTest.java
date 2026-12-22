@@ -681,8 +681,12 @@ class TabularSourceTest {
     }
   }
 
-  @Test
-  void aKeySeveralRowsHoldIsNotScoredAndTheWayOutWorks() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"indices", "table"})
+  void aKeySeveralRowsHoldIsNotScoredAndTheWayOutWorks(String form) throws Exception {
+    List<Long> indices = form.equals("indices") ? List.of(1L, 2L) : null;
+    String scoring =
+        indices != null ? null : "SELECT 1 AS user_id, 'US' AS country UNION ALL SELECT 2, 'DE'";
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       try (Statement statement = connection.createStatement()) {
@@ -692,7 +696,7 @@ class TabularSourceTest {
       StructuredDataException refused =
           assertThrows(
               StructuredDataException.class,
-              () -> asked(source, List.of(1L, 2L), null, connection, allocator));
+              () -> asked(source, indices, scoring, connection, allocator));
       assertEquals("INVALID_REQUEST", refused.code());
       assertTrue(
           refused.getMessage().startsWith("1 of the rows to score have a key that more than one"
@@ -712,7 +716,7 @@ class TabularSourceTest {
                   .primaryKey("users", "user_id")
                   .checkKeys(false)
                   .build());
-      assertEquals(2, asked(kept, List.of(1L, 2L), null, connection, allocator).predictRows());
+      assertEquals(2, asked(kept, indices, scoring, connection, allocator).predictRows());
     }
   }
 
