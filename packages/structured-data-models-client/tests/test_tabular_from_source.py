@@ -52,7 +52,25 @@ from sdm_client import provider as p
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'tests' / 'compatibility' / 'fixtures'
 
-_driver = databricks_stub._driver
+
+@pytest.fixture(autouse=True)
+def _driver(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    r"""The Databricks driver's stand-ins, but for a live test, which
+    connects through the driver as it is installed."""
+    if request.node.get_closest_marker('live_warehouse') is None:
+        yield from databricks_stub._driver.__wrapped__(monkeypatch)
+    else:
+        yield
+
+
+@pytest.mark.live_warehouse
+def test_a_live_test_reads_the_databricks_driver_as_it_is_installed() -> None:
+    assert 'Warehouse' not in str(
+        getattr(sys.modules.get('databricks.sql.client'), 'Connection', '')
+    )
+
 
 USERS = (
     'CREATE TABLE users AS SELECT i AS id, 20 + i % 50 AS age, '
