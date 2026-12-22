@@ -528,11 +528,22 @@ async fn answered(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<Arrow
             if columns.is_empty() {
                 columns.push(first_column(held, table).await?);
             }
-            let scanned = held
-                .scan(table, unique(&columns), filters.clone(), None)
-                .await?;
+            // As for a sample: the value filters the provider declares go
+            // with the scan, and the rest are applied here.
+            let declared = &held.asker.capabilities()?.filters;
+            let (sent, kept): (Vec<Filter>, Vec<Filter>) =
+                filters.iter().cloned().partition(|f| f.taken_by(declared));
+            let scanned = held.scan(table, unique(&columns), sent, None).await?;
+            let counted = if kept.is_empty() {
+                scanned.batch.num_rows()
+            } else {
+                crate::value_filter::may_hold(&scanned.batch, &kept)?
+                    .into_iter()
+                    .filter(|&holds| holds)
+                    .count()
+            };
             let mut out = Out::default();
-            out.push_count("rows", scanned.batch.num_rows());
+            out.push_count("rows", counted);
             held.finish(out)
         }
         DataRequest::Describe { .. } | DataRequest::Scan { .. } => {

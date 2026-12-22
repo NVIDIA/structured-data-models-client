@@ -201,7 +201,8 @@ fn labels(target: &ArrayRef) -> Vec<bool> {
 /// The filters a row holding a label meets: its target is held and, for a
 /// float, is within the finite doubles, which leaves a NaN out in every
 /// dialect, where it orders past every number or with none. A provider
-/// that takes no comparison is sent none, and the draw is checked here.
+/// that declares no comparison is sent none, since a value filter reaches
+/// a source only where it declares the kind, and the draw is checked here.
 fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Filter>, CoreError> {
     let mut filters = vec![Filter::NotNull {
         column: target.to_owned(),
@@ -209,13 +210,10 @@ fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Fi
     let float = table
         .column(target)
         .is_some_and(|column| column.received.to_arrow().is_floating());
-    let capabilities = asker.capabilities()?;
-    let compared = !capabilities
-        .optional
-        .contains(&OptionalRequest::SampleEntities)
-        || capabilities
-            .filters
-            .contains(&sdm_contract::data::FilterKind::Compare);
+    let compared = asker
+        .capabilities()?
+        .filters
+        .contains(&sdm_contract::data::FilterKind::Compare);
     if float && compared {
         for (op, value) in [
             (sdm_contract::data::CompareOp::Ge, f64::MIN),
@@ -258,6 +256,52 @@ fn attached(asker: &Asker, batch: RecordBatch) -> Result<AttachmentId, CoreError
         batch.schema(),
         vec![batch],
     )))
+}
+
+/// `n` rows of `table` meeting `filters`, by the seeded draw, each column
+/// in the type it was described in. A provider sizing its sample by the
+/// `known` row count is asked again while the draw comes back short.
+async fn draw(
+    asker: &Asker,
+    table: &Table,
+    key: &str,
+    columns: &[String],
+    filters: &[Filter],
+    n: u64,
+    known: u64,
+) -> Result<RecordBatch, CoreError> {
+    let mut rows = asker.capabilities()?.sample_rows.then_some(known.max(1));
+    let mut redraws = 0;
+    let drawn = loop {
+        let answer = one_batch(
+            &ask(
+                asker,
+                DataRequest::SampleEntities {
+                    table: table.source.clone(),
+                    key: vec![key.to_owned()],
+                    n,
+                    seed: seed_scalar(&Seed::from(DEFAULT_SEED))?,
+                    columns: columns.to_vec(),
+                    filters: filters.to_vec(),
+                    key_dtype: asker
+                        .samples_by_key_dtype()
+                        .then(|| table.column(key).map(|c| c.dtype))
+                        .flatten(),
+                    rows,
+                },
+            )
+            .await?,
+        )?;
+        let short = (answer.num_rows() as u64) < n.min(known);
+        match rows {
+            Some(sizing) if short && redraws < REDRAWS => {
+                rows = Some((sizing / 4).max(1));
+                redraws += 1;
+            }
+            _ => break answer,
+        }
+    };
+    Ok(big_integers(table, drawn)?.0)
 }
 
 async fn gather(
@@ -340,51 +384,36 @@ async fn gather(
         )
         .await?,
     )?;
-    let population = usize::try_from(known.saturating_sub(labelled))
-        .map_err(|_| refused("the table holds more rows than this platform counts"))?;
-    let decision = sdm_engine::tabular::context_decision(
-        population,
-        requested,
-        sdm_request::predict::CONTEXT_ROWS_DEFAULT,
-    )
-    .map_err(|_| refused("context sample count is invalid"))?;
-    let wanted = decision.wanted.min(population);
-    let n = (wanted as u64).saturating_add(labelled).max(1);
-    let sized = asker.capabilities()?.sample_rows;
-    let mut rows = sized.then_some(known.max(1));
-    let mut redraws = 0;
-    let drawn = loop {
-        let answer = one_batch(
-            &ask(
-                asker,
-                DataRequest::SampleEntities {
-                    table: table.source.clone(),
-                    key: vec![key.clone()],
-                    n,
-                    seed: seed_scalar(&Seed::from(DEFAULT_SEED))?,
-                    columns: columns.clone(),
-                    filters: filters.clone(),
-                    key_dtype: asker
-                        .samples_by_key_dtype()
-                        .then(|| table.column(&key).map(|c| c.dtype))
-                        .flatten(),
-                    rows,
-                },
-            )
-            .await?,
-        )?;
-        let short = (answer.num_rows() as u64) < n.min(known);
-        match rows {
-            Some(sizing) if short && redraws < REDRAWS => {
-                rows = Some((sizing / 4).max(1));
-                redraws += 1;
-            }
-            _ => break answer,
-        }
+    let decided = |population: usize| {
+        sdm_engine::tabular::context_decision(
+            population,
+            requested,
+            sdm_request::predict::CONTEXT_ROWS_DEFAULT,
+        )
+        .map_err(|_| refused("context sample count is invalid"))
     };
-    let (drawn, _) = big_integers(&table, drawn)?;
+    let mut population = usize::try_from(known.saturating_sub(labelled))
+        .map_err(|_| refused("the table holds more rows than this platform counts"))?;
+    let mut decision = decided(population)?;
+    let n = (decision.wanted.min(population) as u64)
+        .saturating_add(labelled)
+        .max(1);
+    let mut drawn = draw(asker, &table, &key, &columns, &filters, n, known).await?;
+    let mut held = labels(named(&drawn, &target)?);
+    if held.contains(&false) {
+        // The source counted rows holding no label, having applied no
+        // comparison: every row it counted is read, and those holding a
+        // label are counted here.
+        if n < known {
+            drawn = draw(asker, &table, &key, &columns, &filters, known, known).await?;
+            held = labels(named(&drawn, &target)?);
+        }
+        let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+        population = kept_rows(&keys, &held, &scored_keys, usize::MAX)?.len();
+        decision = decided(population)?;
+    }
+    let wanted = decision.wanted.min(population);
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let held = labels(named(&drawn, &target)?);
     let context = take_batch(&drawn, &kept_rows(&keys, &held, &scored_keys, wanted)?)?;
     Ok(TabularSourceRows::Rows {
         context: attached(asker, projected(&context, &columns)?)?,

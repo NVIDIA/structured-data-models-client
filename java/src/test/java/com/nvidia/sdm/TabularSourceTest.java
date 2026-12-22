@@ -468,4 +468,17 @@ class TabularSourceTest {
     assertEquals(1, request.predictRows());
   }
 
+  @Test
+  void aSourceOfScansIsSentNoComparisonItDidNotDeclare() {
+    Schema schema =
+        Schema.fromSource(
+            new InMemoryProviderExampleTest.InMemorySource(),
+            FromSourceOptions.builder().table("orders").primaryKey("orders", "order_id").build());
+    Request request =
+        PredictiveQuery.parse("PREDICT orders.amount FOR EACH orders.order_id")
+            .materialize(schema, tabular().indices(1L).numContextSamples(5).build());
+    assertEquals(5, request.contextRows());
+    assertEquals(1, request.predictRows());
+  }
+
 }
