@@ -577,6 +577,44 @@ fn a_count_reads_the_rows_its_filters_keep() {
     assert_eq!(columns, &["at"]);
 }
 
+#[test]
+fn a_count_applies_the_value_filters_where_the_host_applies_none() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "score",
+        DataType::Float64,
+        true,
+    )]));
+    let scores = arrow_array::Float64Array::from(vec![Some(1.5), Some(f64::NAN), None, Some(0.0)]);
+    let rows = RecordBatch::try_new(schema, vec![Arc::new(scores)]).unwrap();
+    let finite = |op, value| Filter::Compare {
+        column: "score".into(),
+        op,
+        value: Scalar::Float64(value),
+    };
+    let ran = run_with(
+        host(&[], Some(limits(1_000, 1 << 30))),
+        DataRequest::CountRows {
+            table: "events".into(),
+            filters: vec![
+                Filter::NotNull {
+                    column: "score".into(),
+                },
+                finite(sdm_contract::data::CompareOp::Ge, f64::MIN),
+                finite(sdm_contract::data::CompareOp::Le, f64::MAX),
+            ],
+        },
+        None,
+        scan_of(rows),
+    );
+    // Neither the NaN nor the null is counted.
+    assert_eq!(int64(&ran.answer.unwrap(), "rows"), [Some(2)]);
+    // The host declares no value filter: its scan carries none.
+    let [DataRequest::Scan { filters, .. }] = ran.asked.as_slice() else {
+        panic!("{:?}", ran.asked)
+    };
+    assert!(filters.iter().all(|f| f.kind().is_none()), "{filters:?}");
+}
+
 fn sample(n: u64, seed: u64) -> DataRequest {
     DataRequest::SampleEntities {
         rows: None,
