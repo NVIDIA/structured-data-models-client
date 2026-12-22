@@ -376,6 +376,27 @@ class TabularSourceTest {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "an-id-of-text | | SELECT 'new' AS user_id, 'US' AS country",
+        "digits-as-text | | SELECT '1' AS user_id, 'US' AS country",
+        "a-fraction | | SELECT 1.5::DOUBLE AS user_id, 'US' AS country",
+        "a-whole-float | | SELECT 1.0::DOUBLE AS user_id, 'US' AS country"
+      })
+  void whatTheRowsInMemoryScoreIsScoredTheSame(String name, String keys, String scoring)
+      throws Exception {
+    List<Long> indices = null;
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      String memory =
+          outcome(inMemory(connection, source, allocator), indices, scoring, connection, allocator);
+      assertEquals(memory, outcome(source, indices, scoring, connection, allocator), name);
+    }
+  }
+
   @Test
   void aFloatTargetHoldingANanIsNoLabel() throws Exception {
     try (Connection connection = users("duckdb")) {

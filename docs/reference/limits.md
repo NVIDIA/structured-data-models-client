@@ -93,6 +93,7 @@ The request is the one the same rows give through `Schema.from_data`, with these
 - The context is in key order, a number by its value. Rows that share a key or have none are ordered by their other columns, so the order does not depend on how the source returned them. `Schema.from_data` keeps the frame's order.
 - A reduced context holds the rows the source drew, not the rows a draw over the frame would pick.
 - `indices` are cast to the key's type, as on the relational route, so `'1'` names the key `1`. In memory `'1'` is not in an integer column.
+- The ids of a `predict=<frame>` are not cast. They only leave a row out of the context, and they are compared as in memory: text is never a number, and an id the key's type cannot hold leaves nothing out and is not refused.
 - A key that more than one row holds cannot be scored, with `indices` or with a frame that carries the key. The message says to build the schema with `Schema.from_data`. In memory every row holding the key is scored.
 - A context row whose key is missing or repeated is a row like any other. It is counted, it can be drawn, and it is never left out as scored. Such rows reach this route only when the schema was built with `check_keys=False` or the key repeats in at most 1% of rows.
 - `request.schema` describes the gathered rows and says what your schema says each column means. It is not a copy of your schema.

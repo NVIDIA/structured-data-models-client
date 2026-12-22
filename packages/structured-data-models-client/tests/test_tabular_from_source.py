@@ -629,6 +629,22 @@ def test_whatever_a_source_declares_the_context_is_of_labelled_rows(
 
 
 @pytest.mark.parametrize(
+    'ids',
+    [['new', 'x', 'y'], ['1', '2', '5'], [1.5, 2.5, 5.5], [1.0, 2.0, 5.0]],
+    ids=['text', 'text-digits', 'fractions', 'whole-floats'],
+)
+def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
+    ids: list[Any],
+) -> None:
+    shop = _duckdb()
+    schema = shop.in_source()
+    frame = shop.frame().assign(id=ids)
+    there = _ask(shop, schema, predict=frame)
+    here = _ask(shop, shop.in_memory(schema), predict=frame)
+    assert _posted(there) == _posted(here)
+
+
+@pytest.mark.parametrize(
     'indices',
     [
         [1, 2, 1],

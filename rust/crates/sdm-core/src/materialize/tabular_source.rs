@@ -114,6 +114,45 @@ fn asked_keys(data: &ArrowData, key: &DataType) -> Result<ArrayRef, CoreError> {
     keys::cast(batch.column(0), key)
 }
 
+/// The ids of supplied rows that can be the key's, cast to its type, and
+/// the position each was supplied at. A supplied id only leaves the row
+/// holding it out of the context, as the rows in memory compare it: text
+/// is no number's spelling, and a number the key's type does not hold, or
+/// no id, names no row. None where no id can be the key's.
+fn supplied_keys(
+    data: &ArrowData,
+    key: &DataType,
+) -> Result<Option<(ArrayRef, Vec<usize>)>, CoreError> {
+    let batch = one_batch(data)?;
+    if batch.num_columns() != 1 {
+        return Err(internal("the scored keys are not one column"));
+    }
+    let ids = batch.column(0);
+    let text = |held: &DataType| {
+        matches!(
+            held,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    };
+    if text(ids.data_type()) != text(key) {
+        return Ok(None);
+    }
+    let (mut cast, mut positions) = (Vec::new(), Vec::new());
+    for row in (0..ids.len()).filter(|&row| ids.is_valid(row)) {
+        if let Ok(one) = keys::cast(&ids.slice(row, 1), key) {
+            cast.push(one);
+            positions.push(row);
+        }
+    }
+    if cast.is_empty() {
+        return Ok(None);
+    }
+    let cast: Vec<&dyn Array> = cast.iter().map(|one| one.as_ref()).collect();
+    arrow_select::concat::concat(&cast)
+        .map(|keys| Some((keys, positions)))
+        .map_err(|_| internal("the supplied keys do not make one column"))
+}
+
 /// What the lookup of the scored keys found.
 struct Looked {
     /// Each row's position among the keys asked for.
@@ -348,11 +387,16 @@ async fn gather(
         .received
         .to_arrow();
     let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-    let asked = scored
-        .as_ref()
-        .map(|data| asked_keys(data, &key_type))
-        .transpose()?
-        .filter(|keys| !keys.is_empty());
+    let supplied = match &scored {
+        Some(data) if call.supplied => supplied_keys(data, &key_type)?,
+        _ => None,
+    };
+    let asked = match (&supplied, &scored) {
+        (Some((keys, _)), _) => Some(Arc::clone(keys)),
+        (None, Some(data)) if !call.supplied => Some(asked_keys(data, &key_type)?),
+        _ => None,
+    }
+    .filter(|keys| !keys.is_empty());
     let looked = match &asked {
         Some(asked) => {
             let read = if call.supplied {
@@ -379,9 +423,15 @@ async fn gather(
             }
         }
         if !looked.repeated.is_empty() {
-            return Ok(TabularSourceRows::Repeated {
-                positions: looked.repeated,
-            });
+            let positions = match &supplied {
+                Some((_, at)) => looked
+                    .repeated
+                    .iter()
+                    .map(|&row| at[row as usize] as u64)
+                    .collect(),
+                None => looked.repeated,
+            };
+            return Ok(TabularSourceRows::Repeated { positions });
         }
         let found = crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?;
         let known = labels(named(&looked.rows, &target)?);
