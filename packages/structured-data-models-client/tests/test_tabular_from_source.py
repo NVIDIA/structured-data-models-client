@@ -1288,9 +1288,7 @@ def test_a_semantic_model_of_one_table_is_read_through_its_filter(
     assert set(context['line_id']) <= set(metric_view._KEPT['line_id']) - {2, 3}
 
 
-def test_the_default_context_size_is_said_when_it_reduces(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_default_context_size_is_said_when_it_reduces() -> None:
     shop = _duckdb(
         'CREATE TABLE users AS SELECT i AS id, i % 7 AS age, i % 2 AS label '
         'FROM range(12000) t(i)'
