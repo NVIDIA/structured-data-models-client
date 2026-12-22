@@ -380,6 +380,7 @@ class TabularSourceTest {
   @CsvSource(
       delimiter = '|',
       value = {
+        "no-index | |",
         "an-id-of-text | | SELECT 'new' AS user_id, 'US' AS country",
         "digits-as-text | | SELECT '1' AS user_id, 'US' AS country",
         "a-fraction | | SELECT 1.5::DOUBLE AS user_id, 'US' AS country",
@@ -387,7 +388,7 @@ class TabularSourceTest {
       })
   void whatTheRowsInMemoryScoreIsScoredTheSame(String name, String keys, String scoring)
       throws Exception {
-    List<Long> indices = null;
+    List<Long> indices = scoring == null ? List.of() : null;
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       Schema source = inSource(DuckDbSource.of(connection));

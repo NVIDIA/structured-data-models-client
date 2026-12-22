@@ -83,7 +83,12 @@ final class TabularSource {
       try (org.apache.arrow.vector.table.Table context = rows(finished, found.get("context"));
           org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
           org.apache.arrow.vector.table.Table asked =
-              scored == null ? null : without(scored, column(query.text(), schema, "target"))) {
+              predict != null
+                  ? null
+                  : without(
+                      scored == null ? context : scored,
+                      scored == null ? 0 : Math.toIntExact(scored.getRowCount()),
+                      column(query.text(), schema, "target"))) {
         Schema typed = Schema.fromData(Map.of(table.name(), context));
         return query.inMemory(
             said(table, typed, context.getRowCount()),
@@ -165,19 +170,22 @@ final class TabularSource {
   }
 
   /**
-   * The rows the core looked up, one for each index asked, in the order asked, without {@code
-   * target}: the rows to score, as a caller's own table of them is.
+   * The first {@code count} of the rows the core looked up, one for each index asked, in the order
+   * asked, without {@code target}: the rows to score, as a caller's own table of them is. No index
+   * asked is no row of the context's columns.
    */
   private static org.apache.arrow.vector.table.Table without(
-      org.apache.arrow.vector.table.Table rows, String target) {
+      org.apache.arrow.vector.table.Table rows, int count, String target) {
     List<FieldVector> vectors = new ArrayList<>();
     try {
       for (int at = 0; at < rows.getVectorCount(); at++) {
         if (!rows.getSchema().getFields().get(at).getName().equals(target)) {
-          vectors.add(rows.getVectorCopy(at));
+          FieldVector kept = rows.getVectorCopy(at);
+          kept.setValueCount(count);
+          vectors.add(kept);
         }
       }
-      return new org.apache.arrow.vector.table.Table(vectors, Math.toIntExact(rows.getRowCount()));
+      return new org.apache.arrow.vector.table.Table(vectors, count);
     } finally {
       vectors.forEach(FieldVector::close);
     }
