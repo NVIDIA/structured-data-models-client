@@ -609,9 +609,16 @@ def test_a_float_target_holding_a_nan_is_no_label(
         [1, 2, 1],
         [1, 1.0],
         [1, '1'],
+        [1, '01'],
         [np.int32(1), np.int64(1)],
     ],
-    ids=['same', 'int-and-float', 'int-and-text', 'two-numpy-widths'],
+    ids=[
+        'same',
+        'int-and-float',
+        'int-and-text',
+        'int-and-another-spelling',
+        'two-numpy-widths',
+    ],
 )
 def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
     shop = _duckdb()
@@ -619,7 +626,7 @@ def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
     there = _ask(shop, schema, indices=indices)
     scored = list(there.predict.instance_table['id'])
     assert scored == [int(index) for index in indices]
-    if '1' not in indices:
+    if not any(isinstance(index, str) for index in indices):
         here = _ask(shop, shop.in_memory(schema), indices=indices)
         assert _posted(there) == _posted(here)
 

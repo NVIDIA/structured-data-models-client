@@ -403,7 +403,8 @@ class TabularSourceTest {
       assertTrue(memory.endsWith("3 to score"), memory);
       assertEquals(memory, outcome(source, indices, null, connection, allocator));
       for (List<Object> mixed :
-          List.of(List.<Object>of(1L, 1), List.<Object>of(1, (short) 1, 1L))) {
+          List.of(
+              List.<Object>of(1L, 1), List.<Object>of(1, (short) 1, 1L), List.<Object>of(1, "01"))) {
         Request request =
             PredictiveQuery.parse(QUERY).materialize(source, tabular().indices(mixed).build());
         assertEquals(mixed.size(), request.predictRows(), mixed.toString());

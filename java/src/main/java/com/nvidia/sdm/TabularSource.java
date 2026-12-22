@@ -13,13 +13,11 @@ import com.nvidia.sdm.internal.ReadTables;
 import com.nvidia.sdm.internal.Results;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.util.Text;
 
@@ -53,7 +51,8 @@ final class TabularSource {
           Map.of(),
           null);
     }
-    List<Object> keys = indices != null ? indices : keys(predict, entity(query.text(), schema));
+    List<Object> keys =
+        indices != null ? indices : keys(predict, column(query.text(), schema, "entity"));
     Map<String, Object> call = new LinkedHashMap<>();
     call.put("query", query.text());
     call.put("supplied", predict != null);
@@ -83,11 +82,15 @@ final class TabularSource {
       }
       try (org.apache.arrow.vector.table.Table context = rows(finished, found.get("context"));
           org.apache.arrow.vector.table.Table scored = rows(finished, found.get("scored"));
-          org.apache.arrow.vector.table.Table both = scored == null ? null : joined(context, scored, table.primaryKey())) {
-        Schema typed = Schema.fromData(Map.of(table.name(), both == null ? context : both));
-        long held = (both == null ? context : both).getRowCount();
+          org.apache.arrow.vector.table.Table asked =
+              scored == null ? null : without(scored, column(query.text(), schema, "target"))) {
+        Schema typed = Schema.fromData(Map.of(table.name(), context));
         return query.inMemory(
-            said(table, typed, held), typed.data().get(table.name()), indices, predict, options);
+            said(table, typed, context.getRowCount()),
+            typed.data().get(table.name()),
+            null,
+            asked == null ? predict : asked,
+            options);
       }
     } catch (IOException error) {
       throw new StructuredDataException(
@@ -95,8 +98,11 @@ final class TabularSource {
     }
   }
 
-  /** The entity column {@code text} names over {@code schema}, or none when it resolves to none. */
-  private static String entity(String text, Schema schema) {
+  /**
+   * The column {@code text} names over {@code schema} as its {@code role}, the entity or the
+   * target, or none when it resolves to none.
+   */
+  private static String column(String text, Schema schema, String role) {
     Map<String, Object> operation =
         Map.of("op", "validate_query", "query", 1, "schema", 2, "profile", Map.of("name", "TABULAR"));
     try (Host.Finished finished =
@@ -105,8 +111,8 @@ final class TabularSource {
             Map.of(1, Host.attachment(text), 2, Host.attachment(schema.queryShape())))) {
       return finished.result().get("query") instanceof Map<?, ?> facts
               && facts.get("columns") instanceof Map<?, ?> columns
-              && columns.get("entity") instanceof Map<?, ?> entity
-          ? (String) entity.get("column")
+              && columns.get(role) instanceof Map<?, ?> named
+          ? (String) named.get("column")
           : null;
     }
   }
@@ -159,46 +165,19 @@ final class TabularSource {
   }
 
   /**
-   * The rows of {@code first}, then those of {@code second}, which has the same columns, each
-   * {@code key} of {@code second} once: the core answers a key asked twice with its row twice, in
-   * the key's own type, so equal cells are the keys it holds equal.
+   * The rows the core looked up, one for each index asked, in the order asked, without {@code
+   * target}: the rows to score, as a caller's own table of them is.
    */
-  private static org.apache.arrow.vector.table.Table joined(
-      org.apache.arrow.vector.table.Table first,
-      org.apache.arrow.vector.table.Table second,
-      List<String> key) {
-    List<Integer> once = new ArrayList<>();
-    Set<List<Object>> seen = new HashSet<>();
-    List<FieldVector> cells = new ArrayList<>();
-    try {
-      for (String name : key) cells.add(second.getVectorCopy(name));
-      for (int row = 0; row < second.getRowCount(); row++) {
-        List<Object> held = new ArrayList<>();
-        for (FieldVector cell : cells) {
-          Object value = cell.getObject(row);
-          held.add(value instanceof Text text ? text.toString() : value);
-        }
-        if (seen.add(held)) once.add(row);
-      }
-    } finally {
-      cells.forEach(FieldVector::close);
-    }
+  private static org.apache.arrow.vector.table.Table without(
+      org.apache.arrow.vector.table.Table rows, String target) {
     List<FieldVector> vectors = new ArrayList<>();
     try {
-      int rows = Math.toIntExact(first.getRowCount() + once.size());
-      for (int at = 0; at < first.getVectorCount(); at++) {
-        try (FieldVector head = first.getVectorCopy(at);
-            FieldVector tail = second.getVectorCopy(at)) {
-          FieldVector whole = head.getField().createVector(ArrowData.allocator());
-          vectors.add(whole);
-          for (int row = 0; row < head.getValueCount(); row++) whole.copyFromSafe(row, row, head);
-          for (int kept = 0; kept < once.size(); kept++) {
-            whole.copyFromSafe(once.get(kept), head.getValueCount() + kept, tail);
-          }
-          whole.setValueCount(rows);
+      for (int at = 0; at < rows.getVectorCount(); at++) {
+        if (!rows.getSchema().getFields().get(at).getName().equals(target)) {
+          vectors.add(rows.getVectorCopy(at));
         }
       }
-      return new org.apache.arrow.vector.table.Table(vectors, rows);
+      return new org.apache.arrow.vector.table.Table(vectors, Math.toIntExact(rows.getRowCount()));
     } finally {
       vectors.forEach(FieldVector::close);
     }
