@@ -105,13 +105,84 @@ async fn asked_table(
     Ok((table, entity.column.clone(), target.column.clone()))
 }
 
-/// The one column of `data`, cast to the key's type.
-fn asked_keys(data: &ArrowData, key: &DataType) -> Result<ArrayRef, CoreError> {
+/// The one column of `data`, cast to the key's type. Against a key of
+/// numbers handed over as their exact text, a number asked for is written
+/// in full, so it names the row holding that number and no nearby one.
+fn asked_keys(
+    data: &ArrowData,
+    table: &Table,
+    key: &str,
+    key_type: &DataType,
+) -> Result<ArrayRef, CoreError> {
     let batch = one_batch(data)?;
     if batch.num_columns() != 1 {
         return Err(internal("the scored keys are not one column"));
     }
-    keys::cast(batch.column(0), key)
+    let ids = batch.column(0);
+    let cast = keys::cast(ids, key_type)?;
+    if !crate::subgraph::exact_text(table, key) {
+        return Ok(cast);
+    }
+    let text = cast.as_string::<i32>();
+    let written = (0..ids.len()).map(|row| match Worth::supplied(&ids.slice(row, 1)) {
+        Some(Worth::Number(number)) => Some(in_full(&number)),
+        _ => text.is_valid(row).then(|| text.value(row).to_owned()),
+    });
+    Ok(Arc::new(arrow_array::StringArray::from_iter(written)))
+}
+
+/// The number `exact` is (`exact_number_text`'s one text of it) written in
+/// full: its digits and a point, with no exponent.
+fn in_full(exact: &str) -> String {
+    let Some(written) = sdm_contract::data::written_number(exact) else {
+        return exact.to_owned();
+    };
+    let sign = if written.negative { "-" } else { "" };
+    let digits = if written.digits.is_empty() {
+        "0"
+    } else {
+        &written.digits
+    };
+    let places = usize::try_from(written.scale).unwrap_or(0);
+    let zeros = usize::try_from(-written.scale).unwrap_or(0);
+    if places == 0 {
+        format!("{sign}{digits}{}", "0".repeat(zeros))
+    } else if places >= digits.len() {
+        format!("{sign}0.{}{digits}", "0".repeat(places - digits.len()))
+    } else {
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
+/// A column of numbers handed over as their exact text, as bytes that
+/// order as the numbers do: a negative one before zero before a positive
+/// one, each by its magnitude, and text that writes no number last.
+fn numbers_in_order(texts: &ArrayRef) -> ArrayRef {
+    let texts = texts.as_string::<i32>();
+    let bytes = (0..texts.len()).map(|row| {
+        texts.is_valid(row).then(|| {
+            let text = texts.value(row);
+            let Some(written) = sdm_contract::data::written_number(text) else {
+                return [&[3u8][..], text.as_bytes()].concat();
+            };
+            if written.digits.is_empty() {
+                return vec![1];
+            }
+            let magnitude = (written.digits.len() as i64 - written.scale) ^ i64::MIN;
+            let mut held = magnitude.to_be_bytes().to_vec();
+            held.extend(written.digits.bytes());
+            if written.negative {
+                held.iter_mut().for_each(|byte| *byte = !*byte);
+                held.insert(0, 0);
+                held.push(u8::MAX);
+            } else {
+                held.insert(0, 2);
+            }
+            held
+        })
+    });
+    Arc::new(arrow_array::BinaryArray::from_iter(bytes))
 }
 
 /// What an id or a key is worth when two are compared: text, or the number
@@ -161,7 +232,8 @@ impl Worth {
 /// The ids of supplied rows that are a key's value, each in the key's type,
 /// and the position each was supplied at. A supplied id only leaves the row
 /// holding it out of the context, as the rows in memory compare it, by
-/// value: an id is cast to the key's type and kept only where the key cast
+/// value: an id is cast to the key's type, or written in full for a key of
+/// numbers handed over as text, and kept only where the key that gives
 /// is worth what the id was, so a number is the same number in any type
 /// that holds it exactly, a number the key's type rounds is no key, and
 /// text is no number. Each column holds the ids of one type. None where no
@@ -183,9 +255,17 @@ fn supplied_keys(
         };
         for row in (0..ids.len()).filter(|&row| ids.is_valid(row)) {
             let id = ids.slice(row, 1);
-            let (Some(supplied), Ok(held)) = (Worth::supplied(&id), keys::cast(&id, key_type))
-            else {
+            let Some(supplied) = Worth::supplied(&id) else {
                 continue;
+            };
+            let held: ArrayRef = match &supplied {
+                Worth::Number(number) if written => {
+                    Arc::new(arrow_array::StringArray::from(vec![in_full(number)]))
+                }
+                _ => match keys::cast(&id, key_type) {
+                    Ok(held) => held,
+                    Err(_) => continue,
+                },
             };
             let worth = crate::subgraph::key_values(table, key, &held)?
                 .pop()
@@ -323,13 +403,27 @@ fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Fi
 
 /// Each row of `batch` as the row format orders it by `key`, then by each
 /// other of `names`' columns the format orders: a number by its value
-/// whatever type holds it, a missing value first. Rows sharing a key, or
+/// whatever type holds it, numbers handed over as their exact text
+/// included, a missing value first. Rows sharing a key, or
 /// lacking one, are so in one order however the source returned them.
-fn ordered(batch: &RecordBatch, key: &str, names: &[String]) -> Result<arrow_row::Rows, CoreError> {
+fn ordered(
+    batch: &RecordBatch,
+    table: &Table,
+    key: &str,
+    names: &[String],
+) -> Result<arrow_row::Rows, CoreError> {
     let unordered = |_| refused("the rows of the context do not order by their key");
-    let mut columns = vec![Arc::clone(named(batch, key)?)];
-    for name in names.iter().filter(|name| name.as_str() != key) {
+    let held = |name: &str| -> Result<ArrayRef, CoreError> {
         let column = named(batch, name)?;
+        Ok(if crate::subgraph::exact_text(table, name) {
+            numbers_in_order(column)
+        } else {
+            Arc::clone(column)
+        })
+    };
+    let mut columns = vec![held(key)?];
+    for name in names.iter().filter(|name| name.as_str() != key) {
+        let column = &held(name)?;
         let field = arrow_row::SortField::new(column.data_type().clone());
         if arrow_row::RowConverter::supports_fields(&[field]) {
             columns.push(Arc::clone(column));
@@ -446,7 +540,7 @@ async fn gather(
     };
     let asked = match (&supplied, &scored) {
         (Some((keys, _)), _) => Some(Arc::clone(keys)),
-        (None, Some(data)) if !call.supplied => Some(asked_keys(data, &key_type)?),
+        (None, Some(data)) if !call.supplied => Some(asked_keys(data, &table, &key, &key_type)?),
         _ => None,
     }
     .filter(|keys| !keys.is_empty());
@@ -557,7 +651,7 @@ async fn gather(
     }
     let wanted = decision.wanted.min(population);
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let order = ordered(&drawn, &key, &columns)?;
+    let order = ordered(&drawn, &table, &key, &columns)?;
     let order: Vec<_> = order.iter().collect();
     let context = take_batch(
         &drawn,
@@ -638,5 +732,43 @@ mod tests {
         );
         assert!(double(1.0) != worth(Arc::new(StringArray::from(vec!["1"]))));
         assert!(double(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn numbers_handed_over_as_text_order_and_are_written_as_numbers() {
+        let texts = [
+            "-1", "-10", "1", "10", "3.5", "0.0", "-0.5", "1e2", "0.035", "NaN", "3.50", "-10.5",
+        ];
+        let held: ArrayRef = Arc::new(arrow_array::StringArray::from(texts.to_vec()));
+        let bytes = numbers_in_order(&held);
+        let bytes = bytes.as_binary::<i32>();
+        let mut rows: Vec<usize> = (0..texts.len()).collect();
+        rows.sort_by_key(|&row| (bytes.value(row), row));
+        let ordered: Vec<&str> = rows.into_iter().map(|row| texts[row]).collect();
+        assert_eq!(
+            ordered,
+            [
+                "-10.5", "-10", "-1", "-0.5", "0.0", "0.035", "1", "3.5", "3.50", "10", "1e2",
+                "NaN"
+            ]
+        );
+        let exact = sdm_contract::data::exact_number_text;
+        for (text, full) in [
+            ("1e2", "100"),
+            ("-12.50", "-12.5"),
+            ("35e-3", "0.035"),
+            ("0.0", "0"),
+            ("NaN", "NaN"),
+        ] {
+            assert_eq!(in_full(&exact(text)), full);
+        }
+        let tenth = Worth::supplied(&(Arc::new(arrow_array::Float64Array::from(vec![0.1])) as _));
+        let Some(Worth::Number(tenth)) = tenth else {
+            panic!("a float is a number")
+        };
+        assert_eq!(
+            in_full(&tenth),
+            "0.1000000000000000055511151231257827021181583404541015625"
+        );
     }
 }

@@ -716,32 +716,70 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 
-@pytest.mark.parametrize(
-    'ids',
-    [
-        [Decimal('1.5'), 3, 4.5],
-        ['1.5', '3', '4.5'],
-        [10**40, Decimal('3.0'), 1.5],
-    ],
-    ids=['numbers', 'digits', 'past-128-bits'],
-)
+def _numeric_key(request: pytest.FixtureRequest) -> Shop:
+    r"""A key of numbers Postgres hands over as their exact text."""
+    shop = _unbounded_numeric(request)
+    shop.source._connection.execute(
+        'UPDATE users SET wide = CASE id '
+        f'WHEN 3 THEN {Decimal(0.1)} WHEN 4 THEN 2.5 WHEN 5 THEN 1e40 '
+        'WHEN 6 THEN 0.1 WHEN 8 THEN -10 WHEN 9 THEN -1 WHEN 10 THEN 3.5 '
+        'WHEN 11 THEN 16777216 ELSE id END'
+    )
+    return dataclasses.replace(shop, key='wide')
+
+
+def _kept(shop: Shop, schema: Schema, **how: Any) -> Any:
+    r"""The ``id`` of each context row, in order, and of each row scored.
+    A key handed over as text is posted as that text, and in memory as
+    the double pandas makes of it, so the bodies are not compared."""
+    outcome = _outcome(shop, schema, **how)
+    if isinstance(outcome, tuple):
+        return outcome
+    return [
+        [row[0] for row in outcome[part]['instance_table']['rows']]
+        for part in ('context', 'predict')
+    ]
+
+
+@pytest.mark.parametrize('ids', IDS)
 def test_a_supplied_number_is_the_key_a_source_hands_over_as_text(
-    request: pytest.FixtureRequest, ids: list[Any]
+    request: pytest.FixtureRequest, ids: str
 ) -> None:
-    shop = dataclasses.replace(_unbounded_numeric(request), key='wide')
-    shop.source._connection.execute('UPDATE users SET wide = 1e40 WHERE id = 7')
+    shop = _numeric_key(request)
     schema = shop.in_source()
-    frame = (
-        shop.rows()
-        .head(3)
-        .drop(columns=['label'])
-        .assign(wide=pd.Series(ids, dtype=object))
-    )
-    there, here = (
-        _outcome(shop, held, predict=frame)['context']['instance_table']
-        for held in (schema, shop.in_memory(schema))
-    )
-    assert {row[0] for row in there['rows']} == {row[0] for row in here['rows']}
+    given = IDS[ids]
+    if not isinstance(given, pd.Series):
+        given = pd.Series(given, dtype=object).infer_objects()
+    frame = shop.rows().head(3).drop(columns=['label']).assign(wide=given)
+    there = _kept(shop, schema, predict=frame)
+    here = _kept(shop, shop.in_memory(schema), predict=frame)
+    if isinstance(here, tuple):
+        assert 'to strings' in here[1]
+        rows = shop.rows().sort_values('wide')
+        left = rows['wide'].isin(set(given)) | rows['label'].isna()
+        here = [list(rows[~left]['id']), [0, 1, 2]]
+    assert there == here
+
+
+@pytest.mark.parametrize(
+    'indices',
+    [
+        [Decimal('2.5'), -10, 1, Decimal('3.50')],
+        [0.1, 2.5, 3.5, 7.0],
+        [Decimal('0.1'), Decimal('-1.0'), 16777216, 12],
+    ],
+    ids=['decimals', 'floats', 'spellings'],
+)
+def test_a_key_handed_over_as_text_is_asked_and_ordered_as_its_numbers(
+    request: pytest.FixtureRequest, indices: list[Any]
+) -> None:
+    shop = _numeric_key(request)
+    schema = shop.in_source()
+    there = _kept(shop, schema, indices=indices)
+    assert there == _kept(shop, shop.in_memory(schema), indices=indices)
+    reduced = _ask(shop, schema, indices=indices, num_context_samples=5)
+    keys = [Decimal(key) for key in reduced.context.instance_table['wide']]
+    assert len(keys) == 5 and keys == sorted(keys)
 
 
 @pytest.mark.parametrize(
