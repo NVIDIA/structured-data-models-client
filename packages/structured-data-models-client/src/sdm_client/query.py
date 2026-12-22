@@ -245,7 +245,7 @@ class PredictiveQuery:
                 f'and how they join, which the relational model reads, and '
                 f'the tabular model reads one table. Use '
                 f'model=KumoRelational() with indices=, or keep one table '
-                f'with Schema.from_source(source, {{name: name}})',
+                f'with Schema.from_source(schema.source, {{name: name}})',
                 code='INVALID_REQUEST',
             )
         self._validate_materialize_args(

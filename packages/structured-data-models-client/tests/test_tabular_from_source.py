@@ -1228,7 +1228,7 @@ def test_a_semantic_model_of_several_tables_is_refused_with_the_ways_out() -> (
         '[INVALID_REQUEST] this semantic model gives 2 tables and how they '
         'join, which the relational model reads, and the tabular model reads '
         'one table. Use model=KumoRelational() with indices=, or keep one '
-        'table with Schema.from_source(source, {name: name})'
+        'table with Schema.from_source(schema.source, {name: name})'
     )
 
 

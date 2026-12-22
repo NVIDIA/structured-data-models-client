@@ -101,7 +101,8 @@ The request is the one the same rows give through `Schema.from_data`, with these
 
 Views and calculated SQL columns are read through the same three requests.
 A semantic model, such as a metric view or a semantic view, is read the same way when its schema holds one table.
-That is a model of one table, or one table kept of a larger model with `Schema.from_source(source, {name: name})`, in Java `FromSourceOptions.builder().table(name)`.
+That is a model of one table, or one table kept of a larger model with `Schema.from_source(model, {name: name})`, in Java `FromSourceOptions.builder().table(name)`.
+`model` there is the semantic model itself, `source.semantic_model(...)`, since the source it was made from reads the table without the model's filter.
 Each of the three requests reads the table through the model's filter and expressions, so a row the model leaves out is never scored, counted or drawn.
 A semantic model declares no key, so set the table's primary key first.
 A schema of several of its tables is refused, because the tabular model reads one table. The message names both ways out, the relational model or one table kept.
