@@ -281,8 +281,16 @@ def test_forecast_row_limit_counts_only_matching_indices(source, tmp_path):
     assert all(part.predict_rows == 1 for part in got.request.parts)
 
 
-@pytest.mark.parametrize('source', [*SOURCES, 'partner', 'sqlite', 'postgres'])
+@pytest.mark.parametrize('source', [*SOURCES, 'partner', 'sqlite'])
 def test_query_alone_selects_scored_ids_but_keeps_context(source, tmp_path):
+    check_query_ids_and_context(source, tmp_path)
+
+
+def test_query_ids_and_context_on_postgres(tmp_path):
+    check_query_ids_and_context('postgres', tmp_path)
+
+
+def check_query_ids_and_context(source, tmp_path):
     got = asked(
         COUNT.format('users.user_id IN (3, 2, 3)'),
         source,
