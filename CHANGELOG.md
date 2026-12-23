@@ -37,8 +37,8 @@ these packages. The three Python distributions share one version.
   The Java client now names itself `nvidia_structured-data-models-client/<version>` in the User-Agent, as the Python client does, so Databricks attributes its requests to the same partner product.
 - **A frame of rows to score raised a bare error over a key backed by Arrow.**
   `materialize(predict=<frame>)` over rows in memory raised `OverflowError` or a pyarrow error when the key column was backed by Arrow, as text is by default on pandas 3, and an id was an integer past int64 or another value pyarrow cannot compare with the key.
-  Such an id now matches no row, as it does for a key that is not backed by Arrow.
-  An `ArrowDtype` key also stops matching an id of another type that spells it, such as `'1'` for `1`.
+  Ids are now compared with such a key as Python values, as they are for a key that is not backed by Arrow, so an id equal to no key matches no row.
+  An `ArrowDtype` key therefore stops matching an id that pyarrow would cast to it, such as `'1'` for `1`, or the double `0.1` for a float32 or decimal `0.1`.
 - **pandas 3.1.2 refused `Decimal` row labels.**
   A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
   The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.

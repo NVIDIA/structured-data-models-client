@@ -239,7 +239,7 @@ def test_supplied_frame_excludes_matching_keys_and_unknown_targets() -> None:
     [
         ('string[pyarrow]', [1, 2**64]),
         ('int64[pyarrow]', [1, 2**64]),
-        ('int64[pyarrow]', ['1', 'new']),
+        ('int64[pyarrow]', ['1', '2']),
     ],
 )
 def test_a_key_backed_by_arrow_excludes_what_the_same_key_in_numpy_does(
