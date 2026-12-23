@@ -831,6 +831,30 @@ def test_an_id_the_driver_reads_as_an_object_is_the_text_of_its_key(
 
 
 @pytest.mark.parametrize(
+    ('kind', 'held', 'given'),
+    [
+        ('FLOAT', 2**25, 2**25),
+        ('DOUBLE', 2**54, 2**54),
+        ('DECIMAL(38, 0)', 2**60, 2.0**60),
+    ],
+    ids=['float32', 'float64', 'decimal'],
+)
+def test_a_whole_number_is_the_key_holding_it_past_where_a_float_counts(
+    kind: str, held: int, given: Any
+) -> None:
+    shop = KEYED['duckdb'](
+        _duck(
+            f'CREATE TABLE users AS SELECT CASE i WHEN 3 THEN {held} ELSE i '
+            f'END::{kind} AS id, 20 + i AS age, i % 2 AS label '
+            'FROM range(12) t(i)'
+        )
+    )
+    frame = pd.DataFrame({'id': pd.Series([given], dtype=object), 'age': 23})
+    there = _outcome(shop, shop.in_source(), predict=frame)
+    assert len(there['context']['instance_table']['rows']) == 11
+
+
+@pytest.mark.parametrize(
     'indices',
     [
         [Decimal('2.5'), -10, 1, Decimal('3.50')],

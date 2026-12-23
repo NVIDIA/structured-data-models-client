@@ -236,7 +236,9 @@ impl Worth {
 /// numbers handed over as text, and kept only where the key that gives
 /// is worth what the id was, so a number is the same number in any type
 /// that holds it exactly, a number the key's type rounds is no key, and
-/// text is no number. Each column holds the ids of one type, a dictionary's
+/// text is no number. A number the cast written for an index refuses or
+/// rounds, a whole number past where a float counts every one, is read
+/// from its text in full instead. Each column holds the ids of one type, a dictionary's
 /// as the values it encodes. None where no
 /// id is a key's value.
 fn supplied_keys(
@@ -264,22 +266,29 @@ fn supplied_keys(
             let Some(supplied) = Worth::supplied(&id) else {
                 continue;
             };
-            let held: ArrayRef = match &supplied {
-                Worth::Number(number) if written => {
-                    Arc::new(arrow_array::StringArray::from(vec![in_full(number)]))
-                }
-                _ => match keys::cast(&id, key_type) {
-                    Ok(held) => held,
-                    Err(_) => continue,
-                },
+            let full = |number: &str| -> ArrayRef {
+                Arc::new(arrow_array::StringArray::from(vec![in_full(number)]))
             };
-            let worth = crate::subgraph::key_values(table, key, &held)?
-                .pop()
-                .flatten()
-                .and_then(|key| Worth::of(key, written));
-            if worth == Some(supplied) {
-                cast.push(held);
-                positions.push(row);
+            let tried: Vec<ArrayRef> = match &supplied {
+                Worth::Number(number) if written => vec![full(number)],
+                Worth::Number(number) => keys::cast(&id, key_type)
+                    .ok()
+                    .into_iter()
+                    .chain(arrow_cast::cast(&full(number), key_type).ok())
+                    .filter(|held| held.is_valid(0))
+                    .collect(),
+                Worth::Text(_) => keys::cast(&id, key_type).ok().into_iter().collect(),
+            };
+            for held in tried {
+                let worth = crate::subgraph::key_values(table, key, &held)?
+                    .pop()
+                    .flatten()
+                    .and_then(|key| Worth::of(key, written));
+                if worth.as_ref() == Some(&supplied) {
+                    cast.push(held);
+                    positions.push(row);
+                    break;
+                }
             }
         }
     }
