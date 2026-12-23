@@ -2495,7 +2495,7 @@ pub(crate) enum PageMode {
 
 impl PageMode {
     pub(crate) fn lookup_allowance(bytes: u64) -> u64 {
-        (bytes / 32).min(256 * 1024)
+        (bytes / 32).min(16 * 1024 * 1024)
     }
 
     pub(crate) fn pages(self, ask: Ask) -> PageInput {
@@ -2521,14 +2521,19 @@ impl PageInput {
         let mut remaining = budget.clone();
         // A pending page can hold half the allowance. Keep room for a
         // parent scan even if the source returns every row.
-        let mut bytes_left = PageMode::lookup_allowance(
-            budget
-                .bytes
-                .saturating_sub(parent_scan_bytes.saturating_mul(2)),
-        );
-        // Stop after reaching the row target, even if a page straddles it.
-        // The source row limit and the byte allowance are hard bounds.
-        let row_floor = budget.rows.saturating_sub(1024);
+        let available = budget
+            .bytes
+            .saturating_sub(parent_scan_bytes.saturating_mul(2));
+        let mut bytes_left = PageMode::lookup_allowance(available);
+        // A fallback can reread the whole parent for each batch. Coalesce
+        // fixed-width pages only when there is room for the lookup workspace.
+        let target = if parent_scan_bytes == 0 {
+            bytes_left = bytes_left.min(256 * 1024);
+            1024
+        } else {
+            (available / 2048).clamp(1024, 65_536)
+        };
+        let row_floor = budget.rows.saturating_sub(target);
         let mut pages = None;
         loop {
             let data = match self.pending.take() {

@@ -107,7 +107,7 @@ use sdm_contract::ops::{ContextReport, ContextStop};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::plan::{JoinPath, PathKey, Plan};
 use sdm_contract::pql::{
-    Aggregation, CheckedQuery, ConditionOp, NodeKind, NodeType, PqlLiteral, PqlNode,
+    Aggregation, CheckedQuery, ConditionOp, Dated, JoinHop, NodeKind, NodeType, PqlLiteral, PqlNode,
 };
 use sdm_contract::{
     ColumnType, CoreError, CoreWarning, Detail, Field, HostFacts, Scalar, Sentence, Unit,
@@ -881,16 +881,14 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
         // A join holds an aggregation (`execute_join`), read along the
         // join's own hops.
         NodeKind::Join { target, hops, .. } => match &target.kind {
-            NodeKind::Aggregation { .. } => {
-                aggregation_shape(target, routed(plan, hops)?, entity_table, plan)
-            }
+            NodeKind::Aggregation { .. } => aggregation_shape(target, hops, entity_table, plan),
             // A column of another table, read along the join's own hops.
-            NodeKind::Column { .. } => operand(node, entity_table, plan),
+            NodeKind::Column { .. } => operand(node, entity_table, &[], plan),
             _ => Err(invariant(Invariant::JoinHoldsAnAggregation)),
         },
         // A column of the entity's row, or of a table it reaches up links
         // alone, one value for each entity.
-        NodeKind::Column { .. } => operand(node, entity_table, plan),
+        NodeKind::Column { .. } => operand(node, entity_table, &[], plan),
         // Every aggregation is joined: none is read without its hops.
         NodeKind::Aggregation { .. } => Err(invariant(Invariant::PathReachesEntity)),
         NodeKind::Condition { .. } | NodeKind::Logical { .. } => {
@@ -904,10 +902,10 @@ fn shape(node: &PqlNode, entity_table: &str, plan: &Plan) -> Result<Shape, CoreE
 }
 
 /// The aggregation `node` as a [`Shape`], its rows reaching
-/// `entity_table` along `path`.
+/// `entity_table` along its own links.
 fn aggregation_shape(
     node: &PqlNode,
-    path: JoinPath,
+    hops: &[JoinHop],
     entity_table: &str,
     plan: &Plan,
 ) -> Result<Shape, CoreError> {
@@ -958,39 +956,36 @@ fn aggregation_shape(
             };
             // A column of the aggregated table, or its rows a filter
             // chooses (`execute_filter`).
-            let (column, filter) = aggregation_target(target, plan)?;
             let window = window.ok_or_else(|| invariant(Invariant::AggregationHasWindow))?;
-            // A window counting the rows of a table on its route, by the
-            // date its `ON` names there: each of the aggregated table's rows
-            // read up from them, counted once.
-            if let Some(clock) = counted_clock(plan, &column.table) {
-                let read = |name: &str| read_up(plan, clock, name);
-                let (aggregation, column) = match (aggregation, column.column.as_str()) {
-                    (Some(labels::Aggregation::Count), "*") => (
+            let (path, up) = window_route(plan, hops, dated, entity_table)?;
+            let (column, filter) = aggregation_target(target, &path.start, up, plan)?;
+            let (aggregation, column) = match (aggregation, column.column.as_str()) {
+                (Some(labels::Aggregation::Count), "*") if !up.is_empty() => {
+                    let clock = plan
+                        .clocks
+                        .iter()
+                        .find(|c| c.counted == path.start && c.table == column.table)
+                        .ok_or_else(|| invariant(Invariant::PathReachesEntity))?;
+                    let [key] = clock.key.as_slice() else {
+                        return Err(not_yet("count_through_a_table_with_no_single_key"));
+                    };
+                    (
                         Some(labels::Aggregation::CountDistinct),
-                        Some(aggregated_key(plan, clock)?),
-                    ),
-                    (aggregation, "*") => (aggregation, None),
-                    (aggregation, name) => (aggregation, Some(read(name)?)),
-                };
-                return Ok(Shape::Aggregated(Windowed {
+                        Some(read_up(plan, &path.start, &column.table, up, key)?),
+                    )
+                }
+                (aggregation, "*") => (aggregation, None),
+                (aggregation, name) => (
                     aggregation,
-                    pick,
-                    table: clock.counted.clone(),
-                    path: planned(plan, &clock.counted, entity_table)?,
-                    column,
-                    time: window_date(time_column.as_ref(), dated),
-                    filter,
-                    start: window.start.map(|start| Offset::of(start, window.unit)),
-                    end: Offset::of(window.end, window.unit),
-                }));
-            }
+                    Some(read_up(plan, &path.start, &column.table, up, name)?),
+                ),
+            };
             Ok(Shape::Aggregated(Windowed {
                 aggregation,
                 pick,
-                table: column.table.clone(),
+                table: path.start.clone(),
                 path,
-                column: (column.column != "*").then(|| column.column.clone()),
+                column,
                 time: window_date(time_column.as_ref(), dated),
                 filter,
                 start: window.start.map(|start| Offset::of(start, window.unit)),
@@ -1016,28 +1011,16 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
             dated,
         } = &joined.kind
     {
-        let (column, filter) = aggregation_target(target, plan)?;
         let window = window.ok_or_else(|| assumed(Rule::StaticLinkPrediction))?;
-        if let Some(clock) = counted_clock(plan, &column.table) {
-            return Ok(Shape::Links(Windowed {
-                aggregation: None,
-                pick: None,
-                table: clock.counted.clone(),
-                path: planned(plan, &clock.counted, entity)?,
-                column: Some(read_up(plan, clock, &column.column)?),
-                time: window_date(time_column.as_ref(), dated),
-                filter,
-                start: window.start.map(|start| Offset::of(start, window.unit)),
-                end: Offset::of(window.end, window.unit),
-            }));
-        }
-        let path = routed(plan, hops)?;
+        let (path, up) = window_route(plan, hops, dated, entity)?;
+        let (column, filter) = aggregation_target(target, &path.start, up, plan)?;
+        let value = read_up(plan, &path.start, &column.table, up, &column.column)?;
         return Ok(Shape::Links(Windowed {
             aggregation: None,
             pick: None,
-            table: column.table.clone(),
+            table: path.start.clone(),
             path,
-            column: Some(column.column.clone()),
+            column: Some(value),
             time: window_date(time_column.as_ref(), dated),
             filter,
             start: window.start.map(|start| Offset::of(start, window.unit)),
@@ -1051,6 +1034,8 @@ fn target_shape(node: &PqlNode, entity: &str, plan: &Plan) -> Result<Shape, Core
 /// the clock actually counts (for example a purchase carrying a category).
 fn aggregation_target<'a>(
     target: &'a PqlNode,
+    home: &str,
+    up: &[JoinHop],
     plan: &Plan,
 ) -> Result<(&'a ColumnRef, Option<Box<Shape>>), CoreError> {
     let (target, condition) = match &target.kind {
@@ -1058,9 +1043,8 @@ fn aggregation_target<'a>(
         _ => (target, None),
     };
     let column = column_of(target).ok_or_else(|| invariant(Invariant::AggregatesAColumn))?;
-    let home = counted_clock(plan, &column.table).map_or(&column.table, |clock| &clock.counted);
     let filter = condition
-        .map(|condition| filter_shape(condition, home, plan).map(Box::new))
+        .map(|condition| filter_shape(condition, home, up, plan).map(Box::new))
         .transpose()?;
     Ok((column, filter))
 }
@@ -1076,32 +1060,38 @@ fn window_date(date: Option<&ColumnRef>, dated: &sdm_contract::pql::Dated) -> Op
     }
 }
 
-/// The clock of a window over `table` that counts the rows of another
-/// table on its route; none where it counts `table`'s own.
-fn counted_clock<'p>(plan: &'p Plan, table: &str) -> Option<&'p sdm_contract::plan::Clock> {
-    plan.clocks
-        .iter()
-        .find(|c| c.table == table && c.counted != c.table)
+/// Split at the event whose rows the window counts. The remaining
+/// links identify the exact parent values read on those rows.
+fn window_route<'a>(
+    plan: &Plan,
+    hops: &'a [JoinHop],
+    dated: &Dated,
+    entity: &str,
+) -> Result<(JoinPath, &'a [JoinHop]), CoreError> {
+    let (events, up) = match dated {
+        Dated::Route(turn, _) => hops.split_at(*turn),
+        _ => (hops, &[][..]),
+    };
+    let path = routed(plan, events)?;
+    if path.goal != entity {
+        return Err(invariant(Invariant::PathReachesEntity));
+    }
+    Ok((path, up))
 }
 
-/// `column` of `clock.table`, as read up on the rows `clock` counts.
 fn read_up(
     plan: &Plan,
-    clock: &sdm_contract::plan::Clock,
+    home: &str,
+    table: &str,
+    hops: &[JoinHop],
     column: &str,
 ) -> Result<String, CoreError> {
-    match plan.reference(&clock.counted, &clock.table, &[]) {
+    if hops.is_empty() && home == table {
+        return Ok(column.to_owned());
+    }
+    match plan.reference(home, table, hops) {
         Some((index, _)) => Ok(names::reference_column(index, column)),
         None => Err(invariant(Invariant::FilterOperandOnItsTable)),
-    }
-}
-
-/// The aggregated table's key as read up on the rows `clock` counts, by
-/// which each of its rows counts once.
-fn aggregated_key(plan: &Plan, clock: &sdm_contract::plan::Clock) -> Result<String, CoreError> {
-    match clock.key.as_slice() {
-        [key] => read_up(plan, clock, key),
-        _ => Err(not_yet("count_through_a_table_with_no_single_key")),
     }
 }
 
@@ -1112,20 +1102,9 @@ fn routed(plan: &Plan, hops: &[sdm_contract::pql::JoinHop]) -> Result<JoinPath, 
         .ok_or_else(|| invariant(Invariant::PathReachesEntity))
 }
 
-/// The path the plan holds from `table`, the aggregated table, to
-/// `entity_table`.
-fn planned(plan: &Plan, table: &str, entity_table: &str) -> Result<JoinPath, CoreError> {
-    plan.path(table, entity_table)
-        .cloned()
-        .ok_or_else(|| invariant(Invariant::PathReachesEntity))
-}
-
-/// A condition's column read on the rows of `home`: one of its own; or a
-/// column of another table, one value for each row, read along the plan's
-/// reference to it by its join's hops ([`Plan::reference`],
-/// [`names::reference_column`]); an aggregated table's own column read from
-/// the rows its clock counts by none. Validation refuses any other.
-fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
+/// A condition may read the event itself, its aggregated parent or a
+/// column reached from either of those by a further explicit join.
+fn operand(node: &PqlNode, home: &str, up: &[JoinHop], plan: &Plan) -> Result<Shape, CoreError> {
     let (column, hops) = match &node.kind {
         NodeKind::Join { target, hops, .. } => (column_of(target), hops.as_slice()),
         _ => (column_of(node), &[][..]),
@@ -1133,25 +1112,28 @@ fn operand(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> 
     let column = column
         .filter(|c| c.column != "*")
         .ok_or_else(|| invariant(Invariant::FilterOperandOnItsTable))?;
-    if hops.is_empty() && column.table == home {
-        return Ok(Shape::Column(column.column.clone()));
-    }
-    match plan.reference(home, &column.table, hops) {
-        Some((index, _)) => Ok(Shape::Column(names::reference_column(
-            index,
-            &column.column,
-        ))),
-        None => Err(invariant(Invariant::FilterOperandOnItsTable)),
-    }
+    let start = hops.first().map_or(&column.table, |hop| &hop.start.table);
+    let joined;
+    let route = if !up.is_empty() && start != home {
+        joined = [up, hops].concat();
+        &joined[..]
+    } else {
+        hops
+    };
+    read_up(plan, home, &column.table, route, &column.column).map(Shape::Column)
 }
 
-/// An aggregation's filter `node` over the rows of `home` as a [`Shape`],
-/// each operand a column of `home`'s rows ([`operand`]) or an aggregation
-/// of its own.
-fn filter_shape(node: &PqlNode, home: &str, plan: &Plan) -> Result<Shape, CoreError> {
+fn filter_shape(
+    node: &PqlNode,
+    home: &str,
+    up: &[JoinHop],
+    plan: &Plan,
+) -> Result<Shape, CoreError> {
     condition_shape(node, &|node| match &node.kind {
-        NodeKind::Aggregation { .. } | NodeKind::Join { .. } => shape(node, home, plan),
-        _ => operand(node, home, plan),
+        NodeKind::Join { target, .. } if matches!(target.kind, NodeKind::Aggregation { .. }) => {
+            shape(node, home, plan)
+        }
+        _ => operand(node, home, up, plan),
     })
 }
 
@@ -4940,7 +4922,7 @@ pub(crate) async fn one(
         values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables), &folds);
     // A group whose membership rows the source serves is read through them.
     if frames.is_none() {
-        values::serve(&mut value_tables, &graph, asker, &description, &folds)?;
+        values::serve(&mut value_tables, &graph, asker, &description, &folds).await?;
     }
     let served = value_tables.iter().any(|t| t.served);
     // A table of several columns' combinations is keyed, and linked to the
@@ -8808,9 +8790,8 @@ async fn walk(
     let mut unreached = vec![false; examples];
     let mut grouped = None;
     let hops = fetch.hops()?;
-    // A group's membership rows are each dated by the summed row they link
-    // to. Where the window counts by that date, a row outside the widest
-    // window of the group's examples reaches no label, and is not read.
+    // Bound a membership read only when its date is the label clock.
+    // A later link can still identify a sale inside the answer window.
     let bounded = widest
         .filter(|_| hops.len() == 1 && fetch.table.time_column == fetch.tables[0].time_column);
     for hop in hops {
@@ -8924,7 +8905,11 @@ impl Widest {
 /// table the run makes, dated by the rows it counts.
 fn is_membership(read: &HopRead<'_>) -> bool {
     read.by.is_some()
-        && read.table.time_column.is_some()
+        && read
+            .table
+            .time_column
+            .as_deref()
+            .is_some_and(|t| t != values::MEMBER_AVAILABLE)
         && matches!(
             names::decode(&read.table.name),
             Some(names::Hidden::MemberTable(_))

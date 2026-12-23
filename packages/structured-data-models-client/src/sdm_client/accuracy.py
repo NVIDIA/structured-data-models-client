@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from sdm_client.client import SDMClient
     from sdm_client.models import Model
     from sdm_client.query import PredictiveQuery
+    from sdm_client.validation import QueryExpression
 
 #: The score of a yes/no or class prediction.
 SHARE_CORRECT = 'share correct'
@@ -148,7 +149,10 @@ class _HeldBack:
         from sdm_client._rust.spec import held_schema
 
         accepted, _, _, facts, _, _ = s0.validate(
-            self._query.text, held_schema(self._query.schema), 'RELATIONAL'
+            self._query.text,
+            held_schema(self._query.schema),
+            'RELATIONAL',
+            preview=True,
         )
         if not accepted or facts is None:
             return False
@@ -168,7 +172,18 @@ class _HeldBack:
                 code='UNSUPPORTED_REQUEST',
                 reason='unsupported_theme',
             )
-        return facts.windowed
+
+        def has_window(expr: QueryExpression | None) -> bool:
+            return expr is not None and (
+                expr.window is not None
+                or has_window(expr.condition)
+                or any(map(has_window, expr.arguments))
+            )
+
+        entity = facts.preview.entity if facts.preview else None
+        return facts.windowed or (
+            entity is not None and has_window(entity.condition)
+        )
 
     @staticmethod
     def _scored(kind: str, rows: pd.DataFrame) -> tuple[str, float]:

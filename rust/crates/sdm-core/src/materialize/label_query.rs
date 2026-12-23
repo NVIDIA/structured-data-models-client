@@ -266,7 +266,8 @@ pub(crate) async fn extract(
             asker,
             &inputs.description,
             &folds,
-        )?;
+        )
+        .await?;
     }
     let served = value_tables.iter().any(|t| t.served);
     // A table of several columns' combinations is read by the column they
@@ -342,7 +343,7 @@ pub(crate) async fn extract(
     let scoring = inputs
         .accuracy_coverage
         .as_ref()
-        .filter(|_| asked.range.is_some())
+        .filter(|_| !asked.every_windowed().is_empty())
         .map(|value| coverage::Coverage::for_accuracy(value, &graph))
         .transpose()?;
     if let Some(entity) = graph.table(&asked.entity_table) {

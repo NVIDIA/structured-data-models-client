@@ -124,6 +124,21 @@ impl Coverage {
         !windows.is_empty() && windows.iter().all(|w| self.tables.contains_key(&w.table))
     }
 
+    /// Only confirmed tables can constrain a window. An empty list of
+    /// intervals is a confirmation that no period is available.
+    fn confirmed(&self, asked: &Asked) -> (Vec<Required>, BTreeSet<String>) {
+        let mut windows = required(asked);
+        let mut missing = BTreeSet::new();
+        windows.retain(|w| {
+            let known = self.tables.contains_key(&w.table);
+            if !known {
+                missing.insert(w.table.clone());
+            }
+            known
+        });
+        (windows, missing)
+    }
+
     pub(super) fn for_accuracy(
         value: &serde_json::Value,
         graph: &Graph,
@@ -145,21 +160,15 @@ impl Coverage {
         ceiling: i64,
         explicit: bool,
     ) -> Result<i64, CoreError> {
-        let mut windows = required(asked);
-        let missing: BTreeSet<_> = windows
-            .iter()
-            .filter(|w| !self.tables.contains_key(&w.table))
-            .map(|w| w.table.as_str())
-            .collect();
+        let (windows, missing) = self.confirmed(asked);
         if !missing.is_empty() {
             asker.warn(
                 CoreWarning::new(
                     Sentence::AccuracyCoverageUnknown,
                     "coverage is unknown for some scoring windows",
                 )
-                .with_fields([("tables", names(missing))]),
+                .with_fields([("tables", names(missing.iter().map(String::as_str)))]),
             );
-            windows.retain(|w| self.tables.contains_key(&w.table));
         }
         let selected = self.latest(&windows, ceiling, i64::MAX)?;
         if explicit && selected != Some(ceiling) {
@@ -352,9 +361,18 @@ impl<'a> Schedule<'a> {
         earliest: i64,
         given: Option<Offset>,
     ) -> Result<Self, CoreError> {
-        let windows = required(asked);
-        let known = coverage.known(asked);
-        let selected = if known {
+        let (windows, missing) = coverage.confirmed(asked);
+        let known = missing.is_empty();
+        if !known {
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::DataCoverageUnknown,
+                    "confirmed coverage is unknown for some context windows",
+                )
+                .with_fields([("tables", names(missing.iter().map(String::as_str)))]),
+            );
+        }
+        let selected = if !windows.is_empty() {
             let selected = coverage.latest(&windows, anchor, prediction)?;
             if explicit && selected != Some(anchor) {
                 return Err(incomplete(
@@ -363,31 +381,25 @@ impl<'a> Schedule<'a> {
                 ));
             }
             let selected = selected.ok_or_else(|| incomplete("confirmed coverage contains no complete answer period for all target and condition windows", anchor))?;
+            if !known && selected < earliest {
+                return Err(incomplete(
+                    "confirmed coverage ends before the available target history",
+                    anchor,
+                ));
+            }
             if selected != anchor {
                 asker.warn(CoreWarning::new(Sentence::ContextCoverageAdjusted, "the context anchor moved to a complete answer period; prediction dates are unchanged")
                     .with_fields([("previous_anchor", at_detail(anchor)), ("context_anchor", at_detail(selected))]));
             }
             selected
         } else {
-            let tables: BTreeSet<_> = windows
-                .iter()
-                .filter(|w| !coverage.tables.contains_key(&w.table))
-                .map(|w| w.table.as_str())
-                .collect();
-            asker.warn(
-                CoreWarning::new(
-                    Sentence::DataCoverageUnknown,
-                    "confirmed coverage is unknown; context sampling preserves existing behavior",
-                )
-                .with_fields([("tables", names(tables))]),
-            );
             anchor
         };
         Ok(Self {
-            coverage: known.then_some(coverage),
+            coverage: (!windows.is_empty()).then_some(coverage),
             windows,
             anchor: selected,
-            earliest,
+            earliest: if known { i64::MIN } else { earliest },
             prediction,
             step: match given {
                 Some(step) => Step::given(step),
@@ -532,7 +544,7 @@ impl Walk<'_, '_> {
                     self.index = 1;
                 }
             }
-            Ok(next)
+            Ok(next.filter(|&at| at >= self.schedule.earliest))
         } else {
             Ok((self.index == 1 || at >= self.schedule.earliest).then_some(at))
         }

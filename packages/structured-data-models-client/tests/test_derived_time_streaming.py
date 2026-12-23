@@ -300,3 +300,27 @@ def test_large_page_after_small_page_keeps_its_lookup_budget() -> None:
     source.max_bytes = page_bytes - 1
     with pytest.raises(StructuredDataError, match='remaining max_bytes'):
         linked_labels(schema)
+
+
+def test_many_distinct_dates_share_parent_scans_within_budget():
+    data, options = linked_data()
+    sales = pd.concat([data['Sales']] * 24, ignore_index=True)
+    sales['SaleKey'] = range(len(sales))
+    sales['OrderDateKey'] = sales.SaleKey
+    data['Sales'] = sales
+    data['Dates'] = pd.DataFrame(
+        {
+            'DateKey': sales.SaleKey,
+            'Date': ANCHOR + pd.to_timedelta(sales.SaleKey % 60 - 20, unit='D'),
+        }
+    )
+    source = PagedClockSource(
+        {n: arrow(t) for n, t in data.items()}, extra=True
+    )
+    schema = Schema.from_source(source, **options)
+    source.reads.clear()
+    pd.testing.assert_frame_equal(
+        linked_labels(schema), linked_labels(Schema.from_data(data, **options))
+    )
+    scans = [r.table.table for r in source.reads if isinstance(r, p.Scan)]
+    assert 0 < scans.count('Dates') <= 2 * scans.count('Sales')

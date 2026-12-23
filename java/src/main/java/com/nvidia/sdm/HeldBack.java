@@ -90,7 +90,12 @@ final class HeldBack {
           + "answer per held-back row at one past date, and a forecast answers several periods",
           "UNSUPPORTED_REQUEST", Map.of(), null, false, UNSUPPORTED_THEME, null);
     }
-    return facts.windowed();
+    return facts.windowed() || hasWindow(facts.preview().entity().condition());
+  }
+
+  private static boolean hasWindow(QueryValidationResult.Expression expression) {
+    return expression != null && (expression.window() != null || hasWindow(expression.condition())
+        || expression.arguments().stream().anyMatch(HeldBack::hasWindow));
   }
 
   /** The held-back rows: a sample of those with a known answer, drawn by the query's labels. */

@@ -473,6 +473,14 @@ Scan(
 - `time` is the summed table's time column, where it has one.
 - `columns` names the answer's columns, in order.
 
+If an order is linked to a promotion by a separate dated row, the model
+can see the link only after both rows are available. Duplicate links count
+once, from the first complete path. The order date still determines which
+answer window counts the sale and when a group first qualifies as an
+example. The client builds these memberships locally because the provider
+request carries only the summed row's date. It also uses local reads when
+it cannot rule out missing dates on a path.
+
 A key or a link of several columns is sent only to a source declaring `group_member_paths` ([below](#groups-across-tables-read-in-full-by-the-source)).
 `key`, `from_` and `to` raise a `ValueError` for several columns.
 

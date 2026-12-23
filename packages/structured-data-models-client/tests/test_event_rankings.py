@@ -420,3 +420,62 @@ def test_every_candidate_at_the_limit_is_scored_once_despite_small_samples(
     answer = predict_parts(request, [[0.5]] * 200)
     assert answer.items[0].prediction == candidates[:25]
     assert answer.unscored_candidates == ()
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_calendar_routes_keep_sales_and_returns_separate(source, tmp_path):
+    from linked_dates import described as opened
+
+    data, definition = competing_events()
+    dates = pd.date_range(ANCHOR - pd.Timedelta(days=120), periods=241)
+    data['Dates'] = pd.DataFrame(
+        {'DateKey': range(len(dates)), 'DateStamp': dates}
+    )
+    definition['primary_keys']['Dates'] = 'DateKey'
+    definition['time_columns']['Dates'] = 'DateStamp'
+    data['Returns'] = (
+        data['Returns'].loc[data['Returns'].CustomerKey < 12].copy()
+    )
+    sales = data['Sales']
+    expected = (
+        sales.loc[
+            (sales.CustomerKey < 12)
+            & (sales.PurchasedAt > ANCHOR)
+            & (sales.PurchasedAt <= ANCHOR + pd.Timedelta(days=30))
+        ]
+        .groupby('CustomerKey')
+        .ProductKey.nunique()
+        .to_dict()
+    )
+    for name in ('Sales', 'Returns'):
+        events = data[name]
+        events['DateKey'] = (events.pop('PurchasedAt') - dates[0]).dt.days
+        definition['time_columns'][name] = None
+        definition['relationships'].append(
+            Relationship(name, 'DateKey', 'Dates', 'DateKey')
+        )
+    sales['ShipDateKey'] = sales.DateKey + 1
+    definition['relationships'].append(
+        Relationship('Sales', 'ShipDateKey', 'Dates', 'DateKey')
+    )
+    text = (
+        'PREDICT COUNT(Sales.CustomerKey -> Sales.ProductKey -> Products.ProductKey -> '
+        'Products.*, 0, 30, days ON Sales.DateKey -> Dates.DateKey -> Dates.DateStamp) '
+        'FOR EACH Customers.CustomerKey WHERE COUNT(Returns.CustomerKey -> '
+        'Returns.ProductKey -> Products.ProductKey -> Products.*, -30, 0, days ON Dates.DateStamp) > 0'
+    )
+    with opened(source, data, definition, tmp_path) as schema:
+        query = PredictiveQuery(text, schema)
+        assert query.validate().valid
+        labels = query.labels(100, anchor_time=ANCHOR)
+        assert labels.set_index('ENTITY').TARGET.to_dict() == expected
+        request = query.materialize(
+            indices=[1], anchor_time=PREDICT_AT, context_anchor_time=ANCHOR
+        )
+        assert request.payloads
+        conflicting = text.replace('Returns.', 'Sales.').replace(
+            'days ON Dates.DateStamp',
+            'days ON Sales.ShipDateKey -> Dates.DateKey -> Dates.DateStamp',
+        )
+        refusal = PredictiveQuery(conflicting, schema).validate()
+        assert not refusal.valid and 'one date path' in refusal.errors[0]

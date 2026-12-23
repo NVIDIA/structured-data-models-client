@@ -294,6 +294,26 @@ def test_windowed_condition_also_needs_confirmed_records(source, tmp_path):
             num_context_samples=24,
             data_coverage=coverage,
         )
+
+        # An unknown target table must still have observations in range.
+        def partial(intervals):
+            return PredictiveQuery(query, schema).materialize(
+                indices=[0, 1],
+                anchor_time=FORECAST,
+                num_context_samples=1000,
+                data_coverage={'Visits': intervals},
+            )
+
+        old = ['2023-06-01', '2023-08-01']
+        recorded = partial([old, ['2024-05-01', '2024-07-15']])
+        anchors = frame(
+            recorded.payloads[0]['context']['instance_table']
+        ).__kumo_anchor_time
+        assert set(pd.to_datetime(anchors).dt.tz_localize(None)) == {
+            FORECAST - WINDOW
+        }
+        with pytest.raises(StructuredDataError, match='coverage'):
+            partial([old])
     latest = pd.Timestamp('2024-05-15') - pd.Timedelta(1, 'ns')
     check_examples(request, data['Sales'], latest, coverage)
 

@@ -55,7 +55,7 @@ public final class QueryValidation {
 
   /** What the core resolved of {@code text} over {@code schema}; null where it refuses the query. */
   public static Results.QueryFacts facts(String text, Map<String, Object> schema, Profile profile) {
-    try (Host.Finished finished = run(text, schema, profile, false)) {
+    try (Host.Finished finished = run(text, schema, profile, true)) {
       Results.Validated validated =
           (Results.Validated) Results.expect(finished.result(), "validate_query");
       return validated.accepted() ? validated.query() : null;

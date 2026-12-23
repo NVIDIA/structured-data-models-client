@@ -703,7 +703,10 @@ impl Limited {
         let Some(lacking) = self.short.values().map(|kept| self.limit - kept).max() else {
             return Ok(None);
         };
-        self.asked = self.asked.saturating_add(lacking);
+        // Grow the extra allowance geometrically when a run of invalid
+        // rows hides the next neighbor. Only retry seeds still short.
+        let extra = (self.asked - self.limit).max(lacking);
+        self.asked = self.asked.saturating_add(extra);
         let seeds = arrow_select::concat::concat_batches(&self.seeds.schema, &self.seeds.batches)
             .map_err(|_| internal("the seeds do not make one batch"))?;
         let at = seeds
@@ -718,6 +721,7 @@ impl Limited {
             .collect::<Result<Vec<u32>, CoreError>>()?;
         let taken = arrow_select::take::take_record_batch(&seeds, &UInt32Array::from(rows))
             .map_err(|_| internal("the seeds read again cannot be taken"))?;
+        self.short.clear();
         let mut columns = taken.columns().to_vec();
         let positions = Arc::new(Int64Array::from_iter_values(0..taken.num_rows() as i64));
         let original = std::mem::replace(&mut columns[at], positions);

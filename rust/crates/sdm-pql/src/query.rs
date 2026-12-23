@@ -175,7 +175,17 @@ impl ParsedQuery {
     fn entity_written(&self, writer: Writer) -> String {
         let mut text = writer.bold(&self.for_each);
         if let Some(group) = &self.group {
-            text.push_str(&format!(" {}", group.written()));
+            // Without parentheses a list on one table becomes that table's
+            // entity instead of a group reached from the target.
+            let bare = group.parts.iter().all(|part| {
+                part.path.is_empty() && part.column.table_name == self.entity_key.table
+            });
+            let written = group.written();
+            if bare {
+                text.push_str(&format!(" ({written})"));
+            } else {
+                text.push_str(&format!(" {written}"));
+            }
             if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
                 text.push_str(&format!(
                     " {} {}",

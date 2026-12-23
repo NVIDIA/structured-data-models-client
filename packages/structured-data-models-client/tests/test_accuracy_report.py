@@ -629,3 +629,71 @@ def test_the_tabular_route_refuses_holding_back_every_known_answer(
         + '; 24 rows have a known answer, so hold back fewer than 24'
     )
     assert not requests_mock.called
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_static_answer_with_a_temporal_filter_uses_the_scoring_date(
+    source, tmp_path, requests_mock
+):
+    endpoint = Endpoint(requests_mock, lambda _: 'a')
+    with (
+        described(
+            source, purchases(), tmp_path, expect_time_bounds=False
+        ) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        query = PredictiveQuery(
+            PREFERENCE + ' WHERE COUNT(Sales.*, -30, 0, days) > 0', schema
+        )
+        coverage = {'Sales': [['2024-01-01', '2024-04-01']]}
+        with pytest.raises(StructuredDataError, match='anchor_time'):
+            query.accuracy_report(
+                client,
+                model=KumoRelational(),
+                held_back=5,
+                anchor_time=LATEST,
+                data_coverage=coverage,
+            )
+        assert not endpoint.payloads
+        at = pd.Timestamp('2024-03-01')
+        report = query.accuracy_report(
+            client,
+            model=KumoRelational(),
+            held_back=5,
+            anchor_time=at,
+            data_coverage=coverage,
+        )
+    assert report.anchor_time == at
+    assert anchors_sent(endpoint) == {at}
+
+
+def test_incomplete_training_periods_are_excluded_with_partial_coverage(
+    tmp_path, requests_mock
+):
+    tables = purchases()
+    tables['CustomerDetails']['UpdatedAt'] = pd.Timestamp('2024-02-01')
+    endpoint = Endpoint(requests_mock, lambda _: 0.0)
+    with (
+        described('frames', tables, tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        schema['CustomerDetails'].time_column = 'UpdatedAt'
+        query = PredictiveQuery(
+            SPENT + ' WHERE COUNT(CustomerDetails.*, -30, 0, days) = 0', schema
+        )
+        with pytest.warns(SDMWarning, match='Sales'):
+            query.accuracy_report(
+                client,
+                model=KumoRelational(),
+                held_back=5,
+                data_coverage={
+                    'CustomerDetails': [['2024-02-10', '2024-04-15']]
+                },
+            )
+    table = endpoint.payloads[0]['context']['instance_table']
+    at = table['columns'].index('__kumo_anchor_time')
+    assert table['rows']
+    assert all(
+        pd.Timestamp(row[at]).tz_localize(None) >= pd.Timestamp('2024-03-11')
+        for row in table['rows']
+    )

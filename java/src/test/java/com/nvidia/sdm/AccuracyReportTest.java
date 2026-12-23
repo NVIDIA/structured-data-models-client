@@ -266,6 +266,18 @@ class AccuracyReportTest {
   }
 
   @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aTimeFilterPinsTheScoreEvenForAStaticAnswer(String route) throws Exception {
+    try (Shop shop = new Shop(); Endpoint endpoint = new Endpoint(payload -> "a");
+        SdmClient client = endpoint.client()) {
+      var query = PredictiveQuery.parse(PREFERENCE + " WHERE COUNT(Sales.*, -30, 0, days) > 0");
+      var at = LocalDateTime.of(2024, 3, 1, 0, 0);
+      var report = query.accuracyReport(client, shop.schema(route), relational(5).anchorTime(at).build());
+      assertEquals(at, report.anchorTime());
+      assertEquals(Set.of(at), endpoint.anchorsSent());
+    }
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
   void onlyCompletePeriodsAreScored(String route) throws Exception {
     try (Shop shop = new Shop(); Endpoint endpoint = new Endpoint(payload -> 0.0);
         SdmClient client = endpoint.client()) {

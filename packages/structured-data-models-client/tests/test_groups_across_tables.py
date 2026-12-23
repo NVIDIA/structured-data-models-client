@@ -1569,3 +1569,63 @@ def test_each_promotion_is_paired_with_the_channel_of_its_own_bridge_row(
             )
 
     assert context_labels(request) == PAIRED_CONTEXT
+
+
+@pytest.mark.parametrize('source', [*SOURCES, 'push'])
+def test_missing_first_date_excludes_only_that_customers_sales(
+    source, tmp_path
+):
+    data, definition = tables(False, True), options(False, True)
+    data['customers']['joined'] = ANCHOR - pd.Timedelta(days=140)
+    data['customers'].loc[2, 'joined'] = pd.NaT
+    definition['time_columns']['customers'] = 'joined'
+    with ExitStack() as stack:
+        if source == 'push':
+            schema = Schema.from_source(
+                FullSource(data, paths=True), **definition
+            )
+        else:
+            schema = stack.enter_context(
+                described(source, data, definition, tmp_path)
+            )
+        assert labels_at(ON_SOLD, schema) == {('F', 1): 0, ('M', 2): 0}
+        context = context_labels(asked_a_month_later(ON_SOLD, schema))
+        assert (('F', 1), ANCHOR, 0.0) in context
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_dated_memberships_need_one_known_link_per_group(source, tmp_path):
+    data, definition = tables(True), options(True)
+    links = data['sale_promotions']
+    links.loc[len(links)] = [8, 4, 1]
+    links['created'] = ANCHOR - pd.Timedelta(days=95)
+    links.loc[links.link_id == 8, 'created'] = pd.NaT
+    # Sale 3 has a second, already known link to promotion 1.
+    links.loc[links.link_id.isin([4, 5]), 'created'] = ANCHOR + pd.Timedelta(
+        days=10
+    )
+    definition['time_columns']['sale_promotions'] = 'created'
+    with described(source, data, definition, tmp_path) as schema:
+        query = PredictiveQuery(BY_BRIDGE, schema)
+        request = query.materialize(
+            indices=[('F', 1)],
+            anchor_time=ANCHOR,
+            context_anchor_time=ANCHOR - pd.Timedelta(days=35),
+            num_neighbors=[64] * 3,
+        )
+        related_tables = request.payloads[0]['predict']['related_tables']
+        members = next(
+            v
+            for k, v in related_tables.items()
+            if k.startswith('__kumo_members_')
+        )
+        frame = pd.DataFrame(members['rows'], columns=members['columns'])
+        # Provider payloads remap row keys. Check the multiplicities.
+        assert sorted(frame['__kumo_member_row'].value_counts()) == [1, 2]
+        # Both promotions still count the sale in the answer window.
+        assert (
+            labels_at(BY_BRIDGE, schema, ANCHOR - pd.Timedelta(days=30))[
+                ('F', 2)
+            ]
+            == 40
+        )

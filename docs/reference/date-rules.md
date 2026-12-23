@@ -182,17 +182,20 @@ past example is left, the request is refused as too restrictive.
 An explicit `context_anchor_time` is preserved if its window is complete and
 refused otherwise. In Python it may be a date as text, such as `'2024-06-01'`,
 read as `anchor_time` is. If no complete period exists, materialization stops. If
-coverage for a needed table is unknown, the client warns and keeps the existing
-selection. It does not infer missing records from days without sales. For
-confirmed coverage, calendar month steps use the actual month lengths,
-including leap years. Unknown coverage keeps the previous sampling schedule.
-Neither mode changes the windows specified by the query.
+coverage is missing for some tables, the client warns, checks every interval
+you supplied and keeps examples within the observed target history. It does
+not infer missing records from days without sales. Default month steps use
+calendar months when all periods are confirmed. Otherwise the existing step
+size is preserved. Neither mode changes the windows specified by the query.
 
 `accuracy_report()` also checks the period used to score the model. By
 default it chooses the latest date whose answer and condition windows fit
 within the confirmed intervals. This includes periods with no sales.
 If no complete window fits, or a requested `anchor_time` crosses a gap,
 the report stops before calling the model. It never moves an explicit date.
+A time filter on a static target also fixes the prediction date. For example,
+when scoring a customer attribute for people who bought something last month,
+the model only sees purchases through the scoring date.
 If a table lacks coverage, the report warns that answers may be incomplete.
 It uses the usual date based on observed events as the upper limit for the
 default and still checks every known interval.

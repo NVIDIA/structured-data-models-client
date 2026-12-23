@@ -88,9 +88,8 @@ impl Plan {
 pub struct Reference {
     pub home: String,
     pub table: String,
-    /// The hops of the column's join, from the table it is read on; none
-    /// for an aggregated table's own column read from the rows its clock
-    /// counts.
+    /// The full join from the rows being counted to the column, including
+    /// the route up to the aggregated table when a clock selects an event.
     pub hops: Vec<JoinHop>,
     /// The path from `home` to `table`: the hops, read from `home`; where a
     /// window counts another table's rows, its path from them first.
@@ -288,7 +287,8 @@ pub struct QueryTable {
 /// promotions.promotion_id)`): its table holds one row for each
 /// combination of its parts' values some row of the summed table reaches,
 /// [`QueryTable::columns`] its parts; its membership table one row for
-/// each summed row and group it counts for, dated by the summed row.
+/// each summed row and group it counts for. Its input date is when
+/// both the summed row and the links establishing the group are known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupPlan {
     /// The table whose rows each group counts.

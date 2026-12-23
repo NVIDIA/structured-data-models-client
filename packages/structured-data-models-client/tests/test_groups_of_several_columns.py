@@ -574,3 +574,17 @@ def test_duckdb_is_asked_for_the_table_of_combinations(
         if wire.get('request') == 'scan'
         and 'parts' in wire['table'].get('group', {})
     ] == [2]
+
+
+def test_replaying_a_target_rooted_group_preserves_its_entities(shop: Shop):
+    schema = shop.schema()
+    text = (
+        SUM.removesuffix('customers.') + '(customers.city, customers.segment)'
+    )
+    request, _ = materialize(text, schema, THREE)
+    assert request.query is not None
+    replay, _ = materialize(request.query, schema, THREE)
+    assert replay.payloads == request.payloads
+    assert labels_at_anchor(request.query, schema) == labels_at_anchor(
+        text, schema
+    )

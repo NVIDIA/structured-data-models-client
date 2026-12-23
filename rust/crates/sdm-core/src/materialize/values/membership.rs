@@ -15,8 +15,8 @@
 //! folded as a key of several columns is, ordered part by part; where it
 //! has several parts it holds each, typed as its column. The membership
 //! table holds one row for each summed row and group it counts for: a row
-//! number, its key, the summed row's key, and the summed row's date, by
-//! which an example's input is cut. A group's first summed row dates when
+//! number, its key, the summed row's key, and when that link was known.
+//! A group's first summed row dates when
 //! it is first an example ([`Firsts`]).
 //!
 //! Each table on a path is read once, by a `scan` of the columns the paths
@@ -26,6 +26,9 @@
 use super::*;
 use sdm_contract::data::{Columns, MembershipPart, MembershipStep};
 use sdm_engine::keys::Key;
+
+/// A derived input clock cannot bound a label read by the summed row's date.
+pub(in crate::materialize) const MEMBER_AVAILABLE: &str = "__kumo_member_available";
 
 /// The group's two tables added to `graph`, typed as the run reads their
 /// columns (`frames`' types where it reads frames; a date as nanoseconds),
@@ -123,13 +126,26 @@ pub(super) fn add(
             columns[0].received.clone(),
         ),
     ];
-    let time = summed.time_column.as_deref().map(sent_time);
+    let bridge = group.paths.iter().find_map(|path| {
+        path.steps
+            .iter()
+            .zip(path.tables().into_iter().skip(1))
+            .find_map(|(step, name)| {
+                let table = graph.table(name)?;
+                (!step.up && table.time_column.is_some()).then_some(table)
+            })
+    });
+    let time = match bridge {
+        Some(_) => Some(MEMBER_AVAILABLE.to_owned()),
+        None => summed.time_column.as_deref().map(sent_time),
+    };
     if let Some(time) = &time {
-        let held = summed
+        let dated = bridge.unwrap_or(summed);
+        let held = dated
             .time_column
             .as_ref()
-            .and_then(|t| summed.column(t))
-            .ok_or_else(|| internal("the summed table's time is not its column"))?;
+            .and_then(|t| dated.column(t))
+            .ok_or_else(|| internal("a membership time is not a column"))?;
         members.push(match &served {
             // As the source holds it.
             Some((_, answer)) => answer
@@ -186,7 +202,7 @@ pub(super) fn add(
 /// each table on the paths hold their keys once, as `description` counted
 /// them. A key or a link of several columns, of the run's `folds`, is
 /// named by its columns where the source reads such relations.
-pub(in crate::materialize) fn serve(
+pub(in crate::materialize) async fn serve(
     tables: &mut [ValueTable],
     graph: &Graph,
     asker: &Asker,
@@ -233,12 +249,31 @@ pub(in crate::materialize) fn serve(
                 .iter()
                 .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)))
         });
-        table.served = once && readable;
+        table.served = once && readable && can_push(graph, group, asker).await?;
         if !table.served {
             table.paths.clear();
         }
     }
     Ok(())
+}
+
+/// A membership request filters the summed row's date but cannot check the
+/// availability of intermediate rows or date a link created after the fact.
+async fn can_push(graph: &Graph, group: &GroupPlan, asker: &Asker) -> Result<bool, CoreError> {
+    for path in &group.paths {
+        for (step, name) in path.steps.iter().zip(path.tables().into_iter().skip(1)) {
+            let table = graph
+                .table(name)
+                .ok_or_else(|| internal("missing group path table"))?;
+            if (!step.up && table.time_column.is_some())
+                || asker.drops_rows(&table.source)
+                || asker.count_undated(&table.source).await? != Some(0)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The names the membership relation gives the parts where the source
@@ -337,7 +372,20 @@ type Passed = (usize, Vec<usize>);
 
 /// For each summed row, one part's values it reaches: each value's
 /// position with the rows of the steps the part shares with another.
-type Reaching = Vec<Vec<Passed>>;
+#[derive(Clone)]
+struct Reach {
+    row: usize,
+    shared: Vec<usize>,
+    linked: Option<i64>,
+}
+
+type Reaching = Vec<Vec<Reach>>;
+
+struct Combination {
+    row: usize,
+    parts: Vec<usize>,
+    linked: Option<i64>,
+}
 
 /// The summed rows a step down into a table leaves with no row: the summed
 /// table's name where the step starts past it, the step's two columns, and
@@ -351,7 +399,7 @@ struct Reached {
     keys: ArrayRef,
     dates: Option<Vec<Option<i64>>>,
     values: Vec<ArrayRef>,
-    combinations: Vec<(usize, Vec<usize>)>,
+    combinations: Vec<Combination>,
 }
 
 /// A group's two tables as a run makes them: over the rows of the summed
@@ -388,10 +436,11 @@ impl Membership<'_> {
                     .entry((*from).to_owned())
                     .or_default()
                     .insert(link_column(step)?);
-                wanted
-                    .entry((*to).to_owned())
-                    .or_default()
-                    .insert(reached_column(step)?);
+                let columns = wanted.entry((*to).to_owned()).or_default();
+                columns.insert(reached_column(step)?);
+                if !step.up {
+                    columns.extend(self.graph_table(to)?.time_column.clone());
+                }
             }
             wanted
                 .entry(part.table.clone())
@@ -425,7 +474,7 @@ impl Membership<'_> {
     /// part's column read as it is now, and the rows holding no value of
     /// it, are said.
     pub(super) async fn build(&self) -> Result<(Built, RecordBatch), CoreError> {
-        let Some((relation, answer)) = self.pushed()? else {
+        let Some((relation, answer)) = self.pushed().await? else {
             return self.made(self.read_here().await?);
         };
         let Some(reached) = self.read_pushed(relation.clone(), &answer).await? else {
@@ -673,17 +722,19 @@ impl Membership<'_> {
     /// row's key, each part's value and the summed row's date, each typed
     /// as its column. None on frames, and where a key, a link or the date
     /// is one the run makes itself, which no source holds.
-    fn pushed(&self) -> Result<Option<(Relation, Table)>, CoreError> {
+    async fn pushed(&self) -> Result<Option<(Relation, Table)>, CoreError> {
         if self.frames.is_some() || !self.asker.capabilities()?.group_memberships {
             return Ok(None);
         }
         // A table whose key repeats is read by the first row of each key,
         // and one whose rows with no date are left out, without them
         // ([`crate::kept`]), which one statement cannot pick.
-        for name in self.wanted()?.keys() {
-            if self.asker.drops_rows(&self.graph_table(name)?.source) {
-                return Ok(None);
-            }
+        if self
+            .asker
+            .drops_rows(&self.graph_table(&self.group.summed)?.source)
+            || !can_push(self.graph, self.group, self.asker).await?
+        {
+            return Ok(None);
         }
         relation(self.graph, self.table, self.group, &self.table.parts)
     }
@@ -737,7 +788,11 @@ impl Membership<'_> {
             keys,
             dates,
             combinations: (0..rows.num_rows())
-                .map(|row| (row, vec![row; values.len()]))
+                .map(|row| Combination {
+                    row,
+                    parts: vec![row; values.len()],
+                    linked: None,
+                })
                 .collect(),
             values,
         }))
@@ -776,15 +831,43 @@ impl Membership<'_> {
                 .map_err(|_| not_yet("value_type"))?;
             let kept = shared[index].iter().copied().max().unwrap_or(0);
             let mut each: Reaching = vec![Vec::new(); summed_rows.num_rows()];
-            let mut seen: BTreeSet<(usize, Vec<usize>, OwnedRow)> = BTreeSet::new();
+            // A foreign key on the fact is known with the fact. A link
+            // stored in a child row is only known when that row arrives.
+            let mut links = Vec::new();
+            for (index, (step, name)) in path
+                .steps
+                .iter()
+                .zip(path.tables().into_iter().skip(1))
+                .enumerate()
+            {
+                if !step.up
+                    && let Some(time) = &self.graph_table(name)?.time_column
+                {
+                    links.push((index, times_ns(named(rows(name)?, time)?, time)?));
+                }
+            }
+            let mut seen = BTreeMap::new();
             for (summed_row, passed) in pairs {
                 let at = passed.last().copied().unwrap_or(summed_row);
-                let on = passed[..kept].to_vec();
-                if held.is_valid(at)
-                    && seen.insert((summed_row, on.clone(), converted.row(at).owned()))
-                {
-                    each[summed_row].push((at, on));
+                if held.is_null(at) {
+                    continue;
                 }
+                let linked = links
+                    .iter()
+                    .filter_map(|(i, dates)| dates[passed[*i]])
+                    .max();
+                let on = passed[..kept].to_vec();
+                let key = (summed_row, on.clone(), converted.row(at).owned());
+                let choices = &mut each[summed_row];
+                let index = *seen.entry(key).or_insert_with(|| {
+                    choices.push(Reach {
+                        row: at,
+                        shared: on,
+                        linked,
+                    });
+                    choices.len() - 1
+                });
+                choices[index].linked = choices[index].linked.min(linked);
             }
             values.push(held);
             reached.push(each);
@@ -806,9 +889,9 @@ impl Membership<'_> {
         // Each summed row's combinations: one value of each part, every
         // combination of them whose parts sharing steps were read on the
         // same rows of those steps.
-        let mut combinations: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut combinations = Vec::new();
         for summed_row in 0..summed_rows.num_rows() {
-            let mut made: Vec<Vec<&Passed>> = vec![Vec::new()];
+            let mut made: Vec<Vec<&Reach>> = vec![Vec::new()];
             for (index, each) in reached.iter().enumerate() {
                 let shared = &shared[index];
                 made = made
@@ -816,10 +899,10 @@ impl Membership<'_> {
                     .flat_map(|before| {
                         each[summed_row]
                             .iter()
-                            .filter(move |(_, on)| {
-                                before.iter().enumerate().all(|(earlier, (_, was))| {
+                            .filter(move |part| {
+                                before.iter().enumerate().all(|(earlier, other)| {
                                     let steps = shared[earlier];
-                                    was[..steps] == on[..steps]
+                                    other.shared[..steps] == part.shared[..steps]
                                 })
                             })
                             .map(move |entry| {
@@ -830,10 +913,11 @@ impl Membership<'_> {
                     })
                     .collect();
             }
-            combinations.extend(
-                made.into_iter()
-                    .map(|parts| (summed_row, parts.iter().map(|(at, _)| *at).collect())),
-            );
+            combinations.extend(made.into_iter().map(|parts| Combination {
+                row: summed_row,
+                parts: parts.iter().map(|p| p.row).collect(),
+                linked: parts.iter().filter_map(|p| p.linked).max(),
+            }));
         }
         let key = summed
             .primary_key
@@ -863,21 +947,21 @@ impl Membership<'_> {
             values,
             combinations,
         } = reached;
-        let combinations: Vec<(usize, Vec<usize>)> = combinations
+        let combinations: Vec<_> = combinations
             .into_iter()
-            .filter(|(row, at)| {
-                keys.is_valid(*row)
-                    && at.iter().zip(&values).all(|(&at, v)| v.is_valid(at))
+            .filter(|c| {
+                keys.is_valid(c.row)
+                    && c.parts.iter().zip(&values).all(|(&at, v)| v.is_valid(at))
                     // A summed row with no date makes no membership row, as
                     // frames leave an undated row of a dated table out.
-                    && dates.as_ref().is_none_or(|d| d[*row].is_some())
+                    && dates.as_ref().is_none_or(|d| d[c.row].is_some())
             })
             .collect();
         let parts = values
             .iter()
             .enumerate()
             .map(|(part, held)| {
-                let at: Vec<usize> = combinations.iter().map(|(_, c)| c[part]).collect();
+                let at: Vec<usize> = combinations.iter().map(|c| c.parts[part]).collect();
                 take(held, &at)
             })
             .collect::<Result<Vec<ArrayRef>, CoreError>>()?;
@@ -907,9 +991,14 @@ impl Membership<'_> {
             .primary_key
             .as_deref()
             .ok_or_else(|| internal("the summed table has no key"))?;
-        let rows: Vec<usize> = combinations.iter().map(|(row, _)| *row).collect();
+        let rows: Vec<usize> = combinations.iter().map(|c| c.row).collect();
         let row_keys = crate::subgraph::key_values(summed, summed_key, &take(&keys, &rows)?)?;
-        let date = |at: usize| dates.as_ref().and_then(|d| d[rows[at]]);
+        let date = |at: usize| {
+            dates
+                .as_ref()
+                .and_then(|d| d[rows[at]])
+                .max(combinations[at].linked)
+        };
         let mut kept: Vec<(Option<Key>, usize, Option<i64>, usize)> = (0..combinations.len())
             .map(|at| {
                 let group = order[&converted.row(at).owned()];
@@ -918,7 +1007,8 @@ impl Membership<'_> {
             .collect();
         // Each summed key once for each group, by its first row read, as a
         // table whose key repeats is kept by its first row.
-        kept.sort_by(|a, b| (&a.0, a.1, a.3).cmp(&(&b.0, b.1, b.3)));
+        // For the same fact and group, the earliest complete path suffices.
+        kept.sort_by(|a, b| (&a.0, a.1, rows[a.3], a.2).cmp(&(&b.0, b.1, rows[b.3], b.2)));
         kept.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
         let mut first_at = vec![usize::MAX; order.len()];
         for &(_, group, _, at) in &kept {
@@ -929,7 +1019,7 @@ impl Membership<'_> {
         let grouped = self.grouped(&parts, &first_at)?;
         let key = Arc::clone(grouped.column(0));
         // The membership rows: each summed row and group it counts for,
-        // dated by the summed row.
+        // visible once the fact and its links are known.
         let group_of: Vec<usize> = kept.iter().map(|k| k.1).collect();
         let summed_at: Vec<usize> = kept.iter().map(|k| rows[k.3]).collect();
         let mut fields = vec![
@@ -943,17 +1033,14 @@ impl Membership<'_> {
             take(&keys, &summed_at)?,
             take(&key, &group_of)?,
         ];
-        let member_dates: Option<Vec<Option<i64>>> = dates
-            .as_ref()
-            .map(|d| summed_at.iter().map(|&row| d[row]).collect());
-        if let (Some(time), Some(member_dates)) = (&summed.time_column, &member_dates) {
+        if let Some(time) = &self.graph_table(&self.group.members)?.time_column {
             fields.push(arrow_schema::Field::new(
-                sent_time(time),
+                time,
                 DataType::Timestamp(ArrowUnit::Nanosecond, None),
                 true,
             ));
-            arrays.push(Arc::new(TimestampNanosecondArray::from(
-                member_dates.clone(),
+            arrays.push(Arc::new(TimestampNanosecondArray::from_iter(
+                kept.iter().map(|k| k.2),
             )));
         }
         let members = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
@@ -962,7 +1049,7 @@ impl Membership<'_> {
         let mut firsts: Vec<Option<i64>> = vec![None; first_at.len()];
         for (at, &group) in group_of.iter().enumerate() {
             counts[group] += 1;
-            if let Some(date) = member_dates.as_ref().and_then(|d| d[at]) {
+            if let Some(date) = dates.as_ref().and_then(|d| d[summed_at[at]]) {
                 firsts[group] = Some(firsts[group].map_or(date, |first| first.min(date)));
             }
         }
@@ -971,7 +1058,7 @@ impl Membership<'_> {
             Built {
                 table: self.table.clone(),
                 rows: grouped,
-                firsts: member_dates.is_some().then_some(firsts),
+                firsts: dates.is_some().then_some(firsts),
                 counts,
                 pushed: None,
                 index,

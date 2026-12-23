@@ -40,7 +40,7 @@
 
 mod membership;
 
-pub(super) use membership::{member_folds, serve};
+pub(super) use membership::{MEMBER_AVAILABLE, member_folds, serve};
 
 use super::*;
 use crate::fallback;

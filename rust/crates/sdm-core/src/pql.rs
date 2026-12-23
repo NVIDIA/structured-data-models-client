@@ -538,55 +538,63 @@ fn resolve_here(
     // The plan, made before the capabilities are checked, which read the
     // tables its paths pass: each aggregation's and each column of another
     // table's from its join's hops.
-    let joins = aggregations(&query)
-        .into_iter()
-        .map(|hops| planner.path(hops))
-        .collect::<Result<Vec<JoinPath>, CoreError>>()
-        .map_err(halted)?;
-    let mut references = references(&query, &planner).map_err(halted)?;
-    let mut plan = planner.plan(&joins, &references);
-    // Each window dated by another table's date: where it counts the rows
-    // of a table on its route, the aggregation is counted there, the
-    // aggregated table's columns read up.
     let clocks = clocks(&query, &planner, schema, hidden).map_err(halted)?;
-    if clocks.iter().any(|c| c.counted != c.table) {
-        let mut paths = joins.clone();
-        for clock in clocks.iter().filter(|c| c.counted != c.table) {
-            let Some(path) = plan.paths.iter().find(|p| p.start == clock.table) else {
-                continue;
-            };
-            // Each segment is of the aggregation's own path, never searched.
-            let segment = |to: &str| {
-                planner
-                    .segment(path, &clock.counted, to)
-                    .ok_or_else(|| halted(internal("a clock counts a table off its path")))
-            };
-            paths.push(segment(&path.goal)?);
-            let up = segment(&clock.table)?;
-            for (table, column, hops) in read_up(&query, clock) {
-                // A column joined from the aggregated rows is read from the
-                // counted rows up to them, then along its join's hops.
-                let path = if hops.is_empty() {
-                    up.clone()
-                } else {
-                    let read = planner.read_path(&hops).map_err(halted)?;
-                    JoinPath {
-                        start: up.start.clone(),
-                        goal: read.goal.clone(),
-                        steps: [up.steps.clone(), read.steps].concat(),
-                    }
-                };
-                references.push(Reference {
-                    home: clock.counted.clone(),
-                    table,
-                    hops,
-                    path,
-                    columns: vec![column],
-                });
-            }
+    for (i, clock) in clocks.iter().enumerate() {
+        if clocks[..i]
+            .iter()
+            .any(|other| other.counted == clock.counted && other.written != clock.written)
+        {
+            let code = parser::codes::TIME_WINDOW_SEVERAL_CLOCKS;
+            return Ok(Validation::refused(
+                vec![PqlDiagnostic {
+                    code: code.to_owned(),
+                    message: format!(
+                        "Use one date path for all windows counting rows of {}.",
+                        clock.counted
+                    ),
+                    severity: Severity::Error,
+                    span: None,
+                    remedy: None,
+                    refusal_reason: refusal_reason(code),
+                }],
+                warnings,
+            ));
         }
-        plan = planner.plan(&paths, &references);
     }
+    let mut references = references(&query, &planner).map_err(halted)?;
+    let mut paths = Vec::new();
+    for (hops, aggregation) in aggregations(&query) {
+        paths.push(planner.path(hops).map_err(halted)?);
+        let NodeKind::Aggregation {
+            target,
+            dated: Dated::Route(turn, _),
+            ..
+        } = &aggregation.kind
+        else {
+            continue;
+        };
+        // Keep the exact links on both sides of this aggregation's turn.
+        // Several windows can reach the same table through different events.
+        let (events, up) = hops.split_at(*turn);
+        let path = planner.path(events).map_err(halted)?;
+        let clock = clocks
+            .iter()
+            .find(|c| c.counted == path.start && Some(c.table.as_str()) == aggregated_table(target))
+            .ok_or_else(|| halted(internal("a route has no clock")))?;
+        paths.push(path);
+        for (table, column, joined) in read_up(target, clock) {
+            let hops = [up, &joined].concat();
+            let path = planner.read_path(&hops).map_err(halted)?;
+            references.push(Reference {
+                home: clock.counted.clone(),
+                table,
+                hops,
+                path,
+                columns: vec![column],
+            });
+        }
+    }
+    let mut plan = planner.plan(&paths, &references);
     plan.clocks = clocks;
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
@@ -1612,7 +1620,7 @@ fn linked(table: &sdm_contract::graph::GraphTable, time: &str) -> bool {
 /// aggregated column, its filter's columns read on the aggregated rows,
 /// and the aggregated table's key, by which each of its rows counts once.
 fn read_up(
-    query: &CheckedQuery,
+    target: &PqlNode,
     clock: &sdm_contract::plan::Clock,
 ) -> Vec<(String, String, Vec<JoinHop>)> {
     fn own(
@@ -1647,27 +1655,7 @@ fn read_up(
         }
     }
     let mut out = Vec::new();
-    for part in [
-        Some(&query.target),
-        Some(&query.entity),
-        query.assuming.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        walk(part, &mut |node| {
-            let NodeKind::Aggregation { target, .. } = &node.kind else {
-                return;
-            };
-            if aggregated_table(target) != Some(clock.table.as_str()) {
-                return;
-            }
-            // A static target's history filter can choose a different
-            // counted table too. Its predicate's parent columns must be
-            // read from those rows, just as a target predicate's are.
-            own(target, clock, &mut out);
-        });
-    }
+    own(target, clock, &mut out);
     for key in &clock.key {
         let read = (clock.table.clone(), key.clone(), Vec::new());
         if !out.contains(&read) {
@@ -1679,7 +1667,7 @@ fn read_up(
 
 /// The hops of each aggregation of `query` joined to another table, in the
 /// order the query names them, outer first: what the plan's paths are.
-fn aggregations(query: &CheckedQuery) -> Vec<&[JoinHop]> {
+fn aggregations(query: &CheckedQuery) -> Vec<(&[JoinHop], &PqlNode)> {
     let mut joins = Vec::new();
     for part in [
         Some(&query.entity),
@@ -1693,7 +1681,7 @@ fn aggregations(query: &CheckedQuery) -> Vec<&[JoinHop]> {
             if let NodeKind::Join { target, hops, .. } = &node.kind
                 && matches!(target.kind, NodeKind::Aggregation { .. })
             {
-                joins.push(hops.as_slice());
+                joins.push((hops.as_slice(), target.as_ref()));
             }
         });
     }
