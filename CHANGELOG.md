@@ -13,8 +13,8 @@ these packages. The three Python distributions share one version.
   `PredictiveQuery.materialize(..., model=KumoTabular())` now takes a `Schema.from_source` schema of one table.
   The rows to score are looked up by key, and the source filters out rows without a target and reduces the context itself, so the table is not read whole.
   It works over DuckDB, SQLite, PostgreSQL and Lakebase, Databricks, Snowflake and a `Source` of your own.
-  A `Source` of your own is an exception in two cases. Where the core answers its sample from its scans, every row with a non-null target is read. Where it answers the sample itself and declares no `Compare` filter, a NaN in a float target among the rows it draws means every row with a non-null target is read.
-  SQLite is another. When a float target among the rows drawn is infinite, every row with a non-null target is read.
+  A `Source` of your own is read further where it leaves a request to the core's scans. A lookup answered from scans reads every row, and a count or a sample answered from scans reads every row with a non-null target.
+  Every row with a non-null target is also read when a row drawn for the context has a NaN or infinite float target. That happens for a `Source` of your own that declares no `Compare` filter or returns more rows than a comparison holds for, and on SQLite for an infinite target.
   A float target holding a NaN counts as no target. Python treats rows in memory the same way, and Java's in-memory route takes a NaN as a label.
   One table of a semantic model is read the same way, through the model's filter. A schema of several of its tables is refused with the ways out.
   Java takes the same schema through `materialize(schema, options)` with `.model(SdmClient.KUMO_TABULAR)`, or with an Arrow table of rows to score.
