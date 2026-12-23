@@ -4029,8 +4029,8 @@
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_integer_range_after_earlier_column_mutation",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_conversion_order_and_nested_options",
           "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport",
-          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_a_table_in_its_source_is_asked_as_its_rows_in_memory_are",
-          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_the_context_is_filtered_and_reduced_where_the_rows_are",
+          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_whatever_a_source_declares_the_context_is_of_labelled_rows",
+          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_a_context_size_is_taken_with_a_frame_over_a_source",
           "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_what_the_rows_in_memory_refuse_is_refused_in_the_same_words"
         ],
         "java": [
