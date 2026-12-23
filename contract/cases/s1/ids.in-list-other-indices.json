@@ -77,15 +77,14 @@
         "zone": null
       },
       "seed": null
-    },
-    "predict": {
-      "model": "kumo-relational"
     }
   },
   "expect": {
-    "outcome": "success",
-    "stage": "predict"
+    "outcome": "refusal",
+    "stage": "materialize",
+    "error": "StructuredDataError",
+    "code": "INVALID_REQUEST"
   },
-  "why": "entities named in a list, the call naming others",
+  "why": "entities named in a list, the call naming others: none of the indices is in the list, so there is nothing to score (D6)",
   "source": "Correctness case ids.in-list-other-indices using the shop fixture."
 }

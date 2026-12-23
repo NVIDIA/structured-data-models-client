@@ -53,10 +53,7 @@
       "class": "accepted",
       "admitted_as": null,
       "inference": {
-        "refusal": {
-          "code": "UNSUPPORTED_REQUEST",
-          "rule": "column_type"
-        }
+        "dtype": "string"
       }
     },
     {

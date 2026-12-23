@@ -70,10 +70,7 @@ fn syntax_and_literal_failures_keep_distinct_diagnostics() {
             "users.country IS IN ('US', 'FR')",
             "PQL_TYPE_OPERATOR_DEPRECATED",
         ),
-        (
-            "users.country LIKE '%US%'",
-            "PQL_MODEL_NO_STRING_COMPARISON",
-        ),
+        ("users.country < 'US'", "PQL_MODEL_NO_STRING_COMPARISON"),
         ("orders.amount > --3.5", "PQL_VALUE_INVALID_LITERAL"),
         ("users.signup > 2024.01", "PQL_TYPE_CONSTANT_MISMATCH"),
     ] {
@@ -83,6 +80,7 @@ fn syntax_and_literal_failures_keep_distinct_diagnostics() {
         "users.age IS NULL",
         "users.age IN (1, 2)",
         "users.country IN ('US', 'FR')",
+        "users.country LIKE '%US%'",
     ] {
         assert!(read(&format!("{B} WHERE {condition}")).query.is_some());
     }
@@ -241,9 +239,12 @@ fn integer_limits_are_not_rounded_through_floats() {
         &B.replace("0, 30", "-2147483648, 0"),
         "PQL_TIME_PAST_NOT_ALLOWED",
     );
-    refuse(
-        "PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2147483648 FOR EACH users.user_id",
-        "PQL_MODEL_TOP_K_TOO_LARGE",
+    // A ranking keeps any number of the candidates it is given (owner,
+    // 1 Dec); one past them keeps them all.
+    assert!(
+        read("PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2147483648 FOR EACH users.user_id")
+            .query
+            .is_some()
     );
 }
 

@@ -12,6 +12,7 @@ use sdm_contract::data::{DataRequest, ProviderChoice, ProviderError};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
     DescribeSource, Given, NamedTable, Operation, OperationResult, SourceDescription, SourceSpec,
+    TimeColumns,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{CONTRACT_VERSION, ColumnType, ErrorCode, HostFacts, Scalar, Step, Unit};
@@ -45,6 +46,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -371,9 +373,12 @@ fn through_kit(
 /// In particular, each explicit override is a tagged `Given` value.
 fn source_spec() -> SourceSpec {
     SourceSpec {
+        input_policy: Default::default(),
+        timestamp_formats: Default::default(),
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     }
 }
@@ -1041,6 +1046,7 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                         name: c.name.clone(),
                         dtype: Some(c.dtype.wire_name().into()),
                         stype: c.stype,
+                        timestamp_format: c.timestamp_format.clone(),
                         stype_before_key: c.stype_before_key,
                         source: Some(SourceFacts {
                             relation: table.source.clone(),
@@ -1056,8 +1062,11 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: None,
+                null_time_rows: None,
             })
             .collect(),
         links: description.links.clone(),
@@ -1116,6 +1125,8 @@ fn materialize_query(
             contract: CONTRACT_VERSION,
             facts: facts(),
             operation: Operation::Materialize(Materialize {
+                candidate_prediction: None,
+                context_indices: None,
                 provider,
                 schema: AttachmentId(1),
                 query: AttachmentId(2),
@@ -1331,6 +1342,8 @@ fn logical_table_aliases_and_swapped_names_survive_describe_and_materialize() {
     let recorded = case(&document, "view.metric.from-source");
     for (buyers, transactions) in [("buyers", "transactions"), ("orders", "users")] {
         let spec = SourceSpec {
+            input_policy: Default::default(),
+            timestamp_formats: Default::default(),
             tables: vec![
                 NamedTable {
                     name: buyers.into(),
@@ -1465,11 +1478,14 @@ fn a_views_caller_overrides_use_common_key_time_and_relationship_rules() {
             ..source_spec()
         },
         SourceSpec {
-            primary_keys: BTreeMap::from([("orders".into(), Given::Value(None))]),
+            primary_keys: BTreeMap::from([("orders".into(), Given::Value(Some(Vec::new())))]),
             ..source_spec()
         },
         SourceSpec {
-            time_columns: BTreeMap::from([("orders".into(), Given::Value(Some("absent".into())))]),
+            time_columns: BTreeMap::from([(
+                "orders".into(),
+                Given::Value(Some(TimeColumns::One("absent".into()))),
+            )]),
             ..source_spec()
         },
     ] {

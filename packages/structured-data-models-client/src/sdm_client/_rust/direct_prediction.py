@@ -15,19 +15,26 @@ from sdm_client._rust import (
     direct_admission,
     direct_cells,
     direct_dtypes,
+    direct_schema,
     errors,
     spec,
 )
 
 
 def raw_dtype(
-    series: pd.Series, declared: str | None, call: Callable[..., Any]
+    series: pd.Series,
+    declared: str | None,
+    call: Callable[..., Any],
+    *,
+    integer_key: bool = False,
 ) -> dict[str, Any]:
     if (
         declared in ('int32', 'int64')
         and pd.api.types.is_float_dtype(series.dtype)
         and series.isna().any()
     ):
+        if integer_key:
+            direct_dtypes.check_integer_ids(str(series.name), series)
         present = series.dropna()
         equal = present.empty or bool(
             (present == present.astype('int64')).all()
@@ -42,7 +49,15 @@ def raw_dtype(
         )
         if resolved['dtype'] is not None:
             return {'dtype': resolved['dtype'], 'untyped': False}
-    return direct_dtypes.observe(series, call)
+    finding = direct_dtypes.observe(series, call)
+    if (
+        declared
+        and finding['dtype'] != declared
+        and not series.empty
+        and series.isna().all()
+    ):
+        return {'dtype': declared, 'untyped': False}
+    return finding
 
 
 def widen(
@@ -167,11 +182,25 @@ def resolve(
         declared_dtypes[name] = declared
     for name in scoring.columns:
         if name in declared_dtypes:
-            declared_dtypes[name] = widen(
-                declared_dtypes[name],
-                raw_dtype(scoring[name], declared_dtypes[name], call),
+            series = scoring[name]
+            before = declared_dtypes[name]
+            arriving = raw_dtype(
+                series,
+                before,
                 call,
+                integer_key=direct_schema.integer_id(table, name),
             )
+            if before != arriving['dtype']:
+                direct_schema.check_scored_column(
+                    schema,
+                    request.entity_table,
+                    name,
+                    series,
+                    arriving,
+                    call,
+                    flags,
+                )
+            declared_dtypes[name] = widen(before, arriving, call)
     dtypes = {
         name: dtype or 'string' for name, dtype in declared_dtypes.items()
     }

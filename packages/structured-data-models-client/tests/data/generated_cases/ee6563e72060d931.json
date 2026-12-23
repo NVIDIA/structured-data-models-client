@@ -1,0 +1,142 @@
+{
+ "anchor_time": "2024-05-30",
+ "candidates": null,
+ "context_anchor_time": "2024-03-01",
+ "expected": {
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-31": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 3.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 2.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 2.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 4.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 4.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 2.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 2.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 4.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 1.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 5.0}],
+     [{"type": "int", "value": 7}, {"type": "float", "value": 0.0}]
+    ]
+   }
+  ],
+  "task": "regression"
+ },
+ "indices": [
+  {
+   "type": "int",
+   "value": 1
+  },
+  {
+   "type": "int",
+   "value": 2
+  },
+  {
+   "type": "int",
+   "value": 3
+  },
+  {
+   "type": "int",
+   "value": 4
+  },
+  {
+   "type": "int",
+   "value": 5
+  },
+  {
+   "type": "int",
+   "value": 6
+  },
+  {
+   "type": "int",
+   "value": 7
+  }
+ ],
+ "keys": {
+  "facts": [
+   "fid"
+  ],
+  "p1": [
+   "p1_id"
+  ]
+ },
+ "links": [
+  [
+   "facts",
+   "p1_id",
+   "p1",
+   "p1_id"
+  ]
+ ],
+ "name": "d1_up_plain_int_entity-key_time-timestamp-count-text-ID-nulls-0..30-frames-s0",
+ "query": "PREDICT COUNT(facts.*, 0, 30, days) FOR EACH p1.p1_id",
+ "settings": {
+  "depth": "1",
+  "diamond": "False",
+  "dtype": "text",
+  "entity": "key",
+  "filter": "none",
+  "first": "plain",
+  "hub": "False",
+  "key": "int",
+  "nulls": "True",
+  "orphan": "False",
+  "reach": "up",
+  "seed": "0",
+  "self_link": "False",
+  "snowflake": "False",
+  "source": "frames",
+  "star": "0",
+  "stype": "ID",
+  "target": "COUNT",
+  "time": "timestamp",
+  "window": "(0, 30)"
+ },
+ "spans": {
+  "facts": [
+   0,
+   5328
+  ],
+  "p1": [
+   5328,
+   1240
+  ]
+ },
+ "stypes": [
+  [
+   "facts",
+   "value",
+   "ID"
+  ]
+ ],
+ "tables": [
+  "facts",
+  "p1"
+ ],
+ "times": {
+  "facts": "at"
+ }
+}

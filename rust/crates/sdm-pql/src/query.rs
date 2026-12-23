@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ast::{self, Kind, Location, NodeDtype, NodeRef};
+use crate::ast::{self, HopKey, JoinHop, Kind, Location, NodeDtype, NodeRef, PathItem, Writer};
 use crate::dor::{DateOffsetRange, DorRef};
 use crate::literal::Literal;
 use crate::pyint::PyInt;
@@ -15,10 +15,61 @@ use crate::response::ValidationResponse;
 use crate::schema::ColumnKey;
 use crate::types::{BoolOp, Dtype, Op, ProblemType, QueryType, Stype};
 
+/// A group across tables, `FOR EACH` paths from the table each group
+/// counts the rows of: the summed table.
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// The summed table: where every path starts and the table every
+    /// aggregation counts. Empty until the query is resolved.
+    pub summed: String,
+    /// The parts of the group, in the order the query writes them: the
+    /// parts of each group's ID.
+    pub parts: Vec<GroupPart>,
+}
+
+/// One part of a group across tables: a column, and the path from the
+/// summed table to it.
+#[derive(Clone, Debug)]
+pub struct GroupPart {
+    /// The column whose values name the part.
+    pub column: ColumnKey,
+    /// The path as written, its first item on the summed table; empty where
+    /// none is written.
+    pub path: Vec<PathItem>,
+    /// Where the part is written.
+    pub location: Option<Location>,
+    /// The hops from the summed table to the column's table, in order: the
+    /// written path's, else the one route; none for a column of the summed
+    /// table. Set when the query is resolved.
+    pub hops: Vec<JoinHop>,
+}
+
+impl GroupPart {
+    /// The part as written: its path, then its column.
+    pub fn written(&self) -> String {
+        let mut items: Vec<String> = self.path.iter().map(|item| item.key.written()).collect();
+        items.push(crate::names::fqn(&self.column));
+        items.join(" -> ")
+    }
+}
+
+impl Group {
+    /// The parts as `FOR EACH` writes them.
+    pub fn written(&self) -> String {
+        let parts: Vec<String> = self.parts.iter().map(GroupPart::written).collect();
+        parts.join(", ")
+    }
+}
+
 /// A query as the parser produced it: no types, no joins.
 #[derive(Clone, Debug)]
 pub struct ParsedQuery {
+    /// The entity's column, the first of its key's, under its filter where
+    /// it has one.
     pub entity_ast: NodeRef,
+    /// The entity's key: its columns as written once parsed, in the key's
+    /// declared order once validated.
+    pub entity_key: HopKey,
     pub target_ast: NodeRef,
     pub whatif_ast: Option<NodeRef>,
     pub top_k: Option<PyInt>,
@@ -30,16 +81,32 @@ pub struct ParsedQuery {
     pub num_forecasts: PyInt,
     pub evaluate: bool,
     pub explain: bool,
+    /// A group across tables, where `FOR EACH` writes one: then the entity
+    /// is the group, and [`ParsedQuery::entity_ast`] holds its first part's
+    /// column under the entity filter.
+    pub group: Option<Group>,
 }
 
 impl ParsedQuery {
+    /// Render the parsed target as a bounded ranking without changing its clauses.
+    pub fn as_ranking(mut self, top_k: u32) -> String {
+        self.problem_type = Some(ProblemType::Rank);
+        self.top_k = Some(PyInt::from_i64(i64::from(top_k)));
+        self.to_string_with(false, false)
+    }
+
     /// The entity column, its table and column apart.
     pub fn entity_column(&self) -> ColumnKey {
         ast::column_name(&self.entity_column_obj()).unwrap_or_else(|| ColumnKey::new("", ""))
     }
 
+    /// The entity's table; for a group across tables, the group as written,
+    /// which names no table.
     pub fn entity_table(&self) -> String {
-        self.entity_column().table_name
+        match &self.group {
+            Some(group) => format!("({})", group.written()),
+            None => self.entity_column().table_name,
+        }
     }
 
     /// The entity column's node, through a filter if there is one.
@@ -98,17 +165,56 @@ impl ParsedQuery {
 
     /// The complete entity clause, including explicit IDs and a retained filter.
     pub fn render_entity(&self, rich: bool) -> String {
-        let bold = |t: &str| ast::maybe_bold(t, rich);
-        let mut text = bold(&self.for_each);
+        self.entity_written(Writer {
+            rich,
+            followed: false,
+        })
+    }
+
+    /// [`Self::render_entity`], written by `writer`.
+    fn entity_written(&self, writer: Writer) -> String {
+        let mut text = writer.bold(&self.for_each);
+        if let Some(group) = &self.group {
+            // Without parentheses a list on one table becomes that table's
+            // entity instead of a group reached from the target.
+            let bare = group.parts.iter().all(|part| {
+                part.path.is_empty() && part.column.table_name == self.entity_key.table
+            });
+            let written = group.written();
+            if bare {
+                text.push_str(&format!(" ({written})"));
+            } else {
+                text.push_str(&format!(" {written}"));
+            }
+            if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
+                text.push_str(&format!(
+                    " {} {}",
+                    writer.bold("WHERE"),
+                    writer.node(condition)
+                ));
+            }
+            return text;
+        }
+        if self.entity_key.columns.len() > 1 {
+            text.push_str(&format!(" {}", self.entity_key.written()));
+            if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
+                text.push_str(&format!(
+                    " {} {}",
+                    writer.bold("WHERE"),
+                    writer.node(condition)
+                ));
+            }
+            return text;
+        }
         match &self.rfm_entity_ids {
-            None => text.push_str(&format!(" {}", ast::render(&self.entity_ast, rich))),
+            None => text.push_str(&format!(" {}", writer.node(&self.entity_ast))),
             Some(ids) => {
-                text.push_str(&format!(" {}", ast::render(ids, rich)));
+                text.push_str(&format!(" {}", writer.node(ids)));
                 if let Kind::Filter { condition, .. } = &self.entity_ast.borrow().kind {
                     text.push_str(&format!(
                         " {} {}",
-                        bold("WHERE"),
-                        ast::render(condition, rich)
+                        writer.bold("WHERE"),
+                        writer.node(condition)
                     ));
                 }
             }
@@ -119,13 +225,37 @@ impl ParsedQuery {
     /// The query written back, `PREDICT` first unless left out, and its
     /// keywords in bold for a rich console when `rich`.
     pub fn to_string_with(&self, rich: bool, exclude_predict: bool) -> String {
+        self.written(
+            Writer {
+                rich,
+                followed: false,
+            },
+            exclude_predict,
+        )
+    }
+
+    /// The query as the engine read it: written back with each path the
+    /// validator followed, where none was written, written out.
+    pub fn read_as(&self) -> String {
+        self.written(
+            Writer {
+                rich: false,
+                followed: true,
+            },
+            false,
+        )
+    }
+
+    /// The query written back by `writer`, `PREDICT` first unless left out.
+    fn written(&self, writer: Writer, exclude_predict: bool) -> String {
+        let rich = writer.rich;
         let bold = |t: &str| ast::maybe_bold(t, rich);
         let mut text = if exclude_predict {
             String::new()
         } else {
             format!("{} ", bold("PREDICT"))
         };
-        text.push_str(&ast::render(&self.target_ast, rich));
+        text.push_str(&writer.node(&self.target_ast));
         if self.evaluate && !exclude_predict {
             text = format!("EVALUATE {text}");
         }
@@ -148,13 +278,9 @@ impl ParsedQuery {
             text.push_str(&format!(" {}", bold(&format!("TOP {top_k}"))));
         }
         text.push(' ');
-        text.push_str(&self.render_entity(rich));
+        text.push_str(&self.entity_written(writer));
         if let Some(whatif) = &self.whatif_ast {
-            text.push_str(&format!(
-                " {} {}",
-                bold("ASSUMING"),
-                ast::render(whatif, rich)
-            ));
+            text.push_str(&format!(" {} {}", bold("ASSUMING"), writer.node(whatif)));
         }
         text
     }
@@ -200,6 +326,12 @@ impl ParsedQuery {
 pub struct ValidatedQuery {
     pub query: ParsedQuery,
     pub validation_response: ValidationResponse,
+    /// The tables of values the query was resolved with
+    /// ([`crate::validator::values`]); none for most.
+    pub values: Vec<crate::validator::values::ValueTable>,
+    /// The query as the caller wrote it, where it was rewritten onto a
+    /// table of values: what its text is written back from.
+    pub asked: Option<Box<ParsedQuery>>,
 }
 
 impl ValidatedQuery {
@@ -235,7 +367,7 @@ impl ValidatedQuery {
     /// The key joining the target's table to the entity's: the first in
     /// the sort order of their `table.column` text, as the reference sorts
     /// them, of those found; `None` if the tables are one.
-    pub fn get_single_target_fkey(&self, lhs: bool) -> Option<ColumnKey> {
+    pub fn get_single_target_fkey(&self, lhs: bool) -> Option<HopKey> {
         single_target_fkey(&self.query.target_ast, lhs)
     }
 
@@ -299,7 +431,7 @@ impl ValidatedQuery {
     }
 }
 
-fn single_target_fkey(node: &NodeRef, lhs: bool) -> Option<ColumnKey> {
+fn single_target_fkey(node: &NodeRef, lhs: bool) -> Option<HopKey> {
     if let Kind::Join {
         lhs_key, rhs_key, ..
     } = &node.borrow().kind

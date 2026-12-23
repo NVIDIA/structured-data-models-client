@@ -294,11 +294,12 @@ impl HostRun {
     /// The host run of a core run built directly, as tests and the
     /// pure-Rust test host build one, with the zones it was built with.
     pub fn with(run: Run, zones: Arc<ZoneResolver>) -> HostRun {
+        let started = crate::clock::Started::now();
         HostRun {
             ids: run.attachment_ids(),
-            run: Mutex::new(run),
+            run: Mutex::new(run.with_elapsed(Arc::new(move || started.elapsed_ns()))),
             zones,
-            started: crate::clock::Started::now(),
+            started,
         }
     }
 

@@ -4,7 +4,7 @@
 
 //! List-valued link labels from materialized in-memory or warehouse rows.
 
-use crate::labels::{Bounds, Column};
+use crate::labels::{Bounds, Column, Groups, Kept};
 use sdm_contract::{CoreError, Sentence};
 use std::collections::BTreeSet;
 
@@ -138,28 +138,44 @@ fn group_values(
 
 /// Link targets identify entities rather than numerical model labels.
 /// Preserve the source identifier width, especially Float64 precision.
+/// Each example's distinct values among the rows of `groups` its window
+/// holds and `kept` keeps for it, in row order.
 pub fn distinct_identifiers(
-    examples: usize,
-    batch: &[usize],
+    groups: &Groups,
     array: &arrow_array::ArrayRef,
-    times: &[Option<i64>],
     bounds: Bounds<'_>,
-    kept: Option<&[bool]>,
+    kept: Kept<'_>,
 ) -> Result<LinkLabels, CoreError> {
-    if times.len() != batch.len()
+    let examples = groups.examples();
+    if array.len() != groups.rows()
         || bounds.ends.len() != examples
         || bounds.starts.is_some_and(|values| values.len() != examples)
-        || kept.is_some_and(|values| values.len() != batch.len())
+        || !kept.aligned(groups.rows(), examples)
     {
         return Err(invalid());
     }
     let values = identifier_values(array)?;
-    group_values(examples, batch, values, |row, at| {
-        kept.is_none_or(|values| values[row])
-            && times[row].is_some_and(|time| {
-                time <= bounds.ends[at] && bounds.starts.is_none_or(|values| time > values[at])
-            })
-    })
+    let mut rows = Vec::new();
+    let mut mask = Vec::with_capacity(examples);
+    let mut labels = Vec::new();
+    for example in 0..examples {
+        groups.rows_of(example, bounds, &mut rows);
+        let mut seen = BTreeSet::new();
+        let mut group = Vec::new();
+        for &row in &rows {
+            if let Some(value) = &values[row]
+                && kept.keeps(example, row)
+                && seen.insert(value.key())
+            {
+                group.push(value.clone());
+            }
+        }
+        mask.push(!group.is_empty());
+        if !group.is_empty() {
+            labels.push(group);
+        }
+    }
+    Ok(LinkLabels { mask, labels })
 }
 
 /// Read identifiers without grouping or deduplicating caller-supplied labels.
@@ -239,16 +255,15 @@ mod identity_tests {
             Some(f64::NAN),
             Some(99.0),
         ]));
+        let groups = Groups::new(&[1, 2, 3, 3, 3, 9], &[0; 6], &[vec![0]], &[Some(0)], 1).unwrap();
         let labels = distinct_identifiers(
-            1,
-            &[0; 6],
+            &groups,
             &array,
-            &[Some(1), Some(2), Some(3), Some(3), Some(3), Some(9)],
             Bounds {
                 starts: Some(&[0]),
                 ends: &[3],
             },
-            None,
+            Kept::Every,
         )
         .unwrap();
         assert_eq!(
@@ -257,6 +272,39 @@ mod identity_tests {
                 LinkValue::Float(16777216.0),
                 LinkValue::Float(16777217.0)
             ]]
+        );
+    }
+
+    /// Where a filter's answer depends on each example's anchor, each
+    /// example lists the values of the rows its own mask keeps, and one
+    /// with no mask lists none.
+    ///
+    /// Assumptions:
+    /// - Three examples of one group, every window holding rows 0..3 with
+    ///   values 7, 8 and 7; example 0 keeps rows 0 and 2, example 1 row 1,
+    ///   example 2 has no mask.
+    #[test]
+    fn each_example_lists_the_rows_its_own_mask_keeps() {
+        let array: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![7, 8, 7]));
+        let groups = Groups::new(&[1, 2, 3], &[0; 3], &[vec![0]], &[Some(0); 3], 1).unwrap();
+        let masks = [vec![true, false, true], vec![false, true, false]];
+        let labels = distinct_identifiers(
+            &groups,
+            &array,
+            Bounds {
+                starts: None,
+                ends: &[5; 3],
+            },
+            Kept::PerExample {
+                masks: &masks,
+                of: &[Some(0), Some(1), None],
+            },
+        )
+        .unwrap();
+        assert_eq!(labels.mask, [true, true, false]);
+        assert_eq!(
+            labels.labels,
+            vec![vec![LinkValue::Int(7)], vec![LinkValue::Int(8)]]
         );
     }
 }

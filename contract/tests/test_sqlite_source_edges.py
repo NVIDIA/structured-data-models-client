@@ -44,11 +44,12 @@ def _on_the_core(
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     locate_counts: list[int] | None = None,
+    gather_queries: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     r"""The scenario through the public calls on SQLite's core routes:
     ``from_source`` (tables named or not), ``materialize`` and
     validation."""
-    if locate_counts is not None:
+    if locate_counts is not None or gather_queries is not None:
         from sdm_client import PredictiveQuery
         from sdm_client._rust.host_providers import HostProvider
         from sdm_client._rust.providers.sqlite import SqliteProvider
@@ -57,6 +58,7 @@ def _on_the_core(
         provider = SqliteProvider.__call__
         materialize = PredictiveQuery.materialize
         located: list[int] = []
+        gathered: list[str] = []
         # The purpose of the core's step being answered: the source's SQL
         # kit hands its driver each statement below that step.
         asking: dict[str, Any] = {'purpose': None}
@@ -69,21 +71,26 @@ def _on_the_core(
                 asking['purpose'] = None
 
         def fetch(self: Any, step: dict[str, Any], keys: Any = None) -> Any:
-            if asking['purpose'] != 'locate':
-                return provider(self, step, keys)
             with R._runner().StatementLog('sqlite') as log:
                 answer = provider(self, step, keys)
-            located.append(sum(bool(text) for text in log.texts))
+            if asking['purpose'] == 'locate':
+                located.append(sum(bool(text) for text in log.texts))
+            else:
+                gathered.extend(text for text in log.texts if text)
             return answer
 
         monkeypatch.setattr(HostProvider, '__call__', answering)
 
         def call(self: Any, *args: Any, **kwargs: Any) -> Any:
             before = sum(located)
+            before_gather = len(gathered)
             try:
                 return materialize(self, *args, **kwargs)
             finally:
-                locate_counts.append(sum(located) - before)
+                if locate_counts is not None:
+                    locate_counts.append(sum(located) - before)
+                if gather_queries is not None:
+                    gather_queries.append(gathered[before_gather:])
 
         monkeypatch.setattr(SqliteProvider, '__call__', fetch)
         monkeypatch.setattr(PredictiveQuery, 'materialize', call)
@@ -164,7 +171,7 @@ def _simple_request(
 
 
 def _relational_schema(
-    answer: dict[str, Any], *, fractions: bool = False, composite: bool = False
+    answer: dict[str, Any], *, fractions: bool = False
 ) -> None:
     tables = {table['name']: table for table in answer['schema']['tables']}
     assert set(tables) == {'users', 'orders'}
@@ -175,7 +182,7 @@ def _relational_schema(
     feature = (
         ('score', 'int64', 'numerical')
         if fractions
-        else ('country', 'string', 'text' if composite else 'categorical')
+        else ('country', 'string', 'categorical')
     )
     assert tables['users']['columns'] == [
         {'name': 'user_id', 'dtype': 'int64', 'stype': 'ID'},
@@ -364,7 +371,13 @@ def test_composite_key_does_not_make_its_first_column_unique(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     got = _on_the_core(monkeypatch, 'composite-key')
-    _relational_schema(got, composite=True)
+    # The declared key of two columns is kept whole (`composite-keys.md`),
+    # so `user_id` alone is no key and `orders.user_id` links nothing: the
+    # aggregation reaches no `users` row and is refused.
+    tables = {table['name']: table for table in got['schema']['tables']}
+    assert tables['users']['primary_key'] == ['user_id', 'country']
+    assert tables['orders']['primary_key'] == 'order_id'
+    assert got['schema']['links'] == []
     assert got['outcome'] == {
         'result': 'refusal',
         'stage': 'materialize',
@@ -378,13 +391,18 @@ def test_partial_unique_index_refreshes_facts_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locate: list[int] = []
-    got = _on_the_core(monkeypatch, 'partial-unique', locate)
+    gather: list[list[str]] = []
+    got = _on_the_core(monkeypatch, 'partial-unique', locate, gather)
     assert locate == [7]
-    # Eleven description reads, then seven refresh and six gather reads: the
-    # sampler's index read of a table is the statement its keys were read
-    # by this run, which the source's SQL kit answers once a run
-    # (``sdm-testkit``'s SQLite budget).
-    assert got['statements'] == {'from_source': 11, 'materialize': 13}
+    # Twelve description reads, the last the count of the orders with no
+    # date in `ts`; then seven refresh and ten gather reads, and the
+    # unlinked-rows report's two reads of the link's columns and its count
+    # of the link's empty rows.
+    # Four scoped clock-bearing reads are replayed after text-time inference;
+    # the sampler and root lookup still read once, with no extra refresh.
+    assert got['statements'] == {'from_source': 12, 'materialize': 20}
+    assert len(gather) == 1
+    _text_clock_replays(gather[0])
     _relational_request(got)
 
 
@@ -392,12 +410,42 @@ def test_each_materialize_refreshes_facts_and_keeps_results_stable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locate: list[int] = []
-    got = _on_the_core(monkeypatch, 'materialize-twice', locate)
+    gather: list[list[str]] = []
+    got = _on_the_core(monkeypatch, 'materialize-twice', locate, gather)
     assert locate == [6, 6]
     # Each table's index read is its keys' statement this run, read once.
-    assert got['statements'] == {'from_source': 10, 'materialize': 12}
+    # The description then counts the orders with no date in `ts`, once.
+    # Text-clock inference replays four scoped gathers, not the catalog.
+    # Each call reads the link's columns for the unlinked-rows report, and
+    # counts the link's empty rows.
+    assert got['statements'] == {'from_source': 11, 'materialize': 19}
+    assert len(gather) == 2
+    for queries in gather:
+        _text_clock_replays(queries)
     _relational_request(got)
     assert len(got['repeated']) == 1
-    # Both calls refresh source facts; the index checks stay cached.
-    assert got['repeated'][0]['statements'] == 12
+    # Both calls refresh source facts and count the link's empty rows; the
+    # index checks stay cached.
+    assert got['repeated'][0]['statements'] == 19
     assert got['repeated'][0]['payloads'] == got['payloads']
+
+
+def _text_clock_replays(queries: list[str]) -> None:
+    """The four extra reads replay the clock-bearing scopes, exactly once;
+    the unlinked-rows report then reads the link's two columns without their
+    empty rows, and counts the link's empty rows."""
+    assert len(queries) == 13
+    assert queries[-3:] == [
+        'SELECT "user_id" FROM "users" WHERE "user_id" IS NOT NULL',
+        'SELECT "user_id" FROM "orders" WHERE "user_id" IS NOT NULL',
+        'SELECT COUNT(*) AS "rows" FROM "orders" WHERE "user_id" IS NULL',
+    ]
+    assert Counter(
+        query.split('\n', 1)[0] for query in queries[:-3] if '"orders"' in query
+    ) == {
+        'SELECT "ts" FROM "orders"': 2,
+        'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 2,
+        'SELECT s."batch" AS "__kumo_batch__", t."price", t."ts"': 2,
+        'SELECT s."batch" AS "__kumo_batch__", t."order_id", t."ts", '
+        't."price"': 2,
+    }

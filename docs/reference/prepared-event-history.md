@@ -1,0 +1,221 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. -->
+<!-- All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Prepare event history
+
+The [preparation examples](../../examples/local/prepared_event_history.py)
+operate on small pandas tables before schema creation. Run the examples on
+this page from the repository root. Save the prepared data
+and use the same keys on every read. For large tables, perform these joins in
+the source and preserve the same rules.
+
+For lifetime totals, prepared reports, prior model scores and changing status,
+see [Prepare historical features](prepared-features.md).
+
+## Keep sale IDs stable
+
+Two purchases by the same customer need different sale IDs, even when all
+their other values match. Use an existing sale ID when available. Otherwise,
+assign IDs once to a fixed copy:
+
+```python
+sales = fixed_snapshot_ids(sales, key='SaleKey')
+sales.to_parquet('sales_snapshot.parquet', index=False)
+```
+
+Read this saved copy on subsequent calls. Running the assignment again after
+sorting or appending rows would change what the IDs mean.
+
+Country totals are a different query:
+
+```text
+PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.Country
+```
+
+With a Sales-to-Customers relationship, the SDK creates one internal entity
+per distinct, non-missing country. All linked sales contribute, including
+repeated purchases. Customers without a country do not belong to a country
+entity, and the SDK warns about the missing values. The rules for a prediction
+per value of a column are in
+[Writing a query across tables](queries.md#one-prediction-per-value-of-a-column).
+
+## Net sales after refunds
+
+A customer paid $100 on April 5. Refunds of $20 on April 10 and $10 on May 3
+give $80 in the first 30 days after April 1 and −$10 in the next 30 days.
+This example counts each refund when issued. Confirm which date to use,
+the currency and the unit with the reporting team first.
+
+| Input | Required columns |
+| --- | --- |
+| Customers | `CustomerKey` |
+| Sales | `SaleID`, `CustomerKey`, `Day`, `Amount`, `Currency`, `Unit` |
+| Refunds | `RefundID`, `SaleID`, the selected refund date, `Amount`, `Currency`, `Unit` |
+
+Use stable IDs that are unique across sales and refunds. Several refunds can
+reference one sale. Each needs its own ID. Supply nonnegative amounts on
+both sides. Convert currencies and units upstream if needed. Integer minor
+units such as cents keep the prepared table exact. `SUM` answers are float32,
+so a total beyond 16,777,216 units ($167,772.16 in cents) can be rounded. Use
+parsed dates known at the time of each event. Times without a zone mean UTC.
+
+```python
+import pandas as pd
+from examples.local.prepared_event_history import net_sales_events
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+events = net_sales_events(
+    customers, sales, refunds,
+    refund_date='IssuedAt', currency='USD', unit='dollars',
+)
+schema = Schema.from_data(
+    {'Customers': customers[['CustomerKey']], 'Events': events},
+    primary_keys={'Customers': 'CustomerKey', 'Events': 'EventID'},
+    relationships=[Relationship('Events', 'CustomerKey', 'Customers', 'CustomerKey')],
+    time_columns={'Events': 'Day'},
+)
+query = PredictiveQuery(
+    'PREDICT SUM(Events.Amount, 0, 30, days) FOR EACH Customers.CustomerKey',
+    schema,
+)
+answers = query.labels(10, anchor_time=pd.Timestamp('2024-04-01'))
+```
+
+Prepare Events once and reuse it. The helper matches each refund to its sale,
+uses that sale's customer and stores the refund as a negative amount. Keep the
+original sales and refunds outside this schema so each event appears once.
+The query excludes April 1 and includes May 1.
+
+## Prepare monthly totals from separate columns
+
+Suppose March sales were $30, published on April 3. April sales are missing.
+Using the publication date as the time column would put $30 in April.
+Keep the amount in the source under March and check when that exact value
+became available.
+
+The [preparation example](../../examples/local/prepared_monthly_totals.py)
+previews one customer across three or more columns named `sales_YYYY_MM`.
+It rejects ambiguous names such as `sales_03_04`. Use the same `prefix` for
+both calls if your columns have another name.
+
+```python
+from examples.local.prepared_monthly_totals import (
+    preview_monthly_totals, prepare_monthly_totals,
+)
+
+print(preview_monthly_totals(totals))
+```
+
+Each total is dated at its cutoff, midnight UTC on the first day of the
+following month. Confirm with the reporting team that this cutoff suits the
+data. The helper supports no other schedule. Both input tables have one row
+per `CustomerKey` and the same monthly columns. Supply numeric totals in one
+unit and parsed publication timestamps in `published`. Times without a zone
+mean UTC. Use a missing timestamp when availability is unknown.
+
+```python
+import pandas as pd
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+cutoffs = {
+    'sales_2024_02': pd.Timestamp('2024-03-01'),
+    'sales_2024_03': pd.Timestamp('2024-04-01'),
+    'sales_2024_04': pd.Timestamp('2024-05-01'),
+}
+sales = prepare_monthly_totals(totals, published, confirmed_cutoffs=cutoffs)
+schema = Schema.from_data(
+    {'Customers': totals[['CustomerKey']], 'Sales': sales},
+    primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleID'},
+    relationships=[Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')],
+    time_columns={'Sales': 'Cutoff'},
+)
+query = PredictiveQuery(
+    'PREDICT LAST(Sales.Amount, 0, 1, months) FOR EACH Customers.CustomerKey',
+    schema,
+)
+april = query.labels(10, anchor_time=pd.Timestamp('2024-04-01'))
+```
+
+Reuse the prepared table. Each `SaleID` combines the customer and the cutoff,
+so it keeps its meaning when customers or months are added. March's $30
+missed April 1, so its amount stays blank. The helper warns with the number
+of totals it blanked in each month. April's window excludes April 1
+and includes May 1. With one total per customer per month, `LAST` skips a
+missing answer and keeps a recorded zero. `SUM` would turn both into zero.
+Keep the original columns and publication times out of the model inputs.
+
+The [monthly forecast chart](date-rules.md#show-historical-totals-beside-a-monthly-forecast)
+labels a month with its own first day instead. April's total has the cutoff
+May 1 here and the label April 1 there.
+
+## Use the region recorded at purchase
+
+Current store regions remain valid for grouping by today's regions. For
+historical regions, keep the region saved on each sale or join recorded history:
+
+```python
+sales = region_at_sale(sales, store_history)
+```
+
+History contains `StoreKey`, `Region`, `ValidFrom` and `ValidTo`. Each interval
+includes its start and excludes its end. Both dates must be present, and a
+store's intervals must not overlap. A sale exactly when the store moves from
+West to East belongs to East. Missing history remains unknown.
+
+Use `FOR EACH Sales.RegionAtSale` to group by the recorded value. A region
+must already be known at the prediction date to be a prediction entity. A
+static Regions table can provide the complete known region list, linked from
+`Sales.RegionAtSale`, when that is the intended entity set. The SDK cannot
+recover an old region from an overwritten current value.
+
+## Choose the shipment date
+
+Declare both dates of a sale, the order date first:
+`time_columns={'Sales': ['OrderDate', 'ShipDate']}`. The first date says when
+a sale is known. The ship date is blank on a sale while it is after the
+example's anchor, so an order placed before the prediction date is an input
+while its future shipment stays hidden.
+
+A window over Sales then names its date with `ON`. This counts shipments:
+
+```python
+query = PredictiveQuery(
+    'PREDICT COUNT(Sales.*, 0, 30, days ON Sales.ShipDate) '
+    'FOR EACH Customers.CustomerKey',
+    schema,
+)
+```
+
+`ON Sales.OrderDate` counts orders placed instead. A missing shipment date
+cannot contribute to a dated shipment count. Windows `(0, 30, days)` exclude
+the prediction date and include day 30.
+
+## Expand lists without losing positions
+
+```python
+list_snapshots, items = expand_item_lists(orders, availability_column='ObservedAt')
+orders = orders.drop(columns=['ProductKeys', 'ObservedAt'])
+```
+
+An order's `[5, missing, 5, 7]` becomes four Items rows at positions 0–3. Each
+row has the stable composite key `(OrderKey, Position)`. Link `Items.OrderKey`
+to Orders and `Items.ProductKey` to Products. The missing product stays missing
+and the two occurrences of product 5 remain separate items. Use a common, exact
+ID type across the lists and Products. The helper refuses a numeric mixture
+that would round a product ID.
+
+The list snapshot retains `ItemsKnown` and `ItemCount`. An empty list has count 0.
+An unknown list has a missing count. Keep those flags when interpreting an
+item-row count, since either kind has no item rows. An entirely empty Items
+table is preparation output, not a usable relational input table.
+
+Add the snapshots as an ItemLists table, keyed by `OrderKey` and linked to
+Orders. Set both ItemLists and Items clocks to `AvailableAt`. Use the actual
+order creation date for the Orders clock. Before a list was observed, its
+order can be visible while its count, status and items remain hidden. Do not
+copy the later list metadata onto the earlier order row.
+
+The example assumes the saved list and its positions
+describe a fixed snapshot. Changing lists need their own item identities and
+recorded availability history.

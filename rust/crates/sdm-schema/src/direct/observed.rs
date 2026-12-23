@@ -140,6 +140,7 @@ fn inferred_column(c: ObservedColumn) -> InferredColumn {
         name: c.name,
         dtype: c.dtype,
         stype: c.stype,
+        timestamp_format: None,
         stype_before_key: None,
         received,
         nullable: true,
@@ -415,8 +416,12 @@ pub fn observe(input: SchemaObservation) -> Result<(ObservedSchema, Vec<CoreWarn
                 name: table.clone(),
                 source: Relation::named(&table),
                 columns,
+                // The host's pick among the candidates the core named.
+                key_inferred: primary_key.is_some(),
                 primary_key: primary_key.into_iter().collect(),
                 time_column: time_column.clone(),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 time: TimeChoice {
                     column: time_column,
                     ..TimeChoice::default()
@@ -438,7 +443,13 @@ pub fn observe(input: SchemaObservation) -> Result<(ObservedSchema, Vec<CoreWarn
                 Some(Scalar::UInt64(duplicates)),
             )?;
             let schema = crate::held::held(&built.description, &BTreeSet::new(), &BTreeMap::new());
-            return Ok((ObservedSchema::Schema { schema, flags }, built.warnings));
+            return Ok((
+                ObservedSchema::Schema {
+                    schema: Box::new(schema),
+                    flags,
+                },
+                built.warnings,
+            ));
         }
     };
     Ok((result, vec![]))

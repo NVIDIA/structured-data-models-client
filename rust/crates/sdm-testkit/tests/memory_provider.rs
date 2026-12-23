@@ -47,6 +47,20 @@ fn prediction(observed: &Observed) -> (Value, Value) {
     (observed.materialized.clone().unwrap(), answer.clone())
 }
 
+/// A description without each table's count of rows with no date
+/// (`null_time_rows`): a source gives it only where it declares that count
+/// (`count_rows` with `is_null`), as DuckDB does and the memory source does
+/// not.
+fn without_undated_counts(described: &Option<Value>) -> Option<Value> {
+    let mut described = described.clone()?;
+    if let Some(tables) = described["tables"].as_array_mut() {
+        for table in tables.iter_mut().filter_map(Value::as_object_mut) {
+            table.remove("null_time_rows");
+        }
+    }
+    Some(described)
+}
+
 /// `value` with the request's in-context examples, the provider's own
 /// draw, taken out of each request body in it.
 fn without_examples(mut value: Value) -> Value {
@@ -73,7 +87,11 @@ fn a_prediction_is_duckdbs_but_for_its_drawn_examples() {
                 .all(|f| f["plan"]["plan"] == json!("host")),
             "{id}: a fetch was planned as SQL"
         );
-        assert_eq!(swapped.described, on_duckdb.described, "{id}");
+        assert_eq!(
+            without_undated_counts(&swapped.described),
+            without_undated_counts(&on_duckdb.described),
+            "{id}"
+        );
         let (materialized, predicted) = prediction(&swapped);
         let (duck_materialized, duck_predicted) = prediction(&on_duckdb);
         assert_eq!(predicted["result"], duck_predicted["result"], "{id}");
@@ -150,5 +168,8 @@ fn a_key_count_is_labelled_as_duckdbs() {
     let on_duckdb = host::run(&given, &bases).unwrap();
     let swapped = host::run_memory(&given, &bases, &layer::root()).unwrap();
     assert!(on_duckdb.described.is_some());
-    assert_eq!(swapped.described, on_duckdb.described);
+    assert_eq!(
+        without_undated_counts(&swapped.described),
+        without_undated_counts(&on_duckdb.described)
+    );
 }

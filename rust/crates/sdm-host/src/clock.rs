@@ -3,10 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The one clock the host layer reads: a run's monotonic time since it
-//! started, which [`crate::runs::HostRun`] tells the core with each reply
-//! (`Run::tell_elapsed`). The core reads no clock; its time limits
-//! (`context_time_limit`) are measured by this one, read here once for
-//! every host that runs the core through this layer.
+//! started. The host supplies live elapsed readings for candidate budgets
+//! and reply-time readings for existing sampling limits. The core owns no
+//! platform clock, and every binding uses this same source of elapsed time.
 
 /// When a run started, by the monotonic clock.
 #[derive(Debug, Clone, Copy)]

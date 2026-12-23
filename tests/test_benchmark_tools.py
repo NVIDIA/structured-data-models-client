@@ -201,11 +201,20 @@ def test_fixture_accepted_socket_disables_nagle():
         with socket.create_connection(server.server_address):
             connection, _ = server.get_request()
             with connection:
+                # getsockopt returns a nonzero flag when enabled (4 on macOS),
+                # not necessarily the integer passed to setsockopt.
                 assert (
                     connection.getsockopt(
                         socket.IPPROTO_TCP, socket.TCP_NODELAY
                     )
-                    == 1
+                    != 0
+                )
+                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+                assert (
+                    connection.getsockopt(
+                        socket.IPPROTO_TCP, socket.TCP_NODELAY
+                    )
+                    == 0
                 )
     finally:
         server.server_close()

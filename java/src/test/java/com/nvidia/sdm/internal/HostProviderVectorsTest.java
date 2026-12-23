@@ -5,6 +5,7 @@
 package com.nvidia.sdm.internal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
@@ -12,6 +13,7 @@ import com.nvidia.sdm.provider.OptionalRequest;
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -25,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.stream.Stream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -191,21 +194,47 @@ class HostProviderVectorsTest {
           HostProviders.Requests.read(wire, id -> given.computeIfAbsent(id, this::keySet));
       Map<Integer, ArrowReader> keys = new LinkedHashMap<>();
       Map<String, Object> written = HostProviders.Requests.write(read, keys);
-      // A written request numbers its key sets anew: each is named back by the id the core gave
-      // its rows under, the very reader read.
+      // A written request numbers its key sets anew, each a new reader of the rows read: each is
+      // named back by the id the core gave those rows under.
       Map<Long, Long> renamed = new LinkedHashMap<>();
-      keys.forEach(
-          (at, reader) ->
-              given.forEach(
-                  (id, original) -> {
-                    if (original == reader) renamed.put((long) at, (long) id);
-                  }));
+      for (Map.Entry<Integer, ArrowReader> each : keys.entrySet()) {
+        List<List<Object>> rows = rows(each.getValue());
+        for (int id : given.keySet())
+          if (rows.equals(vectorRows(id))) renamed.put((long) each.getKey(), (long) id);
+      }
       assertEquals(keys.size(), renamed.size(), (String) vector.get("name"));
       assertEquals(
           wire, renamed(Json.read(Json.write(written)), renamed), (String) vector.get("name"));
     } finally {
       for (ArrowReader reader : given.values()) reader.close();
     }
+  }
+
+  /** The rows of key set {@code id} the vectors give, each value a {@code long}. */
+  @SuppressWarnings("unchecked")
+  private static List<List<Object>> vectorRows(int id) {
+    Map<String, Object> keySet =
+        (Map<String, Object>) ((Map<String, Object>) VECTORS.get("key_sets")).get(Integer.toString(id));
+    List<List<Object>> rows = new ArrayList<>();
+    for (List<Object> row : (List<List<Object>>) keySet.get("rows"))
+      rows.add(row.stream().map(value -> (Object) ((Number) value).longValue()).toList());
+    return rows;
+  }
+
+  /** {@code reader}'s rows, read whole; the reader is closed. */
+  private static List<List<Object>> rows(ArrowReader reader) throws Exception {
+    List<List<Object>> rows = new ArrayList<>();
+    try (reader) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        for (int at = 0; at < root.getRowCount(); at++) {
+          List<Object> row = new ArrayList<>();
+          for (FieldVector vector : root.getFieldVectors()) row.add(vector.getObject(at));
+          rows.add(row);
+        }
+      }
+    }
+    return rows;
   }
 
   @SuppressWarnings("unchecked")
@@ -271,6 +300,179 @@ class HostProviderVectorsTest {
     assertEquals(
         new DataRequest.RelationColumn("total", Optional.empty(), Optional.of("price * quantity")),
         read.table().columns().get(1));
+  }
+
+  /**
+   * A scan of a group's membership rows, read and written again, is the request sent: the summed
+   * relation, its key, its time where given, each part's steps, left out for a part of the summed
+   * table's own column, and the columns. The shared vectors hold no such request yet.
+   *
+   * <p>Assumptions: the wire is the contract's {@code Relation.membership}, as the schema of
+   * version 104 writes it: one part of the summed table's own column, one through a link.
+   */
+  @org.junit.jupiter.api.Test
+  void aMembershipScanReadAndWrittenAgainIsTheRequestSent() throws Exception {
+    for (boolean timed : List.of(true, false)) {
+      Map<String, Object> membership = new LinkedHashMap<>();
+      membership.put("summed", Map.of("source", List.of("sales")));
+      membership.put("key", "sale_id");
+      if (timed) membership.put("time", "sold_at");
+      membership.put("parts", List.of(
+          Map.of("steps", List.of(Map.of("from", "customer_id", "table", Map.of("source", List.of("customers")),
+              "to", "customer_id")), "column", "gender"),
+          Map.of("column", "promotion_id")));
+      membership.put("columns", timed ? List.of("sale_id", "gender", "promotion_id", "sold_at")
+          : List.of("sale_id", "gender", "promotion_id"));
+      Map<String, Object> wire = new LinkedHashMap<>();
+      wire.put("request", "scan");
+      wire.put("table", Map.of("source", List.of("__kumo_members"), "membership", membership));
+      wire.put("columns", membership.get("columns"));
+      wire.put("filters", List.of());
+      wire.put("limit", null);
+      DataRequest.Scan read = (DataRequest.Scan) HostProviders.Requests.read(wire, this::keySet);
+      DataRequest.Membership got = read.table().membership().orElseThrow();
+      assertEquals("sale_id", got.key());
+      assertEquals(timed ? Optional.of("sold_at") : Optional.empty(), got.time());
+      assertEquals(List.of(1, 0), got.parts().stream().map(part -> part.steps().size()).toList());
+      assertEquals(wire, Json.read(Json.write(HostProviders.Requests.write(read, new LinkedHashMap<>()))),
+          "timed " + timed);
+    }
+  }
+
+  /**
+   * A source's {@code groupMemberships} is written as {@code group_memberships} and read back.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMembershipsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberships(true).build())));
+    assertEquals(true, wire.get("group_memberships"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberships());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberships());
+  }
+
+  /**
+   * A source's {@code groupMemberReads} is written as {@code group_member_reads} and read back; left
+   * out where it is false.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMemberReadsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberReads(true).build())));
+    assertEquals(true, wire.get("group_member_reads"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberReads());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, defaults.containsKey("group_member_reads"));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberReads());
+  }
+
+  /**
+   * A source's {@code groupMemberPaths} is written as {@code group_member_paths} and read back; left
+   * out where it is false, so a source not declaring it writes what it wrote before.
+   *
+   * <p>Assumptions: every other capability keeps its default.
+   */
+  @org.junit.jupiter.api.Test
+  @SuppressWarnings("unchecked")
+  void theGroupMemberPathsCapabilityIsWrittenAndReadBack() throws Exception {
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().groupMemberPaths(true).build())));
+    assertEquals(true, wire.get("group_member_paths"));
+    assertEquals(true, HostProviders.readCapabilities(wire).groupMemberPaths());
+    Map<String, Object> defaults = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.capabilities(Capabilities.builder().build())));
+    assertEquals(false, defaults.containsKey("group_member_paths"));
+    assertEquals(false, HostProviders.readCapabilities(defaults).groupMemberPaths());
+  }
+
+  /** The membership relation of a scan of {@code membership}'s rows, as written and read back. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> membershipWritten(DataRequest.Membership membership) throws Exception {
+    DataRequest.Relation members = new DataRequest.Relation(List.of("__kumo_members"), List.of(), Optional.empty(),
+        false, Optional.empty(), Optional.empty(), Optional.empty(), Optional.of(membership));
+    DataRequest.Scan scan = new DataRequest.Scan(members, membership.columns(), List.of(), OptionalLong.empty());
+    Map<String, Object> wire = (Map<String, Object>) Json.read(Json.write(
+        HostProviders.Requests.write(scan, new LinkedHashMap<>())));
+    return (Map<String, Object>) ((Map<String, Object>) wire.get("table")).get("membership");
+  }
+
+  /** The first step of the first part of a written membership. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> firstStep(Map<String, Object> membership) {
+    var part = (Map<String, Object>) ((List<Object>) membership.get("parts")).get(0);
+    return (Map<String, Object>) ((List<Object>) part.get("steps")).get(0);
+  }
+
+  /**
+   * A membership of one key column and links of one column is written as before a key and a link
+   * could name several, each a name; one of several columns is written with lists.
+   *
+   * <p>Assumptions: the first sums {@code sales} by {@code sale_id} and its customer's gender, one
+   * step up {@code customer_id}; the expected text is the core's own for it. The second sums order
+   * lines by {@code (order_id, line_no)}, one step along a link of two columns.
+   */
+  @org.junit.jupiter.api.Test
+  void aMembershipOfOneKeyColumnIsWrittenAsBefore() throws Exception {
+    DataRequest.Relation customers = new DataRequest.Relation(List.of("customers"));
+    DataRequest.Membership one = new DataRequest.Membership(new DataRequest.Relation(List.of("sales")), "sale_id",
+        Optional.empty(), List.of(new DataRequest.MembershipPart(List.of(
+            new DataRequest.MembershipStep("customer_id", customers, "customer_id")), "gender")),
+        List.of("__kumo_member_row", "gender"));
+    DataRequest.Membership several = new DataRequest.Membership(new DataRequest.Relation(List.of("order_lines")),
+        List.of("order_id", "line_no"), Optional.empty(), List.of(new DataRequest.MembershipPart(List.of(
+            new DataRequest.MembershipStep(List.of("a", "b"), customers, List.of("a", "b"))), "gender")),
+        List.of("order_id", "line_no", "gender"));
+
+    assertEquals(Json.read(("{\"summed\":{\"source\":[\"sales\"]},\"key\":\"sale_id\",\"parts\":[{\"steps\":[{"
+        + "\"from\":\"customer_id\",\"table\":{\"source\":[\"customers\"]},\"to\":\"customer_id\"}],\"column\":"
+        + "\"gender\"}],\"columns\":[\"__kumo_member_row\",\"gender\"]}").getBytes(StandardCharsets.UTF_8)),
+        membershipWritten(one));
+    Map<String, Object> listed = membershipWritten(several);
+    assertEquals(List.of("order_id", "line_no"), listed.get("key"));
+    assertEquals(List.of("a", "b"), firstStep(listed).get("from"));
+    assertEquals(List.of("a", "b"), firstStep(listed).get("to"));
+  }
+
+  /**
+   * A membership whose key and link name several columns is read with every column, in order, and
+   * written again as sent; the accessors of one column refuse it.
+   *
+   * <p>Assumptions: the wire is the contract's {@code Relation.membership} summing order lines by
+   * {@code (order_id, line_no)}, one part up a link of two columns, each written as a list.
+   */
+  @org.junit.jupiter.api.Test
+  void aMembershipOfSeveralColumnsIsReadAndWrittenAgain() throws Exception {
+    Map<String, Object> membership = new LinkedHashMap<>();
+    membership.put("summed", Map.of("source", List.of("order_lines")));
+    membership.put("key", List.of("order_id", "line_no"));
+    membership.put("parts", List.of(Map.of("steps", List.of(Map.of("from", List.of("a", "b"),
+        "table", Map.of("source", List.of("customers")), "to", List.of("a", "b"))), "column", "gender")));
+    membership.put("columns", List.of("order_id", "line_no", "gender"));
+    Map<String, Object> wire = new LinkedHashMap<>();
+    wire.put("request", "scan");
+    wire.put("table", Map.of("source", List.of("__kumo_members"), "membership", membership));
+    wire.put("columns", membership.get("columns"));
+    wire.put("filters", List.of());
+    wire.put("limit", null);
+
+    DataRequest.Scan read = (DataRequest.Scan) HostProviders.Requests.read(wire, this::keySet);
+    DataRequest.Membership got = read.table().membership().orElseThrow();
+    DataRequest.MembershipStep step = got.parts().get(0).steps().get(0);
+
+    assertEquals(List.of("order_id", "line_no"), got.keyColumns());
+    assertEquals(List.of(List.of("a", "b"), List.of("a", "b")), List.of(step.fromColumns(), step.toColumns()));
+    assertThrows(IllegalStateException.class, got::key);
+    assertThrows(IllegalStateException.class, step::from);
+    assertEquals(wire, Json.read(Json.write(HostProviders.Requests.write(read, new LinkedHashMap<>()))));
   }
 
   // --- the vectors' key sets ---------------------------------------------------------------------

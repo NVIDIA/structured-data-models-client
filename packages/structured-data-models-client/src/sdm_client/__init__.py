@@ -20,9 +20,14 @@ defaults to what the schema's shape implies.
 """
 
 from sdm_client._version import __version__
+from sdm_client.accuracy import AccuracyReport
 from sdm_client.base import ModelCapabilities
 from sdm_client.client import FittedModel, SDMClient
-from sdm_client.context_report import ContextDraw, ContextReport
+from sdm_client.context_report import (
+    ContextDraw,
+    ContextReport,
+    PredictionWindow,
+)
 from sdm_client.core.warnings import SDMWarning
 from sdm_client.errors import (
     MissingExtraError,
@@ -38,6 +43,7 @@ from sdm_client.explanations import (
 )
 from sdm_client.inference import InferenceConfig
 from sdm_client.models import KumoRelational, KumoTabular, Model
+from sdm_client.numeric_conversion import NumericConversion
 from sdm_client.provider import Source
 from sdm_client.query import PredictiveQuery
 from sdm_client.relational_task import RelationalTask
@@ -53,7 +59,11 @@ from sdm_client.reports import (
 )
 from sdm_client.request import Request, Split, Target, Task
 from sdm_client.result import PredictionResult
-from sdm_client.sanitization import SanitizationReport, TableSanitizationReport
+from sdm_client.sanitization import (
+    SanitizationReport,
+    TableSanitizationReport,
+    replace_infinities,
+)
 from sdm_client.schema import (
     Column,
     Relationship,
@@ -69,12 +79,22 @@ from sdm_client.sources import (
     SnowflakeSource,
     SQLiteSource,
 )
+from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
+from sdm_client.validation import (
+    QueryColumn,
+    QueryEntity,
+    QueryExpression,
+    QueryValidationResult,
+    QueryWindow,
+)
 
 __all__ = [
+    'AccuracyReport',
     'InferenceConfig',
     'ExplanationSummarizer',
     'RelationalTask',
+    'StaticRangeTarget',
     'ForecastInput',
     'build_timeseries',
     'ColumnMetadata',
@@ -95,16 +115,24 @@ __all__ = [
     'ModelCapabilities',
     'NimRequestError',
     'PredictionResult',
+    'PredictionWindow',
     'GradientExplanations',
     'ColumnExplanations',
     'Explanations',
     'PredictiveQuery',
+    'QueryColumn',
+    'QueryEntity',
+    'QueryExpression',
+    'QueryValidationResult',
+    'QueryWindow',
     'Relationship',
     'RelationshipOrigin',
     'Request',
     'Schema',
     'ContextDraw',
     'ContextReport',
+    'NumericConversion',
+    'replace_infinities',
     'SanitizationReport',
     'TableSanitizationReport',
     'Split',

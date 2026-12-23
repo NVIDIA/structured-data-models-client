@@ -154,10 +154,14 @@ fn classification(id: &str) {
             );
         }
     }
-    assert_eq!(
-        got["metadata"]["num_context_examples"],
-        if binary { 112 } else { 8 }
-    );
+    // The request counts the context rows it sends, after the rows being
+    // scored are taken out (`context-all-scored.md`).
+    let sent = got["context"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(got["metadata"]["num_context_examples"], json!(sent));
+    assert_eq!(sent, if binary { 112 } else { 6 });
     assert_eq!(got["metadata"]["num_prediction_examples"], 2);
 }
 
@@ -193,5 +197,81 @@ fn no_entity_count_is_refused_by_a_limit() {
         };
         assert_eq!(code, "INVALID_REQUEST", "{n}");
         assert_eq!(fields.get("field").map(String::as_str), Some("indices"));
+    }
+}
+
+/// The payload `rust-host` materializes for `pql` over the shop, each
+/// order coded `order_id % 5` by the case's setup, the code typed `stype`.
+fn coded(pql: &str, stype: &str) -> Value {
+    let (mut case, bases) = the_case("base.regression");
+    case.input.pql = pql.to_owned();
+    case.input.setup = Some(vec![
+        "CREATE OR REPLACE TABLE orders AS SELECT *, (order_id % 5)::BIGINT AS code FROM orders"
+            .to_owned(),
+    ]);
+    case.input.edits = Some(vec![
+        serde_json::from_value(json!({
+            "op": "set_stype", "table": "orders", "column": "code", "stype": stype
+        }))
+        .unwrap(),
+    ]);
+    let observed = host::run(&case, &bases).unwrap();
+    numbers(observed.materialized.expect("a payload")["payload"].clone())
+}
+
+/// `MAX` and `MIN` of an integer typed as an ID that is no key, or as a
+/// category, are predicted as numbers on a database: a regression whose
+/// labels are the greatest and least code in each window.
+///
+/// Assumptions:
+/// - The shop base: order `i` of user `i % 8`, placed `7 * i` days after
+///   2023-01-01, coded `i % 5`. A user orders every 56 days, so a 60-day
+///   window holds one or two of its orders.
+/// - Each context example's label is the greatest or least code of its
+///   user's orders after its anchor and not after 60 days later.
+/// - User 4 from 2023-11-02 (day 305): orders 44 (day 308, code 4) and 52
+///   (day 364, code 2); `MAX` 4, `MIN` 2.
+#[test]
+fn min_and_max_of_an_integer_typed_id_or_category_are_numbers() {
+    let db = sdm_testkit::duck::open().unwrap();
+    for stype in ["ID", "categorical"] {
+        for (aggregation, hand) in [("MAX", 4.0), ("MIN", 2.0)] {
+            let got = coded(
+                &format!("PREDICT {aggregation}(orders.code, 0, 60, days) FOR EACH users.user_id"),
+                stype,
+            );
+            assert_eq!(got["task"]["kind"], "regression", "{stype} {aggregation}");
+            assert_eq!(
+                got["task"]["target"],
+                json!({"column_name": "TARGET", "dtype": "float32"})
+            );
+            let mut labels = std::collections::BTreeMap::new();
+            for row in got["context"]["instance_table"]["rows"].as_array().unwrap() {
+                let day: i64 = db
+                    .query_row(
+                        "SELECT date_diff('day', DATE '2023-01-01', CAST(? AS TIMESTAMP))",
+                        [row[2].as_str().unwrap()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                labels.insert((row[1].as_i64().unwrap(), day), row[3].as_f64());
+            }
+            for (&(user, day), &label) in &labels {
+                let codes = (0..80_i64)
+                    .filter(|i| i % 8 == user && 7 * i > day && 7 * i <= day + 60)
+                    .map(|i| i % 5);
+                let expected = if aggregation == "MAX" {
+                    codes.max()
+                } else {
+                    codes.min()
+                };
+                assert_eq!(
+                    label,
+                    expected.map(|code| code as f64),
+                    "{stype} {aggregation} user {user} day {day}"
+                );
+            }
+            assert_eq!(labels[&(4, 305)], Some(hand), "{stype} {aggregation}");
+        }
     }
 }

@@ -67,9 +67,13 @@ without an `outputs=` argument.
 
 `candidates` is the set to rank: every value an entity might reach, as a
 Series or a plain list. It is required, and the refusal names it if you forget.
-Each candidate costs a call, so the 200-call fan-out is counted in candidates,
-not in `k`.
-
+The client prepares one binary question per distinct supplied candidate.
+With the same schema, `LIST_DISTINCT(items.kind, 0, 30, days ON
+orders.ordered_at)` follows each user's orders to their items. Items have no
+date, so `ON` names the orders' date. Supply the category values from
+`items['kind']` as candidates. A channel recorded directly on orders can be
+ranked the same way.
+`RANK TOP k` can return more than 20 when enough candidates can be scored.
 
 A candidate whose gathered context holds only one answer cannot be scored, so
 it is left out of the ranking and named on `result.unscored_candidates`, with a
@@ -80,7 +84,9 @@ survive — so a short list means check `result.unscored_candidates`, and a full
 one does not mean every candidate was considered.
 
 A forecast asks the same question over several future windows, one call per
-step, and gives a row per entity per step. The clause goes after the target:
+step, and gives a row per entity per step. The maximum is 10,000 steps.
+Python callers can lower `sdm_client.decompose.MOST_PARTS` to set a smaller call budget.
+The clause goes after the target:
 
 ```python
 request = PredictiveQuery(
@@ -108,9 +114,13 @@ with SDMClient(url='http://localhost:8000', timeout=600) as client:
 `forecast_step` counts from one, and `row_index` repeats, so neither alone
 identifies a row: a forecast is keyed by the pair.
 
+A forecast moves every window of the target by one step at a time, an
+aggregation's inside a filter included.
+
 Neither can be fitted into a session. Each part needs the context its own
 labels come from, so a ranking and a forecast are asked with `predict()` and
-`fit()` refuses them.
+`fit()` refuses them. Nor does `accuracy_report` score either: it compares one
+known answer per held-back entity.
 
 An explanation is requested with `outputs=[..., 'explanation']` or `EXPLAIN PREDICT`, not an `explain=` argument.
 For `sdm_gradient_v1`, read each prediction through `result.explanations.gradients` and its numerical gradients through `to_pandas()`.
@@ -166,5 +176,3 @@ if analysis is not None:
     cohorts = analysis.to_pandas()  # table, hop, column, stype, cohort, class, share, mean, score
     cohorts[cohorts['table'] == 'orders']  # the cohorts of each column of orders
 ```
-
-See [the result contract](https://github.com/NVIDIA/structured-data-models-client/blob/main/docs/reference/prediction-output.md).

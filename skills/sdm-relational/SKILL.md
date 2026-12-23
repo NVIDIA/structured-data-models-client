@@ -1,18 +1,37 @@
 ---
 name: sdm-relational
-description: "Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. Triggers: kumo-relational, KumoRelational, PREDICT, FOR EACH, predictive query, PQL, Schema.from_data, Schema.from_source, Relationship, ranking, forecast, link prediction, explanation, Snowflake, Databricks, warehouse, metric view, semantic view, SQL, catalog, SDMClient.in_process, run the model in this process, no NIM."
+description: "Use when writing or troubleshooting Python with SDMClient and KumoRelational: source or S3 reads, Schema and PQL, endpoint model discovery, predictions or sessions, results or explanations, warnings, or in-process inference. Triggers: sdm_client, KumoRelational, PredictiveQuery, Schema.from_source, SDMClient.in_process."
 ---
 
 # Asking kumo-relational
+
+This is a Python SDK reference for `sdm_client` and its data connectors.
+Code blocks show individual SDK steps, sometimes using an existing `schema`,
+`request`, `result`, connection or credentials. Use the section for the API task
+at hand; the complete prediction examples assemble these steps.
 
 An entity, and the records linked to it. The question is written as a
 predictive query, the client gathers each entity's neighbourhood, and the model
 reads that neighbourhood in one pass.
 
-Load [`../sdm-tabular/SKILL.md`](../sdm-tabular/SKILL.md) instead when the question is
-about rows of one table with no links.
+Load [`../sdm-tabular/SKILL.md`](../sdm-tabular/SKILL.md) instead when the
+question is about rows of one table with no links.
 
 Writing the query itself is in [`pql.md`](pql.md).
+
+## Data sources and inference destinations
+
+With an HTTP client, `predict()` and `fit()` send sampled rows, entity IDs and
+context from the materialized request to the configured SDM endpoint.
+`models()` contacts that endpoint to list its models; `capabilities()` is local.
+Use the destination already configured or authorized for the user's task. If
+the inference destination is unknown, ask for it before sending data.
+The `http://localhost:8000` examples assume a user-owned local SDM server
+already running in the caller's environment. Use HTTPS for a remote endpoint.
+
+`SDMClient.in_process()` runs inference in this Python process without an
+inference HTTP call. Its initial weights download and any warehouse or S3
+reads still use the network; see [`references/in-process.md`](references/in-process.md).
 
 ## What it can be asked
 
@@ -135,19 +154,50 @@ A `Schema` says which tables exist, how they are keyed, which column carries
 each table's time, and how they link.
 
 ```
-Schema.from_data(frames, primary_keys=, time_columns=, relationships=)
+Schema.from_data(frames, primary_keys=, time_columns=, unique_columns=, relationships=)
 ```
 
 `Relationship(from_table, from_column, to_table, to_column)` points from the
 many side to the one side: an order names a user, so the relationship is
 `Relationship('orders', 'user_id', 'users', 'user_id')`.
 
+A relationship points at the other table's primary key, or at a column declared
+unique: with `unique_columns={'products': ['code']}`,
+`Relationship('orders', 'code', 'products', 'code')` holds. A link to any other
+column is refused as the schema is built. A value repeated in a unique column
+stops the run when a query uses that column. An order whose link is missing, or names
+no row, counts for no entity, and the run says so as `UNLINKED_ROWS`.
+
+A key of several columns is a tuple, `primary_keys={'budget': ('store',
+'month')}`; a list is refused. A link to it pairs each column with the one it
+names, `Relationship('sales', {'store': 'store', 'month': 'month'}, 'budget')`,
+and is never inferred from names. Name such an entity as `FOR EACH
+budget.(store, month)`, with one tuple per entity in `indices`, in the key's
+order.
+
 Leave `primary_keys` or `time_columns` out and they are inferred, with a
 warning naming anything doubtful and the override that settles it. The
 inference deliberately refuses some columns, among them a stamp recording when
 a row was last *edited* on a table other rows point at, since that moves after
 the fact and would leak the future into the past. Pass
-`time_columns={'t': None}` to say a table has no time column at all.
+`time_columns={'t': None}` to say a table has no time column at all, or a list,
+`time_columns={'orders': ['ordered_at', 'shipped_at']}`, for several: the
+first says when a row is known, and a window then names its date with `ON`
+([`pql.md`](pql.md)). `schema.print_metadata()` says which types and keys were
+inferred and which you declared.
+
+Keep current totals, scores and mutable status off static entity rows. Prepare
+dated values outside PQL for every training and scoring date. Use only records
+available by that date. Count a sale once even if a report repeats it. Leave
+missing history unknown. Include a prior score only when requested and its
+model, training cutoff, inputs, publication date and independence from the
+answer are verified.
+
+Before calling `schema.materialize_examples`, hold out every entity and date
+pair being scored across all batches. Group predictions by date. For each
+date, use only training answers whose outcome window had closed and whose
+final value was already available. Keep answers and split flags off linked
+feature tables too.
 
 For tables that stay in a warehouse, `Schema.from_source` describes them in
 place and `materialize()` samples them with SQL, so what leaves is bounded
@@ -165,7 +215,9 @@ past what the endpoint takes is the endpoint's refusal, shown as it said it.
 | Limit | Value |
 |---|---|
 | context rows, by default | `1,000` |
-| classes | `10` |
+
+The endpoint decides how many target classes its deployed model supports.
+The client preserves the context's classes and reports any endpoint refusal.
 
 **Rows are scored in batches.** They are gathered in batches of 10,000, and
 `predict()` sends one call per batch and returns one result, whose rows are
@@ -174,10 +226,17 @@ the order they were asked for. Pass `rows_per_call=` to ask in batches of
 another size.
 
 Every batch is built before the first is sent, each with its own context, so
-the whole population is held in memory at once. A question asked
-in parts is not batched at all: a ranking is already a call per candidate and
-a forecast one per step, and batching a part would send that many times as
-many calls.
+the whole population is held in memory at once. When that does not fit,
+materialize and predict a slice of the indices at a time; `rows_per_call=`
+changes how many calls are sent, not how much is built. Each slice numbers its
+`row_index` from 0, so join the slices' frames on `id`, or add each slice's
+offset to `row_index` before stacking them. Give every slice the same
+`context_indices=`, the keys allowed to lend labels, with every entity scored in
+any slice left out: a slice holds only its own rows out of its context, so
+without it one slice learns from the labels of another's. A question asked in
+parts is not batched at all: a ranking is already a call per candidate and a
+forecast one per step, and batching a part would send that many times as many
+calls.
 
 The gathered graph may carry any number of tables; sampling supports at most six hops.
 Gradient explanations follow the model endpoint's supported outputs; the client does not impose a separate one-row or fast-context limit.
@@ -256,6 +315,11 @@ names which of them differs. Another question over the same tables is another
 
 A session lives in one process's memory on the endpoint, so a deployment
 behind several replicas needs the calls for one session to reach the same one.
+`fit()` is answered by whichever replica takes it, so turn on sticky sessions
+(cookie or client affinity) on the load balancer, or run one replica. A call
+that reaches a replica without the session is refused, since that replica holds
+no such session: fit again, and check the affinity. `fitted.session_id` is the
+id to look for in the endpoint's logs.
 
 The context is chosen once, when it is pinned, so a row scored later is sitting
 in it with its answer already shown. `fit(request, model=..., holdout=ids)`
@@ -276,12 +340,40 @@ not the mean. Ask for the mean with
 `materialize(..., prediction_statistic='mean')` when predictions will be summed
 across entities, since medians do not add up.
 
+The result also says what it answered, under `result.metadata['query']`: the
+query's `text`, its `entity`, its `filters`, each aggregation's `window` and
+the date it counts by (`on`), and the `anchor_time` the predictions are made
+at.
+
+## How well it answers the past
+
+`accuracy_report` holds back entities of the query's past whose answer is
+known, predicts them with their answers hidden, and compares:
+
+```python
+with SDMClient(url='http://localhost:8000', timeout=600) as client:
+    report = PredictiveQuery(
+        'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id', schema
+    ).accuracy_report(client, model=KumoRelational(), held_back=6)
+print(report.metric, report.held_back, report.anchor_time)
+```
+
+A number is scored by the mean absolute error, and a yes-or-no or class
+prediction by the share predicted right, in `report.score`. `report.rows` holds
+`id`, `actual` and `predicted` for each held-back entity. A query with a window
+is scored at the latest past date whose window is complete, or at
+`anchor_time=`. `held_back` is 100 by default, and `random_seed` 42; fewer
+come back where fewer answers are known. A forecast and a ranking are refused
+before anything is read.
+
 ## When it warns, and when it refuses
 
 A warning is this client answering, but not as asked: a context row that
 carried the answer, an entity filter that does not narrow what is scored, a
-candidate it could not score. They are all `SDMWarning`, so they can be caught
-or raised:
+candidate it could not score, rows whose link names no row (`UNLINKED_ROWS`),
+a predicted column the model is not shown (`TARGET_HIDDEN`), or how many
+groups a prediction per value of a column makes (`GROUP_CALLS`). They are all
+`SDMWarning`, so they can be caught or raised:
 
 ```python
 import warnings
@@ -291,7 +383,9 @@ warnings.simplefilter('error', SDMWarning)
 ```
 
 A refusal is a `StructuredDataError` or a subclass, and each names what to
-change. The ones worth knowing:
+change. Where one of four reasons fits, `error.reason` says which:
+`'unknown_value'`, `'too_many_combinations'`, `'not_enough_history'` or
+`'unsupported_theme'`; otherwise it is `None`. The ones worth knowing:
 
 | Refusal | Cause |
 |---|---|
@@ -300,5 +394,9 @@ change. The ones worth knowing:
 | more entities than one call scores, on a ranking or a forecast | each candidate or step is already a call, and batching one would send that many times as many; ask about fewer at a time |
 | an output this question cannot give | `rankings` on a regression, `explanation` on a client-assembled ranking |
 | `422 UNSUPPORTED_OUTPUT` | the client sent an output the deployment does not serve, such as `explanation` |
-| an aggregation the model does not answer | `COUNT_DISTINCT`, `FIRST`, `LAST`, or any aggregation of a category |
+| an aggregation the model does not answer | `SUM` or `AVG` of a category or of an ID (a number that is one part of a key of several columns, and no foreign key of its own, is summed), `MIN` or `MAX` of a text category, an ID held as text or a boolean, or `FIRST` or `LAST` of free text or a time |
+| a column or an aggregation that several routes reach | no path is written; write one of the paths the refusal lists, such as `orders.item -> items.item -> items.kind` |
+| a window over a table of several dates, or of none | no `ON` names the date it counts by; the refusal says so, and lists the dates where there are several |
+| a prediction for each value of a column that cannot be one | the column is numerical or declared unique, the target is not an aggregation, `WHERE` tests another column of the value's table, a value or combination in `indices` is in no row, or the groups pass `max_groups` |
+| a value repeated in a unique column | a relationship points at that column, and the value names more than one row |
 | a link prediction with no candidates | no released model serves `temporal_link_prediction`, so `materialize()` refuses it before reading anything; rank with `RANK TOP k` and `candidates=` |

@@ -47,7 +47,7 @@ def test_concurrent_first_and_unseeded_calls_share_one_serial_owner(
     maximum = 0
     prepared = 0
 
-    def monitored(operation, attachments):
+    def monitored(operation, attachments, **kwargs):
         nonlocal active, maximum, prepared
         with monitor:
             active += 1
@@ -56,7 +56,7 @@ def test_concurrent_first_and_unseeded_calls_share_one_serial_owner(
         try:
             # Release the GIL while the other public call reaches admission.
             time.sleep(0.03)
-            return original(operation, attachments)
+            return original(operation, attachments, **kwargs)
         finally:
             with monitor:
                 active -= 1

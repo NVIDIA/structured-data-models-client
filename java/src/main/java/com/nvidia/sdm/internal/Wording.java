@@ -84,6 +84,17 @@ public final class Wording {
     spelled.put(
         "context_samples",
         given -> "MaterializeOptions.builder().numContextSamples(" + plainText(given.get(0)) + ")");
+    spelled.put(
+        "declare_relationship",
+        given ->
+            "schema.withRelationship(new Relationship(child, column, "
+                + quoted(given.get(0))
+                + ", "
+                + quoted(given.get(1))
+                + "))");
+    spelled.put(
+        "drop_duplicates",
+        given -> "keep one row per value of " + quoted(given.get(0)) + " in the Arrow table");
     spelled.put("empty_request", given -> "MaterializeOptions.builder().indices(List.of())");
     spelled.put(
         "give_a_hop",
@@ -117,6 +128,9 @@ public final class Wording {
     spelled.put("nothing", given -> "null");
     spelled.put("optimize_indices", given -> "an index on the key column");
     spelled.put("predict_call", given -> "predict()");
+    spelled.put(
+        "raise_max_groups",
+        given -> "MaterializeOptions.builder().maxGroups(" + plainText(given.get(0)) + ")");
     spelled.put("raise_most_parts", given -> "a higher limit on the parts one question is asked as");
     spelled.put("result_frame", given -> "PredictionResult.read()");
     spelled.put(

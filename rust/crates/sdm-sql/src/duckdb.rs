@@ -120,13 +120,18 @@ const MOST_PARTS: usize = 3;
 /// reading it, before the sample is planned.
 const MAX_SEED: u64 = (1 << 31) - 1;
 
+/// The microsecond times whose nanosecond count an `int64` holds, first
+/// and last: a `BETWEEN`'s bounds.
+const NS_HELD: &str =
+    "TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775'";
+
 /// The catalog's own tables of the database and schema an unquoted name
 /// resolves in, which is where each table is read from.
 const IN_CURRENT_SCHEMA: &str =
     "database_name = current_database() AND schema_name = current_schema()";
 
 /// The schema DuckDB's answer to `request` has: its catalog's own for a
-/// `describe`, each time bound cast to a microsecond timestamp, and what
+/// `describe`, each time bound cast to a nanosecond timestamp, and what
 /// the contract fixes for every other request (`DataRequest::expected`).
 fn expected(request: &DataRequest) -> ExpectedSchema {
     use ColumnType::{Bool, Int32, Int64, Utf8};
@@ -134,8 +139,14 @@ fn expected(request: &DataRequest) -> ExpectedSchema {
     let part = match request {
         DataRequest::Describe { part, .. } => part,
         DataRequest::TimeBounds { .. } => {
+            let mut fields = sdm_contract::data::nanosecond_time_bounds();
+            fields.push(field(
+                sdm_contract::data::results::BOUNDS_OVERFLOW,
+                Bool,
+                false,
+            ));
             return ExpectedSchema::Schema {
-                fields: sdm_contract::data::microsecond_time_bounds(),
+                fields,
                 optional: Vec::new(),
             };
         }
@@ -291,6 +302,24 @@ fn unquoted(expression: &str) -> String {
 }
 
 impl SqlDialect for Duckdb {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} // {b})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
+    /// `make_date` of the number's parts, a day its month does not have
+    /// null by `try`, which also holds the casts: several times cheaper
+    /// than the portable reading.
+    fn named_date(&self, value: &str) -> Option<String> {
+        let number = format!("CAST({value} AS BIGINT)");
+        Some(format!(
+            "try(make_date({number} // 10000, {number} // 100 % 100, {number} % 100))"
+        ))
+    }
+
     fn derived(&self, _request: &DataRequest, relation: &Relation, source: &str) -> Option<String> {
         Some(self.projected(relation, source))
     }
@@ -306,6 +335,14 @@ impl SqlDialect for Duckdb {
             reads_nan_as_missing: false,
             samples_by_key_dtype: false,
             derived_relations: true,
+            grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            group_member_paths: false,
+            grouped_parts: true,
+            derived_times: true,
+            stable_inference: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -372,9 +409,62 @@ impl SqlDialect for Duckdb {
         }
     }
 
-    /// The source's own wall clock, `CAST(column AS TIMESTAMP)`.
+    /// The seeds' key cast as [`SqlDialect::key_equals`] casts it.
+    fn path_seed_key(&self, read: &SeedRead<'_>, alias: &str) -> String {
+        let seed = format!("{alias}.{}", self.identifier(sdm_contract::data::SEED_KEY));
+        match seed_cast(read, sdm_contract::data::SEED_KEY) {
+            Some(Integer::Bignum) => format!("TRY_CAST(CAST({seed} AS HUGEINT) AS BIGNUM)"),
+            Some(Integer::Native(name)) => format!("TRY_CAST({seed} AS {name})"),
+            None => seed,
+        }
+    }
+
+    /// DuckDB's `/` divides as a double; `//` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) // {divisor}")
+    }
+
+    /// Zoned values compare at UTC; casting them directly uses the session zone.
+    /// A time past what nanoseconds hold compares as none, so a window
+    /// leaves its row out where the cast would fail the read: its
+    /// microsecond wall time is held to their range first ([`NS_HELD`]).
+    /// Text that reads as no time still fails it.
     fn as_time(&self, value: &str) -> String {
-        format!("CAST({value} AS TIMESTAMP)")
+        let utc = format!("CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC'");
+        let zoned = format!("typeof({value}) = 'TIMESTAMP WITH TIME ZONE'");
+        let micros = format!("CASE WHEN {zoned} THEN {utc} ELSE CAST({value} AS TIMESTAMP) END");
+        format!(
+            "CASE WHEN {micros} BETWEEN {NS_HELD} THEN CASE WHEN {zoned} THEN CAST({utc} AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END END"
+        )
+    }
+
+    /// Convert zoned extrema once. DuckDB 1.5 can throw on TRY_CAST from
+    /// microseconds to nanoseconds, so apply TRY after aggregation.
+    fn time_bounds_select(&self, position: usize, time: &str, table: &str) -> String {
+        let bound = |name: &str| {
+            format!(
+                "CASE typeof({name}_raw)
+         WHEN 'TIMESTAMP_NS' THEN CAST({name}_raw AS TIMESTAMP_NS)
+         WHEN 'TIMESTAMP WITH TIME ZONE' THEN TRY(CAST(CAST({name}_raw AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS))
+         ELSE TRY(CAST({name}_time AS TIMESTAMP_NS))
+       END"
+            )
+        };
+        format!(
+            "SELECT {position} AS table_index,
+       {} AS min_date,
+       {} AS max_date,
+       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(min_date) OR NOT isfinite(max_date)) AS {}
+FROM (
+  SELECT COUNT({time}) > 0 AS has_time,
+         MIN({time}) AS min_raw, MAX({time}) AS max_raw,
+         MIN(CAST({time} AS TIMESTAMP)) AS min_time, MAX(CAST({time} AS TIMESTAMP)) AS max_time
+  FROM {table}
+) AS bounds",
+            bound("min"),
+            bound("max"),
+            sdm_contract::data::results::BOUNDS_OVERFLOW
+        )
     }
 
     /// A seed past the range the dialect declares never reaches here: the

@@ -25,10 +25,7 @@ use std::sync::Arc;
 
 use arrow_array::ffi::{FFI_ArrowArray, from_ffi_and_data_type};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{
-    RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader, StructArray,
-};
-use arrow_data::{BufferSpec, layout};
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use pyo3::create_exception;
@@ -345,96 +342,6 @@ fn take_arrow_stream(value: &Bound<'_, PyAny>) -> PyResult<FFI_ArrowArrayStream>
     Ok(unsafe { FFI_ArrowArrayStream::from_raw(pointer) })
 }
 
-/// Checks C buffer structure and the addresses Arrow's importer reads as typed
-/// offsets or variadic lengths. Other value buffers stay bytes until
-/// `ArrayData::align_buffers` prepares them for typed construction below.
-/// Arrow's layout supplies alignments, including in children and dictionaries.
-fn arrow_import_preflight(array: &FFI_ArrowArray, data_type: &DataType) -> bool {
-    let mut pending = vec![(array, data_type)];
-    while let Some((array, data_type)) = pending.pop() {
-        if array.length < 0 || array.offset < 0 || array.n_buffers < 0 || array.n_children < 0 {
-            return false;
-        }
-        let Some(extent) = array.len().checked_add(array.offset()) else {
-            return false;
-        };
-        let physical = layout(data_type);
-        let first = usize::from(physical.can_contain_null_mask);
-        let minimum = first + physical.buffers.len() + usize::from(physical.variadic);
-        if array.num_buffers() < minimum
-            || (!physical.variadic && array.num_buffers() != minimum)
-            || (array.num_buffers() != 0 && array.buffers.is_null())
-        {
-            return false;
-        }
-        let offsets = matches!(
-            data_type,
-            DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::List(_)
-                | DataType::LargeList(_)
-                | DataType::Map(_, _)
-        );
-        for (index, buffer) in physical.buffers.iter().enumerate() {
-            // Offset arrays carry length+1 entries, including on an empty
-            // array. Other zero-byte buffers may legally be dangling; the
-            // Arrow importer replaces those without dereferencing them.
-            if let BufferSpec::FixedWidth { alignment, .. } = buffer
-                && (extent != 0 || (offsets && index == 0))
-            {
-                let pointer = array.buffer(first + index);
-                if pointer.is_null()
-                    || (offsets && index == 0 && pointer.align_offset(*alignment) != 0)
-                {
-                    return false;
-                }
-            }
-        }
-        if physical.variadic && array.num_buffers() > minimum {
-            // The final C buffer stores i64 lengths for the variadic byte
-            // buffers. The importer reads it before constructing ArrayData.
-            let pointer = array.buffer(array.num_buffers() - 1);
-            if pointer.is_null() || pointer.align_offset(std::mem::align_of::<i64>()) != 0 {
-                return false;
-            }
-        }
-        let children: Vec<&DataType> = match data_type {
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::FixedSizeList(field, _)
-            | DataType::ListView(field)
-            | DataType::LargeListView(field)
-            | DataType::Map(field, _) => {
-                vec![field.data_type()]
-            }
-            DataType::Struct(fields) => fields.iter().map(|field| field.data_type()).collect(),
-            DataType::Union(fields, _) => {
-                fields.iter().map(|(_, field)| field.data_type()).collect()
-            }
-            DataType::RunEndEncoded(ends, values) => vec![ends.data_type(), values.data_type()],
-            _ => Vec::new(),
-        };
-        if array.num_children() != children.len()
-            || (!children.is_empty() && array.children.is_null())
-        {
-            return false;
-        }
-        for (index, child_type) in children.into_iter().enumerate() {
-            pending.push((array.child(index), child_type));
-        }
-        match (array.dictionary(), data_type) {
-            (Some(dictionary), DataType::Dictionary(_, values)) => {
-                pending.push((dictionary, values))
-            }
-            (None, DataType::Dictionary(_, _)) | (Some(_), _) => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
 /// Standard C-stream consumption: preflight the importer's typed reads, then
 /// align value buffers and validate before constructing typed arrays. Aligned
 /// buffers remain shared; only misaligned values receive owned copies.
@@ -472,29 +379,20 @@ fn read_arrow_stream(mut stream: FFI_ArrowArrayStream) -> Result<ArrowData, Unre
         if array.is_released() {
             break;
         }
-        if !arrow_import_preflight(&array, &data_type) {
+        if !sdm_host::arrow_import::preflight(&array, &data_type) {
             return Err(Unreadable::Declared);
         }
         // SAFETY: the producer supplies valid owned C data. Offsets and sizes
         // the importer dereferences are aligned throughout the array tree.
         // Other buffers are imported as bytes, aligned below, and fully
         // validated before any typed array can read them.
-        let mut data = unsafe { from_ffi_and_data_type(array, data_type.clone()) }.map_err(
+        let data = unsafe { from_ffi_and_data_type(array, data_type.clone()) }.map_err(
             |error| match error {
                 ArrowError::CDataInterface(_) => Unreadable::Producer,
                 _ => Unreadable::Declared,
             },
         )?;
-        data.align_buffers();
-        data.validate_full().map_err(|_| Unreadable::Declared)?;
-        let length = data.len();
-        let batch = RecordBatch::try_new_with_options(
-            schema.clone(),
-            StructArray::from(data).into_parts().1,
-            &RecordBatchOptions::new().with_row_count(Some(length)),
-        )
-        .map_err(|_| Unreadable::Declared)?;
-        batches.push(batch);
+        batches.push(sdm_host::arrow_import::batch(data, &schema)?);
     }
     Ok(ArrowData::new(schema, batches))
 }

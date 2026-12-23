@@ -56,10 +56,11 @@ use arrow_schema::SchemaRef;
 use sdm_contract::catalog::{CatalogAnswer, CatalogColumn, CatalogForeignKey, CatalogKey, KeyKind};
 use sdm_contract::data::{
     DataRequest, DescribePart, Determinism, ExpectedSchema, MARKED, MATCHES_COLUMN, NullOrder,
-    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_UNIQUE,
-    TextTimes, TieTerm, refused, seed_integer, views_unread,
+    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_TYPE,
+    SEED_KEY_UNIQUE, TextTimes, TieTerm, refused, seed_integer, views_unread,
 };
 use sdm_contract::ops::Dtype;
+#[cfg(test)]
 use sdm_contract::types::ColumnType;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use std::collections::BTreeMap;
@@ -97,6 +98,18 @@ const TMP: &str = "TMP";
 pub(crate) struct Databricks;
 
 impl SqlDialect for Databricks {
+    fn whole_div(&self, a: &str, b: &str) -> String {
+        format!("({a} DIV {b})")
+    }
+
+    fn plus_days(&self, date: &str, days: &str) -> String {
+        format!("date_add({date}, {days})")
+    }
+
+    fn month_days(&self, date: &str) -> String {
+        format!("day(last_day({date}))")
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -152,8 +165,17 @@ impl SqlDialect for Databricks {
             fallback_text_order: None,
             fallback: None,
             derived_relations: true,
+            grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            group_member_paths: false,
+            grouped_parts: true,
+            derived_times: true,
+            stable_inference: true,
+            join_paths: true,
             sample_rows: true,
-            neighbor_lookback: true,
+            // Rank all eligible rows per seed. A table-wide rate misses sparse keys.
+            neighbor_lookback: false,
             // The reference carries on without keys its catalog fails to
             // read (`DatabricksTable`'s key reads).
             keys_optional: true,
@@ -314,6 +336,11 @@ impl SqlDialect for Databricks {
         name.to_owned()
     }
 
+    /// Databricks' `/` divides as a double; `div` as an integer.
+    fn exact_quotient(&self, dividend: &str, divisor: &str) -> String {
+        format!("({dividend}) div {divisor}")
+    }
+
     /// One term of a neighbor order, its null order written only where it
     /// is not Databricks' own for the direction (first ascending, last
     /// descending); a time term orders its column as it is, with none, as
@@ -334,6 +361,10 @@ impl SqlDialect for Databricks {
     /// The reference's `_get_num_rows`, as it writes it.
     fn count_rows(&self, table: &str, filtered: &str) -> String {
         format!("SELECT COUNT(*) FROM {table}{filtered}")
+    }
+
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        format!("xxhash64({seed}, {keys}), {keys}")
     }
 
     fn sample_seed(&self, request: &DataRequest, seed: &Scalar) -> Result<i128, CoreError> {
@@ -663,7 +694,7 @@ fn describe(
             let (condition, params) = target.condition("tc");
             (
                 format!(
-                    "SELECT tc.constraint_type, tc.constraint_name,\n       kcu.column_name\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\n{condition}\n  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')"
+                    "SELECT tc.constraint_type, tc.constraint_name,\n       kcu.column_name\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\n{condition}\n  AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE')\nORDER BY tc.constraint_name, kcu.ordinal_position"
                 ),
                 params,
             )
@@ -675,7 +706,7 @@ fn describe(
             let condition = condition.replacen("WHERE ", "  AND ", 1);
             (
                 format!(
-                    "SELECT tc.constraint_name, kcu.column_name AS source_column,\n       ccu.table_catalog, ccu.table_schema,\n       ccu.table_name, ccu.column_name AS referenced_column\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.referential_constraints rc\n  ON tc.constraint_catalog = rc.constraint_catalog\n AND tc.constraint_schema = rc.constraint_schema\n AND tc.constraint_name = rc.constraint_name\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nJOIN {catalog}information_schema.constraint_column_usage ccu\n  ON rc.unique_constraint_catalog = ccu.constraint_catalog\n AND rc.unique_constraint_schema = ccu.constraint_schema\n AND rc.unique_constraint_name = ccu.constraint_name\nWHERE tc.constraint_type = 'FOREIGN KEY'\n{condition}"
+                    "SELECT tc.constraint_name, kcu.column_name AS source_column,\n       rk.table_catalog, rk.table_schema,\n       rk.table_name, rk.column_name AS referenced_column\nFROM {catalog}information_schema.table_constraints tc\nJOIN {catalog}information_schema.referential_constraints rc\n  ON tc.constraint_catalog = rc.constraint_catalog\n AND tc.constraint_schema = rc.constraint_schema\n AND tc.constraint_name = rc.constraint_name\nJOIN {catalog}information_schema.key_column_usage kcu\n  ON tc.constraint_catalog = kcu.constraint_catalog\n AND tc.constraint_schema = kcu.constraint_schema\n AND tc.constraint_name = kcu.constraint_name\nJOIN {catalog}information_schema.key_column_usage rk\n  ON rc.unique_constraint_catalog = rk.constraint_catalog\n AND rc.unique_constraint_schema = rk.constraint_schema\n AND rc.unique_constraint_name = rk.constraint_name\n AND rk.ordinal_position = kcu.position_in_unique_constraint\nWHERE tc.constraint_type = 'FOREIGN KEY'\n{condition}\nORDER BY tc.constraint_name, kcu.ordinal_position"
                 ),
                 params,
             )
@@ -690,31 +721,37 @@ fn describe(
     })
 }
 
-/// The unpacked key set, `TMP`, as the reference unpacks it: `pos` the
-/// batch, the key read as `element_type` reads it, and each seed time a
-/// bound of the window names, as text, under the seed column's own name,
-/// so the shared join reads them as it reads any dialect's seeds.
+/// Databricks reads a lone key as a scalar and a multi-field seed as a JSON object.
 fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
-    let [_] = read.key else {
-        return Err(not_taken(
-            read.request,
-            "key",
-            "a key of several columns is read as the reference reads none",
-        ));
-    };
-    let Some(key) = read.seeds.columns.iter().find(|c| c.name == SEED_KEY) else {
-        return Err(refused(
-            read.request,
-            "seeds",
-            "the seeds lack a key column",
-        ));
-    };
-    let element = element_type(&key.column_type);
+    let parts = sdm_contract::data::seed_key_columns(read.key.len());
+    let mut bound = Vec::new();
+    for part in &parts {
+        let Some(column) = read.seeds.columns.iter().find(|c| &c.name == part) else {
+            return Err(refused(
+                read.request,
+                "seeds",
+                "the seeds lack a key column",
+            ));
+        };
+        let mut binding = if parts.len() == 1 {
+            key_text::key_type(&column.column_type)
+        } else {
+            key_text::part_binding_of(&column.column_type)
+        };
+        // A driver may return an instant as UTC without its zone.
+        if let key_text::PartBinding::Timestamp { zoned } = &mut binding {
+            *zoned |= column
+                .metadata
+                .get(SEED_KEY_TYPE)
+                .is_some_and(|declared| instant_type(declared));
+        }
+        bound.push((part.as_str(), binding));
+    }
     let times: Vec<&str> = read
         .seeds
         .columns
         .iter()
-        .filter(|c| c.name != SEED_KEY && c.name != SEED_BATCH)
+        .filter(|c| !parts.contains(&c.name) && c.name != SEED_BATCH)
         .map(|c| c.name.as_str())
         .collect();
     for time in &times {
@@ -732,31 +769,30 @@ fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
             ));
         }
     }
-    // The fields as the old client names them (`id`, `e`, `s`), unquoted
-    // as it writes them, each read under its seed column's own name.
-    let batch = batch_select(read.offset);
-    let (schema, selects) = if times.is_empty() {
-        (
-            format!("array<{element}>"),
-            format!("{batch}, col AS {}", d.identifier(SEED_KEY)),
-        )
-    } else {
-        let named = key_text::fields(
-            std::iter::once(SEED_KEY).chain(times.iter().copied()),
-            read.request,
-        );
-        let mut fields = Vec::new();
-        let mut selects = vec![batch];
-        for (column, field) in &named {
-            let kind = if *column == SEED_KEY {
-                element
-            } else {
-                "string"
-            };
-            fields.push(format!("{field}:{kind}"));
-            let value = if *column == SEED_KEY {
-                format!("col.{field}")
-            } else {
+    if times.is_empty()
+        && let [(key, binding)] = bound.as_slice()
+    {
+        let (kind, value) = part_select(*binding, "col");
+        let batch = batch_select(read.offset);
+        let key = d.identifier(key);
+        return Ok(format!(
+            "WITH {TMP} AS (\n  SELECT {batch}, {value} AS {key}\n  FROM posexplode(from_json(?, 'array<{kind}>'))\n)\n"
+        ));
+    }
+    let named = key_text::fields(
+        parts
+            .iter()
+            .map(String::as_str)
+            .chain(times.iter().copied()),
+        read.request,
+    );
+    let mut fields = Vec::new();
+    let mut selects = vec![batch_select(read.offset)];
+    for (column, field) in &named {
+        let (kind, value) = match bound.iter().find(|(part, _)| part == column) {
+            Some((_, binding)) => part_select(*binding, &format!("col.{field}")),
+            None => (
+                "string",
                 match read
                     .window
                     .and_then(|w| w.source_type.as_deref())
@@ -769,18 +805,44 @@ fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
                         format!("CAST(CONCAT(col.{field}, 'Z') AS TIMESTAMP)")
                     }
                     _ => format!("col.{field}"),
-                }
-            };
-            selects.push(format!("{value} AS {}", d.identifier(column)));
-        }
-        (
-            format!("array<struct<{}>>", fields.join(",")),
-            selects.join(", "),
-        )
-    };
+                },
+            ),
+        };
+        fields.push(format!("{field}:{kind}"));
+        selects.push(format!("{value} AS {}", d.identifier(column)));
+    }
     Ok(format!(
-        "WITH {TMP} AS (\n  SELECT {selects}\n  FROM posexplode(from_json(?, '{schema}'))\n)\n"
+        "WITH {TMP} AS (\n  SELECT {}\n  FROM posexplode(from_json(?, 'array<struct<{}>>'))\n)\n",
+        selects.join(", "),
+        fields.join(",")
     ))
+}
+
+/// Whether the declared type `name` holds instants rather than wall clocks.
+fn instant_type(name: &str) -> bool {
+    let kind = name.trim().to_uppercase();
+    kind.starts_with("TIMESTAMP") && !kind.starts_with("TIMESTAMP_NTZ")
+}
+
+/// The JSON type a key part of `binding` is read from, and the expression
+/// reading it from `value` as its own type.
+fn part_select(binding: key_text::PartBinding, value: &str) -> (&'static str, String) {
+    use key_text::PartBinding as B;
+    match binding {
+        B::Integer => ("bigint", value.to_owned()),
+        B::Double => ("double", value.to_owned()),
+        B::Text => ("string", value.to_owned()),
+        B::Decimal { precision, scale } => (
+            "string",
+            format!("CAST({value} AS DECIMAL({precision}, {scale}))"),
+        ),
+        B::Date => ("string", format!("CAST({value} AS DATE)")),
+        B::Timestamp { zoned: true } => {
+            ("string", format!("CAST(CONCAT({value}, 'Z') AS TIMESTAMP)"))
+        }
+        B::Timestamp { zoned: false } => ("string", format!("CAST({value} AS TIMESTAMP_NTZ)")),
+        B::Bool => ("string", format!("CAST({value} AS BOOLEAN)")),
+    }
 }
 
 /// The unpacked key set's batch, its position in the JSON array moved by
@@ -874,9 +936,9 @@ pub(crate) fn read(
         }
         DescribePart::Columns => read_columns(request, batches),
         DescribePart::Keys => {
-            // Single-column keys only, each constraint by its name, as the
-            // reference keeps them (no composite support): a primary key a
-            // primary and unique key, a unique one unique.
+            // Each constraint by its name, its columns in their order
+            // (`composite-keys.md`): a primary key a primary and unique
+            // key, a unique one unique.
             let mut constraints: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
             for batch in batches {
                 let kinds = text_at(batch, 0)?;
@@ -892,7 +954,6 @@ pub(crate) fn read(
             Ok(CatalogAnswer::Keys(
                 constraints
                     .into_values()
-                    .filter(|(_, columns)| columns.len() == 1)
                     .map(|(kind, columns)| CatalogKey {
                         kind: match kind.trim().to_uppercase().as_str() {
                             "PRIMARY KEY" => KeyKind::Primary,
@@ -906,7 +967,9 @@ pub(crate) fn read(
             ))
         }
         DescribePart::ForeignKeys => {
-            // Single-column foreign keys only, one row per constraint, the
+            // One foreign key per constraint, its column pairs in order,
+            // each foreign key column paired with the referenced key's
+            // column at its place (`position_in_unique_constraint`), the
             // table referred to named `catalog.schema.table`.
             let mut keys: Vec<(String, Vec<CatalogForeignKey>)> = Vec::new();
             for batch in batches {
@@ -937,12 +1000,15 @@ pub(crate) fn read(
             }
             Ok(CatalogAnswer::ForeignKeys(
                 keys.into_iter()
-                    .filter(|(_, rows)| rows.len() == 1)
                     .zip(0_i64..)
-                    .map(|((_, mut rows), key)| {
-                        let mut row = rows.remove(0);
-                        row.key = key;
-                        row
+                    .map(|((_, rows), key)| CatalogForeignKey {
+                        key,
+                        referenced_table: rows[0].referenced_table.clone(),
+                        columns: rows.iter().flat_map(|r| r.columns.clone()).collect(),
+                        referenced_columns: rows
+                            .iter()
+                            .flat_map(|r| r.referenced_columns.clone())
+                            .collect(),
                     })
                     .collect(),
             ))
@@ -1252,18 +1318,6 @@ pub(crate) fn percent_text(x: f64) -> String {
         format!("{}.{}", &digits[..at], &digits[at..])
     };
     format!("{sign}{text}")
-}
-
-/// The Databricks type a seed key of `column_type` is read from JSON as,
-/// as the reference reads a key by its data type (`_elem_type`): an
-/// integer (or a decimal of scale 0) `bigint`, a float (or a decimal with
-/// a fraction) `double`, any other `string`.
-fn element_type(column_type: &ColumnType) -> &'static str {
-    match key_text::key_type(column_type) {
-        key_text::KeyType::Integer => "bigint",
-        key_text::KeyType::Double => "double",
-        key_text::KeyType::Text => "string",
-    }
 }
 
 /// Each seed of a key set as the JSON this dialect binds it as (the

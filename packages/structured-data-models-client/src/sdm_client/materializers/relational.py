@@ -12,11 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from sdm_client.errors import StructuredDataError
 from sdm_client.request import Request
+from sdm_client.sanitization import SanitizationReport
 from sdm_client.schema import Schema
 
 if TYPE_CHECKING:
     from sdm_client._rust.results import CoreQuery
-    from sdm_client.sanitization import SanitizationReport
 
 
 class RelationalMaterializer:
@@ -40,7 +40,11 @@ class RelationalMaterializer:
             'top_k',
             'prediction_statistic',
             'rows_per_call',
+            'max_groups',
             'context_time_limit',
+            'data_coverage',
+            'context_step',
+            'context_sampling',
         }
     )
 
@@ -48,16 +52,18 @@ class RelationalMaterializer:
         self.schema = schema
         self._core_sampler_state: dict[str, Any] = {}
         self._core_frame_graph: Any = None
+        self._core_frame_formats: tuple[tuple[str, str, str], ...] = ()
         self._core_frame_lock = threading.Lock()
 
     def materialize(
         self,
         *,
         query: CoreQuery,
-        indices: Sequence[Any],
+        indices: Sequence[Any] | None,
         num_context_samples: int | None,
         options: dict[str, Any],
         candidates: Sequence[Any] | None = None,
+        context_indices: Sequence[Any] | None = None,
     ) -> Request:
         from sdm_client.inference import InferenceConfig
 
@@ -77,24 +83,40 @@ class RelationalMaterializer:
             from sdm_client._rust.frame_materialize import gather
         else:
             from sdm_client._rust.materialize import gather
-        payloads, facts, retained, context_report = gather(
-            self, query, indices, num_context_samples, options, candidates
+        gathered = gather(
+            self,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
         )
+        if gathered.selected is not None:
+            indices = gathered.selected
+        assert indices is not None
         request = Request.materialized(
-            payloads=payloads,
-            windowed=facts.windowed,
+            payloads=gathered.payloads,
+            windowed=gathered.facts.windowed,
             schema=self.schema.snapshot(),
             query=query.to_string(),
             indices=list(indices),
-            entity_table=facts.entity_table,
+            entity_table=gathered.facts.entity_table,
             requested_inference={
                 'inference_config': copy.deepcopy(
                     options.get('inference_config') or {}
                 )
             },
         )
-        request._core = retained
-        request._context_report = context_report
-        if self.schema.source is None:
-            request._sanitization_report = self._sanitization_report
+        request._core = gathered.state
+        request._result_query = gathered.facts.result_query
+        request._context_report = gathered.context
+        request._prediction_windows = gathered.prediction_windows
+        request._sanitization_report = (
+            self._sanitization_report
+            if self.schema.source is None
+            else SanitizationReport(
+                'unavailable', unavailable_tables=tuple(self.schema.tables)
+            )
+        )
         return request

@@ -1200,6 +1200,40 @@
       "value": [
         "2024-01-01"
       ]
+    },
+    {
+      "why": "a relationship of one column pair",
+      "path": [
+        "input",
+        "from_source",
+        "relationships",
+        0
+      ],
+      "value": {
+        "source_table": "sales_order_headers",
+        "columns": {
+          "CustomerID": "CustomerID"
+        },
+        "target_table": "customers"
+      }
+    },
+    {
+      "why": "a relationship with column pairs beside its source column",
+      "path": [
+        "input",
+        "from_source",
+        "relationships",
+        0
+      ],
+      "value": {
+        "source_table": "sales_order_headers",
+        "source_column": "CustomerID",
+        "columns": {
+          "CustomerID": "CustomerID",
+          "SalesPersonID": "SalesPersonID"
+        },
+        "target_table": "customers"
+      }
     }
   ],
   "accepted": [
@@ -1939,6 +1973,39 @@
         "exclude_cols_dict"
       ],
       "value": null
+    },
+    {
+      "why": "a relationship of two column pairs",
+      "path": [
+        "input",
+        "from_source",
+        "relationships",
+        0
+      ],
+      "value": {
+        "source_table": "sales_order_headers",
+        "columns": {
+          "CustomerID": "CustomerID",
+          "SalesPersonID": "SalesPersonID"
+        },
+        "target_table": "customers"
+      }
+    },
+    {
+      "why": "a set_primary_key edit naming a key of two columns",
+      "path": [
+        "input",
+        "edits",
+        0
+      ],
+      "value": {
+        "op": "set_primary_key",
+        "table": "customers",
+        "column": [
+          "CustomerID",
+          "AccountNumber"
+        ]
+      }
     }
   ],
   "omitted": [

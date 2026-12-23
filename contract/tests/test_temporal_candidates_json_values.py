@@ -153,7 +153,8 @@ def test_json_documents_preserve_escaped_lone_surrogates() -> None:
     }
     assert body['metadata'] == {
         'source_query': f'PREDICT {table_name}.age FOR EACH {table_name}.id',
-        'num_context_examples': 8,
+        # The two scored rows are left out of the context it counts.
+        'num_context_examples': 6,
         'num_prediction_examples': 2,
     }
     expected_docs = [

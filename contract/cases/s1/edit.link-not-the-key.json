@@ -13,6 +13,13 @@
   "cells": [],
   "input": {
     "base": "shop",
+    "from_source": {
+      "unique_columns": {
+        "users": [
+          "age"
+        ]
+      }
+    },
     "edits": [
       {
         "op": "set_relationships",
@@ -35,7 +42,7 @@
       "anchor_time": "2024-03-01"
     }
   },
-  "until": "from_source",
+  "until": "materialize",
   "core": {
     "describe_source": {
       "provider": {
@@ -45,17 +52,45 @@
       "source": {
         "tables": [],
         "primary_keys": {},
-        "time_columns": {}
+        "time_columns": {},
+        "unique_columns": {
+          "users": {
+            "value": [
+              "age"
+            ]
+          }
+        }
       },
       "check_keys": true
+    },
+    "materialize": {
+      "provider": {
+        "provider": "sql",
+        "dialect": "duckdb"
+      },
+      "indices": [
+        {
+          "t": "i64",
+          "v": "0"
+        },
+        {
+          "t": "i64",
+          "v": "1"
+        }
+      ],
+      "anchor_time": {
+        "t": "ts",
+        "v": "1709251200000000000",
+        "unit": "ns",
+        "zone": null
+      },
+      "seed": null
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "from_source",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "A relationship to a column that is not its table's key is refused at the assignment",
+  "why": "A relationship may point at a column that is not its table's key once that column is declared unique; the join then follows that column's own values",
   "source": "Correctness case edit.link-not-the-key using the shop fixture."
 }

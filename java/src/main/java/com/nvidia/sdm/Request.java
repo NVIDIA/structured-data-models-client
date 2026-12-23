@@ -4,15 +4,26 @@
 
 package com.nvidia.sdm;
 
-import com.nvidia.sdm.internal.Json;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.filter.FilteringParserDelegate;
+import com.fasterxml.jackson.core.filter.JsonPointerBasedFilter;
+import com.fasterxml.jackson.core.filter.TokenFilter;
 import com.nvidia.sdm.internal.ArrowTabular;
 import com.nvidia.sdm.internal.Host;
+import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.internal.Results;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.RandomAccess;
+import java.util.function.Supplier;
 
 /**
  * A request the core gathered for one query ({@link PredictiveQuery#materialize}), as Python's
@@ -21,6 +32,14 @@ import java.util.Optional;
  * the schema it was gathered from never changes under it.
  */
 public final class Request {
+  private static final JsonFactory JSON = new JsonFactory();
+
+  /** Inspect a field without building object trees for the sampled tables. */
+  private static JsonParser field(byte[] payload, String pointer) throws IOException {
+    return new FilteringParserDelegate(JSON.createParser(payload), new JsonPointerBasedFilter(pointer),
+        TokenFilter.Inclusion.ONLY_INCLUDE_ALL, false);
+  }
+
   private SanitizationReport sanitizationReport = SanitizationReport.unavailable();
 
   /** Row exclusions observed when this request's graph was prepared. */
@@ -36,8 +55,23 @@ public final class Request {
   /** How the context examples were drawn from the source. */
   public ContextReport contextReport() { return contextReport; }
 
-  Request withContextReport(ContextReport report) {
-    this.contextReport = report;
+  private List<PredictionWindow> predictionWindows = List.of();
+
+  /** UTC intervals in forecast step or candidate order. Empty without a resolved PQL window. */
+  public List<PredictionWindow> predictionWindows() { return predictionWindows; }
+
+  Request withReports(Object context) {
+    contextReport = ContextReport.reported(context);
+    if (context instanceof List<?> parts) {
+      predictionWindows = parts.stream()
+          .map(part -> ((Map<?, ?>) part).get("prediction_window"))
+          .filter(java.util.Objects::nonNull)
+          .map(PredictionWindow::read)
+          .toList();
+      if (!predictionWindows.isEmpty() && predictionWindows.size() != parts.size()) {
+        throw new IllegalArgumentException("incomplete prediction windows");
+      }
+    }
     return this;
   }
 
@@ -55,10 +89,16 @@ public final class Request {
   /** Direct Tabular request with optional explicit schema and entity-table name. */
   public Request(org.apache.arrow.vector.table.Table context,
       org.apache.arrow.vector.table.Table predict, String target, String task, RequestOptions options) {
-    this(ArrowTabular.snapshot(context), ArrowTabular.snapshot(predict),
+    this(checkedContext(context, predict, options), ArrowTabular.snapshot(predict),
         directOptions(target, task, options), "");
     this.inference = options.inference();
     this.taskOptions = options.taskOptions();
+  }
+
+  private static byte[] checkedContext(org.apache.arrow.vector.table.Table context,
+      org.apache.arrow.vector.table.Table predict, RequestOptions options) {
+    Schema.checkDirect(context, predict, options);
+    return ArrowTabular.snapshot(context);
   }
 
   private Map<String, Object> inference = Map.of();
@@ -108,6 +148,17 @@ public final class Request {
   public RequestSplit predict() { return new RequestSplit(this, "predict"); }
 
   boolean direct() { return direct != null; }
+
+  /** The task the model is asked, such as {@code regression}: as the first call writes it, or the Tabular route's. */
+  String taskKind() {
+    if (direct()) return (String) direct.get("task");
+    try (JsonParser parser = field(payloads.get(0), "/task/kind")) {
+      if (parser.nextToken() != JsonToken.VALUE_STRING) throw new IOException("missing task kind");
+      return parser.getText();
+    } catch (IOException e) {
+      throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
+    }
+  }
   Map<String, Object> directInput() { return direct; }
   byte[] contextData() { return contextData; }
   byte[] predictData() { return predictData; }
@@ -120,6 +171,10 @@ public final class Request {
 
   Request(Schema schema, com.nvidia.sdm.internal.MaterializedRequest materialized, String query,
       Results.RequestFacts facts, List<String> inferenceAsked) {
+    if (schema.source() != null) {
+      sanitizationReport = new SanitizationReport("unavailable", List.of(),
+          schema.tables().stream().map(Table::name).toList());
+    }
     this.schema = schema; this.materialized = materialized; this.payloads = materialized.payloads();
     this.query = query; this.facts = facts; this.inferenceAsked = List.copyOf(inferenceAsked);
   }
@@ -132,8 +187,13 @@ public final class Request {
     Map<String, Object> saved = new java.util.LinkedHashMap<>();
     saved.put("sanitization_report", sanitizationReport.saved());
     saved.put("context_report", contextReport.saved());
+    if (!predictionWindows.isEmpty()) {
+      saved.put("prediction_windows", predictionWindows.stream().map(PredictionWindow::saved).toList());
+    }
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
+    // Validated again on restore, the query would lose its anchor.
+    if (facts instanceof Results.QueryFacts q && q.resultQuery() != null) saved.put("result_query", q.resultQuery());
     saved.put("query", query); saved.put("inference", inference); saved.put("task_options", taskOptions);
     if (direct()) {
       saved.put("kind", "direct_request"); saved.put("input", direct);
@@ -158,6 +218,10 @@ public final class Request {
     }
     Schema schema = Schema.restored(saved.get("schema"), reader);
     String query = Snapshots.text(saved.get("query"));
+    if (saved.containsKey("query_via"))
+      throw Snapshots.invalid("snapshot holds query_via: the route is now written in the query", null);
+    if (saved.containsKey("query_window_on"))
+      throw Snapshots.invalid("snapshot holds query_window_on: the date is now written in the query with ON", null);
     Map<String, Object> inference = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("inference")));
     Map<String, Object> taskOptions = com.nvidia.sdm.internal.DirectOptions.snapshot(Snapshots.object(saved.get("task_options")));
     Request request;
@@ -199,11 +263,22 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.queryShape())))) {
+          Map.of(1, Host.attachment(query), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated result = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!result.accepted() || result.query() == null) throw Snapshots.invalid("snapshot query is not accepted", null);
+        Results.QueryFacts facts = result.query();
+        if (saved.containsKey("result_query")) {
+          try {
+            facts = facts.saying(saved.get("result_query"));
+          } catch (IllegalArgumentException malformed) {
+            throw Snapshots.invalid("snapshot result query is malformed", malformed);
+          }
+        } else {
+          // Nothing was saved of it: validation alone knows no anchor to say.
+          facts = facts.unsaid();
+        }
         request = new Request(schema, com.nvidia.sdm.internal.MaterializedRequest.restored(state, attachments),
-            query, result.query(), Snapshots.texts(saved.get("inference_asked")));
+            query, facts, Snapshots.texts(saved.get("inference_asked")));
       }
       }
     }
@@ -212,6 +287,18 @@ public final class Request {
     }
     if (saved.containsKey("context_report")) {
       request.contextReport = ContextReport.restored(saved.get("context_report"));
+    }
+    if (saved.containsKey("prediction_windows")) {
+      try {
+        request.predictionWindows = Snapshots.list(saved.get("prediction_windows")).stream()
+            .map(PredictionWindow::read).toList();
+      } catch (IllegalArgumentException e) {
+        throw Snapshots.invalid("invalid prediction windows", e);
+      }
+      int expected = request.asked().isPresent() ? request.payloads.size() : 1;
+      if (!request.targetMovesWithTime() || request.predictionWindows.size() != expected) {
+        throw Snapshots.invalid("prediction windows disagree with request", null);
+      }
     }
     request.inference = inference;
     request.taskOptions = taskOptions;
@@ -295,30 +382,61 @@ public final class Request {
    * {@code client_} keys the client keeps beside a payload for itself, as the Python host shows it.
    */
   public List<String> payloads() {
-    List<String> texts = new ArrayList<>();
-    for (byte[] payload : payloads) {
-      texts.add(new String(sent(payload), StandardCharsets.UTF_8));
-    }
-    return texts;
+    return new PayloadTexts(payloads);
   }
 
-  /** {@code payload} without its client-only keys; the core's text itself where it has none. */
-  private static byte[] sent(byte[] payload) {
-    try {
-      if (Json.read(payload) instanceof Map<?, ?> envelope
-          && envelope.keySet().stream().anyMatch(Request::clientOnly)) {
-        Map<Object, Object> kept = new java.util.LinkedHashMap<>(envelope);
-        kept.keySet().removeIf(Request::clientOnly);
-        return Json.write(kept);
+  /** Decode one call at a time. Edits to the returned list never affect the request. */
+  private static final class PayloadTexts extends AbstractList<String> implements RandomAccess {
+    private final List<Supplier<String>> calls = new ArrayList<>();
+
+    PayloadTexts(List<byte[]> payloads) {
+      for (byte[] payload : payloads) calls.add(() -> sent(payload));
+    }
+
+    @Override public int size() { return calls.size(); }
+    @Override public String get(int index) { return calls.get(index).get(); }
+    @Override public String set(int index, String text) {
+      return calls.set(index, () -> text).get();
+    }
+    @Override public void add(int index, String text) {
+      calls.add(index, () -> text);
+      modCount++;
+    }
+    @Override public String remove(int index) {
+      Supplier<String> removed = calls.remove(index);
+      modCount++;
+      return removed.get();
+    }
+  }
+
+  /** Copy top-level fields verbatim so numeric tokens and nested names are preserved. */
+  private static String sent(byte[] payload) {
+    try (JsonParser parser = JSON.createParser(payload)) {
+      if (parser.nextToken() != JsonToken.START_OBJECT) throw new IOException("invalid payload");
+      ByteArrayOutputStream kept = new ByteArrayOutputStream(payload.length);
+      kept.write('{');
+      while (parser.nextToken() == JsonToken.FIELD_NAME) {
+        int start = Math.toIntExact(parser.currentTokenLocation().getByteOffset());
+        boolean clientOnly = parser.currentName().startsWith("client_");
+        parser.nextToken();
+        parser.skipChildren();
+        parser.finishToken();
+        if (!clientOnly) {
+          if (kept.size() > 1) kept.write(',');
+          int end = Math.toIntExact(parser.currentLocation().getByteOffset());
+          kept.write(payload, start, end - start);
+        }
       }
-    } catch (Json.JsonException e) {
-      return payload;
+      kept.write('}');
+      return kept.toString(StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      throw new StructuredDataException("the core wrote a payload this host cannot read", "INTERNAL_ERROR", Map.of(), e);
     }
-    return payload;
   }
 
-  private static boolean clientOnly(Object key) {
-    return key instanceof String name && name.startsWith("client_");
+  /** What a result says of the query that made this request (its {@code metadata["query"]}); null where none made it. */
+  Map<String, Object> resultQuery() {
+    return facts instanceof Results.QueryFacts q ? q.resultQuery() : null;
   }
 
   /** The table whose entities the query is about. */
@@ -345,13 +463,17 @@ public final class Request {
       Map<String, Object> operation = Map.of("op", "validate_query", "query", 1, "schema", 2,
           "profile", Map.of("name", "RELATIONAL"));
       try (Host.Finished finished = Host.run(operation,
-          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.queryShape())))) {
+          Map.of(1, Host.attachment(text), 2, Host.attachment(schema.toHeld())))) {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
-        result.add(new Request(schema, part, text, validated.query(), inferenceAsked)
-            .withSanitizationReport(sanitizationReport)
-            .withContextReport(contextReport));
+        Request child = new Request(schema, part, text, validated.query().unsaid(), inferenceAsked)
+            .withSanitizationReport(sanitizationReport);
+        child.contextReport = contextReport;
+        if (!predictionWindows.isEmpty()) {
+          child.predictionWindows = List.of(predictionWindows.get(result.size()));
+        }
+        result.add(child);
       }
     }
     return Optional.of(List.copyOf(result));
@@ -372,14 +494,11 @@ public final class Request {
       return true;
     }
     for (byte[] payload : payloads) {
-      try {
-        if (Json.read(payload) instanceof Map<?, ?> envelope
-            && envelope.get("context") instanceof Map<?, ?> context
-            && context.get("related_tables") instanceof Map<?, ?> related
-            && !related.isEmpty()) {
+      try (JsonParser parser = field(payload, "/context/related_tables")) {
+        if (parser.nextToken() == JsonToken.START_OBJECT && parser.nextToken() == JsonToken.FIELD_NAME) {
           return true;
         }
-      } catch (Json.JsonException e) {
+      } catch (IOException e) {
         return false;
       }
     }
@@ -428,18 +547,18 @@ public final class Request {
 
   /** How many instance rows one payload carries in {@code half}, or null when it cannot say. */
   private static Long rows(byte[] payload, String half) {
-    try {
-      Object read = Json.read(payload);
-      if (read instanceof Map<?, ?> envelope
-          && envelope.get(half) instanceof Map<?, ?> part
-          && part.get("instance_table") instanceof Map<?, ?> table
-          && table.get("rows") instanceof List<?> rows) {
-        return (long) rows.size();
+    try (JsonParser parser = field(payload, "/" + half + "/instance_table/rows")) {
+      if (parser.nextToken() != JsonToken.START_ARRAY) return null;
+      long count = 0;
+      while (parser.nextToken() != JsonToken.END_ARRAY) {
+        if (parser.currentToken() == null) return null;
+        parser.skipChildren();
+        count++;
       }
-    } catch (Json.JsonException e) {
+      return count;
+    } catch (IOException e) {
       return null;
     }
-    return null;
   }
 
   List<byte[]> payloadBytes() {

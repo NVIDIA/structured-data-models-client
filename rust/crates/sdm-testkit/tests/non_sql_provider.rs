@@ -339,6 +339,20 @@ const SAME: &[&str] = &[
     "/core/described",
 ];
 
+/// The description at `described` without each table's count of rows
+/// with no date (`null_time_rows`): a source gives it only where it
+/// declares that count (`count_rows` with `is_null`), as DuckDB does and
+/// the memory layer does not.
+fn without_undated_counts(described: Option<&Value>) -> Option<Value> {
+    let mut described = described.cloned()?;
+    if let Some(tables) = described["tables"].as_array_mut() {
+        for table in tables.iter_mut().filter_map(Value::as_object_mut) {
+            table.remove("null_time_rows");
+        }
+    }
+    Some(described)
+}
+
 /// `value` with each model request body's in-context examples (a body:
 /// an object holding `model`, `task` and `context`) cut to their shape:
 /// each table's place, format, columns and count of rows, without the
@@ -437,13 +451,21 @@ fn the_same_prediction_runs_on_the_swapped_layer() {
         "layers: every model call body"
     );
 
-    // Against DuckDB: all but the examples' rows.
+    // Against DuckDB: all but the examples' rows, and the count of rows
+    // with no date DuckDB declares and the memory layer does not.
     for field in SAME {
-        assert_eq!(
-            swapped.pointer(field),
-            duckdb.pointer(field),
-            "DuckDB: {field}"
-        );
+        let (on_memory, on_duckdb) = if *field == "/core/described" {
+            (
+                without_undated_counts(swapped.pointer(field)),
+                without_undated_counts(duckdb.pointer(field)),
+            )
+        } else {
+            (
+                swapped.pointer(field).cloned(),
+                duckdb.pointer(field).cloned(),
+            )
+        };
+        assert_eq!(on_memory, on_duckdb, "DuckDB: {field}");
     }
     assert!(
         swapped["core"]["predicted"]["body"]["context"].is_object(),

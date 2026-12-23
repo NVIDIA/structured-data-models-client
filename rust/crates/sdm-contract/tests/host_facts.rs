@@ -28,6 +28,7 @@ fn facts(range: Option<InstantRange>) -> HostFacts {
             strftime_pads_year: true,
         },
         date_literal_range: range,
+        memory: None,
     }
 }
 
@@ -44,6 +45,7 @@ fn start(facts: HostFacts) -> ControlMessage {
         contract: CONTRACT_VERSION,
         facts,
         operation: Operation::ValidateQuery(ValidateQuery {
+            preview: false,
             query: AttachmentId(1),
             schema: AttachmentId(2),
             profile: ProfileSpec {

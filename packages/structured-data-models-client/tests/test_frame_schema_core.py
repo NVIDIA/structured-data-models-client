@@ -48,7 +48,7 @@ def test_explicit_empty_relationships_remain_empty():
 def test_composite_override_counts_whole_key():
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1]})
     schema = Schema.from_data(
-        {'data': frame}, primary_keys={'data': ['a', 'b']}
+        {'data': frame}, primary_keys={'data': ('a', 'b')}
     )
     assert schema['data'].primary_key == ('a', 'b')
     assert schema['data'].duplicate_keys == 0

@@ -135,14 +135,17 @@ def source_answer(connection, fetch, *, postgres=False):
                 if v is not None
             ]
             rows.append([index, min(values), max(values)])
-        return _rows(
-            [
-                ('table_index', pa.int32()),
-                ('min_date', pa.timestamp('us')),
-                ('max_date', pa.timestamp('us')),
-            ],
-            rows,
-        )
+        unit = 'us' if postgres else 'ns'
+        schema = [
+            ('table_index', pa.int32()),
+            ('min_date', pa.timestamp(unit)),
+            ('max_date', pa.timestamp(unit)),
+        ]
+        if not postgres:
+            schema.append(('__kumo_time_overflow__', pa.bool_()))
+            for row in rows:
+                row.append(False)
+        return _rows(schema, rows)
     source = _filtered(
         _table(connection, request['table']), request.get('filters', [])
     )

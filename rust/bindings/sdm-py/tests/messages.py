@@ -71,13 +71,13 @@ def validate(query: str) -> tuple[bytes, dict[int, bytes]]:
         'tables': [
             {
                 'name': 'users',
+                'source': {'source': ['users']},
                 'columns': [
                     {'name': 'id', 'stype': 'ID', 'dtype': 'int'},
                     {'name': 'age', 'stype': 'numerical', 'dtype': 'float'},
                 ],
-                'primary_key': 'id',
+                'primary_key': ['id'],
                 'time_column': None,
-                'end_time_column': None,
             }
         ],
         'links': [],
@@ -169,6 +169,15 @@ RESULTS: dict[str, dict[str, Any]] = {
             'windowed': True,
             'num_forecasts': 1,
             'text': 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
+            # Before `materialize`, no anchor time.
+            'result_query': {
+                'text': 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',
+                'entity': 'users.user_id',
+                'filters': [],
+                'window': [{'start': 0, 'end': 30, 'unit': 'days'}],
+                'on': ['orders.ts'],
+                'anchor_time': None,
+            },
         },
     },
     'describe_source': {'op': 'describe_source', 'description': 3},
@@ -208,6 +217,15 @@ RESULTS: dict[str, dict[str, Any]] = {
             'windowed': False,
             'num_forecasts': 2,
             'text': None,
+            # A query with no window, its entity filtered.
+            'result_query': {
+                'text': 'PREDICT users.age FOR EACH users.user_id WHERE users.age > 18',
+                'entity': 'users.user_id',
+                'filters': ['users.age > 18'],
+                'window': [],
+                'on': [],
+                'anchor_time': '2024-03-01T00:00:00',
+            },
         },
     },
     'predict': {

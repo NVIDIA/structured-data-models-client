@@ -8,7 +8,7 @@
 use crate::ast::{self, Kind, Location, NodeRef};
 use crate::codes;
 use crate::literal::Literal;
-use crate::profiles::{Filters, Mode};
+use crate::profiles::{Mode, Permits};
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse};
 use crate::schema::{ColumnKey, SchemaDefinition};
@@ -18,13 +18,13 @@ use super::type_validator::typed;
 
 pub const FOR: &str = "FOR";
 pub const FOR_EACH: &str = "FOR EACH";
-pub const MAX_ENTITY_LIST_LENGTH: usize = 1000;
-pub const MAX_TOP_K: i64 = 20;
 
 pub struct ModelValidator<'a> {
     pub schema: &'a SchemaDefinition,
     pub mode: Mode,
-    pub filters: Filters,
+    pub permits: Permits,
+    /// The columns of a group's parts, which hold its values.
+    pub values: Vec<ColumnKey>,
 }
 
 fn loc_start(node: &NodeRef) -> String {
@@ -35,14 +35,79 @@ fn span(node: &NodeRef) -> Option<Span> {
     Span::at(ast::get_location(node))
 }
 
+/// What to write instead of `FOR` entity IDs given with the wrong
+/// operator, as a sentence that starts with a space: a list after `=` is
+/// written with `IN`, one ID after `IN` with `=`. None for any other.
+pub(super) fn entity_ids_written(ids: &NodeRef) -> Option<String> {
+    let (target, op, value) = match &ids.borrow().kind {
+        Kind::Condition {
+            target, op, value, ..
+        } => (target.clone(), *op, value.clone()),
+        _ => return None,
+    };
+    let column = ast::to_string(&target);
+    let written = match (op, typed(&value)) {
+        (Op::Rel(RelOp::Eq), list @ Literal::List(_)) => {
+            let list = list.to_string().replace('[', "(").replace(']', ")");
+            format!("FOR {column} IN {list}")
+        }
+        (Op::Member(MemberOp::In), one) if !matches!(one, Literal::List(_)) => {
+            format!("FOR {column} = {one}")
+        }
+        _ => return None,
+    };
+    Some(format!(" Write {written} instead."))
+}
+
 fn structure(message: String, code: &'static str) -> ValidationError {
     ValidationError::new("Invalid query structure", message, code, None)
+}
+
+/// Whether `aggr` of `target` orders a category or an ID held as text or as
+/// a boolean, whose text order is not its order. Every mode refuses it.
+fn orders_text(aggr: AggregationType, target: &NodeRef) -> bool {
+    matches!(aggr, AggregationType::Min | AggregationType::Max)
+        && matches!(ast::stype(target), Some(Stype::Categorical | Stype::Id))
+        && !ast::dtype(target).is_some_and(|d| d.is_numerical())
+}
+
+/// The refusal of `node`, an aggregation of `target`, for its column.
+fn unsupported_aggregation(node: &NodeRef, target: &NodeRef) -> ValidationError {
+    ValidationError::new(
+        "Unsupported aggregation",
+        format!(
+            "{}: Aggregations of {} columns are not supported in the foundation model queries.",
+            loc_start(node),
+            ast::stype(target).map_or("None", Stype::value)
+        ),
+        codes::MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
+        span(node),
+    )
+}
+
+/// The aggregations in `node` that [`orders_text`].
+fn find_text_orders(node: &NodeRef) -> ValidationResponse {
+    let mut response = ValidationResponse::default();
+    if let Some(aggr) = ast::aggr(node) {
+        let target = ast::target(node).expect("an aggregation has a target");
+        if orders_text(aggr, &target) {
+            response.errors.push(unsupported_aggregation(node, &target));
+        }
+    }
+    for child in ast::children(node) {
+        response = response.merge(find_text_orders(&child));
+    }
+    response
 }
 
 impl ModelValidator<'_> {
     /// Every reason a pretrained model refuses the query.
     pub fn validate(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
+        let parts: Vec<NodeRef> = std::iter::once(query.entity_ast.clone())
+            .chain(std::iter::once(query.target_ast.clone()))
+            .chain(query.whatif_ast.clone())
+            .collect();
         if self.mode == Mode::Training {
             if query.for_each == FOR {
                 response.errors.push(structure(
@@ -60,6 +125,11 @@ impl ModelValidator<'_> {
                     codes::MODEL_ENTITY_IDS_REQUIRE_PRETRAINED,
                 ));
             }
+            // No model's rule binds training, but text order is no
+            // category's order in either mode.
+            for part in &parts {
+                response = response.merge(find_text_orders(part));
+            }
             return response;
         }
         let mut target = query.target_ast.clone();
@@ -69,11 +139,13 @@ impl ModelValidator<'_> {
         {
             target = rhs;
         }
-        if ast::is_column(&target) && query.problem_type == Some(ProblemType::Classify) {
+        if ast::is_column(&target)
+            && query.problem_type == Some(ProblemType::Classify)
+            && !self.permits.static_multilabel
+        {
             response.errors.push(ValidationError::new(
                 "Unsupported query structure",
-                "Foundation Model queries do not support static multilabel classification. To \
-                 make predictions with this query, train a new model.",
+                "Foundation Model queries do not support static multilabel classification.",
                 codes::MODEL_NO_STATIC_MULTILABEL,
                 None,
             ));
@@ -81,62 +153,59 @@ impl ModelValidator<'_> {
         if ast::aggr(&target) == Some(AggregationType::ListDistinct) {
             let (_, target_is_fkey) = ast::get_target_column_name(&target)
                 .map_or((false, false), |aggregated| self.is_key_col(&aggregated));
+            // A ranking is answered one candidate at a time by the client, a
+            // yes or no each, whatever column it lists (`aggregation-types.md`).
+            let ranked = query.problem_type == Some(ProblemType::Rank);
             if query.problem_type == Some(ProblemType::Classify)
-                || (ast::stype(&target) == Some(Stype::Multicategorical) && !target_is_fkey)
+                || (ast::stype(&target) == Some(Stype::Multicategorical)
+                    && !target_is_fkey
+                    && !ranked)
             {
-                response.errors.push(ValidationError::new(
-                    "Unsupported query structure",
-                    "Foundation Model queries do not support multilabel tasks. Use \
-                     `LIST_DISTINCT` on a foreign key column to make a link prediction query. To \
-                     make predictions with this query, train a new model.",
-                    codes::MODEL_NO_MULTILABEL,
-                    None,
-                ));
+                if !self.permits.multilabel {
+                    response.errors.push(ValidationError::new(
+                        "Unsupported query structure",
+                        "Foundation Model queries do not support multilabel tasks. Use \
+                         `LIST_DISTINCT` on a foreign key column to make a link prediction \
+                         query.",
+                        codes::MODEL_NO_MULTILABEL,
+                        None,
+                    ));
+                }
             } else {
-                if ast::is_static(&target) {
+                if ast::is_static(&target) && !self.permits.static_link_prediction {
                     response.errors.push(ValidationError::new(
                         "Static Link Prediction not supported",
                         "LIST_DISTINCT without a time range is not supported by the foundation \
                          model. Give it a time range such as (0, 30, days), which needs a time \
-                         column on the aggregated table. To make predictions with this query as \
-                         written, train a new model.",
+                         column on the aggregated table.",
                         codes::MODEL_NO_STATIC_LINK_PREDICTION,
                         None,
                     ));
                 }
-                if query.problem_type == Some(ProblemType::Rank)
-                    && let Some(top_k) = &query.top_k
-                    && top_k.gt(MAX_TOP_K)
-                {
-                    response.errors.push(ValidationError::new(
-                        "Top k is too large",
-                        format!(
-                            "Top k {top_k} exceeds maximum foundation model supported value of \
-                             {MAX_TOP_K}. To list more candidates, train a new model."
-                        ),
-                        codes::MODEL_TOP_K_TOO_LARGE,
-                        None,
-                    ));
-                }
+                // `RANK TOP k` is answered only by ranking the call's
+                // candidates, which the client does itself, so `k` is any
+                // number of them (owner, 1 Dec); the model's own limit binds
+                // a ranking the model makes.
             }
-        }
-        let parts: Vec<NodeRef> = std::iter::once(query.entity_ast.clone())
-            .chain(std::iter::once(query.target_ast.clone()))
-            .chain(query.whatif_ast.clone())
-            .collect();
-        for part in &parts {
-            response = response.merge(self.find_disabled_joins(part));
         }
         for part in &parts {
             response = response.merge(self.find_disabled_ops(part));
         }
-        response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, false));
-        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, false));
+        // An aggregation may be in another's filter in the entity filter and
+        // in the target, not in `ASSUMING`.
+        response = response.merge(self.find_disabled_aggrs(&query.entity_ast, false, None, true));
+        response = response.merge(self.find_disabled_aggrs(&query.target_ast, true, None, true));
         if let Some(whatif) = &query.whatif_ast {
-            response = response.merge(self.find_disabled_aggrs(whatif, false, false));
+            response = response.merge(self.find_disabled_aggrs(whatif, false, None, false));
         }
-        response = response.merge(self.find_key_cols(&query.entity_ast, false, false, true));
-        response = response.merge(self.find_key_cols(&query.target_ast, true, false, false));
+        // The entity's own key is never refused: only its filter is read.
+        if let Kind::Filter { condition, .. } = &query.entity_ast.borrow().kind {
+            response = response.merge(self.find_key_cols(condition, false, false, false));
+        }
+        let category_target = ast::column_name(&query.target_ast)
+            .is_some_and(|column| column.table_name == query.entity_table());
+        response =
+            response.merge(self.find_key_cols(&query.target_ast, true, category_target, false));
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.find_key_cols(whatif, false, false, false));
         }
@@ -160,38 +229,25 @@ impl ModelValidator<'_> {
             if op == Op::Rel(RelOp::Eq) {
                 if let Literal::List(_) = entity_ids {
                     let text = entity_ids.to_string().replace('[', "(").replace(']', ")");
+                    let instead = entity_ids_written(ids).unwrap_or_default();
                     response.errors.push(structure(
-                        format!("{message}: Expected a single entity ID, but got a list: {text}"),
+                        format!(
+                            "{message}: Expected a single entity ID, but got a list: \
+                             {text}.{instead}"
+                        ),
                         codes::MODEL_ENTITY_ID_LIST_NOT_ALLOWED,
                     ));
                     return response;
                 }
             } else if op == Op::Member(MemberOp::In) {
-                match &entity_ids {
-                    Literal::List(items) => {
-                        if items.len() > MAX_ENTITY_LIST_LENGTH {
-                            let shown =
-                                Literal::List(items[..MAX_ENTITY_LIST_LENGTH].to_vec()).to_string();
-                            let shown = format!("{}, ... ]", &shown[..shown.len() - 1]);
-                            response.errors.push(ValidationError::new(
-                                "The entity id list is too long",
-                                format!(
-                                    "{message}: List of entity IDs {shown} has length {} which \
-                                     exceeds maximum allowed length of {MAX_ENTITY_LIST_LENGTH}.",
-                                    items.len()
-                                ),
-                                codes::MODEL_ENTITY_ID_LIST_TOO_LONG,
-                                None,
-                            ));
-                        }
-                    }
-                    other => response.errors.push(structure(
+                if !matches!(entity_ids, Literal::List(_)) {
+                    response.errors.push(structure(
                         format!(
-                            "{message}: Expected a list of entity IDs, but got {}.",
-                            other
+                            "{message}: Expected a list of entity IDs, but got {entity_ids}.{}",
+                            entity_ids_written(ids).unwrap_or_default()
                         ),
                         codes::MODEL_ENTITY_ID_LIST_REQUIRED,
-                    )),
+                    ));
                 }
             } else {
                 response.errors.push(structure(
@@ -217,44 +273,21 @@ impl ModelValidator<'_> {
         response
     }
 
-    fn find_disabled_joins(&self, node: &NodeRef) -> ValidationResponse {
-        let mut response = ValidationResponse::default();
-        if let Kind::Join {
-            rhs_target,
-            lhs_key,
-            rhs_key,
-        } = &node.borrow().kind
-            && ast::is_column(rhs_target)
-        {
-            response.errors.push(ValidationError::new(
-                "Unsupported implicit join",
-                format!(
-                    "{}: Static references to columns from other tables that implicitly contain \
-                     a foreign key to primary key connection are not supported in foundation \
-                     model queries. Your query implicitly requires a join {lhs_key} -> \
-                     {rhs_key}. Please remove the reference to table {} and retry, or train a \
-                     new model instead of the foundation model.",
-                    loc_start(node),
-                    rhs_key.table_name
-                ),
-                codes::MODEL_NO_IMPLICIT_JOIN,
-                span(node),
-            ));
-        }
-        for child in ast::children(node) {
-            response = response.merge(self.find_disabled_joins(&child));
-        }
-        response
-    }
-
     /// `_is_key_col`: whether a column is a primary key, and whether a
     /// foreign key.
     pub fn is_key_col(&self, column: &ColumnKey) -> (bool, bool) {
+        // A table of values' key, and a column linked to one, hold values,
+        // which a query compares and filters on as on any other column.
+        if super::values::is_value_column(self.schema, column) || self.values.contains(column) {
+            return (false, false);
+        }
+        // A unique column a link points at is its table's key for that link.
         let is_pkey = self
             .schema
             .table(&column.table_name)
-            .is_some_and(|t| t.pkey.as_deref() == Some(column.col_name.as_str()));
-        let is_fkey = self.schema.all_keys().contains(&column) && !is_pkey;
+            .is_some_and(|t| t.key_column() == Some(column.col_name.as_str()))
+            || self.schema.is_pointed_at(column);
+        let is_fkey = self.schema.all_keys().contains(column) && !is_pkey;
         (is_pkey, is_fkey)
     }
 
@@ -271,11 +304,9 @@ impl ModelValidator<'_> {
         };
         if let Some((target, op, value, input_op)) = condition {
             let string_value = ast::dtype(&value) == Some(ast::NodeDtype::Plain(Dtype::String));
-            let unsupported = matches!(
-                op,
-                Op::Str(_) | Op::Rel(RelOp::Leq | RelOp::Geq | RelOp::Lt | RelOp::Gt)
-            );
-            if string_value && unsupported {
+            let unsupported =
+                matches!(op, Op::Rel(RelOp::Leq | RelOp::Geq | RelOp::Lt | RelOp::Gt));
+            if string_value && unsupported && !self.permits.text_order {
                 let op_rep = input_op.unwrap_or_else(|| op.value().to_string());
                 response.errors.push(ValidationError::new(
                     "Unsupported operation",
@@ -288,13 +319,18 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             }
+            // A column of another table is read through its join.
+            let target = match ast::is_join(&target).then(|| ast::target(&target)) {
+                Some(Some(column)) => column,
+                _ => target,
+            };
             let target_stype = ast::stype(&target);
             let (is_pkey, is_fkey) =
                 ast::column_name(&target).map_or((false, false), |column| self.is_key_col(&column));
             if ast::is_column(&target)
                 && target_stype == Some(Stype::Id)
                 && (is_pkey || is_fkey)
-                && !self.filters.key_columns
+                && !self.permits.key_columns
             {
                 response.errors.push(ValidationError::new(
                     "Unsupported operation",
@@ -307,8 +343,10 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             } else if !(matches!(target_stype, Some(Stype::Numerical | Stype::Categorical))
-                || (target_stype == Some(Stype::Timestamp) && self.filters.timestamp_columns)
-                || target_stype == Some(Stype::Id))
+                || (target_stype == Some(Stype::Timestamp) && self.permits.timestamp_columns)
+                || target_stype == Some(Stype::Id)
+                || target_stype == Some(Stype::Text)
+                || self.permits.any_column_in_filters)
             {
                 response.errors.push(ValidationError::new(
                     "Unsupported operation",
@@ -333,41 +371,41 @@ impl ModelValidator<'_> {
         &self,
         node: &NodeRef,
         mut permit_list_distinct: bool,
-        mut nested_aggr: bool,
+        mut parent: Option<AggregationType>,
+        nesting: bool,
     ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         if let Some(aggr) = ast::aggr(node) {
             let target = ast::target(node).expect("an aggregation has a target");
-            if matches!(
-                aggr,
-                AggregationType::First | AggregationType::Last | AggregationType::CountDistinct
-            ) {
-                response.errors.push(ValidationError::new(
-                    "Unsupported aggregation",
-                    format!(
-                        "{}: Aggregation {aggr} type is not supported in the foundation model \
-                         queries.",
-                        loc_start(node)
-                    ),
-                    codes::MODEL_UNSUPPORTED_AGGREGATION,
-                    span(node),
-                ));
-            }
             let numerical = ast::dtype(&target).is_some_and(|d| d.is_numerical());
-            if !numerical && aggr != AggregationType::ListDistinct {
-                response.errors.push(ValidationError::new(
-                    "Unsupported aggregation",
-                    format!(
-                        "{}: Aggregations of {} columns are not supported in the foundation \
-                         model queries.",
-                        loc_start(node),
-                        ast::stype(&target).map_or("None", Stype::value)
-                    ),
-                    codes::MODEL_UNSUPPORTED_AGGREGATION_COLUMN,
-                    span(node),
-                ));
+            // A target predicts a number, a category or an ID; a count is a
+            // number. A condition computes its value from any column.
+            let predicted = matches!(
+                ast::stype(&target),
+                Some(Stype::Numerical | Stype::Categorical | Stype::Id)
+            );
+            let in_target = permit_list_distinct && parent.is_none();
+            let any_predicted = !in_target
+                || match aggr {
+                    AggregationType::Count | AggregationType::CountDistinct => true,
+                    AggregationType::First
+                    | AggregationType::Last
+                    | AggregationType::Min
+                    | AggregationType::Max => predicted,
+                    _ => false,
+                };
+            if orders_text(aggr, &target)
+                || (!numerical
+                    && aggr != AggregationType::ListDistinct
+                    && !any_predicted
+                    && !self.permits.non_numeric_aggregation)
+            {
+                response.errors.push(unsupported_aggregation(node, &target));
             }
-            if aggr == AggregationType::ListDistinct && !permit_list_distinct {
+            if aggr == AggregationType::ListDistinct
+                && !permit_list_distinct
+                && !self.permits.list_distinct_anywhere
+            {
                 response.errors.push(ValidationError::new(
                     "Unsupported aggregation",
                     format!(
@@ -379,26 +417,33 @@ impl ModelValidator<'_> {
                     span(node),
                 ));
             }
-            if nested_aggr {
+            if parent.is_some() && !nesting && !self.permits.nested_aggregation {
                 response.errors.push(ValidationError::new(
                     "Unsupported nested aggregation",
                     format!(
-                        "{}: Nesting aggregations is not supported in the foundation model \
-                         queries.",
-                        loc_start(node)
+                        "{}: '{}' is in the filter of another aggregation, in ASSUMING. An \
+                         aggregation can be in another's filter in the entity filter and in the \
+                         target, not in ASSUMING. Write that filter with conditions on columns \
+                         only.",
+                        loc_start(node),
+                        ast::to_string(node)
                     ),
                     codes::MODEL_NO_NESTED_AGGREGATION,
                     span(node),
                 ));
             }
-            nested_aggr = true;
+            parent = Some(aggr);
         }
         if ast::is_condition(node) {
             permit_list_distinct = false;
         }
         for child in ast::children(node) {
-            response =
-                response.merge(self.find_disabled_aggrs(&child, permit_list_distinct, nested_aggr));
+            response = response.merge(self.find_disabled_aggrs(
+                &child,
+                permit_list_distinct,
+                parent,
+                nesting,
+            ));
         }
         response
     }
@@ -415,18 +460,28 @@ impl ModelValidator<'_> {
         if aggr == Some(AggregationType::ListDistinct) && permit_list_distinct {
             permit_fkey = true;
         }
-        if aggr == Some(AggregationType::Count) {
+        if matches!(
+            aggr,
+            Some(AggregationType::Count | AggregationType::CountDistinct)
+        ) {
             permit_fkey = true;
             permit_pkey = true;
         }
+        // The first or last row's foreign key is one of the keys it holds,
+        // a class (owner, 1 Dec).
+        if matches!(aggr, Some(AggregationType::First | AggregationType::Last)) {
+            permit_fkey = true;
+        }
         if ast::is_condition(node) {
             permit_list_distinct = false;
-            permit_fkey = self.filters.key_columns;
-            permit_pkey = self.filters.key_columns;
+            permit_fkey = self.permits.key_columns;
+            permit_pkey = self.permits.key_columns;
         }
         if let Some(column) = ast::column_name(node).filter(|c| !c.is_wildcard()) {
             let (is_pkey, is_fkey) = self.is_key_col(&column);
-            if (is_pkey && !permit_pkey) || (is_fkey && !permit_fkey) {
+            if ((is_pkey && !permit_pkey) || (is_fkey && !permit_fkey))
+                && !self.permits.key_references
+            {
                 response.errors.push(ValidationError::new(
                     "Unsupported column reference",
                     format!(

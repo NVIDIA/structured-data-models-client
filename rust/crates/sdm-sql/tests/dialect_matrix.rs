@@ -25,6 +25,10 @@ fn relation(parts: &[&str]) -> Relation {
         columns: Vec::new(),
         filter: None,
         found: false,
+        group: None,
+        mask: None,
+        derived_time: None,
+        membership: None,
         source: parts.iter().map(|p| (*p).to_owned()).collect(),
     }
 }
@@ -296,6 +300,7 @@ fn samples() -> Vec<DataRequest> {
                   filters: Vec<Filter>,
                   key_dtype: Option<Dtype>| {
         DataRequest::SampleEntities {
+            inference: false,
             rows: None,
             table,
             key: names(key),
@@ -880,10 +885,8 @@ fn provider_capabilities_and_namespace_probes_have_explicit_contracts() {
         );
         assert!(capabilities.derived_relations);
         assert_eq!(capabilities.sample_rows, dialect == "databricks");
-        assert_eq!(
-            capabilities.neighbor_lookback,
-            matches!(dialect, "databricks" | "snowflake")
-        );
+        // A table-wide rate cannot bound a sparse entity's last N rows.
+        assert!(!capabilities.neighbor_lookback, "{dialect}");
         assert_eq!(capabilities.keys_optional, dialect == "databricks");
         assert_eq!(capabilities.key_enforcement, dialect == "snowflake");
         assert_eq!(
@@ -1038,16 +1041,6 @@ fn lookup_retains_typed_seed_attachment_and_field_order() {
                     },
                 ),
             );
-            if supplied.columns.len() == 3 && matches!(dialect, "databricks" | "snowflake") {
-                // Warehouse seed transport currently admits one key only.
-                let error = planned.unwrap_err();
-                assert_eq!(error.code, sdm_contract::ErrorCode::UnsupportedRequest);
-                assert_eq!(
-                    serde_json::to_value(&error).unwrap()["fields"]["field"],
-                    json!({"t": "utf8", "v": "key"})
-                );
-                continue;
-            }
             let SqlPlan { statements, .. } = planned.unwrap();
             let bound: Vec<_> = statements
                 .iter()
@@ -1164,22 +1157,9 @@ fn key_counts_and_time_bounds_have_independent_fixed_schemas() {
                 },
                 vec![
                     field("table_index", ColumnType::Int32, false),
-                    field(
-                        "min_date",
-                        ColumnType::Timestamp {
-                            unit: Unit::Us,
-                            zone: None,
-                        },
-                        true,
-                    ),
-                    field(
-                        "max_date",
-                        ColumnType::Timestamp {
-                            unit: Unit::Us,
-                            zone: None,
-                        },
-                        true,
-                    ),
+                    field("min_date", timestamp(), true),
+                    field("max_date", timestamp(), true),
+                    field("__kumo_time_overflow__", ColumnType::Bool, false),
                 ],
             ),
         ] {
@@ -1260,6 +1240,7 @@ fn sample_seed_admission_matches_dialect_capabilities() {
             (Scalar::Utf8("42".into()), false),
         ] {
             let request = DataRequest::SampleEntities {
+                inference: false,
                 rows: Some(100),
                 table: relation(&["t"]),
                 key: names(&["id"]),
@@ -1282,6 +1263,74 @@ fn sample_seed_admission_matches_dialect_capabilities() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn inference_samples_order_by_a_seeded_key_hash_then_the_key() {
+    let request = |seed| DataRequest::SampleEntities {
+        inference: true,
+        rows: None,
+        table: relation(&["t"]),
+        key: names(&["a", "b"]),
+        columns: names(&["a", "b", "x"]),
+        n: 5,
+        seed,
+        filters: vec![not_null("a")],
+        key_dtype: None,
+    };
+    for (dialect, table, hash) in [
+        ("duckdb", r#""t""#, r#"HASH(42, "a", "b")"#),
+        (
+            "postgres",
+            r#""public"."t""#,
+            r#"hashtextextended(ROW("a", "b")::text, 42)"#,
+        ),
+        ("databricks", "`t`", "xxhash64(42, `a`, `b`)"),
+        ("snowflake", r#""db"."public"."t""#, r#"HASH(42, "a", "b")"#),
+        (
+            "sqlite",
+            r#""t""#,
+            r#"CAST(ROW_NUMBER() OVER (ORDER BY "a", "b") AS BIGINT)"#,
+        ),
+    ] {
+        let provider = settled_provider(dialect);
+        let plan = Sql::new()
+            .plan(&request(Scalar::UInt64(42)), &provider)
+            .unwrap();
+        let [statement] = &plan.statements[..] else {
+            panic!("{dialect}: one statement")
+        };
+        let (a, b, x) = if dialect == "databricks" {
+            ("`a`", "`b`", "`x`")
+        } else {
+            (r#""a""#, r#""b""#, r#""x""#)
+        };
+        let (read, order) = statement.text.split_once(" ORDER BY ").unwrap();
+        assert_eq!(
+            read,
+            format!("SELECT {a}, {b}, {x} FROM {table}\nWHERE {a} IS NOT NULL"),
+            "{dialect}"
+        );
+        let ranked = order.strip_suffix(&format!(", {a}, {b} LIMIT 5")).unwrap();
+        if dialect == "sqlite" {
+            assert!(ranked.contains(hash), "{ranked}");
+            let other = Sql::new()
+                .plan(&request(Scalar::UInt64(43)), &provider)
+                .unwrap();
+            assert_ne!(other.statements[0].text, statement.text);
+        } else {
+            assert_eq!(ranked, hash, "{dialect}");
+        }
+
+        let error = Sql::new()
+            .plan(&request(Scalar::Int64(-1)), &provider)
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["fields"]["field"],
+            json!({"t": "utf8", "v": "seed"}),
+            "{dialect}"
+        );
     }
 }
 
@@ -1486,8 +1535,16 @@ fn catalog_scope_is_explicit_for_each_dialect() {
 }
 
 #[test]
-fn renderer_refuses_filters_it_cannot_preserve() {
+fn a_scan_writes_its_time_range_and_leaves_its_key_filter_to_the_fallback() {
     for dialect in RENDERED {
+        let at = sdm_contract::data::Bound {
+            value: sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: None,
+                value: 86_400_000_000_000,
+            },
+            inclusive: true,
+        };
         let request = DataRequest::Scan {
             table: relation(&["t"]),
             columns: names(&["at"]),
@@ -1495,17 +1552,17 @@ fn renderer_refuses_filters_it_cannot_preserve() {
             filters: vec![Filter::TimeRange {
                 column: "at".into(),
                 lower: None,
-                upper: None,
+                upper: Some(at),
             }],
         };
-        let error = Sql::new()
+        let plan = Sql::new()
             .plan(&request, &settled_provider(dialect))
-            .unwrap_err();
-        assert_eq!(error.code, sdm_contract::ErrorCode::UnsupportedRequest);
-        assert_eq!(
-            serde_json::to_value(error).unwrap()["fields"]["field"],
-            json!({"t":"utf8","v":"filters"})
-        );
+            .unwrap();
+        let text = &plan.statements.last().unwrap().text;
+        // SQLite writes no time literal: its bound is left out, widening
+        // the range, and the fallback keeps each seed's rows exactly.
+        let written = text.contains("WHERE") && text.contains("<=");
+        assert_eq!(written, dialect != "sqlite", "{dialect}: {text}");
     }
 }
 

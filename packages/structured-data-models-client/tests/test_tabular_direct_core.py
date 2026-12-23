@@ -519,7 +519,7 @@ def test_overlap_matches_signed_zero_after_live_frame_mutation(
 ) -> None:
     context, scoring = frames()
     request = Request(context, scoring, target='target', task='classification')
-    scoring['row_id'] = [-0.0, 1.5]
+    scoring['row_id'] = [-0.0, 4.0]
     observed = []
 
     def observe(message: Any, *args: Any, **kwargs: Any) -> None:

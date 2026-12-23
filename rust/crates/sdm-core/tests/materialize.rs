@@ -20,8 +20,8 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::data::{
     AttachmentId, BATCH_COLUMN, DataLayer, DataRequest, DescribePart, Determinism, FetchPlan,
-    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderCapabilities, ProviderChoice,
-    TextTimes, catalog_columns,
+    IndexAdvice, MATCHES_COLUMN, NullOrder, OptionalRequest, PATH_COUNT, PATH_GROUP, PATH_HIGH,
+    PATH_LOW, PATH_VALUE, ProviderCapabilities, ProviderChoice, TextTimes, catalog_columns,
 };
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
@@ -30,8 +30,8 @@ use sdm_contract::ops::{
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{
-    CONTRACT_VERSION, ColumnType, CoreError, Detail, ErrorCode, HeldState, HostFacts, Scalar,
-    Sentence, Step, Unit,
+    CONTRACT_VERSION, ColumnType, CoreError, Detail, ErrorCode, HeldState, HostFacts,
+    RefusalReason, Scalar, Sentence, Step, Unit,
 };
 use sdm_core::{
     ArrowData, Attachment, Attachments, CompositionRoot, FetchResult, Run, UnknownZone, Zones,
@@ -51,7 +51,7 @@ fn facts() -> HostFacts {
         now: Scalar::Timestamp {
             unit: Unit::Us,
             zone: Some("UTC".into()),
-            value: 0,
+            value: ANCHOR / 1_000,
         },
         local_zone: None,
         zone_roots: vec![],
@@ -60,6 +60,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn column(
         received,
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: !unique,
         unique,
@@ -112,9 +114,12 @@ fn shop() -> SourceDescription {
                 ],
                 primary_key: vec!["order_id".into()],
                 time_column: Some("ts".into()),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
             DescribedTable {
                 calculated_columns: vec![],
@@ -132,9 +137,12 @@ fn shop() -> SourceDescription {
                 ],
                 primary_key: vec!["user_id".into()],
                 time_column: None,
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: None,
+                null_time_rows: None,
             },
         ],
         links: vec![vec![
@@ -174,6 +182,14 @@ fn host() -> ProviderChoice {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            group_memberships: false,
+            group_member_reads: false,
+            group_member_paths: false,
+            grouped_parts: false,
+            derived_times: false,
+            stable_inference: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -227,6 +243,8 @@ fn materialize_start(
     seed: Option<Seed>,
 ) -> (Operation, Attachments) {
     let operation = Operation::Materialize(Materialize {
+        candidate_prediction: None,
+        context_indices: None,
         provider,
         schema: AttachmentId(1),
         query: AttachmentId(2),
@@ -338,11 +356,32 @@ fn catalog(request: &DataRequest) -> Option<FetchResult> {
     }
 }
 
+/// What this source answers the report of each link's unlinked rows with
+/// (`relationships::warn_unlinked`): no row read whole, no row counted.
+fn unlinked(request: &DataRequest) -> Option<FetchResult> {
+    match request {
+        DataRequest::Scan { columns, .. } => Some(data(
+            columns
+                .iter()
+                .map(|c| (c.as_str(), shop_column(c, 0, None)))
+                .collect(),
+        )),
+        DataRequest::CountRows { .. } => Some(data(vec![(
+            "n",
+            Arc::new(Int64Array::from(vec![0_i64])) as ArrayRef,
+        )])),
+        _ => None,
+    }
+}
+
 /// The shop's tables as DuckDB's catalog and a preview answer them, under
 /// either naming ([`shop`], [`renamed`]): each run reads every table of a
 /// source as it stands, its columns, keys and
 /// first rows, before it samples.
 fn shop_source(request: &DataRequest) -> Option<FetchResult> {
+    if let Some(answer) = unlinked(request) {
+        return Some(answer);
+    }
     let answer = duckdb_shop_source(request)?;
     let (DataRequest::Describe { .. }, FetchResult::Data(rows)) = (request, &answer) else {
         return Some(answer);
@@ -541,6 +580,38 @@ fn at_the_sample(
     panic!("the run never reached the sample");
 }
 
+#[test]
+fn scalar_references_require_current_unique_keys_even_when_catalog_claims_unique() {
+    let mut provider = host();
+    provider
+        .capabilities
+        .optional
+        .insert(OptionalRequest::KeyCounts);
+    for target in [
+        "PREDICT users.country FOR EACH orders.order_id",
+        "PREDICT SUM(orders.price WHERE users.country = 'US', 0, 30, days) FOR EACH users.user_id",
+    ] {
+        let run = materialize(provider.clone(), &shop(), target, None).unwrap();
+        let result = at_the_sample(run, |request| match request {
+            DataRequest::KeyCounts { keys } => {
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].columns, ["user_id"]);
+                assert!(!keys[0].unique);
+                Some(data(vec![
+                    ("k", Arc::new(arrow_array::Int32Array::from(vec![0]))),
+                    ("n", Arc::new(Int64Array::from(vec![241]))),
+                    ("d", Arc::new(Int64Array::from(vec![240]))),
+                    ("z", Arc::new(Int64Array::from(vec![0]))),
+                ]))
+            }
+            _ => catalog(request),
+        });
+        let error = result.expect_err("a scalar reference cannot choose a repeated key's row");
+        assert_eq!(error.sentence, Sentence::RelationshipTargetRepeated);
+        assert_eq!(error.fields["target"], Detail::text("users.user_id"));
+    }
+}
+
 /// A DuckDB source, as its SQL kit declares it.
 fn duckdb() -> ProviderChoice {
     duckdb_with(|_| {})
@@ -699,9 +770,12 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
         )],
         primary_key: vec!["code".into()],
         time_column: None,
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
+        null_time_rows: None,
     });
     parent.links.push(vec![
         ColumnRef {
@@ -715,55 +789,41 @@ fn what_the_core_does_not_materialize_yet_is_refused_by_name() {
     ]);
     let mut run = materialize(host(), &parent, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
-    // A key of several columns, of a table no link refers to: refused as
-    // the reference's SQL samplers refuse every such table, before anything
-    // is read, where the reference first reads the source's fold of it
-    //, an invalid request naming the table and its key's columns.
+    // A key of several columns is folded into one column for the run
+    // (`composite-keys.md`): a table no link refers to reaches its first
+    // read.
     let mut composite = shop();
     composite.tables[0].primary_key = vec!["order_id".into(), "user_id".into()];
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("schema"));
-    assert_eq!(err.fields["table"], Detail::text("orders"));
-    assert_eq!(
-        err.fields["columns"],
-        Detail::List(vec![
-            Scalar::Utf8("order_id".into()),
-            Scalar::Utf8("user_id".into())
-        ])
-    );
-    assert!(!err.fields.contains_key("rule"), "{err:?}");
-    // A float among the key's columns is refused before anything is read.
+    let next = run.next();
+    assert!(matches!(next, Ok(Step::Fetch { .. })), "{next:?}");
+    // The entity's table keyed by several columns: the link to one of them
+    // is neither to the key nor to a column declared unique, so the schema
+    // is refused as it is read.
+    for key in [["user_id", "age"], ["user_id", "country"]] {
+        let mut composite = shop();
+        composite.tables[1].primary_key = key.iter().map(|k| (*k).to_owned()).collect();
+        let mut run = materialize(host(), &composite, QUERY, None).unwrap();
+        let err = run.next().unwrap_err();
+        assert_eq!(err.sentence, Sentence::LinkCompositeKey, "{key:?}: {err:?}");
+        assert_eq!(
+            err.fields["reason"],
+            Detail::text("composite_key"),
+            "{key:?}"
+        );
+    }
+    // A float among a key's columns is kept; the query, which sums that
+    // key's column, reaches its first read: a part of a key of several
+    // columns stored as numbers adds up as them.
     let mut composite = shop();
     composite.tables[0].primary_key = vec!["order_id".into(), "price".into()];
     let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // A query whose entity's table is keyed so is refused as the
-    // reference's language refuses it, with no key, before anything is
-    // read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "age".into()];
-    composite.links.clear();
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    // One a link refers to is the reference's refusal of a relationship
-    // that cannot join, before anything is read.
-    let mut composite = shop();
-    composite.tables[1].primary_key = vec!["user_id".into(), "country".into()];
-    let mut run = materialize(host(), &composite, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("relationships"));
+    let next = run.next();
+    assert!(matches!(next, Ok(Step::Fetch { .. })), "{next:?}");
 }
 
-/// A link target asked without candidates is refused before anything is
-/// read, since no released model serves the request it would build; the
-/// same schema's scalar question reaches its first read.
-#[test]
-fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
+/// The shop with items, each order naming one by `item_id`.
+fn with_items() -> SourceDescription {
     let mut linked = shop();
     linked.tables[0].columns.push(column(
         "item_id",
@@ -785,9 +845,12 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
         )],
         primary_key: vec!["item_id".into()],
         time_column: None,
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: None,
+        null_time_rows: None,
     });
     linked.links.push(vec![
         ColumnRef {
@@ -799,6 +862,15 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
             column: "item_id".into(),
         },
     ]);
+    linked
+}
+
+/// A link target asked without candidates is refused before anything is
+/// read, since no released model serves the request it would build; the
+/// same schema's scalar question reaches its first read.
+#[test]
+fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
+    let linked = with_items();
     let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) FOR EACH users.user_id";
     let mut run = materialize(host(), &linked, query, None).unwrap();
     let err = run.next().unwrap_err();
@@ -807,6 +879,393 @@ fn a_link_target_without_candidates_is_refused_before_anything_is_read() {
     assert_eq!(err.fields["rule"], Detail::text("temporal_link_prediction"));
     let mut run = materialize(host(), &linked, QUERY, None).unwrap();
     assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
+}
+
+/// A link target asked without candidates is refused with the reason
+/// `unsupported_theme`.
+///
+/// Assumptions:
+/// - Orders name items, so `LIST_DISTINCT(orders.item_id, ...)` is a link
+///   target, which no released model serves without candidates.
+#[test]
+fn a_link_target_without_candidates_is_refused_as_a_part_not_served() {
+    let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) FOR EACH users.user_id";
+    let mut run = materialize(host(), &with_items(), query, None).unwrap();
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(err.sentence, Sentence::TemporalLinkUnserved, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+}
+
+/// The labels of a ranking, a rule not held yet, are refused with the
+/// reason `unsupported_theme` before anything is read.
+///
+/// Assumptions:
+/// - Orders name items, so `LIST_DISTINCT(orders.item_id, ...) RANK TOP 3`
+///   is a ranking.
+#[test]
+fn the_labels_of_a_ranking_are_refused_as_a_part_not_served() {
+    let query = "PREDICT LIST_DISTINCT(orders.item_id, 0, 30, days) RANK TOP 3 FOR EACH \
+                 users.user_id";
+    let mut run = labels_of(&with_items(), query, None);
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(rule(&err), "ranking_labels");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+}
+
+/// `labels_source` of `query` over `description`, ten labels at `anchor`
+/// (nanoseconds since the epoch), or at the call's default where none.
+fn labels_of(description: &SourceDescription, query: &str, anchor: Option<i64>) -> Run {
+    let anchor = anchor
+        .map(|at| serde_json::json!({"t": "ts", "v": at.to_string(), "unit": "ns", "zone": null}));
+    let call = serde_json::json!({
+        "query": query, "size": 10, "max_iterations": 1, "anchor_time": anchor, "seed": null,
+    });
+    let operation = Operation::LabelsSource(sdm_contract::labels::LabelsSource {
+        provider: host(),
+        schema: AttachmentId(1),
+        input: AttachmentId(2),
+    });
+    let attachments = Attachments::from([
+        (
+            AttachmentId(1),
+            Attachment::Bytes(serde_json::to_vec(&held_of(description)).unwrap()),
+        ),
+        (
+            AttachmentId(2),
+            Attachment::Bytes(serde_json::to_vec(&call).unwrap()),
+        ),
+    ]);
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+/// A query refused for a part the model does not serve gives that part's
+/// reason, `unsupported_theme`; its internal tag stays the query's code.
+///
+/// Assumptions:
+/// - The relational model compares text by `=` and `IN` only, so `<` on
+///   `users.country` is refused with `PQL_MODEL_NO_STRING_COMPARISON`.
+#[test]
+fn a_query_refused_for_a_part_not_served_gives_unsupported_theme() {
+    let query = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id WHERE \
+                 users.country < 'M'";
+    let mut run = materialize(host(), &shop(), query, None).unwrap();
+
+    let err = run.next().unwrap_err();
+
+    assert_eq!(err.sentence, Sentence::Unresolved, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnsupportedTheme));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("PQL_MODEL_NO_STRING_COMPARISON")
+    );
+}
+
+/// A query refused for a syntax error, an unknown column or a type
+/// mismatch gives no reason; its internal tag stays the query's code.
+///
+/// Assumptions:
+/// - The shop's users have no column `nope`, and `orders.price` is a
+///   number, which is not compared with text.
+#[test]
+fn a_query_refused_for_how_it_is_written_gives_no_reason() {
+    for (query, code) in [
+        ("PREDICT", "PQL_PARSE_SYNTAX"),
+        (
+            "PREDICT users.nope FOR EACH users.user_id",
+            "PQL_SCHEMA_UNKNOWN_COLUMN",
+        ),
+        (
+            "PREDICT COUNT(orders.* WHERE orders.price = 'x', 0, 30, days) FOR EACH users.user_id",
+            "PQL_TYPE_CONSTANT_MISMATCH",
+        ),
+    ] {
+        let mut run = materialize(host(), &shop(), query, None).unwrap();
+
+        let err = run.next().unwrap_err();
+
+        assert_eq!(err.sentence, Sentence::Unresolved, "{query}: {err:?}");
+        assert_eq!(err.refusal_reason, None, "{query}");
+        assert_eq!(err.fields["reason"], Detail::text(code), "{query}");
+    }
+}
+
+/// `materialize` of [`QUERY`] over the shop, anchored at `anchor`,
+/// nanoseconds since the epoch.
+fn anchored_at(anchor: i64) -> Run {
+    let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
+    let Operation::Materialize(asked) = &mut operation else {
+        unreachable!("a materialize start")
+    };
+    asked.anchor_time = Some(Scalar::Timestamp {
+        unit: Unit::Ns,
+        zone: None,
+        value: anchor,
+    });
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+/// Runs `run`, answering what `catalog` answers, to its refusal.
+fn refusal_after_the_catalog(run: &mut Run) -> CoreError {
+    refusal_answering(run, &catalog)
+}
+
+/// Runs `run`, answering what `answer` answers, to its refusal.
+fn refusal_answering(
+    run: &mut Run,
+    answer: &dyn Fn(&DataRequest) -> Option<FetchResult>,
+) -> CoreError {
+    loop {
+        let requests = match run.next() {
+            Ok(Step::Fetch { requests }) => requests,
+            Ok(step) => panic!("not a fetch: {step:?}"),
+            Err(err) => return err,
+        };
+        for asked in requests {
+            let answer = answer(&asked.request)
+                .unwrap_or_else(|| panic!("asked before the refusal: {:?}", asked.request));
+            run.submit_fetch(asked.id, answer).unwrap();
+        }
+    }
+}
+
+/// What the labels read before they label: the catalog, the report of
+/// each link's unlinked rows, and a lookup of keys, which finds no row.
+fn before_labels(request: &DataRequest) -> Option<FetchResult> {
+    catalog(request)
+        .or_else(|| unlinked(request))
+        .or_else(|| match request {
+            DataRequest::Lookup { columns, .. } => Some(data(
+                columns
+                    .iter()
+                    .map(|c| (c.as_str(), shop_column(c, 0, None)))
+                    .collect(),
+            )),
+            _ => None,
+        })
+}
+
+/// An anchor before the data's first time is refused with the reason
+/// `not_enough_history`, naming the table that bounds the data; its
+/// internal tag stays `anchor_before_data`.
+///
+/// Assumptions:
+/// - The catalog gives orders' times from 2023-01-01 to 2024-07-07; the
+///   anchor, 2022-01-01 (1,640,995,200 seconds), is before them.
+/// - Orders, which [`QUERY`] sums, is the one table that bounds the anchor.
+#[test]
+fn an_anchor_before_the_data_is_refused_for_lack_of_history() {
+    let err = refusal_after_the_catalog(&mut anchored_at(1_640_995_200_000_000_000));
+
+    assert_eq!(err.sentence, Sentence::AnchorBeforeData, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["tables"],
+        Detail::List(vec![Scalar::Utf8("orders".into())])
+    );
+    assert_eq!(err.fields["reason"], Detail::text("anchor_before_data"));
+}
+
+/// The labels of an anchor before the data's first time are refused with
+/// the reason `not_enough_history`, as `materialize` refuses it; their
+/// sentence and words stay the labels' own.
+///
+/// Assumptions:
+/// - The catalog gives orders' times from 2023-01-01 to 2024-07-07; the
+///   anchor, 2022-01-01 (1,640,995,200 seconds), is before them.
+#[test]
+fn the_labels_of_an_anchor_before_the_data_are_refused_for_lack_of_history() {
+    let mut run = labels_of(&shop(), QUERY, Some(1_640_995_200_000_000_000));
+
+    let err = refusal_answering(&mut run, &before_labels);
+
+    assert_eq!(err.sentence, Sentence::LabelsInvalid, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("anchor precedes available data")
+    );
+}
+
+/// The labels of a forecast for an entity the query names, not in the
+/// table, are refused with the reason `unknown_value`, as `materialize`
+/// refuses it; their sentence and words stay the labels' own.
+///
+/// Assumptions:
+/// - The query names user 99, and the lookup of its key finds no row.
+#[test]
+fn the_labels_of_a_forecast_for_an_entity_not_in_the_table_are_refused_as_unknown() {
+    let query =
+        "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR users.user_id = 99";
+    let mut run = labels_of(&shop(), query, Some(ANCHOR));
+
+    let err = refusal_answering(&mut run, &before_labels);
+
+    assert_eq!(err.sentence, Sentence::LabelsInvalid, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::UnknownValue));
+    assert_eq!(
+        err.fields["reason"],
+        Detail::text("no eligible entity exists")
+    );
+}
+
+/// A window that reaches back before the data's first time is refused
+/// with the reason `not_enough_history`, naming the table that bounds the
+/// data; its internal tag stays `context_before_data`.
+///
+/// Assumptions:
+/// - The anchor, 2023-01-10 (1,673,308,800 seconds), is after the first
+///   order, 2023-01-01; the context's anchor, 30 days before it
+///   (2022-12-11), is before it.
+#[test]
+fn a_context_reaching_back_before_the_data_is_refused_for_lack_of_history() {
+    let err = refusal_after_the_catalog(&mut anchored_at(1_673_308_800_000_000_000));
+
+    assert_eq!(err.sentence, Sentence::ContextBeforeDataRefused, "{err:?}");
+    assert_eq!(err.refusal_reason, Some(RefusalReason::NotEnoughHistory));
+    assert_eq!(
+        err.fields["tables"],
+        Detail::List(vec![Scalar::Utf8("orders".into())])
+    );
+    assert_eq!(err.fields["reason"], Detail::text("context_before_data"));
+}
+
+/// A question per country: groups, one per value of `users.country`.
+const PER_COUNTRY: &str = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.country";
+
+/// `materialize` of [`PER_COUNTRY`] over the shop for `groups`, with the
+/// call's option values `options` (JSON), where given.
+fn for_groups(groups: Vec<String>, options: Option<&str>) -> Run {
+    asking(PER_COUNTRY, Arc::new(StringArray::from(groups)), options)
+}
+
+/// `materialize` of `query` over the shop for the entities `indices`, with
+/// the call's option values `options` (JSON), where given.
+fn asking(query: &str, indices: ArrayRef, options: Option<&str>) -> Run {
+    let (mut operation, mut attachments) = materialize_start(host(), &shop(), query, None);
+    let Operation::Materialize(asked) = &mut operation else {
+        unreachable!("a materialize start")
+    };
+    if let Some(options) = options {
+        asked.values = Some(AttachmentId(4));
+        attachments.insert(
+            AttachmentId(4),
+            Attachment::Bytes(options.as_bytes().to_vec()),
+        );
+    }
+    let indices = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "indices",
+            indices.data_type().clone(),
+            false,
+        )])),
+        vec![indices],
+    )
+    .unwrap();
+    attachments.insert(
+        AttachmentId(3),
+        Attachment::Arrow(ArrowData::new(indices.schema(), vec![indices])),
+    );
+    materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+/// One group past `max_groups` is refused with the reason
+/// `too_many_combinations`, naming the groups, the model calls and the
+/// limit, before anything but the catalog is read.
+///
+/// Assumptions:
+/// - Four countries asked, `max_groups` 3, in one call: a call scores
+///   10,000 rows by default.
+/// - Only the catalog's index and time-bound reads are answered; any other
+///   read before the refusal fails the test.
+#[test]
+fn a_request_for_groups_past_its_limit_is_refused_before_it_reads() {
+    let countries = ["US", "DE", "IN", "FR"].map(String::from).to_vec();
+    let mut run = for_groups(countries, Some(r#"{"max_groups": 3}"#));
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroupsOne, "{err:?}");
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert_eq!(err.refusal_reason, Some(RefusalReason::TooManyCombinations));
+    assert_eq!(err.fields["column"], Detail::text("users.country"));
+    assert_eq!(err.fields["groups"], Detail::Scalar(Scalar::UInt64(4)));
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(1)));
+    assert_eq!(err.fields["limit"], Detail::Scalar(Scalar::UInt64(3)));
+}
+
+/// With no `max_groups`, the limit is 10,000 groups: 10,001 are refused,
+/// and would have taken two calls.
+///
+/// Assumptions:
+/// - 10,001 values asked; a call scores 10,000 rows by default, so
+///   ceil(10,001 / 10,000) = 2 calls.
+#[test]
+fn the_default_limit_is_ten_thousand_groups() {
+    let groups = (0..10_001).map(|at| format!("g{at}")).collect();
+    let mut run = for_groups(groups, None);
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroups, "{err:?}");
+    assert_eq!(err.fields["groups"], Detail::Scalar(Scalar::UInt64(10_001)));
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(2)));
+    assert_eq!(err.fields["limit"], Detail::Scalar(Scalar::UInt64(10_000)));
+}
+
+/// A forecast for each value of `users.country`.
+const FORECAST_PER_COUNTRY: &str =
+    "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR EACH users.country";
+
+/// A forecast for groups past `max_groups` is refused for the whole
+/// request, before any step runs: the refusal names no step.
+///
+/// Assumptions:
+/// - Four countries asked over 2 steps, `max_groups` 3: 2 model calls,
+///   one a step.
+#[test]
+fn a_forecast_for_groups_past_its_limit_names_no_step() {
+    let countries = ["US", "DE", "IN", "FR"].map(String::from).to_vec();
+    let mut run = asking(
+        FORECAST_PER_COUNTRY,
+        Arc::new(StringArray::from(countries)),
+        Some(r#"{"max_groups": 3}"#),
+    );
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::TooManyGroups, "{err:?}");
+    assert_eq!(err.fields["calls"], Detail::Scalar(Scalar::UInt64(2)));
+    assert_eq!(err.part, None);
+    assert!(!err.fields.contains_key("forecast_step"), "{err:?}");
+}
+
+/// A forecast over more entities than one call scores, all named in the
+/// query, is refused for the whole request, before any step runs: the
+/// refusal names no step.
+///
+/// Assumptions:
+/// - Users 0, 1 and 2 asked and named (`IN (0, 1, 2)`), `rows_per_call`
+///   2: three entities, more than one call's two.
+#[test]
+fn a_forecast_past_one_call_for_the_entities_it_names_names_no_step() {
+    let query = "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR users.user_id \
+                 IN (0, 1, 2)";
+    let mut run = asking(
+        query,
+        Arc::new(Int64Array::from(vec![0, 1, 2])),
+        Some(r#"{"rows_per_call": 2}"#),
+    );
+
+    let err = refusal_after_the_catalog(&mut run);
+
+    assert_eq!(err.sentence, Sentence::BatchedPartForecast, "{err:?}");
+    assert_eq!(err.fields["entities"], Detail::Scalar(Scalar::UInt64(3)));
+    assert_eq!(err.part, None);
+    assert!(!err.fields.contains_key("forecast_step"), "{err:?}");
 }
 
 /// The schema `materialize` is handed is held as the reference holds a
@@ -849,16 +1308,12 @@ fn the_schema_is_held_to_the_reference_s_consistency_check() {
     let err = run.next().unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
     // A time column the schema joins on, which keeps its identifier's
-    // meaning: the engine's table refuses it, and so does the core, before
-    // anything is read (it read the source's CAST of the key before).
+    // meaning: whole numbers, read as `YYYYMMDD` dates (step 8), so the
+    // run goes on to read the source.
     let mut joined = shop();
     joined.tables[0].time_column = Some("user_id".into());
     let mut run = materialize(host(), &joined, QUERY, None).unwrap();
-    let err = run.next().unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
-    assert_eq!(err.fields["field"], Detail::text("time_column"));
-    assert_eq!(err.fields["table"], Detail::text("orders"));
-    assert_eq!(err.fields["column"], Detail::text("user_id"));
+    assert!(matches!(run.next(), Ok(Step::Fetch { .. })));
 }
 
 /// The tables of `description` named otherwise than the source names them:
@@ -966,6 +1421,7 @@ fn tables_to_the_result(run: &mut Run) -> Vec<(&'static str, String)> {
             DataRequest::SampleEntities { table, .. } => Some(("sample_entities", name(&table))),
             DataRequest::Neighbors { table, .. } => Some(("neighbors", name(&table))),
             DataRequest::Lookup { table, .. } => Some(("lookup", name(&table))),
+            DataRequest::Scan { table, .. } => Some(("scan", name(&table))),
             other => panic!("{other:?}"),
         })
         .collect()
@@ -1040,6 +1496,9 @@ fn try_steps_sampling(
                     shop_source(&asked.request).unwrap()
                 }
                 DataRequest::TimeBounds { .. } => catalog(&asked.request).unwrap(),
+                DataRequest::Scan { .. } | DataRequest::CountRows { .. } => {
+                    unlinked(&asked.request).unwrap()
+                }
                 DataRequest::SampleEntities { columns, .. } => sample(columns),
                 DataRequest::Neighbors { columns, .. } => {
                     let mut answer: Vec<(&str, ArrayRef)> = columns
@@ -1068,6 +1527,30 @@ fn try_steps_sampling(
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
                 }
+                // A join path's totals in one statement: each example its
+                // own group, reaching no row, as the empty neighbor read above.
+                DataRequest::PathTotals { path, .. } => {
+                    let Some(Attachment::Arrow(seeds)) = run.take_attachment(path.seeds.attachment)
+                    else {
+                        panic!("the path's seeds are attached");
+                    };
+                    let n = seeds.batches[0].num_rows();
+                    let zeros = || Arc::new(Int64Array::from(vec![0_i64; n])) as ArrayRef;
+                    data(vec![
+                        (
+                            BATCH_COLUMN,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (
+                            PATH_GROUP,
+                            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+                        ),
+                        (PATH_COUNT, zeros()),
+                        (PATH_HIGH, zeros()),
+                        (PATH_LOW, zeros()),
+                        (PATH_VALUE, Arc::new(Int64Array::from(vec![None::<i64>; n]))),
+                    ])
+                }
                 other => panic!("{other:?}"),
             };
             run.submit_fetch(asked.id, answer).unwrap();
@@ -1094,7 +1577,7 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
         .collect();
     assert_eq!(tables, ["app_orders", "app_users"]);
     // Orders' foreign key, which no index covers.
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     // Every request kind of the run to its result, each answered, names
     // the source's table ( fix 1, review P3-1): the time bounds, the
     // sample, the labels' and the first hop's neighbors, and the lookup.
@@ -1109,6 +1592,8 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
             ("neighbors", "app_orders"),
             ("lookup", "app_users"),
             ("neighbors", "app_orders"),
+            ("scan", "app_users"),
+            ("scan", "app_orders"),
         ]
     );
     // An index is the source's: one over the source table's column covers
@@ -1116,10 +1601,10 @@ fn a_table_named_otherwise_is_read_by_its_source_name() {
     // same index under the schema's name of the table covers nothing.
     let mut run = materialize(host(), &renamed(), QUERY, None).unwrap();
     let (_, warnings) = requests_to_the_sample(&mut run, &|| indexes(&[("app_orders", "user_id")]));
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     let mut run = materialize(host(), &renamed(), QUERY, None).unwrap();
     let (_, warnings) = requests_to_the_sample(&mut run, &|| indexes(&[("orders", "user_id")]));
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 #[test]
@@ -1211,6 +1696,7 @@ fn the_options_the_host_passes_through_are_refused_by_name() {
         r#"{"num_hops": 6}"#,
         r#"{"num_neighbors": [8, 8, 4, 4, 2, 2]}"#,
         r#"{"num_neighbors": [4, 0]}"#,
+        r#"{"data_coverage": {"orders": [["2024-01-01", "2024-07-01"]]}}"#,
         r#"{"random_seed": null}"#,
         r#"{"max_pq_iterations": 2, "use_prediction_time": true}"#,
         r#"{"return_embeddings": "yes", "exclude_cols_dict": {"orders": ["price"]}}"#,
@@ -1258,6 +1744,62 @@ fn valued_run(values: &str) -> Run {
         Attachment::Bytes(values.as_bytes().to_vec()),
     );
     materialize_on(Arc::new(Plain), operation, attachments).unwrap()
+}
+
+#[test]
+fn confirmed_coverage_rejects_malformed_intervals_and_unknown_tables_before_reads() {
+    for value in [
+        r#"[]"#,
+        r#"{"missing": []}"#,
+        r#"{"orders": "2024-01-01"}"#,
+        r#"{"orders": [["2024-01-01"]]}"#,
+        r#"{"orders": [["2024-02-30", "2024-07-01"]]}"#,
+        r#"{"orders": [["2024-01-01T00:00:00", "2024-07-01"]]}"#,
+        r#"{"orders": [["2024-07-01", "2024-01-01"]]}"#,
+        r#"{"orders": [["2024-01-01", "2024-01-01"]]}"#,
+        r#"{"orders": [[0, 1]]}"#,
+    ] {
+        let error = valued_run(&format!(r#"{{"data_coverage":{value}}}"#))
+            .next()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{value}");
+        assert_eq!(
+            error.fields["field"],
+            Detail::text("data_coverage"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn finite_confirmed_coverage_cannot_prove_an_unbounded_condition() {
+    let query = format!("{QUERY} WHERE COUNT(orders.*, -INF, 0, days) >= 0");
+    let (mut operation, mut attachments) = materialize_start(host(), &shop(), &query, None);
+    let Operation::Materialize(request) = &mut operation else {
+        unreachable!()
+    };
+    request.values = Some(AttachmentId(9));
+    attachments.insert(
+        AttachmentId(9),
+        Attachment::Bytes(
+            br#"{"data_coverage":{"orders":[["2023-01-01","2024-07-01"]]}}"#.to_vec(),
+        ),
+    );
+    let mut run = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
+    let error = loop {
+        match run.next() {
+            Err(error) => break error,
+            Ok(Step::Fetch { requests }) => {
+                for asked in requests {
+                    let answer = catalog(&asked.request)
+                        .expect("incomplete coverage must stop before sampling");
+                    run.submit_fetch(asked.id, answer).unwrap();
+                }
+            }
+            other => panic!("incomplete coverage was accepted: {other:?}"),
+        }
+    };
+    assert_eq!(error.sentence, Sentence::ContextCoverageIncomplete);
 }
 
 #[test]
@@ -1508,6 +2050,9 @@ fn times_to_the_end(
                     ));
                     answer.push((MATCHES_COLUMN, Arc::new(Int64Array::from(vec![1_i64; n]))));
                     data(answer)
+                }
+                DataRequest::Scan { .. } | DataRequest::CountRows { .. } => {
+                    unlinked(&asked.request).unwrap()
                 }
                 other => panic!("{other:?}"),
             };
@@ -1868,7 +2413,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             ..
         }
     ));
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let mut run = materialize(
         host_with(Some(NullOrder::Last), None),
         &renamed(),
@@ -1885,7 +2430,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             .any(|(r, _)| matches!(r, DataRequest::Describe { .. })),
         "{silent:?}"
     );
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     assert_eq!(
         silent.iter().map(|(r, _)| r).collect::<Vec<_>>(),
         advised[1..].iter().map(|(r, _)| r).collect::<Vec<_>>()
@@ -1904,7 +2449,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
             .collect()
     };
     let (shipped, warnings) = duckdb_run(duckdb());
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let shipped = statements(&shipped);
     // The index read comes once the tables are read as they stand (the
     // owner's plan B), before anything is sampled.
@@ -1919,7 +2464,7 @@ fn a_provider_without_index_advice_is_neither_asked_for_indexes_nor_warned() {
     );
     let (forgotten, warnings) = duckdb_run(duckdb_with(|c| c.index_advice = None));
     let forgotten = statements(&forgotten);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings, ["DATA_COVERAGE_UNKNOWN"]);
     let mut unread = shipped.clone();
     unread.remove(at);
     assert_eq!(forgotten, unread);
@@ -1937,15 +2482,19 @@ fn an_index_the_reader_cannot_resolve_covers_nothing() {
         let answer = duckdb_indexes(expressions);
         steps_to_the_result(&mut run, &|| answer.clone()).1
     };
-    assert!(warned(&["[user_id]"]).is_empty());
-    assert!(warned(&["['\"user_id\"']"]).is_empty());
+    assert_eq!(warned(&["[user_id]"]), ["DATA_COVERAGE_UNKNOWN"]);
+    assert_eq!(warned(&["['\"user_id\"']"]), ["DATA_COVERAGE_UNKNOWN"]);
     for unresolved in [
         "[user_id, ts]",
         "[ts, user_id]",
         "['(COALESCE(user_id, 0))', '(lower(\\',\\'))']",
         "['(COALESCE(user_id, 0))']",
     ] {
-        assert_eq!(warned(&[unresolved]), ["MISSING_INDICES"], "{unresolved}");
+        assert_eq!(
+            warned(&[unresolved]),
+            ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"],
+            "{unresolved}"
+        );
     }
     // A host provider's list naming a null column is unresolved too.
     let mut builder =
@@ -1967,7 +2516,7 @@ fn an_index_the_reader_cannot_resolve_covers_nothing() {
     ]);
     let mut run = materialize(host(), &shop(), QUERY, None).unwrap();
     let (_, warnings) = steps_to_the_result(&mut run, &|| with_null.clone());
-    assert_eq!(warnings, ["MISSING_INDICES"]);
+    assert_eq!(warnings, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 // --- the sampler state ---------------------------------
@@ -2042,6 +2591,29 @@ fn kinds(steps: &Steps) -> Vec<&'static str> {
 }
 
 #[test]
+fn inferring_a_future_anchor_warns_without_extra_source_reads() {
+    let mut explicit = materialize(host(), &shop(), QUERY, None).unwrap();
+    let baseline = steps_to_the_result(&mut explicit, &|| indexes(&[]));
+    let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
+    let Operation::Materialize(request) = &mut operation else {
+        unreachable!()
+    };
+    request.anchor_time = None;
+    let mut inferred = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
+    let actual = steps_to_the_result(&mut inferred, &|| indexes(&[]));
+    assert_eq!(kinds(&actual), kinds(&baseline));
+    assert_eq!(baseline.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
+    assert_eq!(
+        actual.1,
+        [
+            "MISSING_INDICES",
+            "DATA_COVERAGE_UNKNOWN",
+            "PREDICTION_IN_FUTURE"
+        ]
+    );
+}
+
+#[test]
 fn a_second_call_skips_the_reads_the_first_made() {
     // The reference checks the indexes once, building its sampler, and
     // keeps the time bounds it reads (H9's counts on a second call: 6, then
@@ -2057,10 +2629,12 @@ fn a_second_call_skips_the_reads_the_first_made() {
             "sample_entities",
             "neighbors",
             "lookup",
-            "neighbors"
+            "neighbors",
+            "scan",
+            "scan"
         ]
     );
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let first_left = left(&mut first).unwrap();
     assert_eq!(first_left.0, SAMPLER_STATE_VERSION);
     let kept = memo(&first_left);
@@ -2077,9 +2651,16 @@ fn a_second_call_skips_the_reads_the_first_made() {
     let again = steps_to_the_result(&mut second, &|| indexes(&[]));
     assert_eq!(
         kinds(&again),
-        ["sample_entities", "neighbors", "lookup", "neighbors"]
+        [
+            "sample_entities",
+            "neighbors",
+            "lookup",
+            "neighbors",
+            "scan",
+            "scan"
+        ]
     );
-    assert!(again.1.is_empty(), "{:?}", again.1);
+    assert_eq!(again.1, ["DATA_COVERAGE_UNKNOWN"]);
     assert_eq!(memo(&left(&mut second).unwrap()), kept);
     // The same requests from the sample on, the time bounds the memo kept
     // standing for those read.
@@ -2096,14 +2677,14 @@ fn each_materializer_checks_once() {
         let mut run = handing_back(&shop(), None, &[], vec![Some(0), Some(1)]).unwrap();
         let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
         assert_eq!(steps.0[0].0.name(), "describe");
-        assert_eq!(steps.1, ["MISSING_INDICES"]);
+        assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
         states.push(left(&mut run).unwrap());
     }
     for held in &states {
         let mut run = handing_back(&shop(), Some(held), &[], vec![Some(0), Some(1)]).unwrap();
         let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
         assert_eq!(steps.0[0].0.name(), "sample_entities");
-        assert!(steps.1.is_empty());
+        assert_eq!(steps.1, ["DATA_COVERAGE_UNKNOWN"]);
     }
 }
 
@@ -2122,7 +2703,7 @@ fn a_failure_before_the_check_leaves_it_to_the_next_run() {
     let mut next = handing_back(&shop(), Some(&held), &[], vec![Some(0), Some(1)]).unwrap();
     let steps = steps_to_the_result(&mut next, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "describe");
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
 }
 
 #[test]
@@ -2140,7 +2721,7 @@ fn a_failure_after_the_check_keeps_it() {
     let mut next = handing_back(&shop(), Some(&held), &[], vec![Some(0), Some(1)]).unwrap();
     let steps = steps_to_the_result(&mut next, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "time_bounds");
-    assert!(steps.1.is_empty());
+    assert_eq!(steps.1, ["DATA_COVERAGE_UNKNOWN"]);
     // And a run refused after the time bounds (an anchor before the data)
     // keeps them too.
     let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
@@ -2262,7 +2843,7 @@ fn a_state_made_under_another_source_is_not_read() {
     let steps = steps_to_the_result(&mut run, &|| indexes(&[]));
     assert_eq!(steps.0[0].0.name(), "describe");
     assert_eq!(steps.0[1].0.name(), "time_bounds");
-    assert_eq!(steps.1, ["MISSING_INDICES"]);
+    assert_eq!(steps.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
     let own = left(&mut run).unwrap();
     assert_ne!(memo(&own).source, memo(&foreign).source);
     // A column's meaning edited since is not another source: the memo is
@@ -2289,6 +2870,8 @@ fn shop_born() -> SourceDescription {
         false,
     ));
     born.tables[1].time_column = Some("born".into());
+    // Every user holds a birth date, as the schema counted.
+    born.tables[1].null_time_rows = Some(Scalar::UInt64(0));
     born
 }
 
@@ -2319,7 +2902,16 @@ fn the_coverage_warning_is_given_on_every_run_that_meets_it() {
     for _ in 0..2 {
         let mut run = materialize(host(), &shop_born(), QUERY, None).unwrap();
         let (_, warnings) = try_steps_sampling(&mut run, &|| indexes(&[]), &sample).unwrap();
-        assert_eq!(warnings, ["MISSING_INDICES", "CONTEXT_COVERAGE"]);
+        // Followed by where the examples drawn were lost, on every run.
+        assert_eq!(
+            warnings,
+            [
+                "MISSING_INDICES",
+                "DATA_COVERAGE_UNKNOWN",
+                "CONTEXT_COVERAGE",
+                "CONTEXT_SHORT"
+            ]
+        );
     }
 }
 

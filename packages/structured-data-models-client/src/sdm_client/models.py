@@ -46,7 +46,6 @@ from sdm_client.errors import StructuredDataError, UnknownModelError
 # size of its own: the endpoint's limits are the endpoint's to enforce.
 RELATIONAL_LIMITS = {
     'context_rows_fast': 1_000,
-    'classes_max': 10,
 }
 
 # A relational regression is answered from a predicted distribution, and the

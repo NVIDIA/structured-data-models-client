@@ -41,12 +41,15 @@ use std::collections::BTreeSet;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, TimeUnit};
+use sdm_contract::names::{
+    self, ANCHOR_TIME, INSTANCE_ID, INSTANCE_TABLE, NODE_ID, TARGET, entity_reference,
+};
 use sdm_contract::ops::Stype;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use sdm_engine::labels::Labels;
@@ -55,25 +58,10 @@ use sdm_wire::payload::{
     ClassTarget, ColumnSpec, Dtype, Format, Half, Inference, Metadata, Named, Output,
     PayloadSchema, PrimaryKey, Relationship, Rows, StatePayload, TableSchema, Target, Task,
 };
+use serde::{Serialize, Serializer};
 
 use crate::options::{Kind, Options, RunMode};
 
-/// The column of every table that names the example a row belongs to.
-pub const INSTANCE_ID: &str = "instance_id";
-/// The key a related table without one of its own is given.
-pub const NODE_ID: &str = "__node_id";
-/// The instance table's column naming each example's entity, numbered.
-pub const ENTITY_REFERENCE: &str = "__kumo_entity_ref";
-/// The instance table's column holding each example's anchor time.
-pub const ANCHOR_TIME: &str = "__kumo_anchor_time";
-/// The instance table's label column.
-pub const TARGET: &str = "TARGET";
-/// The name the request's table of examples goes by, as a refusal of one
-/// of its cells names it (the reference's `_serialize_frame`).
-pub const INSTANCE_TABLE: &str = "instance_table";
-/// The names the wire gives its own columns, which a column of the data
-/// may not take (the client's `_RESERVED`).
-pub const RESERVED: [&str; 2] = [INSTANCE_ID, ANCHOR_TIME];
 /// `pd.Timestamp.min` in nanoseconds: an anchor every example has at this
 /// value is no anchor at all.
 const NO_ANCHOR: i64 = -9_223_372_036_854_775_807;
@@ -126,6 +114,9 @@ pub struct SampledLink {
     pub fkey: String,
     pub dst: String,
     pub pairs: Vec<(usize, usize)>,
+    /// The column of `dst` declared unique that the link points at; none
+    /// for a link to its key.
+    pub unique: Option<String>,
 }
 
 /// The values of one lagged target column (`__kumo_arl<k>__`), one
@@ -239,6 +230,10 @@ fn invalid(sentence: Sentence, message: &str, column: &str) -> CoreError {
 /// A value no request holds, with the value as Python writes a float
 /// (`inf`, `-inf`) for the host's words (the reference's `_NON_FINITE_MSG`).
 fn not_finite(column: &str, value: f64) -> CoreError {
+    non_finite_error(column, column, value, 1)
+}
+
+fn non_finite_error(column: &str, location: &str, value: f64, total: usize) -> CoreError {
     let shown = if value.is_nan() {
         "nan"
     } else if value > 0.0 {
@@ -254,6 +249,49 @@ fn not_finite(column: &str, value: f64) -> CoreError {
     .with_field("field", Detail::text("request"))
     .with_field("reason", Detail::text("not_finite"))
     .with_field("value", Detail::text(shown))
+    .with_field("location", Detail::text(location))
+    .with_field("count", count(total))
+    .with_field(
+        "unit",
+        Detail::text(if total == 1 { "value" } else { "values" }),
+    )
+}
+
+/// Check only selected values. Row positions and counts refer to this input batch.
+pub fn check_infinities(
+    table: &str,
+    column: &str,
+    values: impl Iterator<Item = Option<f64>>,
+) -> Result<(), CoreError> {
+    let mut invalid = values
+        .enumerate()
+        .filter_map(|(row, value)| value.filter(|v| v.is_infinite()).map(|v| (row, v)));
+    let Some((row, first)) = invalid.next() else {
+        return Ok(());
+    };
+    let total = 1 + invalid.count();
+    Err(
+        non_finite_error(column, &format!("{table}.{column}"), first, total)
+            .with_field("table", Detail::text(table))
+            .with_field("row", count(row)),
+    )
+}
+
+pub fn check_column(table: &str, column: &str, values: &ArrayRef) -> Result<(), CoreError> {
+    match values.data_type() {
+        DataType::Float32 => check_infinities(
+            table,
+            column,
+            values
+                .as_primitive::<Float32Type>()
+                .iter()
+                .map(|v| v.map(f64::from)),
+        ),
+        DataType::Float64 => {
+            check_infinities(table, column, values.as_primitive::<Float64Type>().iter())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn count(n: usize) -> Detail {
@@ -281,10 +319,12 @@ fn type_dtype(data_type: &DataType) -> Result<Dtype, CoreError> {
         DataType::Utf8 => Dtype::String,
         DataType::Boolean => Dtype::Bool,
         // A time of day is a timestamp column the reference's engine reads
-        // as holding no time: every cell null ([`cell`]).
-        DataType::Timestamp(_, None) | DataType::Time32(_) | DataType::Time64(_) => {
-            Dtype::TimestampMicros
-        }
+        // as holding no time: every cell null ([`cell`]). A date is the
+        // timestamp of its midnight, as frames hold it.
+        DataType::Timestamp(_, None)
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Time64(_) => Dtype::TimestampMicros,
         _ => return Err(sdm_engine::not_yet("wire_dtype")),
     })
 }
@@ -441,13 +481,38 @@ fn to_ns(value: i64, unit: TimeUnit, column: &str) -> Result<i64, CoreError> {
         TimeUnit::Microsecond => 1_000,
         TimeUnit::Nanosecond => 1,
     };
-    value.checked_mul(per).ok_or_else(|| {
-        CoreError::new(
-            Sentence::ColumnTimePastNanoseconds,
-            "a time is outside what nanoseconds since the epoch hold",
-        )
-        .with_field("column", Detail::text(column))
-    })
+    value
+        .checked_mul(per)
+        .ok_or_else(|| past_nanoseconds(column))
+}
+
+/// The refusal of a time in `column` past what nanoseconds since the
+/// epoch hold, the years 1677 to 2262, said by the column alone: one of
+/// the payload's own, the target's or a link target's, of no table.
+fn past_nanoseconds(column: &str) -> CoreError {
+    CoreError::new(
+        Sentence::PayloadTimePastNanoseconds,
+        "a time is outside what nanoseconds since the epoch hold",
+    )
+    .with_field("column", Detail::text(column))
+}
+
+/// [`past_nanoseconds`] in `table`'s column `column`, said by both.
+pub fn table_past_nanoseconds(table: &str, column: &str) -> CoreError {
+    in_table(past_nanoseconds(column), table)
+}
+
+/// `error`, met writing a cell of `table`, naming the table: a time past
+/// what nanoseconds hold then said by its table and column.
+fn in_table(error: CoreError, table: &str) -> CoreError {
+    let error = error.with_field("table", Detail::text(table));
+    if error.sentence != Sentence::PayloadTimePastNanoseconds {
+        return error;
+    }
+    CoreError {
+        sentence: Sentence::ColumnTimePastNanoseconds,
+        ..error
+    }
 }
 
 /// Row `row` of `array`, written under its column's wire dtype `dtype`.
@@ -488,6 +553,14 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
                 TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row),
             };
             Ok(Value::Text(iso_microseconds(to_ns(value, *unit, column)?)))
+        }
+        DataType::Date32 => {
+            let seconds = i64::from(array.as_primitive::<Date32Type>().value(row)) * 86_400;
+            Ok(Value::Text(iso_microseconds(to_ns(
+                seconds,
+                TimeUnit::Second,
+                column,
+            )?)))
         }
         // A time of day, which the reference's engine reads as no time.
         DataType::Time32(_) | DataType::Time64(_) => Ok(Value::Null),
@@ -535,6 +608,27 @@ struct Frame {
     rows: usize,
 }
 
+/// Write rows directly from the sampled columns without building a second
+/// table of cells for the wire format.
+struct SelectedRows<'a> {
+    columns: Vec<&'a FrameColumn>,
+    indices: Vec<usize>,
+}
+
+impl Serialize for SelectedRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Row<'a>(&'a [&'a FrameColumn], usize);
+
+        impl Serialize for Row<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|column| &column.cells[self.1]))
+            }
+        }
+
+        serializer.collect_seq(self.indices.iter().map(|&i| Row(&self.columns, i)))
+    }
+}
+
 impl Frame {
     fn names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
@@ -544,22 +638,19 @@ impl Frame {
         self.columns.iter().find(|c| c.name == name)
     }
 
-    /// The rows `keep` selects, as `arrays` JSON, under each column's
-    /// dtype; `drop` names a column left out.
-    fn table(&self, keep: impl Fn(usize) -> bool, drop: Option<&str>) -> Rows {
-        let columns: Vec<&FrameColumn> = self
+    fn rows(&self, keep: impl Fn(usize) -> bool, drop: Option<&str>) -> Rows<SelectedRows<'_>> {
+        let columns: Vec<_> = self
             .columns
             .iter()
             .filter(|c| Some(c.name.as_str()) != drop)
             .collect();
-        let rows = (0..self.rows)
-            .filter(|row| keep(*row))
-            .map(|row| columns.iter().map(|c| c.cells[row].clone()).collect())
-            .collect();
         Rows {
             format: Format::Arrays,
             columns: columns.iter().map(|c| c.name.clone()).collect(),
-            rows,
+            rows: SelectedRows {
+                columns,
+                indices: (0..self.rows).filter(|&row| keep(row)).collect(),
+            },
         }
     }
 }
@@ -597,13 +688,31 @@ fn arrow_column(
 /// as the reference types a column holding lists (`_list_dtype_name`;
 /// a column of no rows holds no list, and is `string`).
 fn sampled_column(
+    table: &SampledTable,
+    answered: &BTreeSet<usize>,
     name: &str,
     column: &SampledColumn,
     rows: &[usize],
     key: bool,
 ) -> Result<FrameColumn, CoreError> {
     match column {
-        SampledColumn::Arrow(array) => arrow_column(name, array, rows, key),
+        SampledColumn::Arrow(array) => {
+            if let Err(error) = check_column(&table.name, name, array) {
+                if answered.is_empty() {
+                    return Err(error);
+                }
+                // Count only rows that survive the holdout. Keep row offsets
+                // intact for links and avoid building a mask for finite data.
+                let hidden = arrow_array::BooleanArray::from_iter(
+                    table.batch.iter().map(|id| Some(answered.contains(id))),
+                );
+                let visible = arrow_select::nullif::nullif(array.as_ref(), &hidden)
+                    .map_err(|_| internal("the held-out rows do not align"))?;
+                check_column(&table.name, name, &visible)?;
+                return arrow_column(name, &visible, rows, key);
+            }
+            arrow_column(name, array, rows, key)
+        }
         SampledColumn::Words(words) => Ok(FrameColumn {
             name: name.to_owned(),
             dtype: if rows.is_empty() {
@@ -714,6 +823,21 @@ fn target(
                     .collect(),
             )
         }
+        (Kind::Multiclass, Labels::Float64(values)) => {
+            let mut seen = BTreeSet::new();
+            (
+                Dtype::Float64,
+                values
+                    .iter()
+                    .map(|v| float_cell(*v, TARGET))
+                    .collect::<Result<_, _>>()?,
+                values
+                    .iter()
+                    .filter(|v| seen.insert((**v + 0.0).to_bits()))
+                    .map(|v| float_text(*v))
+                    .collect(),
+            )
+        }
         (Kind::Regression, Labels::Float(values)) => (
             Dtype::Float32,
             values
@@ -735,8 +859,10 @@ fn target(
             values.iter().map(|v| Value::Bool(*v)).collect(),
             vec![],
         ),
-        (Kind::Regression, Labels::Text(_)) => {
-            return Err(internal("a regression's labels are text"));
+        (Kind::Regression, Labels::Text(_) | Labels::Float64(_)) => {
+            return Err(internal(
+                "a regression's labels have a classification-only type",
+            ));
         }
     })
 }
@@ -744,16 +870,23 @@ fn target(
 /// A lagged target column of the instance table ([`LagColumn`]).
 fn lag_column(lag: &LagColumn, examples: usize) -> Result<FrameColumn, CoreError> {
     let (dtype, cells): (Dtype, Vec<Value>) = match &lag.values {
-        LagValues::Float(values) => (
-            Dtype::Float64,
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(v) => float_cell(f64::from(*v), &lag.name),
-                    None => Ok(Value::Null),
-                })
-                .collect::<Result<_, _>>()?,
-        ),
+        LagValues::Float(values) => {
+            check_infinities(
+                INSTANCE_TABLE,
+                &lag.name,
+                values.iter().map(|v| v.map(f64::from)),
+            )?;
+            (
+                Dtype::Float64,
+                values
+                    .iter()
+                    .map(|v| match v {
+                        Some(v) => float_cell(f64::from(*v), &lag.name),
+                        None => Ok(Value::Null),
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+        }
         LagValues::Bool(values) => (
             Dtype::Bool,
             values
@@ -878,6 +1011,7 @@ fn supplied_target(
         _ => true,
     };
     if !finite {
+        check_column("context", TARGET, labels)?;
         return Err(invalid(
             Sentence::SchemaRefinement,
             "supplied labels must be finite",
@@ -961,14 +1095,20 @@ fn supplied_target(
 
 /// Link encoding for either source; scalar task labels are unused.
 pub fn build_links(sampled: &Sampled, target: &LinkTarget) -> Result<Built, CoreError> {
-    build_mode(sampled, Some(target), None)
+    build_mode(sampled, Some(target), None, &[])
 }
 
 /// The payload of one batch's request, as the reference's engine builds it
 /// (`predict_request_to_json`) and its client then sends it, the context
 /// that answers the question taken out.
 pub fn build(sampled: &Sampled) -> Result<Built, CoreError> {
-    build_mode(sampled, None, None)
+    build_excluding(sampled, &[])
+}
+
+/// Remove globally scored context examples after the caller's sample has
+/// been selected, keeping the same instance IDs across prediction batches.
+pub fn build_excluding(sampled: &Sampled, excluded: &[usize]) -> Result<Built, CoreError> {
+    build_mode(sampled, None, None, excluded)
 }
 
 /// Caller-provided labels are retained, including overlapping context examples.
@@ -982,13 +1122,14 @@ pub fn build_supplied(
     link: Option<&LinkTarget>,
     supplied: &Supplied<'_>,
 ) -> Result<Built, CoreError> {
-    build_mode(sampled, link, Some(supplied))
+    build_mode(sampled, link, Some(supplied), &[])
 }
 
 fn build_mode(
     sampled: &Sampled,
     link: Option<&LinkTarget>,
     supplied: Option<&Supplied<'_>>,
+    excluded: &[usize],
 ) -> Result<Built, CoreError> {
     let examples = sampled.num_train + sampled.num_test;
     if sampled.anchors.len() != examples
@@ -1029,7 +1170,7 @@ fn build_mode(
     // keep clear of (`occupied`).
     let mut occupied = vec![INSTANCE_ID.to_owned(), TARGET.to_owned()];
     occupied.extend(sampled.lags.iter().map(|lag| lag.name.clone()));
-    let reference = unique_name(&occupied, &format!("{ENTITY_REFERENCE}_0"));
+    let reference = unique_name(&occupied, &entity_reference(0));
     occupied.push(reference.clone());
     let mut instance = Frame {
         columns: vec![int_column(INSTANCE_ID, 0..examples)],
@@ -1046,10 +1187,8 @@ fn build_mode(
         .iter()
         .enumerate()
         .map(|(at, row)| match row {
-            Some(row) => cell(key_array, *row, &reference, reference_dtype).map_err(|e| {
-                e.with_field("table", Detail::text(INSTANCE_TABLE))
-                    .with_field("row", count(at))
-            }),
+            Some(row) => cell(key_array, *row, &reference, reference_dtype)
+                .map_err(|e| in_table(e, INSTANCE_TABLE).with_field("row", count(at))),
             None => Ok(Value::Null),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1079,7 +1218,7 @@ fn build_mode(
                 _ => None,
             })
             .ok_or_else(|| internal("the link target key was not sampled"))?;
-        let name = unique_name(&occupied, &format!("{ENTITY_REFERENCE}_1"));
+        let name = unique_name(&occupied, &entity_reference(1));
         occupied.push(name.clone());
         let dtype = match key_dtype(array)? {
             Dtype::Float32 => Dtype::Float64,
@@ -1127,7 +1266,27 @@ fn build_mode(
         } else {
             None
         };
-    let (target_dtype, mut target_cells, classes) = match link {
+    // Determine exclusions before deriving classes, so a class represented
+    // only by scored rows cannot become a prediction answer.
+    let answered = if supplied.is_some() {
+        BTreeSet::new()
+    } else {
+        let mut answered = answering(
+            &instance,
+            sampled.num_train,
+            sampled.windowed,
+            anchor_column.as_deref(),
+            &reference,
+        )?;
+        if excluded.iter().any(|&row| row >= sampled.num_train) {
+            return Err(internal(
+                "an excluded context instance is outside the context",
+            ));
+        }
+        answered.extend(excluded.iter().copied());
+        answered
+    };
+    let (target_dtype, mut target_cells, mut classes) = match link {
         Some(link) => (
             Dtype::StringList,
             link_target_cells(link, sampled.float_text)?,
@@ -1138,6 +1297,17 @@ fn build_mode(
             None => target(kind, &sampled.labels, sampled.float_text)?,
         },
     };
+    if kind == Kind::Multiclass && link.is_none() && supplied.is_none() && !excluded.is_empty() {
+        let keep: Vec<bool> = (0..sampled.num_train)
+            .map(|row| !answered.contains(&row))
+            .collect();
+        classes = target(
+            kind,
+            &sampled.labels.clone().kept(&keep),
+            sampled.float_text,
+        )?
+        .2;
+    }
     target_cells.resize(examples, Value::Null);
     instance.columns.push(FrameColumn {
         name: TARGET.to_owned(),
@@ -1164,8 +1334,8 @@ fn build_mode(
             }
             let key = table.primary_key.as_deref() == Some(name.as_str());
             frame.columns.push(
-                sampled_column(name, column, &rows, key)
-                    .map_err(|e| e.with_field("table", Detail::text(&table.name)))?,
+                sampled_column(table, &answered, name, column, &rows, key)
+                    .map_err(|e| in_table(e, &table.name))?,
             );
         }
         let mut stypes = vec![(INSTANCE_ID.to_owned(), Stype::Id)];
@@ -1232,13 +1402,15 @@ fn build_mode(
         if link.pairs.is_empty() {
             continue;
         }
-        let dst_key = frames[dst].2.clone();
+        // A link to a column declared unique keeps that column's values
+        // and names it; any other is written as its parent's key.
+        let dst_key = link.unique.clone().unwrap_or_else(|| frames[dst].2.clone());
         let (dst_rows, key_cells, key_dtype) = {
             let column = frames[dst]
                 .1
                 .column(&dst_key)
                 .ok_or_else(|| internal("a table's key column is missing"))?;
-            (frames[dst].1.rows, column.cells.clone(), column.dtype)
+            (frames[dst].1.rows, &column.cells, column.dtype)
         };
         let src_rows = frames[src].1.rows;
         let mut values = vec![None; src_rows];
@@ -1258,11 +1430,19 @@ fn build_mode(
             .into_iter()
             .map(|v| v.unwrap_or(Value::Null))
             .collect();
+        // A link whose column is its own table's key (a one-to-one
+        // extension table) is written as a copy of that column, since one
+        // column cannot be both a table's key and a link in the request.
+        let fkey = if link.fkey == frames[src].2 {
+            names::link_copy(&link.fkey)
+        } else {
+            link.fkey.clone()
+        };
         // A float32 key's foreign key is a float64, as pandas types the
         // column the reference fills with the keys as Python floats (
         // each value is written widened either way).
         let column = FrameColumn {
-            name: link.fkey.clone(),
+            name: fkey.clone(),
             dtype: if key_dtype == Dtype::Float32 {
                 Dtype::Float64
             } else {
@@ -1271,14 +1451,14 @@ fn build_mode(
             cells,
         };
         let frame = &mut frames[src].1;
-        match frame.columns.iter_mut().find(|c| c.name == link.fkey) {
+        match frame.columns.iter_mut().find(|c| c.name == fkey) {
             Some(slot) => *slot = column,
             None => frame.columns.push(column),
         }
-        frames[src].3.push((link.fkey.clone(), Stype::Id));
+        frames[src].3.push((fkey.clone(), Stype::Id));
         relationships.push(Relationship {
             source_table: Some(link.src.clone()),
-            source_columns: vec![link.fkey.clone()],
+            source_columns: vec![fkey],
             target_table: link.dst.clone(),
             target_columns: vec![dst_key.clone()],
         });
@@ -1337,33 +1517,30 @@ fn build_mode(
 
     // The context that answers the question, taken out of both the
     // instance table and the related rows that hang off it.
-    let answered = if supplied.is_some() {
-        BTreeSet::new()
-    } else {
-        answering(
-            &instance,
-            num_train,
-            sampled.windowed,
-            anchor_column.as_deref(),
-            &reference,
-        )?
-    };
-    let half = |context: bool| -> Half {
+    // The context rows sent: those left once the rows that answer the
+    // question are taken out (`context-all-scored.md`). None left is no
+    // request: refused here, where it is known, with the same words a
+    // prediction uses, never sent empty.
+    let context_rows = (0..num_train).filter(|i| !answered.contains(i)).count();
+    if num_train > 0 && context_rows == 0 {
+        return Err(
+            CoreError::new(Sentence::NoContextRows, "no context rows are left")
+                .with_field("model", Detail::text("kumo-relational"))
+                .with_field("context_rows", Detail::Scalar(Scalar::UInt64(0))),
+        );
+    }
+    let half = |context: bool| {
         let in_half = |instance: usize| {
             (instance < num_train) == context && !(context && answered.contains(&instance))
         };
-        let instance_table = if context {
-            instance.table(in_half, None)
-        } else {
-            instance.table(in_half, Some(TARGET))
-        };
+        let instance_table = instance.rows(in_half, (!context).then_some(TARGET));
         let related = frames
             .iter()
             .zip(&sampled.tables)
             .map(|((name, frame, ..), table)| {
                 (
                     name.clone(),
-                    frame.table(|row| in_half(table.batch[row]), None),
+                    frame.rows(|row| in_half(table.batch[row]), None),
                 )
             })
             .collect();
@@ -1372,6 +1549,9 @@ fn build_mode(
             related_tables: Named(related),
         }
     };
+
+    let context = half(true);
+    let predict = half(false);
 
     let mut fields: Vec<String> = if link.is_some() {
         vec!["rankings".into()]
@@ -1426,12 +1606,13 @@ fn build_mode(
     };
     let metadata = Metadata {
         source_query: (!sampled.source_query.is_empty()).then(|| sampled.source_query.clone()),
-        num_context_examples: num_train as u64,
+        num_context_examples: context_rows as u64,
         num_prediction_examples: sampled.num_test as u64,
     };
     let model = "kumo-relational".to_owned();
     let bytes = if link.is_some() {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,
@@ -1446,8 +1627,8 @@ fn build_mode(
                 top_k: sampled.top_k,
             },
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(crate::options::frame_link_config(&sampled.options)),
             metadata,
@@ -1455,6 +1636,7 @@ fn build_mode(
         .to_bytes()
     } else if kind.is_classification() {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,
@@ -1465,8 +1647,8 @@ fn build_mode(
                 positive_class: (kind == Kind::Binary).then(|| "true".to_owned()),
             }),
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(sampled.options.classification()),
             metadata,
@@ -1474,6 +1656,7 @@ fn build_mode(
         .to_bytes()
     } else {
         StatePayload {
+            client_entity_key: None,
             client_analysis_delta: None,
             client_generated_keys,
             model,
@@ -1482,8 +1665,8 @@ fn build_mode(
                 dtype: target_dtype,
             }),
             schema,
-            context: half(true),
-            predict: half(false),
+            context,
+            predict,
             output,
             inference: inference!(sampled.options.regression()),
             metadata,
@@ -1498,8 +1681,35 @@ fn build_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{decimal_float, iso_microseconds};
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+    use sdm_contract::{Detail, ErrorCode, Sentence};
+
+    use super::{Dtype, TARGET, cell, decimal_float, in_table, iso_microseconds};
     use sdm_wire::json::Value;
+
+    /// A time past what nanoseconds hold is said by its column alone in a
+    /// cell of no table, as the target's, and by its table and column once
+    /// its cell's table is named.
+    ///
+    /// Assumptions:
+    /// - 2400-01-01 is 157,054 days after the epoch (430 years, 104 of them
+    ///   leap), 13,569,465,600,000,000 microseconds.
+    #[test]
+    fn a_time_past_nanoseconds_names_its_table_where_its_cell_has_one() {
+        let far: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            13_569_465_600_000_000,
+        ]));
+        let refused = cell(&far, 0, TARGET, Dtype::TimestampMicros).unwrap_err();
+        assert_eq!(refused.sentence, Sentence::PayloadTimePastNanoseconds);
+        assert_eq!(refused.fields.get("table"), None);
+        let named = in_table(refused, "orders");
+        assert_eq!(named.sentence, Sentence::ColumnTimePastNanoseconds);
+        assert_eq!(named.code, ErrorCode::ValueOutOfRange);
+        assert_eq!(named.fields["table"], Detail::text("orders"));
+        assert_eq!(named.fields["column"], Detail::text(TARGET));
+    }
 
     #[test]
     fn times_are_written_as_the_reference_writes_them() {

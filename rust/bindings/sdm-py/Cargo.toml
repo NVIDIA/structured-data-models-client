@@ -28,7 +28,6 @@ test-ops = ["sdm-host/test-ops", "sdm-contract/test-ops"]
 
 [dependencies]
 arrow-array = { workspace = true, features = ["ffi"] }
-arrow-data.workspace = true
 arrow-schema = { workspace = true, features = ["ffi"] }
 pyo3.workspace = true
 pyo3-log.workspace = true

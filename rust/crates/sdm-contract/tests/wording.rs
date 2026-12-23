@@ -275,6 +275,108 @@ fn the_primary_key_named_as_a_foreign_key_is_said_as_the_old_client_says_it() {
     );
 }
 
+/// A time past what nanoseconds hold is said by its table and its column,
+/// as the time outside the years a column's choice reads is; one in a
+/// column of the payload's own, of no table, by its column alone.
+///
+/// Assumptions:
+/// - The hosts fill `{table}` and `{column}` with the fields' text.
+#[test]
+fn a_time_past_nanoseconds_is_said_by_its_table_and_column() {
+    assert_eq!(
+        wording::template(Sentence::ColumnTimePastNanoseconds).text,
+        "column '{table}.{column}' holds a time past what nanoseconds since the epoch hold, the \
+         years 1677 to 2262"
+    );
+    assert_eq!(
+        wording::template(Sentence::PayloadTimePastNanoseconds).text,
+        "column {column!r} holds a time past what nanoseconds since the epoch hold, the years \
+         1677 to 2262"
+    );
+}
+
+/// The rows of a group's column that hold null are counted as the other
+/// sentences count rows, `row(s)`, so the count reads for one row and for
+/// several.
+///
+/// Assumptions:
+/// - The hosts fill `{rows:,}` with the count alone; no template spells a
+///   plural.
+#[test]
+fn the_rows_holding_null_in_a_group_s_column_are_counted_as_rows_are() {
+    assert_eq!(
+        wording::template(Sentence::ValuesNullsLeftOut).text,
+        "{rows:,} row(s) of {table!r} hold null in {column}, so they belong to no value of it \
+         and reach no entity."
+    );
+}
+
+/// The in-memory fallback's refusal of seeds of another type names each
+/// pair it does join: a key's own type, numbers, and times.
+///
+/// Assumptions:
+/// - A date key meets a timestamp seed at its midnight (`group_dates`).
+#[test]
+fn the_fallback_s_refusal_of_seeds_names_the_times_it_joins() {
+    assert_eq!(
+        wording::template(Sentence::FallbackSeedTypes).text,
+        "the in-memory fallback of this data source joins a key only to seeds of its own type, \
+         numbers to numbers or times to times"
+    );
+}
+
+/// Rows of a group's summed table that reach no row down a step of a
+/// part's path are said in the words of a link's report, counting for no
+/// group rather than no entity.
+///
+/// Assumptions:
+/// - The hosts fill the templates; the core picks one or several by the
+///   count.
+#[test]
+fn rows_reaching_no_row_down_a_group_s_path_count_for_no_group() {
+    for (sentence, text) in [
+        (
+            Sentence::UnlinkedRowsUnmatchedOneGroup,
+            "{source}: {unmatched:,} row matches no row of {target}. This row counts for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsUnmatchedSeveralGroup,
+            "{source}: {unmatched:,} rows match no row of {target}. These rows count for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsUncountedGroup,
+            "{source}: the rows that match no row of {target} were not counted, because reading \
+             them would pass {limit} ({most:,}). Such rows count for no group.",
+        ),
+    ] {
+        assert_eq!(wording::template(sentence).text, text, "{sentence:?}");
+    }
+}
+
+/// Rows of a group's summed table that reach no row on a step starting
+/// past that table are said as its rows, with the column they reach.
+///
+/// Assumptions:
+/// - The hosts fill the templates; the core picks one or several by the
+///   count, and these where the step starts past the summed table.
+#[test]
+fn rows_reaching_no_row_past_the_summed_table_are_said_as_its_rows() {
+    for (sentence, text) in [
+        (
+            Sentence::UnlinkedRowsReachedOneGroup,
+            "{table}: {unmatched:,} row reaches {source} but no row of {target}. This row counts \
+             for no group.",
+        ),
+        (
+            Sentence::UnlinkedRowsReachedSeveralGroup,
+            "{table}: {unmatched:,} rows reach {source} but no row of {target}. These rows count \
+             for no group.",
+        ),
+    ] {
+        assert_eq!(wording::template(sentence).text, text, "{sentence:?}");
+    }
+}
+
 #[test]
 fn every_advice_is_used_and_named_once() {
     let mut used = BTreeSet::new();

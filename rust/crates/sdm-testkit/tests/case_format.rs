@@ -2,12 +2,15 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Case-format acceptance and rejection using shared malformed-input vectors.
+//! Case-format acceptance and rejection using shared malformed-input vectors;
+//! and a relationship of pairs and a key of several columns read into the
+//! edits the core takes.
 
 use std::path::PathBuf;
 
-use sdm_testkit::case;
-use serde_json::Value;
+use sdm_contract::ops::{self, ColumnRef, Given};
+use sdm_testkit::{case, edits};
+use serde_json::{Value, json};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -136,4 +139,90 @@ fn the_rust_loader_refuses_the_texts_json_cannot_hold() {
         }
         problems
     });
+}
+
+/// `base.binary` with `edits` as its edits.
+fn edited_case(edits: Value) -> Value {
+    let mut case = read_json("contract/cases/s1/base.binary.json");
+    case["input"]["edits"] = edits;
+    case
+}
+
+/// A relationship written as pairs and a key written as a list are read,
+/// and reach the core as the contract writes them: the key's columns in
+/// order; the link's source columns, then its target columns, pair `i`
+/// aligned, in the order written.
+///
+/// Assumptions:
+/// - The loader checks the case's format, not the schema the edits name.
+#[test]
+fn the_loader_reads_pairs_and_a_key_of_several_columns() {
+    let case = edited_case(json!([
+        {"op": "set_primary_key", "table": "users", "column": ["user_id", "country"]},
+        {"op": "set_relationships", "relationships": [{
+            "source_table": "orders",
+            "columns": {"user_id": "user_id", "region": "country"},
+            "target_table": "users"
+        }]}
+    ]));
+    let directory = scratch("pairs");
+    let path = directory.join("case.json");
+    std::fs::write(&path, serde_json::to_string(&case).unwrap()).unwrap();
+    let loaded = case::load(&[path]).unwrap().remove(0).case;
+    std::fs::remove_dir_all(&directory).unwrap();
+    let made: Vec<ops::SchemaEdit> = loaded
+        .input
+        .edits
+        .unwrap()
+        .iter()
+        .map(|edit| edits::SchemaEdit::from_case(edit).unwrap().to_contract())
+        .collect();
+    let at = |table: &str, column: &str| ColumnRef {
+        table: table.into(),
+        column: column.into(),
+    };
+    assert_eq!(
+        made,
+        [
+            ops::SchemaEdit::PrimaryKey {
+                table: "users".into(),
+                key: Given::Value(Some(vec!["user_id".into(), "country".into()])),
+            },
+            ops::SchemaEdit::Relationships {
+                links: vec![Given::Value(vec![
+                    at("orders", "user_id"),
+                    at("orders", "region"),
+                    at("users", "user_id"),
+                    at("users", "country"),
+                ])],
+            },
+        ]
+    );
+}
+
+/// A relationship written as pairs names two or more, and only as pairs:
+/// one pair, or pairs beside a source column, is refused.
+///
+/// Assumptions:
+/// - A link of one column is written with `source_column` and
+///   `target_column`.
+#[test]
+fn the_loader_refuses_one_pair_or_pairs_beside_a_column() {
+    for relationship in [
+        json!({"source_table": "orders", "columns": {"user_id": "user_id"}, "target_table": "users"}),
+        json!({
+            "source_table": "orders",
+            "source_column": "user_id",
+            "columns": {"user_id": "user_id", "region": "country"},
+            "target_table": "users"
+        }),
+    ] {
+        let case = edited_case(json!([
+            {"op": "set_relationships", "relationships": [relationship]}
+        ]));
+        assert!(
+            load_text_error("one-pair", &serde_json::to_string(&case).unwrap()).is_some(),
+            "{relationship}"
+        );
+    }
 }

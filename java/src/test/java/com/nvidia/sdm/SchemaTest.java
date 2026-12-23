@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -24,6 +25,19 @@ import org.junit.jupiter.params.provider.ValueSource;
  * contract's {@code HeldSchema} ({@code toHeld}, the structure design's fix A).
  */
 class SchemaTest {
+  @Test
+  void inferenceLooksBeyondTheFirstPageOfAKeyedTable() throws Exception {
+    try (Connection connection = Shop.open("duckdb");
+        var statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE TABLE readings AS SELECT i AS id, CASE WHEN i < 1000 THEN 0 ELSE i END AS sensor "
+              + "FROM range(2000) t(i)");
+      var options = FromSourceOptions.builder().table("readings").primaryKey("readings", "id").build();
+      var schema = Schema.fromSource(Shop.source("duckdb", connection), options);
+      assertEquals("numerical", schema.table("readings").column("sensor").stype());
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"duckdb", "sqlite", "postgres"})
   void theShopIsDescribedAsTheReferenceDescribesIt(String database) throws Exception {
@@ -81,7 +95,12 @@ class SchemaTest {
       }
       Schema schema = Schema.fromSource(Shop.source(database, connection));
       assertEquals(List.of(), schema.table("events").primaryKey());
-      assertEquals(List.of(), schema.withoutPrimaryKey("users").table("users").primaryKey());
+      // Links point at users.user_id: its key clears once the column is declared unique.
+      StructuredDataException underLinks =
+          assertThrows(StructuredDataException.class, () -> schema.withoutPrimaryKey("users"));
+      assertEquals("no_key", underLinks.details().get("reason"), underLinks.getMessage());
+      assertEquals(List.of(), schema.withUniqueColumns("users", "user_id").withoutPrimaryKey("users")
+          .table("users").primaryKey());
       StructuredDataException empty =
           assertThrows(
               StructuredDataException.class,

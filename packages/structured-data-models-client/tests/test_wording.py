@@ -206,15 +206,22 @@ def test_the_time_column_taken_as_the_earliest_and_one_refused_as_empty() -> (
 
 
 def test_a_key_that_names_no_column_with_and_without_what_was_given() -> None:
+    """A key that names no column is refused with or without the value
+    given, saying a key names one column or several together.
+
+    Assumptions:
+    - The sentences are rendered from the core's wording table.
+    """
     assert errors.render('key_not_names', {'table': 'orders'}) == (
-        "a primary key of 'orders' names a column or a sequence of them, and "
-        'the one given is neither'
+        "a primary key of 'orders' names one column or several columns "
+        'together, and the one given is neither'
     )
     assert (
         errors.render(
             'key_not_names_given', {'table': 'orders', 'given': '3.5'}
         )
-        == 'a primary key names a column or a sequence of them, got 3.5'
+        == 'a primary key names one column or several columns together, '
+        'got 3.5'
     )
 
 
@@ -392,11 +399,9 @@ def test_a_schema_edit_s_advice_is_python_and_notices_group() -> None:
     ]
 
 
-def test_a_primary_key_linked_as_a_foreign_key_is_said_as_the_old_client_says_it() -> (
-    None
-):
-    # M15 of review: the old client's engine refuses it
-    # (`Graph._edge_error`), and the core said only its code's sentence.
+def test_a_primary_key_linked_as_a_foreign_key_is_answered() -> None:
+    # The old client refused it (`Graph._edge_error`), though an answer
+    # exists: each order is its own user's, one to one.
     connection = duckdb.connect()
     for statement in (
         'CREATE TABLE users (user_id INTEGER PRIMARY KEY, age INTEGER)',
@@ -416,14 +421,9 @@ def test_a_primary_key_linked_as_a_foreign_key_is_said_as_the_old_client_says_it
     query = PredictiveQuery(
         'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id', schema
     )
-    with pytest.raises(StructuredDataError) as raised:
-        query.materialize(indices=[1, 2])
-    assert raised.value.code == 'INVALID_REQUEST'
-    assert str(raised.value) == (
-        "[INVALID_REQUEST] Cannot treat the primary key of table 'orders' as "
-        'a foreign key. Remove either the primary key or the link before '
-        'proceeding.'
-    )
+    request = query.materialize(indices=[1, 2])
+    table = request.payloads[0]['context']['instance_table']
+    assert table['rows']
 
 
 # --- fix 1: values only this host holds, and the old client's words ---

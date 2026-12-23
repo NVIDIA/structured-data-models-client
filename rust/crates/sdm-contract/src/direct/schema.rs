@@ -139,7 +139,7 @@ pub enum ObservedSchema {
         utc_readings: Vec<bool>,
     },
     Schema {
-        schema: HeldSchema,
+        schema: Box<HeldSchema>,
         flags: Vec<ColumnFlags>,
     },
 }
@@ -147,6 +147,10 @@ pub enum ObservedSchema {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreparationObservation {
+    InputColumns {
+        tables: std::collections::BTreeMap<String, Vec<String>>,
+        policy: crate::ops::InputPolicy,
+    },
     TabularMeaning {
         inferred: Stype,
         different: Option<bool>,

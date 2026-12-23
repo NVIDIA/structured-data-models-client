@@ -15,12 +15,15 @@ Everything is inferred. You override only where inference is wrong:
 >>> schema['users'].primary_key = 'user_id'
 >>> schema['users']['churn'].stype = 'categorical'
 
-**Inference reads values, so a code stored as a number reads as a number.** A
-postcode, a store number or a status code is ``numerical`` here, and the model
-will treat its distances as meaningful. No amount of inference settles that.
-Only you know the column is a label. Correct it:
+**:meth:`Schema.from_data` reads values, so a code stored as a number reads
+as a number.** A postcode, a store number or a status code is ``numerical``
+there, and the model will treat its distances as meaningful. No amount of
+inference settles that. Only you know the column is a label. Correct it:
 
 >>> schema['users']['zip_code'].stype = 'categorical'
+
+:meth:`Schema.from_source` guesses by other rules, so it can read the same
+column differently. Declare types where the guess matters.
 
 Relationship inference is deliberately conservative in the same spirit: it
 links a column only to a primary key of exactly the same name, so
@@ -37,15 +40,13 @@ import functools
 import io
 import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import pandas as pd
 
-from sdm_client.core import dates
-from sdm_client.core.warnings import SDMWarning, caller_stacklevel
+from sdm_client.core.warnings import SDMWarning
 from sdm_client.errors import StructuredDataError
 from sdm_client.inference import InferenceConfig
 from sdm_client.reports import (
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from sdm_client.provider import Source
     from sdm_client.relational_task import RelationalTask
     from sdm_client.request import Request
+    from sdm_client.static_range import StaticRangeTarget
 
 # Semantic types this client can declare. These are the contract's, and match
 # ``predictive_query.Stype`` one for one.
@@ -86,19 +88,6 @@ SEMANTIC_TYPES = frozenset(
 # the two differently, and 'text' on a 3-value column wastes the signal.
 _MAX_CATEGORICAL_CARDINALITY = 64
 
-# A column is only a candidate identifier if nearly every value is distinct.
-# Exactly 1.0 would reject a key with a single duplicated row, which is common
-# in an extract and still the column the user means.
-_KEY_UNIQUENESS = 0.99
-
-# And below this, the repeats are the ordinary many-to-one shape rather than a
-# fault in a key: a fact table's foreign key repeats on the order of its row
-# count, while a key with a bad extract behind it repeats a handful of times.
-# Between the two is where a column was meant to be the key and missed.
-_NEARLY_A_KEY = 0.9
-
-_KEY_SUFFIXES = ('_id', '_key', 'id', 'key')
-
 _T = TypeVar('_T', bound='_TableShape')
 
 
@@ -113,6 +102,8 @@ class Column:
         stype: What the column *means*: ``'numerical'``, ``'categorical'``,
             ``'ID'``, ``'text'``, ``'timestamp'``. This is the one worth
             correcting: it decides how the model encodes the column.
+        timestamp_format: A calendar pattern or Unix epoch unit for reading this
+            column as a time. The default uses the standard date reader.
         stype_declared: Whether the meaning was assigned rather than inferred.
             An all-null column is typed ``categorical`` because a schema has to
             say something, and that placeholder is not a claim about the
@@ -131,6 +122,7 @@ class Column:
     name: str
     dtype: str
     stype: str
+    timestamp_format: str | None = None
     untyped: bool = field(init=False, default=False)
     stype_declared: bool = field(init=False, default=False)
     _stype_before_key: str | None = field(init=False, default=None, repr=False)
@@ -142,6 +134,18 @@ class Column:
     _source: SourceFacts | None = field(
         init=False, default=None, repr=False, compare=False
     )
+
+    def __init__(
+        self,
+        name: str,
+        dtype: str,
+        stype: str,
+        timestamp_format: str | None = None,
+    ) -> None:
+        self.name = name
+        self.dtype = dtype
+        self.timestamp_format = timestamp_format
+        self.stype = stype
 
     def _mark_as_key(self) -> None:
         r"""Type this column as an identifier because the schema joins on it.
@@ -193,6 +197,15 @@ class Column:
         `stype_declared` separates a meaning that was chosen from one that was
         inferred, and a second assignment is what distinguishes them.
         """
+        if (
+            key == 'timestamp_format'
+            and value is not None
+            and (not isinstance(value, str) or not value.strip())
+        ):
+            raise StructuredDataError(
+                f'column {self.name!r} requires a nonempty timestamp format',
+                code='INVALID_REQUEST',
+            )
         if key == 'untyped':
             raise StructuredDataError(
                 "'untyped' is inferred from the values and cannot be set; "
@@ -246,8 +259,8 @@ class Column:
     def _adopt_as_time_column(self) -> None:
         r"""Let a column named as a timestamp order the table it belongs to.
 
-        `Table._check_time_column` already sets a column's stype when the
-        column is named as the time column. Only that direction was wired, so
+        Naming a time column already sets that column's stype. Only that
+        direction was wired, so
         a caller correcting an inferred schema the way the SDK's own error
         messages teach, ``schema[table][column].stype = 'timestamp'``, got
         a table reporting `stype='timestamp'` and `time_column=None` at the
@@ -336,18 +349,52 @@ class _TableShape:
 
     name: str
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None
+    primary_key: str | tuple[str, ...] | None
     time_column: str | None
     end_time_column: str | None
     duplicate_keys: int | None
 
+    @property
+    def later_time_columns(self) -> tuple[str, ...]:
+        r"""The table's other time columns, after:attr:`time_column`, as
+        ``time_columns=`` named them when the schema was built. Each is
+        blanked on a row while it is after the example's anchor."""
+        return getattr(self, '_later_time_columns', ())
+
+    @property
+    def unique_columns(self) -> tuple[str, ...]:
+        r"""The columns declared unique, as ``unique_columns=`` or
+        :meth:`Schema.with_unique_columns` named them. A relationship may
+        point at one, as at the key."""
+        return getattr(self, '_unique_columns', ())
+
     def metadata_report(self) -> TableMetadata:
-        """Snapshot existing metadata without reading table rows."""
+        """Snapshot existing metadata without reading table rows, with
+        where each type and the key came from where the schema recorded
+        it."""
         key = self.primary_key
+        held = getattr(self, '_schema', None)
+        holds = held is not None and any(
+            table is self for table in vars(held).get('_tables', {}).values()
+        )
+        state = (getattr(held, '_inference', None) if holds else None) or {}
+        declared = state.get('stype_declared')
+        given = (
+            None
+            if declared is None
+            else {
+                ref['column'] for ref in declared if ref['table'] == self.name
+            }
+        )
         return TableMetadata(
             self.name,
             tuple(
-                ColumnMetadata(c.name, c.dtype, c.stype)
+                ColumnMetadata(
+                    c.name,
+                    c.dtype,
+                    c.stype,
+                    None if given is None else c.name not in given,
+                )
                 for c in self.columns.values()
             ),
             ()
@@ -357,6 +404,7 @@ class _TableShape:
             else tuple(key),
             self.time_column,
             getattr(self, 'end_time_column', None),
+            self.name in state.get('key_inferred', ()),
         )
 
     def print_metadata(self) -> None:
@@ -412,6 +460,8 @@ class _TableShape:
             and _as_key_tuple(self.primary_key)
             == _as_key_tuple(other.primary_key)
             and self.time_column == other.time_column
+            and self.later_time_columns == other.later_time_columns
+            and self.unique_columns == other.unique_columns
             and getattr(self, 'end_time_column', None)
             == getattr(other, 'end_time_column', None)
             and getattr(self, '_calculated_columns', ())
@@ -440,155 +490,15 @@ class _TableShape:
         return _copy_table(self)
 
     def __setattr__(self, key: str, value: Any) -> None:
+        r"""A key or time column named is checked and made on the core, over
+        the schema holding this table, or this table alone; any other field,
+        and one given a table still being built, is assigned."""
         if key in ('primary_key', 'time_column', 'end_time_column'):
             from sdm_client._rust import edits
 
             if edits.table(self, key, value):
                 return
-        if (
-            key in ('primary_key', 'time_column', 'end_time_column')
-            and 'columns' in self.__dict__
-        ):
-            # Before anything is marked, not after. Naming a key or a time
-            # column types the columns it names, and ownership was taken in
-            # `__post_init__` (which runs after the fields are assigned), so
-            # a table built on another's columns typed *those* first and left
-            # the table it borrowed them from changed.
-            self._own_columns()
-        if key == 'primary_key':
-            # Read once, here, and what was read is what is kept. A key is
-            # consulted many times afterwards: to check it, to type its
-            # columns, and to copy the table. An iterable that empties on
-            # the first read arrived as "was given an empty primary key"
-            # about a key that named two columns. Reading it before anything
-            # is assigned also stops a key this cannot read from being taken
-            # and leaving a table that can be neither copied nor sent.
-            names = _as_key_tuple(value)
-            if value is not None and not isinstance(value, str):
-                value = names
-            if value is None:
-                object.__setattr__(self, 'duplicate_keys', 0)
-                object.__setattr__(self, key, None)
-                self._re_derive_key_columns()
-                return
-            self._check_key(value)
-            object.__setattr__(self, key, value)
-            self._adopt_key(value)
-            self._re_derive_key_columns()
-            return
-        if key == 'time_column' and value is not None:
-            self._check_time_column(value)
         object.__setattr__(self, key, value)
-
-    def _re_derive_key_columns(self) -> None:
-        r"""Ask this table's schema which of its columns are still keys.
-
-        A key that has just been replaced is no longer a key, and nothing said
-        so: the column it was kept the ``ID`` the old key gave it. Only the
-        schema knows whether some relationship still joins on that column, so
-        the question goes there; a table held on its own answers it for its own
-        key alone.
-        """
-        schema = getattr(self, '_schema', None)
-        if schema is not None:
-            schema._mark_key_columns()
-            return
-        named = set(_as_key_tuple(getattr(self, 'primary_key', None)))
-        for name, column in getattr(self, 'columns', {}).items():
-            if name not in named:
-                column._release_as_key()
-
-    def _adopt_key(self, value: str | Sequence[str]) -> None:
-        r"""Make the rest of the table agree with the key it was just given.
-
-        A key identifies a row, so its columns mean ``ID``. The engine's own
-        setter does the same thing. Any imperfection in the uniqueness
-        check tolerated is recorded and said out loud. Inference does all three
-        after nominating a key; assignment has to as well, or the two routes
-        describe the same table differently.
-
-        A repeat is the one visible sign that the column identifies something
-        coarser than a row, most often a parent on a table whose real key is
-        that column together with another. Naming that possibility is what
-        makes the warning actionable; saying only that the rows are
-        indistinguishable describes the symptom. A column that cannot be a key
-        at all has already been refused by `_check_key`.
-
-        Which is why only a column `_check_key` would take is offered. The
-        search filtered nothing, and the column that distinguishes two rows of
-        the same entity is very often the time column, as in the ordinary "two
-        snapshots of one account" shape. The composite key the warning
-        recommended was the one the next line refuses. Where the only
-        disambiguating column is one a key cannot hold, that is said instead
-        of recommending it.
-        """
-        names = _as_key_tuple(value)
-        for name in names:
-            self.columns[name]._mark_as_key()
-        frame = getattr(self, 'data', None)
-        if frame is None:
-            # A table in its source is counted by `Schema.from_source`, and a
-            # key named afterwards has not been.
-            object.__setattr__(self, 'duplicate_keys', None)
-            return
-        if frame.empty:
-            return
-        quality = _key_quality(frame, names)
-        object.__setattr__(self, 'duplicate_keys', quality.duplicates)
-        if quality.duplicates:
-            distinguishing = [
-                other
-                for other in self.columns
-                if other not in names
-                and _key_quality(frame, (*names, other)).duplicates == 0
-            ]
-            usable = [
-                other
-                for other in distinguishing
-                if self._could_hold_a_key(other)
-            ]
-            if usable:
-                remedy = (
-                    f' {".".join(names)!r} is unique together with '
-                    f'{", ".join(repr(other) for other in usable)}, which is '
-                    f'what a composite key looks like; pass that as the '
-                    f'primary key if so.'
-                )
-            elif distinguishing:
-                remedy = (
-                    f' They differ only by '
-                    f'{_and_list(distinguishing)}, which a primary key '
-                    f'cannot be made of, so there is no composite key to name '
-                    f'here: keep one row per {".".join(names)!r} if the model '
-                    f'should see one, or name a different primary key.'
-                )
-            else:
-                remedy = _NAME_ANOTHER_KEY
-            _warn_a_key_repeats(
-                self.name, names, quality.duplicates, quality.example, remedy
-            )
-
-    def _could_hold_a_key(self, name: str) -> bool:
-        r"""Whether `_check_key` would take this column as part of a key.
-
-        The conditions it refuses on that a column carries on its own: a dtype
-        no identifier can be made of, being the table's time column, and
-        holding a null. Asked here so that what is recommended is what is
-        accepted. A column with one null was offered as half of a composite
-        key and refused by `_check_key` on the very next call.
-
-        Uniqueness is not asked here. It is a property of the combination, and
-        the caller of this is choosing what to combine.
-        """
-        column = self.columns.get(name)
-        if column is None or name == getattr(self, 'time_column', None):
-            return False
-        if not supports_dtype('ID', column.dtype):
-            return False
-        frame = getattr(self, 'data', None)
-        if frame is None or name not in frame.columns:
-            return True
-        return not bool(frame[name].isna().any())
 
     def _check_name(self, name: str) -> None:
         if not isinstance(name, str) or not name:
@@ -611,78 +521,6 @@ class _TableShape:
                 f'{sorted(getattr(self, "columns", {}))}',
                 code='INVALID_REQUEST',
             )
-
-    def _check_key(self, value: str | Sequence[str]) -> None:
-        r"""A key has to exist, and has to identify a row.
-
-        Inference deliberately tolerates a nearly-unique column, because a
-        single duplicated row is common in an extract and still the column the
-        caller means. An explicit key is an assertion rather than a guess, so
-        it is held to the same standard the inference applies. A caller
-        who states something false should hear so.
-
-        A null is refused however few there are. It is not a near miss on
-        uniqueness: the engine drops those rows rather than scoring them, and
-        a single one passed silently because `duplicated` does not flag one
-        null.
-        """
-        names = (value,) if isinstance(value, str) else tuple(value)
-        if not names:
-            raise StructuredDataError(
-                f'table {self.name!r} was given an empty primary key',
-                code='INVALID_REQUEST',
-            )
-        for name in names:
-            self._check_column(name)
-            column = self.columns[name]
-            if not supports_dtype('ID', column.dtype):
-                raise StructuredDataError(
-                    f'column {name!r} holds {column.dtype!r}, which cannot '
-                    f'identify a row, so it cannot be a primary key',
-                    code='INVALID_REQUEST',
-                )
-            if name == getattr(self, 'time_column', None):
-                raise StructuredDataError(
-                    f'column {name!r} is already the time column of table '
-                    f'{self.name!r}, so it cannot also be its primary key',
-                    code='INVALID_REQUEST',
-                )
-        frame = getattr(self, 'data', None)
-        if frame is None or frame.empty:
-            return
-        quality = _key_quality(frame, names)
-        if quality.nulls:
-            empty = [
-                name
-                for name in names
-                if name in frame.columns and frame[name].isna().any()
-            ]
-            raise StructuredDataError(
-                _a_key_missing_values(self.name, names, quality.nulls, empty),
-                code='INVALID_REQUEST',
-            )
-        if _too_many_repeats(quality.duplicates, len(frame)):
-            raise StructuredDataError(
-                _not_unique_enough(
-                    self.name,
-                    names,
-                    quality.duplicates,
-                    len(frame),
-                    quality.example,
-                ),
-                code='INVALID_REQUEST',
-            )
-
-    def _check_time_column(self, name: str) -> None:
-        self._check_column(name)
-        if name in _as_key_tuple(getattr(self, 'primary_key', None)):
-            raise StructuredDataError(
-                f'column {name!r} is already the primary key of table '
-                f'{self.name!r}, so it cannot also be its time column',
-                code='INVALID_REQUEST',
-            )
-        if name in getattr(self, 'columns', {}):
-            self.columns[name].stype = 'timestamp'
 
     def __getitem__(self, column: str) -> Column:
         try:
@@ -725,7 +563,7 @@ class Table(_TableShape):
     name: str
     data: pd.DataFrame
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None = None
+    primary_key: str | tuple[str, ...] | None = None
     time_column: str | None = None
     end_time_column: str | None = None
     #: How many rows repeat a primary key value another row already used.
@@ -785,7 +623,7 @@ class SourceTable(_TableShape):
     name: str
     source_name: str
     columns: dict[str, Column]
-    primary_key: str | Sequence[str] | None = None
+    primary_key: str | tuple[str, ...] | None = None
     time_column: str | None = None
     end_time_column: str | None = None
     #: How many rows repeat a primary key value another row already used, as
@@ -849,23 +687,109 @@ class SourceTable(_TableShape):
         )
 
 
+class ColumnPairs(Mapping[str, str]):
+    r"""A relationship's column pairs, each column of the source to the
+    column of the target it names, in the order given. Read-only; equal to
+    the same pairs in any order."""
+
+    __slots__ = ('_pairs',)
+    _pairs: tuple[tuple[str, str], ...]
+
+    def __init__(self, pairs: Iterable[tuple[str, str]]) -> None:
+        object.__setattr__(self, '_pairs', tuple(pairs))
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        raise AttributeError('column pairs cannot be changed')
+
+    def __getitem__(self, source: str) -> str:
+        for column, target in self._pairs:
+            if column == source:
+                return target
+        raise KeyError(source)
+
+    def __iter__(self) -> Iterator[str]:
+        return (column for column, _ in self._pairs)
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        return set(self.items()) == set(other.items())
+
+    def __hash__(self) -> int:
+        return hash(frozenset(self._pairs))
+
+    def __repr__(self) -> str:
+        return repr(dict(self._pairs))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (ColumnPairs, (self._pairs,))
+
+
 @dataclass(frozen=True)
 class Relationship:
     r"""A foreign key: ``source_table.source_column`` points at a table's key.
 
     Directed from the many side to the one side, which is the direction a join
     reads and the direction the wire envelope carries.
+
+    One column a side takes four arguments:
+    ``Relationship('Sales', 'StoreKey', 'Stores', 'StoreKey')``. A link of
+    several columns pairs each source column with the target column it
+    names, and takes three:
+    ``Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'},
+    'Budget')``. Its ``source_column`` then holds the pairs, read-only, and
+    two relationships with the same pairs in another order are equal. One
+    pair is the link of one column:
+    ``Relationship('Sales', {'StoreKey': 'StoreKey'}, 'Stores')`` is
+    ``Relationship('Sales', 'StoreKey', 'Stores', 'StoreKey')``.
     """
 
     source_table: str
-    source_column: str
+    source_column: str | Mapping[str, str]
     target_table: str
-    target_column: str
+    target_column: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.source_column, Mapping) and not isinstance(
+            self.source_column, ColumnPairs
+        ):
+            object.__setattr__(
+                self, 'source_column', ColumnPairs(self.source_column.items())
+            )
+        pairs = self.source_column
+        if (
+            isinstance(pairs, ColumnPairs)
+            and len(pairs) == 1
+            and self.target_column is None
+        ):
+            # One pair is the link of one column, in its four-field form.
+            ((source, target),) = pairs.items()
+            object.__setattr__(self, 'source_column', source)
+            object.__setattr__(self, 'target_column', target)
+
+    def _ends(self) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+        r"""Each end's columns, pair by pair; None for a shape no
+        relationship takes."""
+        column, target = self.source_column, self.target_column
+        if isinstance(column, str) and isinstance(target, str):
+            return (column,), (target,)
+        if isinstance(column, ColumnPairs) and target is None:
+            return tuple(column), tuple(column.values())
+        return None
 
     def __repr__(self) -> str:
+        ends = self._ends()
+        if ends is None or not isinstance(self.source_column, ColumnPairs):
+            return (
+                f'{self.source_table}.{self.source_column} -> '
+                f'{self.target_table}.{self.target_column}'
+            )
         return (
-            f'{self.source_table}.{self.source_column} -> '
-            f'{self.target_table}.{self.target_column}'
+            f'{self.source_table}.{_columns_text(ends[0])} -> '
+            f'{self.target_table}.{_columns_text(ends[1])}'
         )
 
 
@@ -966,6 +890,23 @@ class Schema:
         # question does not read them again. Set by the first read.
         self._engine_tables: Any = None
         self._conversion_notes: tuple[str, ...] = ()
+        # This constructor takes declared relationships, including an empty
+        # list. Only from_data/from_source infer links; snapshot/copy preserve
+        # the compound links already held by a schema.
+
+    def static_range_labels(self, target: StaticRangeTarget) -> pd.DataFrame:
+        """Calculate complete historical totals for an explicit static task.
+
+        Returns ENTITY, ANCHOR_TIMESTAMP (just before the first outcome) and TARGET. Pass
+        these examples to ``materialize_examples`` with a regression task.
+        Unknown outcomes are omitted with a warning. No target column or
+        relationship is added to this schema, and no relative PQL window is used.
+        Entity availability must reflect when its features were known, rather
+        than the period start. It must precede the returned anchor.
+        """
+        from sdm_client._rust.static_range import extract
+
+        return extract(self, target)
 
     def materialize_examples(
         self,
@@ -1030,7 +971,11 @@ class Schema:
         return infer(self, False)
 
     def infer_links(self) -> Schema:
-        """Return a schema with unambiguous missing relationships inferred."""
+        """Return a schema with unambiguous missing relationships inferred.
+
+        A link of several columns is taken only where the catalog declares
+        it; none is found by names.
+        """
         from sdm_client._rust.refine import infer
 
         return infer(self, True)
@@ -1052,6 +997,30 @@ class Schema:
 
         return link_edit(self, relationship, False)
 
+    def with_unique_columns(self, table: str, columns: Sequence[str]) -> Schema:
+        """Return a schema declaring these columns of ``table`` unique, in
+        place of those declared before; an empty list clears them.
+
+        A relationship may point at a unique column, as at the key. Clearing
+        a column that a relationship points at is refused.
+        """
+        from sdm_client._rust import codec
+        from sdm_client._rust.refine import changed
+        from sdm_client.errors import StructuredDataError
+
+        if not isinstance(table, str):
+            raise StructuredDataError(
+                'table name must be a string', code='INVALID_REQUEST'
+            )
+        return changed(
+            self,
+            {
+                'edit': 'unique_columns',
+                'table': table,
+                'columns': codec.given_names(columns),
+            },
+        )
+
     def without_relationship(self, relationship: Relationship) -> Schema:
         """Remove an existing relationship atomically."""
         from sdm_client._rust.refine import link_edit
@@ -1062,16 +1031,10 @@ class Schema:
     def link_origins(self) -> tuple[RelationshipOrigin, ...]:
         """Ordered engine provenance; historical records are explicitly unknown."""
         state = getattr(self, '_inference', None) or {}
-        origins = {}
-        for record in state.get('links', ()):
-            foreign, primary = record['link']
-            link = Relationship(
-                foreign['table'],
-                foreign['column'],
-                primary['table'],
-                primary['column'],
-            )
-            origins[link] = record['origin']
+        origins = {
+            _relationship_of(record['link']): record['origin']
+            for record in state.get('links', ())
+        }
         return tuple(
             RelationshipOrigin(link, origins.get(link, 'unknown'))
             for link in self.relationships
@@ -1140,26 +1103,13 @@ class Schema:
 
         `Schema.from_data(relationships=[link])` checks that both columns exist
         and that their dtypes can join; `schema.relationships = [link]` is the
-        same statement and checked nothing, so a link that one route refuses
-        the other accepted. `check_consistent`, which a caller runs to
-        ask exactly this, passed it.
+        same statement, so the core checks and makes it, and its answer is
+        stored. Building a schema assigns its relationships the same way.
         """
-        if (
-            key == 'relationships'
-            # An edit of a schema that stands: building one is no edit.
-            and 'relationships' in vars(self)
-            and _edits_on_the_core(self)
-        ):
-            # A core-built schema: the core checks and makes the edit, and
-            # its answer is stored.
+        if key == 'relationships' and 'relationships' in vars(self):
             from sdm_client._rust import edits
 
-            if edits.relationships(self, value):
-                return
-        if key == 'relationships' and hasattr(self, '_tables'):
-            value = _Links(self._settle(value), self)
-            object.__setattr__(self, key, value)
-            self._mark_key_columns()
+            edits.relationships(self, value)
             return
         object.__setattr__(self, key, value)
 
@@ -1221,36 +1171,21 @@ class Schema:
                 },
             },
         )
+        if '_core_origin' not in state:
+            # Pickled before the core made a schema's edits: a schema of
+            # frames when every table holds its rows, as one built now is.
+            origin = (
+                'frames'
+                if all(isinstance(t, Table) for t in self._tables.values())
+                else 'declared'
+            )
+            object.__setattr__(self, '_core_origin', origin)
+            for table in self._tables.values():
+                object.__setattr__(table, '_core_origin', origin)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', SDMWarning)
             self.relationships = list(state.get('relationships') or ())
         object.__setattr__(self, '_inference', state.get('_inference'))
-
-    def _settle(self, links: Sequence[Relationship]) -> list[Relationship]:
-        r"""The relationships as this schema will hold them, having said so.
-
-        One place, so that what is checked, de-duplicated and warned about does
-        not depend on how the link was added.
-        """
-        given = list(links)
-        self._check_relationships(given)
-        settled = _each_link_once(given)
-        _warn_two_ways_to_reach_one_table(self._tables, settled)
-        return settled
-
-    def _check_relationships(self, links: Sequence[Relationship]) -> None:
-        for link in links:
-            if not isinstance(link, Relationship):
-                raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}: {link!r}. Build one with '
-                    f'Relationship(source_table, source_column, '
-                    f'target_table, target_column)',
-                    code='INVALID_REQUEST',
-                )
-            _require_column(self._tables, link.source_table, link.source_column)
-            _require_column(self._tables, link.target_table, link.target_column)
-            _require_joinable(self._tables, link)
 
     def snapshot(self) -> Schema:
         r"""This schema as it stands, so a later edit cannot reach back.
@@ -1266,37 +1201,23 @@ class Schema:
         question to guard against an edit nobody makes to a frame would cost
         more than the defect. What is copied is everything a schema *says*.
         """
-        if _edits_on_the_core(self):
-            copied = Schema.__new__(Schema)
-            object.__setattr__(copied, '_source', self._source)
-            object.__setattr__(
-                copied, '_core_origin', getattr(self, '_core_origin', None)
-            )
-            tables = {
-                name: _copy_table(table) for name, table in self._tables.items()
-            }
-            object.__setattr__(copied, '_tables', tables)
-            for table in tables.values():
-                object.__setattr__(table, '_schema', copied)
-            object.__setattr__(
-                copied, 'relationships', _Links(self.relationships, copied)
-            )
-            import copy
-
-            copied._inference = copy.deepcopy(getattr(self, '_inference', None))
-            copied._engine_tables = self._engine_tables
-            copied._conversion_notes = self._conversion_notes
-            return copied
-        copied = Schema(
-            {name: _copy_table(table) for name, table in self._tables.items()},
-            list(self.relationships),
-            source=self._source,
+        copied = Schema.__new__(Schema)
+        object.__setattr__(copied, '_source', self._source)
+        object.__setattr__(
+            copied, '_core_origin', getattr(self, '_core_origin', None)
+        )
+        tables = {
+            name: _copy_table(table) for name, table in self._tables.items()
+        }
+        object.__setattr__(copied, '_tables', tables)
+        for table in tables.values():
+            object.__setattr__(table, '_schema', copied)
+        object.__setattr__(
+            copied, 'relationships', _Links(self.relationships, copied)
         )
         import copy
 
         copied._inference = copy.deepcopy(getattr(self, '_inference', None))
-        # What the engine read of the source is shared, not copied: it is what
-        # the tables are, and every gather is given its own copy of it.
         copied._engine_tables = self._engine_tables
         copied._conversion_notes = self._conversion_notes
         return copied
@@ -1306,24 +1227,46 @@ class Schema:
         cls,
         tables: Mapping[str, pd.DataFrame],
         *,
-        primary_keys: Mapping[str, str | Sequence[str]] | None = None,
-        time_columns: Mapping[str, str | None] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...] | None] | None = None,
+        time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
+        unique_columns: Mapping[str, Sequence[str]] | None = None,
+        timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
+        column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+        | None = None,
     ) -> Schema:
         r"""Infer a schema from frames.
+
+        Each column's semantic type is guessed from its stored type, and a
+        table's key from a column's name ending (``id`` or ``key``).
+        :meth:`from_source` takes a catalog's keys and links first and
+        guesses by other rules, so the two can guess differently for the same
+        data: declare keys, links and types where the guess matters.
 
         Args:
             tables: Frames by table name. The name matters: a predictive query
                 names columns through it.
-            primary_keys: Overrides for the inferred key of a table. A
-                sequence of column names declares a composite key, which the
-                setter has always taken; the annotation said otherwise and so
-                pushed anyone with one onto the assignment route, which until
-                recently validated nothing.
+            column_permissions: Decisions by table and column before inference.
+                Use "secret" to omit a table, "exclude" to omit a column,
+                or {"key": purpose} or {"feature": purpose} to approve a
+                personal identifier for a specific use. Excluding a column
+                overrides a name match, but a secret label omits the table.
+            primary_keys: Overrides for the inferred key of a table: a
+                column's name, or a tuple of names for a key of several
+                columns, such as ``('StoreKey', 'Month')``. A list names
+                several separate things, so it is refused as a key.
+                ``None`` says the table has no key.
             time_columns: Overrides for the inferred time column of a table.
-                ``None`` says the table has none.
+                ``None`` says the table has none. A list names several: the
+                first says when a row is known, and each later one is
+                blanked on a row while it is after the example's anchor.
+            unique_columns: The columns of a table declared unique, as a
+                list. A relationship may point at one, as at the key.
+            timestamp_formats: Per-table column formats, such as ``%d/%m/%Y``,
+                or explicit Unix epoch units ``s``, ``ms``, ``us``, and ``ns``.
             relationships: Overrides for the inferred relationships. Pass an
-                empty sequence to assert there are none.
+                empty sequence to assert there are none. A link of several
+                columns is never inferred: give it as its column pairs.
 
         Returns:
             A schema with every dtype, semantic type, key, time column and
@@ -1346,9 +1289,12 @@ class Schema:
         return from_data(
             cls,
             tables,
+            column_permissions=column_permissions,
             primary_keys=primary_keys,
             time_columns=time_columns,
+            timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
+            unique_columns=unique_columns,
         )
 
     @classmethod
@@ -1375,10 +1321,14 @@ class Schema:
         source: Source,
         tables: Mapping[str, str] | None = None,
         *,
-        primary_keys: Mapping[str, str | Sequence[str]] | None = None,
-        time_columns: Mapping[str, str | None] | None = None,
+        primary_keys: Mapping[str, str | tuple[str, ...] | None] | None = None,
+        time_columns: Mapping[str, str | Sequence[str] | None] | None = None,
+        unique_columns: Mapping[str, Sequence[str]] | None = None,
+        timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
         check_keys: bool = True,
+        column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+        | None = None,
     ) -> Schema:
         r"""Describe tables that stay in their source.
 
@@ -1390,13 +1340,14 @@ class Schema:
         ... time_columns={'orders': 'order_date'},
         ... )
 
-        Nothing is read into memory. Column types come from the source's
-        catalog and semantic types from a preview of at most 1,000 rows. Keys
-        and relationships come from the constraints the catalog declares, and
-        where it declares none, from names, by the same rule as
-        :meth:`from_data`. When a query is materialized, Rust plans sampling of
-        the tables with SQL, a hop at a time, and only the rows it samples
-        leave the source.
+        The client reads catalog declarations and previews up to 1,000 rows.
+        When values can affect a column's meaning, it can also draw one
+        shared sample of up to 1,000 rows per table. A warning gives the
+        sample size and seed. A sample can miss rare values. Custom sources
+        without stable sampling may need a scan within their fallback limits.
+
+        Keys and relationships come from catalog constraints or, when
+        absent, from names using the same rules as :meth:`from_data`.
 
         Each key is then checked against every row, by the rules
         :meth:`from_data` applies to a frame. Databricks and Snowflake do not
@@ -1439,12 +1390,26 @@ class Schema:
                 source. Left out, every table the source describes is taken,
                 under its own name: every table in the namespace, or every
                 table of the semantic model.
-            primary_keys: Overrides for a table's key.
+            column_permissions: Decisions by table and column before inference.
+                Use "secret" to omit a table, "exclude" to omit a column,
+                or {"key": purpose} or {"feature": purpose} to approve a
+                personal identifier for a specific use. Excluding a column
+                overrides a name match, but a secret label omits the table.
+            primary_keys: Overrides for a table's key: a column's name, or
+                a tuple of names for a key of several columns. A list is
+                refused as a key. ``None`` says the table has no key.
             time_columns: Overrides for a table's time column. ``None``
-                says the table has none.
-            relationships: Replaces the relationships, a semantic model's
-                own included. Pass an empty sequence to assert there are
-                none.
+                says the table has none. A list names several: the first
+                says when a row is known, and each later one is blanked on
+                a row while it is after the example's anchor.
+            unique_columns: The columns of a table declared unique, as a
+                list. A relationship may point at one, as at the key. A
+                source's own unique constraint declares none.
+            timestamp_formats: Calendar patterns or Unix epoch units for time
+                columns, keyed by table name and then column name.
+            relationships: Replaces the relationships, the catalog's links
+                of several columns and a semantic model's own included.
+                Pass an empty sequence to assert there are none.
             check_keys: Count each key's repeats and missing values in the
                 source. ``False`` skips the scan, and the checks with it, and
                 leaves:attr:`SourceTable.duplicate_keys` ``None``. The tables
@@ -1469,10 +1434,13 @@ class Schema:
             cls,
             source,
             tables,
+            column_permissions=column_permissions,
             primary_keys=primary_keys,
             time_columns=time_columns,
+            timestamp_formats=_timestamp_formats(timestamp_formats),
             relationships=relationships,
             check_keys=check_keys,
+            unique_columns=unique_columns,
         )
 
     def metadata_report(self) -> MetadataReport:
@@ -1482,18 +1450,26 @@ class Schema:
         )
 
     def link_report(self) -> LinkReport:
-        """Snapshot existing directed relationships."""
-        return LinkReport(
-            tuple(
+        """Snapshot existing directed relationships.
+
+        A link of several columns writes each end's columns ``(a, b)``.
+        """
+        made = []
+        for r in self.relationships:
+            ends = r._ends()
+            sources, targets = ends or (
+                (str(r.source_column),),
+                (str(r.target_column),),
+            )
+            made.append(
                 LinkMetadata(
                     r.source_table,
-                    r.source_column,
+                    sources[0] if len(sources) == 1 else _columns_text(sources),
                     r.target_table,
-                    r.target_column,
+                    targets[0] if len(targets) == 1 else _columns_text(targets),
                 )
-                for r in self.relationships
             )
-        )
+        return LinkReport(tuple(made))
 
     def print_metadata(self) -> None:
         """Print existing schema metadata locally."""
@@ -1569,6 +1545,10 @@ class Schema:
                 if column in table.columns
             }
         for link in self.relationships:
+            # As the core marks them: a link of several columns leaves its
+            # columns' meanings alone.
+            if not isinstance(link.source_column, str):
+                continue
             source = self._tables.get(link.source_table)
             if source is not None and link.source_column in source.columns:
                 keys[link.source_table].add(link.source_column)
@@ -1703,18 +1683,6 @@ def names_a_query_cannot_say(schema: Schema) -> bool:
     )
 
 
-def _require_column(
-    tables: Mapping[str, _TableShape], table: str, column: str
-) -> str:
-    if column not in _require_table(tables, table).columns:
-        raise StructuredDataError(
-            f'table {table!r} has no column {column!r}; it has '
-            f'{sorted(tables[table].columns)}',
-            code='INVALID_REQUEST',
-        )
-    return column
-
-
 def _edits_on_the_core(schema: Any) -> bool:
     """Frame provenance or retained catalog facts select shared edit policy.
 
@@ -1740,34 +1708,64 @@ def _described_on_the_core(schema: Any) -> bool:
 
 
 def _as_key_tuple(key: Any) -> tuple[str, ...]:
-    r"""A primary key as the tuple of column names it is.
+    r"""A primary key as the tuple of column names it is: one name, or a
+    tuple of them. A list, or any other collection, names several separate
+    things, and is refused saying to write a tuple."""
+    from sdm_client._rust.codec import key_not_a_tuple
 
-    A single name, or any ordered iterable of them, including a `pd.Index`,
-    which is what `frame.columns` is and so the most natural way to name a
-    composite key from the data it came from. `pd.Index` is not a
-    `collections.abc.Sequence`, so asking that question rejected it.
-
-    A set is not one of them. A composite key's columns are in an order, and
-    a set has none, so the key it named would differ between runs.
-    """
     if key is None:
         return ()
     if isinstance(key, str):
         return (key,)
-    if isinstance(key, (bytes, Mapping, AbstractSet)) or not isinstance(
-        key, Iterable
-    ):
+    if isinstance(key, tuple) and all(isinstance(name, str) for name in key):
+        return key
+    raise key_not_a_tuple(key)
+
+
+def _timestamp_formats(
+    formats: Mapping[str, Mapping[str, str]] | None,
+) -> dict[str, dict[str, str]]:
+    """Validate public mappings and encode them as plain contract objects."""
+    if formats is None:
+        return {}
+    if not isinstance(formats, Mapping):
         raise StructuredDataError(
-            f'a primary key names a column or a sequence of them, got {key!r}',
+            'timestamp_formats must map table names to column formats',
             code='INVALID_REQUEST',
         )
-    names = list(key)
-    if not all(isinstance(name, str) for name in names):
-        raise StructuredDataError(
-            f'a primary key names a column or a sequence of them, got {key!r}',
-            code='INVALID_REQUEST',
-        )
-    return tuple(names)
+    encoded: dict[str, dict[str, str]] = {}
+    for table, columns in formats.items():
+        if not isinstance(table, str) or not isinstance(columns, Mapping):
+            raise StructuredDataError(
+                f'timestamp_formats requires a column mapping for table {table!r}',
+                code='INVALID_REQUEST',
+            )
+        encoded[table] = {}
+        for name, pattern in columns.items():
+            if (
+                not isinstance(name, str)
+                or not isinstance(pattern, str)
+                or not pattern.strip()
+            ):
+                raise StructuredDataError(
+                    f'{table}.{name} requires a column name and a nonempty timestamp format',
+                    code='INVALID_REQUEST',
+                )
+            encoded[table][name] = pattern
+    return encoded
+
+
+def _set_timestamp_formats(
+    schema: Schema, formats: Mapping[str, Mapping[str, str]] | None
+) -> None:
+    for table, columns in (formats or {}).items():
+        for name, pattern in columns.items():
+            if table not in schema.tables or name not in schema[table].columns:
+                raise StructuredDataError(
+                    f'timestamp format names unknown column {table}.{name}',
+                    code='INVALID_REQUEST',
+                )
+            schema[table][name].timestamp_format = pattern
 
 
 def _copy_table(table: _T) -> _T:
@@ -1783,7 +1781,13 @@ def _copy_table(table: _T) -> _T:
     """
     copied = type(table).__new__(type(table))
     object.__setattr__(copied, 'name', table.name)
-    for held in ('data', 'source_name', '_calculated_columns'):
+    for held in (
+        'data',
+        'source_name',
+        '_calculated_columns',
+        '_later_time_columns',
+        '_unique_columns',
+    ):
         if hasattr(table, held):
             object.__setattr__(copied, held, getattr(table, held))
     object.__setattr__(
@@ -1798,6 +1802,7 @@ def _copy_table(table: _T) -> _T:
         'time_column',
         'end_time_column',
         'duplicate_keys',
+        '_null_time_rows',
     ):
         object.__setattr__(copied, carried, getattr(table, carried, None))
     for column in copied.columns.values():
@@ -1821,6 +1826,7 @@ def _copy_column(column: Column) -> Column:
         'untyped',
         'stype_declared',
         '_stype_before_key',
+        'timestamp_format',
     ):
         object.__setattr__(made, field_name, getattr(column, field_name))
     # What the source said of it, frozen, so shared; a column
@@ -1871,380 +1877,6 @@ def _stype_of(series: pd.Series, inferred: str | None = None) -> str:
     return 'categorical' if distinct <= _MAX_CATEGORICAL_CARDINALITY else 'text'
 
 
-#: Above this share of rows being distinct, a string column's value count is
-#: bounded by the frame rather than by the column, so it says nothing about
-#: how many values the column really holds.
-_UNSATURATED = 0.5
-
-#: And below this share of the categorical limit, growth has too far to go for
-#: the frame to be what decides: two values in four rows are unsaturated by
-#: the measure above and are still nowhere near becoming sixty-five.
-_WITHIN_REACH = 0.5
-
-
-def _warn_dates_stored_as_text(table: Table) -> str | None:
-    r"""Say when the only candidate timestamp is a string, and was not used.
-
-    Inference types a string by how many distinct values it holds and never
-    reads it as a date, which is deliberate: a parser loose enough to read a
-    warehouse `DATE` column also reads part codes as dates and dies later, on
-    a value it should not have touched. The cost is that a wholly temporal
-    dataset, such as a warehouse that ordinarily returns `DATE` as `STRING`,
-    infers to a schema with no time in it. The caller learns
-    only when a temporal query is refused, or never, if the query they wrote
-    happened to be static.
-
-    So the column is still not parsed, and the declining is no longer silent.
-    Only a table that ended with no time column is worth a word; one that
-    found its timestamp does not need to hear about a date-shaped string.
-
-    The shape test is not a correctness check: the conversion below rejects
-    everything it would, and more. It is there so that the ordinary case, a
-    table whose string columns are names and descriptions, does not pay to
-    have every one of them parsed as a date.
-
-    Every remaining question is answered by running that conversion over the
-    whole column rather than sampling it or reasoning about it: whether the
-    values past the sample hold their shape, whether they are real dates, and
-    which form of the call the caller should be told to make.
-    """
-    frame = table.data
-    if table.time_column is not None or frame is None or frame.empty:
-        return None
-    for name, column in table.columns.items():
-        if column.dtype != 'string' or column.stype == 'ID':
-            continue
-        present = frame[name].dropna()
-        if not dates.looks_unambiguous(present):
-            continue
-        how = dates.conversion_that_works(present)
-        if how is None:
-            continue
-        warnings.warn(
-            f'{table.name}.{name} holds dates but is stored as text, so it is '
-            f'not the time column and no temporal query can use it. Convert '
-            f'it before inferring: '
-            f'frame[{name!r}] = pd.to_datetime(frame[{name!r}]{how}), or '
-            f'set schema[{table.name!r}][{name!r}].stype = {"timestamp"!r} '
-            f'afterwards.',
-            category=SDMWarning,
-            stacklevel=caller_stacklevel(),
-        )
-        return name
-    return None
-
-
-def _warn_table_cannot_be_linked_to(
-    tables: Mapping[str, Table],
-    dates: Mapping[str, str],
-    already_said: AbstractSet[str] = frozenset(),
-) -> None:
-    r"""Say when a table has no key and something wanted to point at it.
-
-    `_infer_primary_key` requires a key-shaped name, and rightly: uniqueness
-    alone would nominate any high-cardinality measurement. But a great many
-    real keys are domain codes such as `IATA_CODE`, `SKU`, `ISBN`, and `VIN`.
-    No suffix rule will cover them.
-
-    That is not merely a missing key. `_infer_relationships` can only point an
-    edge at a *declared* key, so a table that has none is not a candidate
-    target for anything: every relationship into it is lost, the tables are
-    dropped from the request, and the model answers from less data than it was
-    given with nothing on screen to say so.
-
-    Nominating a key here was tried and withdrawn. Uniqueness within one frame
-    does not distinguish a key from a foreign key that happens not to repeat in
-    the rows to hand. A two-row extract of `line_items` has a unique
-    `ORDER_NO`, so nominating turns a child into a parent and invents an edge
-    between two facts. Worse, a second table keyed on a name makes that name
-    ambiguous, and `_infer_relationships` then declines *every* edge using it:
-    the guess does not merely risk a wrong link, it can delete the right ones
-    from a schema whose keys the caller declared correctly.
-
-    So the caller is asked instead, and only where the question is real. A
-    keyless table no other table names loses no edges. Nor does one whose
-    candidate column is already another table's key. That column is a
-    foreign key, naming it here would make the name ambiguous, and ambiguity
-    deletes the edges that were working. A warning that talks a caller into
-    the failure it was written to prevent is worse than silence.
-
-    `already_said` names the tables the repeated-key warning has spoken about.
-    Said of one table the two contradict, with remedies that cannot both be
-    followed.
-
-    `dates` names, per table, a column already reported as a date stored as
-    text. A column cannot be both the time column and the primary key, so
-    asking for it here would contradict the other warning, and a caller who
-    followed both in order would end with neither.
-
-    How many columns could be the key and how many tables they are shared with
-    are two counts, and they do not move together: several columns can be
-    shared with one table, and one column with several. Agreeing either by the
-    other made the sentence disagree with the graph it describes.
-    """
-    named_elsewhere = _tables_naming_each_column(tables)
-    keyed_by = {
-        table.primary_key
-        for table in tables.values()
-        if isinstance(table.primary_key, str)
-    }
-
-    for name, table in tables.items():
-        if table.primary_key is not None or name in already_said:
-            continue
-        frame = table.data
-        if frame is None or frame.empty:
-            continue
-        candidates = [
-            column
-            for column, meta in table.columns.items()
-            if _could_identify_a_row(table, frame, column, meta)
-            and len(named_elsewhere.get(column, ())) > 1
-            and column not in keyed_by
-            and column != dates.get(name)
-        ]
-        if not candidates:
-            continue
-        elsewhere = {
-            other
-            for column in candidates
-            for other in named_elsewhere.get(column, ())
-            if other != name
-        }
-        warnings.warn(
-            _unlinkable_table_reads(name, candidates, len(elsewhere)),
-            category=SDMWarning,
-            stacklevel=caller_stacklevel(),
-        )
-
-
-def _tables_naming_each_column(
-    tables: Mapping[str, _TableShape],
-) -> dict[str, set[str]]:
-    r"""Which tables hold a column of each name.
-
-    A name shared by two tables is what an inferred edge is made of, so it is
-    also what every question about a missing edge is asked against.
-    """
-    named: dict[str, set[str]] = {}
-    for name, table in tables.items():
-        for column in table.columns:
-            named.setdefault(column, set()).add(name)
-    return named
-
-
-def _warn_repeats_cost_the_table_its_key(
-    tables: Mapping[str, Table],
-) -> set[str]:
-    r"""Say when a key-shaped column was declined for its repeats.
-
-    `_infer_primary_key` wants `_KEY_UNIQUENESS` of the values distinct, and
-    tolerating a little short of total uniqueness is right: one duplicated row
-    is common in an extract and still the column the caller means. But the
-    tolerance has an edge, and the behaviour either side of it is the wrong way
-    round. One duplicated row nominates the key and warns; two nominate
-    nothing, and a table with no key is not a candidate target for any edge, so
-    every relationship pointing at it disappears, with nothing said at
-    inference or at materialization. The louder outcome is the smaller
-    problem.
-
-    `_warn_table_cannot_be_linked_to` is the warning for a table nothing can
-    point at, and it cannot see this one: it asks for columns that identify a
-    row perfectly, and the column that caused the loss is by definition not
-    one of them. So it is asked about here instead, where the repeats are the
-    subject rather than the disqualification.
-
-    Only a column another table names is worth a word, on the same reasoning:
-    a key nothing points at loses no edge by being absent.
-
-    `_NEARLY_A_KEY` is what separates a key with a fault in it from an
-    ordinary foreign key, which repeats on the order of the row count rather
-    than a handful of times. A sampled extract makes an ordinary foreign key
-    nearly unique too, so a column another table is already keyed by is left
-    alone: the edge through it works, and the remedy printed here deletes it.
-
-    Returns the tables it spoke about, so the keyless-table warning does not
-    follow it with a contradicting account of the same one.
-    """
-    named_elsewhere = _tables_naming_each_column(tables)
-    keyed_by = {
-        table.primary_key
-        for table in tables.values()
-        if isinstance(table.primary_key, str)
-    }
-    spoken_for = set()
-    for name, table in tables.items():
-        if table.primary_key is not None:
-            continue
-        frame = table.data
-        if frame is None or frame.empty:
-            continue
-        for column, meta in table.columns.items():
-            if not column.lower().endswith(_KEY_SUFFIXES):
-                continue
-            if not supports_dtype('ID', meta.dtype):
-                continue
-            if column in keyed_by:
-                continue
-            if not named_elsewhere.get(column, set()) - {name}:
-                continue
-            if frame[column].nunique(dropna=True) < len(frame) * _NEARLY_A_KEY:
-                continue
-            quality = _key_quality(frame, (column,))
-            if not quality.duplicates:
-                continue
-            _warn_a_key_was_declined(
-                name,
-                column,
-                quality.duplicates,
-                len(frame),
-                quality.example,
-                f'Keep one row per {column!r}: '
-                f'frame = frame.drop_duplicates({column!r}), and infer '
-                f'again, or name a column that does identify a row with '
-                f'primary_keys={{{name!r}: ...}}.',
-            )
-            spoken_for.add(name)
-            break
-    return spoken_for
-
-
-def _warn_one_key_name_keys_several_tables(
-    tables: Mapping[str, Table],
-) -> None:
-    r"""Say when a key name is shared, so no edge can be inferred through it.
-
-    `_infer_relationships` declines every edge naming a key that more than one
-    table is keyed by, and rightly: `id` on four tables identifies a row in
-    each of them and names a parent in none, so choosing one would be a guess.
-    What was missing is that the declining was silent. Four frames infer to
-    four tables and no relationships at all, and the only thing on screen is
-    whatever unrelated notice some column happened to earn, which then reads
-    as the whole account of what inference did.
-
-    Said per shared name rather than per lost edge. A table keyed by an
-    ambiguous name can never be the target of an inferred relationship, so the
-    loss is the name's, and listing candidate edges that were never built
-    would be inventing a graph to describe.
-    """
-    keyed_by: dict[str, list[str]] = {}
-    for name, table in tables.items():
-        if isinstance(table.primary_key, str):
-            keyed_by.setdefault(table.primary_key, []).append(name)
-
-    for key, names in sorted(keyed_by.items()):
-        if len(names) < 2:
-            continue
-        shared = sorted(names)
-        warnings.warn(
-            f'{key!r} is the primary key of {_and_list(shared)}, so a column '
-            f'named {key!r} identifies a row in each of them and names a '
-            f'parent in none. No relationship is inferred through an '
-            f'ambiguous name, so nothing can point at any of those tables: '
-            f"none of them is gathered as another table's related rows, and "
-            f'a question about one of them is answered from that table alone. '
-            f'Say what the graph is: '
-            f'relationships=[Relationship(child, column, {shared[0]!r}, '
-            f'{key!r}), ...], or give each table a key of its own name, so '
-            f'that the column naming it can be matched to it.',
-            category=SDMWarning,
-            stacklevel=caller_stacklevel(),
-        )
-
-
-def _unlinkable_table_reads(
-    name: str, candidates: Sequence[str], tables_sharing: int
-) -> str:
-    r"""What to say about a table nothing can link to.
-
-    Kept apart from the search that found it, because the two are different
-    kinds of difficult. Deciding which columns could be the key is about the
-    data; saying so is about English, and the sentence has to agree with the
-    graph on two counts that move independently: how many columns could be
-    the key, and how many tables they are shared with. Several columns can be
-    shared with one table, and one column with several.
-    """
-    many, shared_by_many = len(candidates) > 1, tables_sharing > 1
-    subject, verb = ('they', 'are') if many else ('it', 'is')
-    tables = 'tables' if shared_by_many else 'table'
-    return (
-        f'{name!r} has no primary key, and nothing can link to a table '
-        f'without one: every relationship pointing at {name!r} is dropped, so '
-        f'nothing is gathered through it, and a question about another table '
-        f'reaches it only where {name!r} names that table itself. '
-        f'{_and_list(candidates)} {"identify" if many else "identifies"} '
-        f'every row of {name!r} and {verb} named by '
-        f'{"other tables" if shared_by_many else "another table"} too, which '
-        f'makes {"each of them" if many else "it"} either a key or a foreign '
-        f'key that happens not to repeat in the rows read. '
-        f'If {"one of them identifies" if many else "it identifies"} '
-        f'{name!r}, say so with primary_keys={{{name!r}: '
-        f'{repr(candidates[0]) if not many else "..."}}}; '
-        f'if {subject} instead '
-        f'{"name" if many else "names"} the rows of the {tables} {subject} '
-        f'{verb} shared with, '
-        f'{"those tables are the ones that need" if shared_by_many else "that table is the one that needs"} '
-        f'the key.'
-    )
-
-
-def _each_link_once(
-    links: Sequence[Relationship],
-) -> list[Relationship]:
-    """Deduplicate relationships while preserving their order.
-
-    The materializer already sends one edge for it, so keeping two here made
-    the two halves of the client disagree about what the graph is, and the
-    ambiguity warning read a repeat as a second way across the pair.
-    """
-    seen: set[tuple[str, str, str, str]] = set()
-    once = []
-    for link in links:
-        named = (
-            link.source_table,
-            link.source_column,
-            link.target_table,
-            link.target_column,
-        )
-        if named in seen:
-            continue
-        seen.add(named)
-        once.append(link)
-    return once
-
-
-def _warn_of_a_pair_joined_both_ways(links: Sequence[Relationship]) -> None:
-    """Say when two tables name each other, which reads as an ambiguous pair.
-
-    A parent naming one representative child is an ordinary shape and the
-    schema takes it. The sampler walks an edge in both directions, so a
-    declared reverse edge is a second way across the same pair, and every
-    aggregation between them is then refused for a foreign key it says it
-    cannot find uniquely when there is exactly one. The reverse edge is
-    what made it two.
-
-    A table pointing at itself is one link, not two: the test for a reverse
-    edge is otherwise satisfied by the edge itself.
-    """
-    pairs = {(link.source_table, link.target_table) for link in links}
-    said = set()
-    for source, target in sorted(pairs):
-        if source == target:
-            continue
-        if (target, source) not in pairs or (target, source) in said:
-            continue
-        said.add((source, target))
-        warnings.warn(
-            f'{source!r} and {target!r} name each other, and a relationship is '
-            f'crossed in both directions, so this is two ways over one pair and '
-            f'an aggregation between them is refused for not having a single '
-            f'one. Declare whichever of the two a question is about and leave '
-            f'the other out.',
-            category=SDMWarning,
-            stacklevel=caller_stacklevel(),
-        )
-
-
 class _Links(list):
     _schema: Schema
 
@@ -2259,17 +1891,11 @@ class _Links(list):
         object.__setattr__(self, '_schema', schema)
 
     def _resettle(self, links: list[Relationship]) -> None:
-        if _edits_on_the_core(self._schema):
-            # A core-built schema: the core checks and makes the edit, and
-            # its answer is stored in this list.
-            from sdm_client._rust import edits
+        # The core checks and makes the edit, and its answer is stored in
+        # this list.
+        from sdm_client._rust import edits
 
-            if edits.relationships(self._schema, links, into=self):
-                return
-        settled = self._schema._settle(links)
-        super().clear()
-        super().extend(settled)
-        self._schema._mark_key_columns()
+        edits.relationships(self._schema, links, into=self)
 
     def remove(self, link: Any) -> None:
         kept = list(self)
@@ -2325,117 +1951,6 @@ class _Links(list):
         return (list, (list(self),))
 
 
-def _warn_two_ways_to_reach_one_table(
-    tables: Mapping[str, _TableShape], links: Sequence[Relationship]
-) -> None:
-    r"""Say when one table reaches another by more than one column.
-
-    Both are real relationships and keeping both is right: a sales line names
-    the customer it was sold to and the one it ships to, and they are
-    different facts. But an aggregation across a pair of tables has to be
-    resolved to one column, and a query that crosses an ambiguous pair is
-    refused when it is asked, which reads as a problem with the
-    query rather than with the graph it was written against.
-
-    Said here so that it is read where the cause is. Nothing is dropped: which
-    of them a question means is the caller's to decide, and choosing for them
-    is choosing what their model sees.
-    """
-    ways: dict[tuple[str, str], list[str]] = {}
-    for link in links:
-        pair = (link.source_table, link.target_table)
-        columns = ways.setdefault(pair, [])
-        if link.source_column not in columns:
-            columns.append(link.source_column)
-
-    _warn_of_a_pair_joined_both_ways(links)
-    for (source, target), columns in sorted(ways.items()):
-        if len(columns) < 2:
-            continue
-        kept, *rest = sorted(columns)
-        warnings.warn(
-            f'{source!r} reaches {target!r} through {_and_list(sorted(columns))}'
-            f', and an aggregation across the two tables has to be resolved to '
-            f'one of them, so a query that crosses this pair is refused until '
-            f'it is. They are all kept because they are all real, and which '
-            f'one a question means is not something this can decide. To keep '
-            f'{kept!r}, drop the others: schema.relationships = [link for '
-            f'link in schema.relationships if not (link.source_table == '
-            f'{source!r} and link.target_table == {target!r} and '
-            f'link.source_column in {sorted(rest)!r})].',
-            category=SDMWarning,
-            stacklevel=caller_stacklevel(),
-        )
-
-
-def _could_identify_a_row(
-    table: Table, frame: pd.DataFrame, column: str, meta: Column
-) -> bool:
-    if column == table.time_column:
-        return False
-    if meta.dtype != 'string' and not meta.dtype.startswith('int'):
-        return False
-    if frame[column].isna().any():
-        return False
-    return _key_quality(frame, (column,)).duplicates == 0
-
-
-def _and_list(names: Sequence[str]) -> str:
-    quoted = [repr(name) for name in names]
-    if len(quoted) < 3:
-        return ' and '.join(quoted)
-    return f'{", ".join(quoted[:-1])} and {quoted[-1]}'
-
-
-def _require_joinable(
-    tables: Mapping[str, _TableShape], link: Relationship
-) -> None:
-    r"""A relationship has to be one the engine can actually build.
-
-    An edge joins a foreign key to the *primary key* of the table it points at.
-    That is the only shape the graph has, so a link naming some other
-    column is not narrower, it is different: the language would resolve one
-    graph while the engine built another. And the two columns have to hold
-    comparable values, or the join matches nothing.
-    """
-    target = tables[link.target_table]
-    key = target.primary_key
-    keys = _as_key_tuple(key)
-    if len(keys) > 1:
-        raise StructuredDataError(
-            f'{link} points at {link.target_table!r}, whose primary key is '
-            f'{list(keys)}. An edge joins one column to one key, so a table '
-            f'with a composite key cannot be the target of a relationship',
-            code='INVALID_REQUEST',
-        )
-    if link.target_column not in keys:
-        named = f'{key!r}' if key is not None else 'no primary key'
-        raise StructuredDataError(
-            f'{link} does not join to a primary key: table '
-            f'{link.target_table!r} has {named}. A relationship points at the '
-            f'key that identifies a row, so set that key first if it is not '
-            f'the one inference found',
-            code='INVALID_REQUEST',
-        )
-    source_dtype = tables[link.source_table][link.source_column].dtype
-    target_dtype = target[link.target_column].dtype
-    if _join_family(source_dtype) != _join_family(target_dtype):
-        raise StructuredDataError(
-            f'{link} joins {source_dtype!r} to {target_dtype!r}, which cannot '
-            f'match. Give both columns the same kind of value',
-            code='INVALID_REQUEST',
-        )
-
-
-def _join_family(dtype: str) -> str:
-    r"""What has to agree across a join: a number matches a number."""
-    if dtype.startswith(('int', 'float')):
-        return 'number'
-    if dtype.startswith('timestamp'):
-        return 'timestamp'
-    return dtype
-
-
 def supports_dtype(stype: str, dtype: str) -> bool:
     r"""Check known semantic/storage pairs against the shared Rust type policy.
 
@@ -2472,88 +1987,6 @@ class _KeyQuality(NamedTuple):
     example: Any
 
 
-def _the_key_of(table: str, names: Sequence[str]) -> str:
-    """How to name a key in a message, for one column or several.
-
-    Joining the parts with a dot rendered `['a', 'b']` of table `t` as
-    `t.a.b`, which reads as one column named `a.b`.
-    """
-    if len(names) == 1:
-        return f'{table}.{names[0]}'
-    return f'the primary key of {table!r}, {_and_list(list(names))},'
-
-
-_NAME_ANOTHER_KEY = (
-    ' Name a different primary key if this column is a foreign key rather '
-    'than an identifier.'
-)
-
-
-def _too_many_repeats(duplicates: int, rows: int) -> bool:
-    r"""Whether a stated key repeats more than inference would tolerate."""
-    return duplicates > rows * (1 - _KEY_UNIQUENESS)
-
-
-def _not_unique_enough(
-    table: str, names: Sequence[str], duplicates: int, rows: int, example: Any
-) -> str:
-    return (
-        f'{_the_key_of(table, names)} is not unique enough to identify a '
-        f'row: {duplicates:,} of {rows:,} rows repeat a value already used, '
-        f'e.g. {example!r}'
-    )
-
-
-def _a_key_missing_values(
-    table: str, names: Sequence[str], nulls: int, empty: Sequence[str] | None
-) -> str:
-    r"""Why a stated key with a null in it is refused.
-
-    ``empty`` names the columns holding the nulls, or is ``None`` where only
-    the rows missing some part of a composite key were counted.
-    """
-    where = f', in {_and_list(empty)},' if empty else ' in part of it,'
-    several = empty is None or len(empty) > 1
-    return (
-        f'{_the_key_of(table, names)} has {nulls:,} row(s) with no value'
-        f'{where} so those rows cannot be identified; fill or drop them '
-        f'before using {"them" if several else "it"} as a primary key'
-    )
-
-
-def _warn_a_key_repeats(
-    table: str, names: Sequence[str], duplicates: int, example: Any, remedy: str
-) -> None:
-    warnings.warn(
-        f'{table}.{".".join(names)} identifies a row {duplicates:,} time(s) '
-        f'it has already been used, e.g. {example!r}. Those rows are '
-        f'indistinguishable to the model.{remedy}',
-        category=SDMWarning,
-        stacklevel=caller_stacklevel(),
-    )
-
-
-def _warn_a_key_was_declined(
-    table: str,
-    column: str,
-    duplicates: int,
-    rows: int,
-    example: Any,
-    remedy: str,
-) -> None:
-    warnings.warn(
-        f'{table}.{column} is named like a key and another table names it '
-        f'too, but {duplicates:,} of {rows:,} rows repeat a value already '
-        f'used, e.g. {example!r}, so it does not identify a row and '
-        f'{table!r} gets no primary key. Nothing can link to a table without '
-        f'one: every relationship pointing at {table!r} is dropped, so '
-        f'nothing is gathered through it, and a question about another table '
-        f'reaches it only where {table!r} names that table itself. {remedy}',
-        category=SDMWarning,
-        stacklevel=caller_stacklevel(),
-    )
-
-
 def _key_quality(frame: pd.DataFrame, names: Sequence[str]) -> _KeyQuality:
     columns = list(names)
     if any(name not in frame.columns for name in columns):
@@ -2577,27 +2010,9 @@ def _key_quality(frame: pd.DataFrame, names: Sequence[str]) -> _KeyQuality:
     return _KeyQuality(duplicates, nulls, example)
 
 
-def say_a_composite_key_is_dropped(name: str, key: Sequence[str]) -> None:
-    r"""Say that table ``name``'s composite ``key`` is not one a query can
-    name, so the query is resolved as though it had none: one place, for
-    the language's schema definition and the core's query schema alike."""
-    warnings.warn(
-        f'table {name!r} has the composite primary key '
-        f'{list(key)}, and a predictive query can only name a single '
-        f'key column, so this query is resolved against {name!r} as '
-        f'though it had no key. The request still carries the '
-        f'composite key; only the query does not see it. Name a '
-        f'single column as the primary key if the query needs to '
-        f'identify a row of {name!r}.',
-        category=SDMWarning,
-        stacklevel=caller_stacklevel(),
-    )
-
-
-#: The data types and meanings the contract's ``QuerySchema`` names, as it
-#: spells them (``sdm_contract::ops::Dtype`` and ``Stype``, the language's
-#: own): a column of another is not one a query can name, and is left out
-#: of the query's schema, as the language's own schema leaves it out.
+#: The data types and meanings the contract names, as it spells them
+#: (``sdm_contract::ops::Dtype`` and ``Stype``, the language's own):
+#: :func:`supports_dtype` checks only a pair of these.
 DTYPES = frozenset(
     {
         'bool',
@@ -2636,54 +2051,62 @@ STYPES = frozenset(
 
 
 def links_of(schema: Schema) -> list[list[dict[str, str]]]:
-    r"""``schema``'s relationships as the contract writes links, each
-    ``[foreign key, referenced key]``."""
+    r"""``schema``'s relationships of one column a side as the contract
+    writes links, each ``[foreign key, referenced key]``. A link of several
+    columns is held in the schema's inference."""
     return [
         [
             {'table': link.source_table, 'column': link.source_column},
-            {'table': link.target_table, 'column': link.target_column},
+            {'table': link.target_table, 'column': str(link.target_column)},
         ]
         for link in schema.relationships
+        if isinstance(link.source_column, str)
     ]
 
 
-def query_schema(schema: Schema) -> dict[str, Any]:
-    r"""``schema`` as the contract's ``QuerySchema``, as the language's own
-    schema reads it, written with no object of the old PQL package (rule 11), the one translation:func:`to_schema_definition` builds the
-    language's objects from: each column of a
-    data type and meaning a query can name, by the language's names; a
-    single-column key, a composite one said and dropped
-    (func:`say_a_composite_key_is_dropped`); each link
-    a group of its two ends, in order of table and column."""
-    tables = []
-    for name, table in schema.tables.items():
-        columns = []
-        for column in table.columns.values():
-            dtype = language_dtype(column.dtype)
-            stype = str(column.stype)
-            if dtype not in DTYPES or stype not in STYPES:
-                continue
-            columns.append(
-                {'name': column.name, 'dtype': dtype, 'stype': stype}
-            )
-        key = table.primary_key
-        if key is not None and not isinstance(key, str):
-            say_a_composite_key_is_dropped(name, key)
-        tables.append(
-            {
-                'name': name,
-                'columns': columns,
-                # An empty name is none, as the language's table reads it.
-                'primary_key': key if isinstance(key, str) and key else None,
-                'time_column': table.time_column or None,
-                'end_time_column': getattr(table, 'end_time_column', None),
-            }
+def relationships_of(described: Mapping[str, Any]) -> list[Relationship]:
+    r"""The relationships of a schema the core described: its links of one
+    column a side, then those of several columns, each as its column pairs
+    in the target key's order."""
+    inference = described.get('inference') or {}
+    return [
+        _relationship_of(refs)
+        for refs in (
+            *described.get('links', ()),
+            *inference.get('composite_links', ()),
         )
-    links = [
-        sorted(link, key=lambda end: (end['table'], end['column']))
-        for link in links_of(schema)
     ]
-    return {'tables': tables, 'links': links}
+
+
+def _relationship_of(refs: Sequence[Mapping[str, Any]]) -> Relationship:
+    r"""A link the core writes as references, ``2n`` of them: the source's
+    columns, then the target's, pair by pair. One pair is a link of one
+    column."""
+    half = len(refs) // 2
+    return Relationship(
+        refs[0]['table'],
+        {
+            source['column']: target['column']
+            for source, target in zip(refs[:half], refs[half:], strict=True)
+        },
+        refs[half]['table'],
+    )
+
+
+def _columns_text(columns: Iterable[str]) -> str:
+    r"""A key of several columns as a person reads it: ``(a, b)``."""
+    return '(' + ', '.join(columns) + ')'
+
+
+def composite_links_of(schema: Schema) -> list[list[dict[str, str]]]:
+    r"""``schema``'s links between keys of several columns, as the contract
+    writes them: the foreign key's columns, then the referenced key's
+    (``composite-keys.md``). Held privately, never among its
+    ``relationships``."""
+    state = getattr(schema, '_inference', None) or {}
+    return [
+        [dict(end) for end in link] for link in state.get('composite_links', ())
+    ]
 
 
 def language_dtype(dtype: str) -> str:

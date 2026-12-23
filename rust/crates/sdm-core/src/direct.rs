@@ -241,6 +241,7 @@ pub(crate) fn prepare(
         table,
         &input.flags,
         &arriving,
+        &scoring.batches,
         crate::edit::supports,
     )?;
     let task = input
@@ -309,6 +310,39 @@ pub(crate) fn check_preparation(
 ) -> Result<OperationResult, CoreError> {
     use sdm_contract::direct::schema::PreparationObservation as P;
     match input {
+        P::InputColumns { tables, policy } => {
+            sdm_schema::inputs::check_tables(&policy, tables.keys().map(String::as_str))?;
+            let mut roles = sdm_schema::inputs::roles(&policy);
+            let mut excluded = BTreeMap::new();
+            for (name, columns) in &tables {
+                let removed = sdm_schema::inputs::exclusions(
+                    &policy,
+                    name,
+                    name,
+                    columns.iter().map(String::as_str),
+                    |w| asker.warn(w),
+                )?;
+                if let Some(blocked) = &removed {
+                    sdm_schema::inputs::record_exclusions(&mut roles, name, blocked);
+                } else {
+                    roles.remove(name);
+                }
+                if removed.as_ref().is_none_or(|values| !values.is_empty()) {
+                    excluded.insert(name, removed);
+                }
+            }
+            if !tables.is_empty()
+                && excluded.values().filter(|v| v.is_none()).count() == tables.len()
+            {
+                return Err(crate::describe::all_excluded(tables.keys()));
+            }
+            #[derive(serde::Serialize)]
+            struct Projection<'a> {
+                excluded: BTreeMap<&'a String, Option<std::collections::BTreeSet<String>>>,
+                roles: sdm_contract::ops::InputRoles,
+            }
+            return value(asker, &Projection { excluded, roles });
+        }
         P::TabularMeaning {
             inferred,
             different,
@@ -521,7 +555,10 @@ fn consistent(held: &HeldSchema) -> Result<sdm_schema::held::Read, CoreError> {
     let read = schema(held)?;
     for table in &read.description.tables {
         for column in &table.columns {
-            if !crate::edit::supports(column.stype, column.dtype) {
+            if !crate::edit::supports(column.stype, column.dtype)
+                && !(column.stype == sdm_contract::ops::Stype::Timestamp
+                    && column.timestamp_format.is_some())
+            {
                 return Err(CoreError::new(
                     Sentence::MeaningNotCarried,
                     "the schema's meaning contradicts its storage",
@@ -1051,9 +1088,14 @@ pub(crate) fn assemble_frame_schema(
         choices,
         &input.primary_keys,
         &input.time_columns,
+        &input.unique_columns,
         input.relationships.as_deref(),
     )?;
-    for name in input.primary_keys.keys() {
+    for (name, key) in &input.primary_keys {
+        // A table given no key has none to count.
+        if matches!(key, sdm_contract::ops::Given::Value(None)) {
+            continue;
+        }
         let table = assembled
             .description
             .tables
@@ -1069,6 +1111,13 @@ pub(crate) fn assemble_frame_schema(
         }
     }
     for warning in assembled.warnings {
+        asker.warn(warning);
+    }
+    for warning in sdm_schema::frame_advice::advice(
+        &assembled.description,
+        &input.observed,
+        input.relationships.is_some(),
+    ) {
         asker.warn(warning);
     }
     let held = read.hold(&assembled.description);

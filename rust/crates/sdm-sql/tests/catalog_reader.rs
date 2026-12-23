@@ -210,9 +210,24 @@ fn duckdb_s_catalog_and_a_host_s_read_to_the_same_answer() {
         strings(&[Some("primary"), Some("unique"), Some("check")]),
         lists("item", members),
     ];
+    // A host's own Source says nothing about enforcement in this answer
+    // form, so its keys are read as not enforced and checked for repeats
+    // (`composite-key-fixes.md`).
+    let CatalogAnswer::Keys(enforced) = expected else {
+        unreachable!()
+    };
+    let unenforced = CatalogAnswer::Keys(
+        enforced
+            .into_iter()
+            .map(|key| CatalogKey {
+                enforced: false,
+                ..key
+            })
+            .collect(),
+    );
     assert_eq!(
         read(&keys, &host(), &answer(&keys, &host(), neutral)),
-        expected
+        unenforced
     );
 
     let foreign = describe(DescribePart::ForeignKeys);

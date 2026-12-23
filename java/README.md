@@ -36,6 +36,35 @@ The explicit `ColumnExplanations(payload)` constructor also runs that Rust analy
 
 This pre-2.0 API change replaces the earlier direct gradient accessor: use `result.explanations().gradients()` where previous snapshots used `result.explanations()`.
 
+## Check PQL before choosing IDs
+
+Given an existing schema, validate relational PQL without reading rows or calling a model.
+
+```java
+var result = PredictiveQuery.parse(
+    "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH (customers.gender, sales.promotion_id)"
+).validate(schema);
+if (result.valid()) {
+  for (var column : result.entity().columns()) {
+    System.out.println(column.table() + "." + column.name());
+  }
+  System.out.println(result.target().operation());
+} else {
+  System.out.println(result.errors());
+}
+```
+
+Use the returned column order for scoring IDs. The example groups by gender and promotion.
+An aggregation's `condition()` filters its input rows. A comparison like `COUNT(...) > 0`
+has operation `>` and two `arguments()`, the count and the threshold.
+Use `resolvedText()` for explicit paths and the aggregation's `timeColumn()` for its date.
+The result also exposes `entity().ids()`, `assuming()`, `forecastSteps()` and `topK()`.
+Optional clauses are null when omitted. A single prediction has one forecast step.
+Rejected queries return errors without query details. Technical failures throw exceptions.
+The client logs warnings through SLF4J.
+See [query validation](../docs/reference/queries.md#inspect-a-query-before-choosing-ids)
+for key ordering, literal values and what still needs to be checked at prediction time.
+
 ## Inspect request data
 
 `request.context()` and `request.predict()` return a `RequestSplit` for either model.
@@ -75,9 +104,22 @@ File readers require the caller-provided DuckDB JDBC driver; its S3 extensions d
 S3 reads accept native credential-chain profiles or explicit temporary credentials through `ReadOptions`.
 The tested refreshed AWS CLI login profile is not understood by DuckDB's native profile provider; export temporary credentials in the caller's environment or supply them explicitly.
 No subprocess or AWS CLI dependency is added to the library.
-CSV uses standard pandas missing-value tokens, keeps dates as strings, and preserves wide integers exactly instead of rounding them through floating point.
-`ReadOptions.csvTypes(Map.of("id", ReadOptions.CsvType.STRING))` overrides selected CSV types using a fixed enum; arbitrary SQL options are not accepted.
-Mixed fractional and integers above the exact float range remain strings, an intentional precision improvement over implicit float conversion.
+CSV keeps padded codes such as `007` and dates as text. Empty fields are missing.
+Other strings, including `NA`, remain literal unless a named column uses them as missing markers.
+For example, keep `NA` in `country` while allowing a missing amount.
+
+```java
+ReadOptions options = ReadOptions.builder()
+    .csvTypes(Map.of("customer_id", ReadOptions.CsvType.STRING))
+    .csvMissingValues(Map.of("amount", Set.of("NA", "NULL")))
+    .build();
+```
+
+Use the same text type for linked IDs even in files with no padding. If a
+previous export lost the zeros, reload the original data.
+CSV keeps wide integers exact. If a column mixes fractional values with integers
+that would lose precision in a double, it stays text.
+
 CSV names include `.csv` and `.txt`; Parquet includes `.parquet`, `.parq`, `.pq` and directories.
 CSV gzip/zstd compression is decoded by DuckDB; bzip2/xz and single-file ZIP/TAR archives use streaming decompression into private temporary data files.
 Temporary files are removed on success or failure; archive entry paths are never extracted.
@@ -112,6 +154,13 @@ A failed `FittedModel.close()` can be retried; close fitted objects before closi
 For single-table PQL, use `Schema.fromData(Map.of("data", table))`, then the existing `PredictiveQuery.parse(...).materialize(schema, options)` workflow.
 Warehouse-backed schemas continue to use the Relational path.
 Rust owns selection, validation and encoding in both paths; Java owns snapshots, HTTP and presentation.
+
+Choose context independently with `MaterializeOptions.builder().indices(95L, 80L, 12L)`
+`.contextIndices(76L, 77L, 80L, 82L, 83L).build()`; `contextIndices(List<?>)` is also available.
+The allowed entities are selected before normal sampling. They still need usable labels and
+must pass the query's filters. Static targets exclude every scored entity across all batches;
+windowed queries can retain an entity's earlier labelled history. An empty usable selection
+raises an error. Omitting the option keeps the default context selection in both models.
 
 ## In-memory Relational
 
@@ -148,7 +197,7 @@ If a later model call fails, `exception.answered(allocator)` returns any complet
 |---|---|
 | Group | `com.nvidia` |
 | Artifact | `structured-data-models-client` |
-| Version | the client's (`2.0.0`); not released |
+| Version | the client's (`2.1.0rc1`); not released |
 | Java package | `com.nvidia.sdm` |
 | Bytecode | Java 17, tested on JDK 17 and 21 |
 | Natives in the JAR | Linux x86_64 and aarch64 (glibc 2.17 or later), macOS arm64 and x86_64, Windows x86_64 |
@@ -220,9 +269,11 @@ The API mirrors Python's with Java names and plain data:
 | Python | Java |
 |---|---|
 | `DuckDBSource(connection)`, `SQLiteSource`, `PostgresSource(connection, schema=)`, `DatabricksSource(connection, catalog=, schema=)` | `DuckDbSource.of(connection)`, `SqliteSource.of`, `PostgresSource.of(connection[, schema])`, `DatabricksSource.of(connection[, catalog, schema])`, each over a `java.sql.Connection` the caller keeps open |
-| `Schema.from_source(source, tables, primary_keys=, time_columns=, relationships=, check_keys=)` | `Schema.fromSource(source[, FromSourceOptions])` |
-| `schema[t].primary_key = k`, `.time_column = c`, `schema[t][c].stype = s`, `del schema[t][c]`, `schema.relationships = [...]` | `withPrimaryKey`, `withoutPrimaryKey`, `withTimeColumn`, `withoutTimeColumn`, `withStype`, `withoutColumn`, `withRelationships`, `withRelationship`: each a new schema, checked and made by the core; a schema never changes, so `snapshot()` is the schema itself |
+| `Schema.from_source(source, tables, primary_keys=, unique_columns=, time_columns=, relationships=, check_keys=)` | `Schema.fromSource(source[, FromSourceOptions])` |
+| `schema[t].primary_key = k`, `schema.with_unique_columns(t, [...])`, `.time_column = c`, `schema[t][c].stype = s`, `del schema[t][c]`, `schema.relationships = [...]` | `withPrimaryKey`, `withoutPrimaryKey`, `withUniqueColumns`, `withTimeColumn`, `withoutTimeColumn`, `withStype`, `withoutColumn`, `withRelationships`, `withRelationship`: each a new schema, checked and made by the core; a schema never changes, so `snapshot()` is the schema itself |
 | `schema.tables`, `schema[t]`, `check_consistent()` | `tables()`, `table(name)`, `relationships()`, `checkConsistent()`; `Table` and `Column` |
+| `Relationship(t, c, t2, c2)`, and for several columns `Relationship(t, {c: c2, ...}, t2)` | `new Relationship(t, c, t2, c2)`, and `Relationship.of(t, Map.of(c, c2, ...), t2)`; `columns()` holds the pairs, equal in any order |
+| `query.accuracy_report(client, model=, held_back=100, random_seed=42, anchor_time=None, **options)` | `query.accuracyReport(client, schema, AccuracyOptions.builder(model).heldBack(100).randomSeed(42).anchorTime(...).materialize(MaterializeOptions))`, an `AccuracyReport` of `score`, `metric`, `heldBack`, `anchorTime`, `modelCalls` and `rows` |
 | `PredictiveQuery(text, schema).materialize(indices=, anchor_time=, **options)` | `PredictiveQuery.parse(text).materialize(schema, MaterializeOptions)`; an option is a name and a plain value (`option("num_neighbors", List.of(8, 8))`), as a keyword argument |
 | `Request.context`, `predict` and their instance/related tables | `context()`, `predict()` return `RequestSplit`: `read(allocator)`, `relatedTables()`, `readRelated(name, allocator)` |
 | `Request.context_rows`, `predict_rows`, `payloads`, ... | `Request.contextRows()`, `predictRows()`, `payloads()`, `nothingToScore()`, `entityTable()`, ... |

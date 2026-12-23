@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{Dtype, HeldColumn, HeldSchema, HeldTable, SourceFacts, Stype};
-use sdm_contract::{ColumnType, ErrorCode, Scalar};
+use sdm_contract::{ColumnType, ErrorCode, Scalar, Sentence};
 use sdm_schema::held;
 
 fn facts(dtype: Dtype, received: ColumnType) -> SourceFacts {
@@ -39,6 +39,7 @@ fn schema() -> HeldSchema {
                     name: "user_id".into(),
                     dtype: Some("int64".into()),
                     stype: Stype::Id,
+                    timestamp_format: None,
                     stype_before_key: Some(Stype::Numerical),
                     source: Some(facts(Dtype::Int, ColumnType::Int64)),
                 },
@@ -46,14 +47,18 @@ fn schema() -> HeldSchema {
                     name: "seen".into(),
                     dtype: Some("timestamp[us]".into()),
                     stype: Stype::Timestamp,
+                    timestamp_format: None,
                     stype_before_key: None,
                     source: None,
                 },
             ],
             primary_key: vec!["user_id".into()],
             time_column: Some("seen".into()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             duplicate_keys: Some(Scalar::UInt64(3)),
+            null_time_rows: None,
         }],
         links: vec![],
     }
@@ -82,6 +87,25 @@ fn facts_held_are_read_as_handed_and_written_back_whole() {
     assert_eq!(
         held::held(&read.description, &read.unfacted, &read.retyped),
         schema()
+    );
+}
+
+/// A table's count of rows with no date is read as held and written back.
+///
+/// Assumptions:
+/// - [`schema`] whose users hold 2 rows with no `seen`.
+#[test]
+fn a_count_of_rows_with_no_date_is_read_as_held_and_written_back() {
+    let mut given = schema();
+    given.tables[0].null_time_rows = Some(Scalar::UInt64(2));
+    let read = held::read(given.clone(), &BTreeMap::new(), true).unwrap();
+    assert_eq!(
+        read.description.tables[0].null_time_rows,
+        Some(Scalar::UInt64(2))
+    );
+    assert_eq!(
+        held::held(&read.description, &read.unfacted, &read.retyped),
+        given
     );
 }
 
@@ -259,4 +283,56 @@ fn frame_float_width_preserves_original_source_facts_and_unfacted_columns() {
         );
         assert_eq!(answer.tables[0].columns[0].source, original_source);
     }
+}
+
+#[test]
+fn explicit_boolean_integer_flags_keep_their_reading_and_original_storage() {
+    let mut given = schema();
+    given.tables[0].columns[0].dtype = Some("bool".into());
+    let read = held::read(given, &BTreeMap::new(), true).unwrap();
+    let source = read.by_the_source();
+    assert_eq!(source.tables[0].columns[0].dtype, Dtype::Bool);
+    assert_eq!(source.tables[0].columns[0].received, ColumnType::Int64);
+    assert!(held::type_matches("bool", Dtype::Int));
+    assert!(!held::type_matches("bool", Dtype::Float));
+    assert!(!held::type_matches("bool", Dtype::String));
+    let saved = read.hold(&read.description);
+    assert_eq!(
+        saved.tables[0].columns[0].source.as_ref().unwrap().dtype,
+        Dtype::Int
+    );
+    assert_eq!(saved.tables[0].columns[0].dtype.as_deref(), Some("bool"));
+}
+
+/// A time read through links, held as a path, is refused when read: `ON`
+/// names such a date in the query now.
+///
+/// Assumptions:
+/// - `seen.at` names no column of users.
+#[test]
+fn a_time_column_held_as_a_path_is_refused() {
+    let mut held_schema = schema();
+    held_schema.tables[0].time_column = Some("seen.at".into());
+    let error = held::read(held_schema, &BTreeMap::new(), true).unwrap_err();
+    assert_eq!(
+        (error.code, error.sentence),
+        (ErrorCode::InvalidRequest, Sentence::NoColumn)
+    );
+}
+
+/// A table's unique columns, held, are read into the schema and written
+/// back whole.
+///
+/// Assumptions:
+/// - Users hold `seen`, which is not their key.
+#[test]
+fn unique_columns_held_are_read_and_written_back() {
+    let mut held_schema = schema();
+    held_schema.tables[0].unique_columns = vec!["seen".into()];
+    let read = held::read(held_schema.clone(), &BTreeMap::new(), true).unwrap();
+    assert_eq!(read.description.tables[0].unique_columns, ["seen"]);
+    assert_eq!(
+        held::held(&read.description, &read.unfacted, &read.retyped),
+        held_schema
+    );
 }

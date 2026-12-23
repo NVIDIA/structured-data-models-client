@@ -133,6 +133,12 @@ ADVICE: dict[str, Callable[..., str]] = {
     'choose_statistic': lambda: 'materialize(..., prediction_statistic=...)',
     'clear_time_column': lambda table: f'time_columns={{{table!r}: None}}',
     'context_samples': lambda most: f'num_context_samples={most}',
+    'declare_relationship': lambda table, key: (
+        f'relationships=[Relationship(child, column, {table!r}, {key!r}), ...]'
+    ),
+    'drop_duplicates': lambda column: (
+        f'frame = frame.drop_duplicates({column!r})'
+    ),
     'empty_request': lambda: 'Request(predict=<no rows>)',
     'give_a_hop': lambda: 'num_neighbors=[8, 8]',
     'keep_one_link': lambda source, target, others: (
@@ -150,6 +156,7 @@ ADVICE: dict[str, Callable[..., str]] = {
     'nothing': lambda: 'None',
     'optimize_indices': lambda: 'KumoRelational(graph, optimize=True)',
     'predict_call': lambda: 'predict()',
+    'raise_max_groups': lambda groups: f'materialize(..., max_groups={groups})',
     'raise_most_parts': lambda: 'raise sdm_client.decompose.MOST_PARTS',
     'semantic_model': lambda name: f'source.semantic_model({name!r})',
     'set_primary_key': lambda table, column: (
@@ -628,6 +635,15 @@ def error_from_core(
         cls = StructuredDataError
     sentence = error['sentence']
     said = _said(sentence, fields)
+    if (
+        sentence == 'direct_scored'
+        and fields.get('stype') == 'numerical'
+        and fields.get('arriving') == 'string'
+    ):
+        said += (
+            ' Review the scoring column with NumericConversion before '
+            'converting it.'
+        )
     part = error.get('part')
     if part is not None:
         # The part of a question asked in parts it happened in, the core's
@@ -660,6 +676,7 @@ def error_from_core(
         cls = StructuredDataError
     made = _instance(cls, said, code, details)
     made._sentence = sentence
+    made.reason = error.get('refusal_reason')
     return made
 
 
@@ -785,9 +802,10 @@ def _opening(template: str, fields: dict[str, Any]) -> str:
         return DEFECT.format(sentence=template)
 
 
-#: Native direct advice is presented without a diagnostic code in the public
-#: constructor, as the old client wrote it. Kept to its direct sentences;
-#: warehouse and other core warnings retain their existing presentation.
+#: Native direct advice, and the advice a schema of frames is given as it is
+#: assembled, is presented without a diagnostic code, as the old client
+#: wrote it. Warehouse and other core warnings retain their existing
+#: presentation.
 _NATIVE_DIRECT = frozenset(
     {
         'direct_native_missing_key',
@@ -802,6 +820,12 @@ _NATIVE_DIRECT = frozenset(
         'direct_native_constant_class',
         'direct_native_constant_regression',
         'direct_overlap',
+        'key_declined_frame',
+        'table_unlinkable',
+        'table_unlinkable_columns',
+        'table_unlinkable_shared',
+        'table_unlinkable_columns_shared',
+        'key_name_shared',
     }
 )
 

@@ -64,7 +64,6 @@ REFUSALS = {
     'context.empty-static-all-scored': 'UNSUPPORTED_REQUEST',
     'context.constant-multiclass': 'UNSUPPORTED_REQUEST',
     'context.constant-binary': 'UNSUPPORTED_REQUEST',
-    'context.eleven-classes': 'UNSUPPORTED_REQUEST',
     'context.no-such-entity': 'INVALID_REQUEST',
     'prepare.regression.model-tabular': 'UNSUPPORTED_REQUEST',
     'prepare.regression.model-unknown': 'UNKNOWN_MODEL',
@@ -91,6 +90,12 @@ VALID_NUMERIC_TEXT = {
 def test_public_prediction_obeys_scripted_values_and_input_contract(
     spec, monkeypatch
 ):
+    """Each scripted answer is the result or refusal its case says, its
+    metadata the endpoint's, with what it says of its query beside.
+
+    Assumptions:
+    - Every case predicts for `users.user_id`.
+    """
     calls = []
     answer = R.answer
 
@@ -124,6 +129,8 @@ def test_public_prediction_obeys_scripted_values_and_input_contract(
     assert got['outcome'] == 'result', (name, got)
     assert calls and got['model'] == 'kumo-relational'
     assert got['metadata'] == {'served_by': 'scripted', 'took_ms': 12}
+    # Beside the endpoint's metadata, the result says what its query was.
+    assert got['query']['entity'] == 'users.user_id'
     requested = spec['materialize']['indices']
     rows = [[_decode(c) for c in row] for row in got.get('rows', [])]
     if rows:
@@ -138,6 +145,9 @@ def test_public_prediction_obeys_scripted_values_and_input_contract(
     instance_table = call['predict']['instance_table']
     instance_at = instance_table['columns'].index('instance_id')
     classes = call['task'].get('target', {}).get('classes', [])
+    if name in ('context.ten-classes', 'context.eleven-classes'):
+        count = 10 if name == 'context.ten-classes' else 11
+        assert set(classes) == {f'c{i}' for i in range(count)}
     import pandas as pd
 
     is_binary = call['task']['kind'] == 'binary_classification'

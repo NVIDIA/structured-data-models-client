@@ -25,7 +25,94 @@
 use jiff::fmt::strtime;
 
 use super::text_shapes::{Lead, Shape, Zone, shape};
-use super::{Civil, Instant};
+use super::{Civil, Instant, Zones};
+
+/// Parse a caller-declared calendar pattern, preserving an explicit UTC offset.
+pub fn formatted(value: &str, format: &str, zones: &dyn Zones) -> Option<i64> {
+    formatted_instant(value, format, zones).and_then(|at| i64::try_from(at.nanos()).ok())
+}
+
+/// [`formatted`]'s instant, a date past what nanoseconds hold included.
+pub fn formatted_instant(value: &str, format: &str, zones: &dyn Zones) -> Option<Instant> {
+    let parsed = strtime::parse(format, value.trim()).ok()?;
+    if let Some(zone) = parsed.iana_time_zone() {
+        let zone = zones.zone(zone).ok()?;
+        let stamp = if let Some(stamp) = parsed.timestamp() {
+            if parsed
+                .offset()
+                .is_some_and(|offset| offset != zone.to_offset(stamp))
+            {
+                return None;
+            }
+            stamp
+        } else {
+            let local = parsed.to_datetime().ok()?;
+            match parsed.offset() {
+                Some(offset) => jiff::tz::OffsetConflict::Reject
+                    .resolve(local, offset, zone)
+                    .ok()?
+                    .unambiguous()
+                    .ok()?
+                    .timestamp(),
+                None => zone.to_ambiguous_timestamp(local).unambiguous().ok()?,
+            }
+        };
+        return Some(Instant::from_nanos(stamp.as_nanosecond()));
+    }
+    if let Some(stamp) = parsed.timestamp() {
+        return Some(Instant::from_nanos(stamp.as_nanosecond()));
+    }
+    let at = parsed.to_datetime().ok()?;
+    let civil = Civil::new(
+        i64::from(at.year()),
+        at.month() as u8,
+        at.day() as u8,
+        at.hour() as u8,
+        at.minute() as u8,
+        at.second() as u8,
+        at.subsec_nanosecond() as u32,
+    )?;
+    let offset = parsed.offset().map_or(0, |zone| zone.seconds());
+    Some(Instant::from_civil(&civil, offset))
+}
+
+/// Convert an exact decimal count (including scientific notation) to nanoseconds.
+/// Avoid floating-point arithmetic even for integer timestamps past 2^53.
+pub fn epoch_nanos(value: &str, unit: &str) -> Option<i64> {
+    epoch_instant(value, unit).and_then(|at| i64::try_from(at.nanos()).ok())
+}
+
+/// [`epoch_nanos`]'s instant, a count past what nanoseconds hold included.
+pub fn epoch_instant(value: &str, unit: &str) -> Option<Instant> {
+    let power: i32 = match unit {
+        "s" => 9,
+        "ms" => 6,
+        "us" => 3,
+        "ns" => 0,
+        _ => return None,
+    };
+    let (mantissa, exponent) = match value.split_once(['e', 'E']) {
+        Some((number, exponent)) => (number, exponent.parse::<i32>().ok()?),
+        None => (value, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let coefficient = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    if coefficient == 0 {
+        return Some(Instant::EPOCH);
+    }
+    let shift = power
+        .checked_add(exponent)?
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    let factor = 10_i128.checked_pow(shift.unsigned_abs())?;
+    let nanos = if shift >= 0 {
+        coefficient.checked_mul(factor)?
+    } else if coefficient % factor == 0 {
+        coefficient / factor
+    } else {
+        return None;
+    };
+    Some(Instant::from_nanos(nanos))
+}
 
 /// Why values of text do not read as times here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +122,7 @@ pub enum Unread {
     /// Day or month first values the values read together do not put in an
     /// order, read differently by the two (`text_time_order`).
     Order,
-    /// Values read with different offsets, or with and without one, where
+    /// Values read with and without an offset, where
     /// the reading is not to UTC (`text_time_zones`).
     MixedZones,
 }
@@ -45,6 +132,110 @@ pub enum Unread {
 pub enum Order {
     MonthFirst,
     DayFirst,
+}
+
+/// Constant-size evidence for the same reading across streamed column pages.
+/// Values are parsed in both possible orders; no source rows are retained.
+#[derive(Default)]
+pub struct ColumnContext {
+    rows: usize,
+    listed: usize,
+    first: bool,
+    second: bool,
+    different: bool,
+    /// The first value outside the list in both orders.
+    outside_both: Option<String>,
+    month: ReadingContext,
+    day: ReadingContext,
+}
+
+#[derive(Default)]
+struct ReadingContext {
+    /// The first value outside the list in this order.
+    outside: Option<String>,
+    zoned: bool,
+    unzoned: bool,
+}
+
+impl ReadingContext {
+    fn push(&mut self, read: Read, value: &str) {
+        match read {
+            Read::Outside { .. } => {
+                self.outside.get_or_insert_with(|| value.to_owned());
+            }
+            Read::Time(_, Some(_)) => self.zoned = true,
+            Read::Time(_, None) => self.unzoned = true,
+            Read::Missing => {}
+        }
+    }
+}
+
+impl ColumnContext {
+    pub fn push(&mut self, reader: Reader, values: &[Option<&str>]) {
+        for value in values.iter().flatten() {
+            self.rows = self.rows.saturating_add(1);
+            if let Some(shape) = shape(value.trim())
+                && shape.lead == Lead::DayOrMonth
+            {
+                self.first |= number(shape.fields[0]) > 12;
+                self.second |= number(shape.fields[1]) > 12;
+            }
+            let month = reader.one(value, Order::MonthFirst);
+            let day = reader.one(value, Order::DayFirst);
+            if matches!(month, Read::Time(..)) || matches!(day, Read::Time(..)) {
+                self.listed = self.listed.saturating_add(1);
+            }
+            self.different |= month != day;
+            if matches!(month, Read::Outside { .. }) && matches!(day, Read::Outside { .. }) {
+                self.outside_both.get_or_insert_with(|| (*value).to_owned());
+            }
+            self.month.push(month, value);
+            self.day.push(day, value);
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn listed(&self) -> usize {
+        self.listed
+    }
+
+    /// The first value [`ColumnContext::finish`] finds outside the list,
+    /// in the order it reads the values by.
+    pub fn outside(&self) -> Option<&str> {
+        match (self.first, self.second) {
+            (true, false) => self.day.outside.as_deref(),
+            (false, true) => self.month.outside.as_deref(),
+            _ => self.outside_both.as_deref(),
+        }
+    }
+
+    /// Resolve only after all pages, preserving `Reader::column`'s refusal
+    /// precedence and its column-wide date-order and timezone rules.
+    pub fn finish(&self, utc: bool) -> Result<Order, Unread> {
+        let (order, read) = match (self.first, self.second) {
+            (true, false) => (Order::DayFirst, &self.day),
+            (false, true) => (Order::MonthFirst, &self.month),
+            _ => {
+                if self.outside_both.is_some() {
+                    return Err(Unread::Outside);
+                }
+                if self.different {
+                    return Err(Unread::Order);
+                }
+                (Order::MonthFirst, &self.month)
+            }
+        };
+        if read.outside.is_some() {
+            return Err(Unread::Outside);
+        }
+        if !utc && read.zoned && read.unzoned {
+            return Err(Unread::MixedZones);
+        }
+        Ok(order)
+    }
 }
 
 /// One value as the list reads it.
@@ -316,6 +507,49 @@ impl Reader {
             .collect())
     }
 
+    /// The first of `values` the list reads in neither order, which
+    /// [`Reader::column`] refuses as outside it.
+    pub fn unread<'a>(&self, values: &[Option<&'a str>]) -> Option<&'a str> {
+        let (month_first, day_first) = self.readings(values);
+        values
+            .iter()
+            .zip(month_first.iter().zip(&day_first))
+            .find_map(|(value, pair)| {
+                matches!(pair, (Read::Outside { .. }, Read::Outside { .. }))
+                    .then_some(*value)
+                    .flatten()
+            })
+    }
+
+    /// Read a page using the order already established by its complete column.
+    pub fn column_in_order(
+        &self,
+        values: &[Option<&str>],
+        utc: bool,
+        order: Order,
+    ) -> Result<Vec<Option<Instant>>, Unread> {
+        let read: Vec<_> = values
+            .iter()
+            .map(|value| value.map_or(Read::Missing, |value| self.one(value, order)))
+            .collect();
+        if read
+            .iter()
+            .any(|value| matches!(value, Read::Outside { .. }))
+        {
+            return Err(Unread::Outside);
+        }
+        if !utc && mixed(&read) {
+            return Err(Unread::MixedZones);
+        }
+        Ok(read
+            .into_iter()
+            .map(|value| match value {
+                Read::Time(at, _) => Some(at),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// [`Reader::column`] not to UTC: a SQL source's text time column.
     pub fn each(&self, values: &[Option<&str>]) -> Result<Vec<Option<Instant>>, Unread> {
         self.column(values, false)
@@ -398,11 +632,10 @@ impl Reader {
     }
 }
 
-/// Whether the values read hold different offsets, or some one and some
-/// none.
+/// Whether some values name an offset and others leave it unspecified.
 fn mixed(read: &[Read]) -> bool {
     let mut offsets = read.iter().filter_map(|r| match r {
-        Read::Time(_, offset) => Some(*offset),
+        Read::Time(_, offset) => Some(offset.is_some()),
         _ => None,
     });
     let first = offsets.next();
@@ -452,6 +685,79 @@ fn unread(unread: Unread) -> sdm_schema::infer::TextUnread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_pattern_resolves_named_zones_with_host_rules() {
+        use crate::time::{UnknownZone, Zones};
+        use jiff::tz::TimeZone;
+
+        struct TestZones;
+        impl Zones for TestZones {
+            fn zone(&self, name: &str) -> Result<TimeZone, UnknownZone> {
+                match name {
+                    "Host/Eastern" => {
+                        TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").map_err(|_| UnknownZone)
+                    }
+                    _ => Err(UnknownZone),
+                }
+            }
+        }
+        let parse = |value, format| formatted(value, format, &TestZones);
+        let clock = "%F %T%.f %Q";
+        let with_offset = "%F %T%.f %z %Q";
+        assert_eq!(
+            parse("1970-01-01 00:00:00.123456789 Host/Eastern", clock),
+            Some(18_000_123_456_789)
+        );
+        assert_eq!(parse("1970-01-01 00:00:00 America/New_York", clock), None);
+        assert_eq!(parse("2024-03-10 02:30:00 Host/Eastern", clock), None);
+        assert_eq!(parse("2024-11-03 01:30:00 Host/Eastern", clock), None);
+        assert_eq!(
+            parse(
+                "2024-11-03 01:30:00.000000001 -0500 Host/Eastern",
+                with_offset
+            ),
+            Some(1_730_615_400_000_000_001)
+        );
+        assert_eq!(
+            parse("2024-07-01 00:00:00 -0500 Host/Eastern", with_offset),
+            None
+        );
+        assert_eq!(parse("0 -0500 Host/Eastern", "%s %z %Q"), Some(0));
+        assert_eq!(parse("0 +0000 Host/Eastern", "%s %z %Q"), None);
+    }
+
+    #[test]
+    fn streamed_context_keeps_whole_column_date_and_zone_decisions() {
+        let reader = Reader::new(2026);
+        for values in [
+            vec![Some("01/02/2024"), Some("02/03/2024"), Some("12/31/2024")],
+            vec![Some("01/02/2024"), Some("02/03/2024"), Some("31/12/2024")],
+            vec![Some("01/02/2024"), None, Some("02/03/2024")],
+            vec![Some("31/12/2024"), Some("12/31/2024")],
+            vec![Some("2024-01-01"), Some("not a date")],
+            vec![Some("2024-01-01"), Some("2024-01-01T00:00Z")],
+        ] {
+            for utc in [false, true] {
+                let expected = reader.column(&values, utc);
+                let mut context = ColumnContext::default();
+                for value in &values {
+                    context.push(reader, std::slice::from_ref(value));
+                }
+                let actual = context.finish(utc).and_then(|order| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            reader
+                                .column_in_order(std::slice::from_ref(value), utc, order)
+                                .map(|mut read| read.remove(0))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                assert_eq!(actual, expected, "values={values:?}, utc={utc}");
+            }
+        }
+    }
 
     fn column(values: &[&str], utc: bool) -> Result<Vec<Option<String>>, Unread> {
         let values: Vec<Option<&str>> = values.iter().map(|v| Some(*v)).collect();
@@ -588,6 +894,23 @@ mod tests {
                 at("0124-01-15T00:00:00"),
             ])
         );
+    }
+
+    #[test]
+    fn explicit_offsets_across_daylight_saving_name_exact_instants() {
+        let values = [
+            "2024-03-10 01:59:59.999999-05:00",
+            "2024-03-10 03:00:00-04:00",
+        ];
+        assert_eq!(
+            column(&values, false),
+            Ok(vec![
+                Some("2024-03-10T06:59:59.999999000".into()),
+                at("2024-03-10T07:00:00")
+            ])
+        );
+        let values = values.map(Some);
+        assert_eq!(Reader::new(2026).share(&values).unwrap().fewest, 2);
     }
 
     #[test]

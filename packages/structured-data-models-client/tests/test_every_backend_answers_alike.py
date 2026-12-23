@@ -155,7 +155,7 @@ def test_a_key_of_several_columns_answers_under_its_values(client_for):
         tenant=['a', 'b'] * 30
     )
     schema = Schema.from_data(
-        {'instance': frame}, primary_keys={'instance': ['tenant', 'person_id']}
+        {'instance': frame}, primary_keys={'instance': ('tenant', 'person_id')}
     )
     request = Request(
         context=frame.iloc[:45],
@@ -291,7 +291,7 @@ def _scored_without_its_key() -> Request:
         tenant=['a', 'b'] * 30
     )
     schema = Schema.from_data(
-        {'instance': frame}, primary_keys={'instance': ['tenant', 'person_id']}
+        {'instance': frame}, primary_keys={'instance': ('tenant', 'person_id')}
     )
     return Request(
         context=frame.iloc[:45],

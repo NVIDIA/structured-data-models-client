@@ -240,6 +240,7 @@ def _schema(
             for name, value in (
                 ('name', native_name),
                 ('dtype', definition_column['dtype']),
+                ('timestamp_format', definition_column.get('timestamp_format')),
                 ('stype', definition_column['stype']),
                 (
                     'untyped',
@@ -288,12 +289,32 @@ def _schema(
                     definition['time_column'], definition['time_column']
                 ),
             ),
+            (
+                '_later_time_columns',
+                tuple(
+                    native_names.get(name, name)
+                    for name in definition.get('later_time_columns', ())
+                ),
+            ),
+            (
+                '_unique_columns',
+                tuple(
+                    native_names.get(name, name)
+                    for name in definition.get('unique_columns', ())
+                ),
+            ),
             ('end_time_column', definition.get('end_time_column')),
             (
                 'duplicate_keys',
                 0
                 if definition.get('duplicate_keys') is None
                 else int(codec.decode_scalar(definition['duplicate_keys'])),
+            ),
+            (
+                '_null_time_rows',
+                None
+                if definition.get('null_time_rows') is None
+                else int(codec.decode_scalar(definition['null_time_rows'])),
             ),
             ('_schema', made),
         ):
@@ -302,6 +323,8 @@ def _schema(
     for name, value in (
         ('_tables', tables),
         ('_source', None),
+        # A schema of frames, whose edits the core makes as any other's.
+        ('_core_origin', 'frames'),
         ('relationships', []),
         ('_engine_tables', None),
         ('_conversion_notes', ()),
@@ -332,6 +355,16 @@ def construct(
     related = direct_admission.arguments(
         context, predict, related_tables, task, _call
     )
+    from sdm_client._rust import inputs
+
+    if (
+        isinstance(context, pd.DataFrame)
+        and isinstance(predict, pd.DataFrame)
+        and isinstance(entity_table, str)
+        and all(isinstance(c, str) for c in context.columns)
+        and all(isinstance(c, str) for c in predict.columns)
+    ):
+        inputs.check_direct(context, predict, schema, entity_table)
     direct_admission.population(context, predict, target, _call)
     # Custom producers enter the ordered path without a header or dtype probe.
     native = (

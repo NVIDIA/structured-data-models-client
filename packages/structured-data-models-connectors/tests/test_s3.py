@@ -80,9 +80,12 @@ def test_read_s3_csv(storage_options):
     frame = read(
         f's3://{BUCKET}/table.csv',
         storage_options=storage_options,
+        csv_text_columns=['a'],
+        csv_missing_values={'b': ['y']},
     )
-    assert frame.shape == (3, 2)
-    assert list(frame['b']) == ['x', 'y', 'z']
+    assert frame['a'].tolist() == ['1', '2', '3']
+    assert frame['b'].isna().tolist() == [False, True, False]
+    assert frame['b'].dropna().tolist() == ['x', 'z']
 
 
 def test_read_s3_parquet(storage_options):

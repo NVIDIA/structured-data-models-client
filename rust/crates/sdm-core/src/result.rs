@@ -196,6 +196,31 @@ fn entity(value: Value) -> Entity {
         _ => Entity::Written(value),
     }
 }
+
+fn entity_cell(batch: &RecordBatch, row: usize) -> Result<Entity, CoreError> {
+    if let Value::Text(text) = cell(batch, "id_as_tuple", row)? {
+        let (key, dtype) =
+            serde_json::from_str(&text).map_err(|_| internal("invalid tuple result ID"))?;
+        return Ok(Entity::Tuple(key, dtype));
+    }
+    if let Some(array) = batch
+        .column_by_name("id")
+        .and_then(|a| a.as_any().downcast_ref::<arrow_array::StructArray>())
+    {
+        return sdm_request::temporal_ids::read_tuple(array, row);
+    }
+    if let Value::Text(text) = cell(batch, "id_as_temporal", row)? {
+        let value =
+            serde_json::from_str(&text).map_err(|_| internal("invalid temporal result ID"))?;
+        return Ok(Entity::Temporal(value));
+    }
+    if let Some(array) = batch.column_by_name("id")
+        && let Some(value) = sdm_request::temporal_ids::read(array.as_ref(), row)
+    {
+        return Ok(Entity::Temporal(value));
+    }
+    Ok(entity(restored(batch, "id", "id_as_written", row)?))
+}
 type CandidatePositions = Vec<Option<Vec<i64>>>;
 
 fn decode(
@@ -282,7 +307,7 @@ fn decode(
                     answer_index: number(cell(batch, "answer_index", i)?)?
                         .ok_or_else(|| internal("missing answer index"))?,
                     forecast_step: number(cell(batch, "forecast_step", i)?)?,
-                    id: entity(restored(batch, "id", "id_as_written", i)?),
+                    id: entity_cell(batch, i)?,
                     prediction: prediction(
                         restored(batch, "prediction", "prediction_as_answered", i)?,
                         answers,
@@ -415,6 +440,7 @@ pub(crate) fn merge(
         };
         let (part, held) = decode(description, &data.schema, &data.batches)?;
         descriptors.push(sdm_contract::result::MergeDescriptor {
+            candidate_summary: sdm_request::result::candidate_summary(&part.metadata),
             columns: input.columns.clone().or_else(|| part.columns.clone()),
             manual_gradients: vec![],
             model: description.model.clone(),
@@ -579,6 +605,52 @@ mod tests {
         assert_eq!(
             decoded.rows[1].prediction,
             Answer::Written(Value::Number("3.5".into()))
+        );
+    }
+
+    #[test]
+    fn typed_ids_survive_homogeneous_and_mixed_result_roundtrips() {
+        use sdm_contract::{ColumnType, data::field};
+        let ids = [
+            Entity::Tuple(
+                "i9223372036854775821\u{1f}d13e3".into(),
+                ColumnType::Struct {
+                    fields: vec![
+                        field("Wide", ColumnType::Uint64, false),
+                        field(
+                            "Rate",
+                            ColumnType::Decimal128 {
+                                precision: 6,
+                                scale: 3,
+                            },
+                            false,
+                        ),
+                    ],
+                },
+            ),
+            Entity::Integer(27),
+            Entity::Temporal(sdm_contract::Scalar::Date32(-1)),
+            Entity::Temporal(sdm_contract::Scalar::Timestamp {
+                unit: sdm_contract::types::Unit::Ns,
+                zone: Some("America/New_York".into()),
+                value: 1717027200000157123,
+            }),
+            Entity::Text("t1717027200000157123".into()),
+        ];
+        let parts = ids
+            .iter()
+            .map(|id| {
+                let mut original = part(Answer::Text("answer".into()));
+                original.rows[0].id = id.clone();
+                let read = roundtrip(&original);
+                assert_eq!(&read.rows[0].id, id);
+                read
+            })
+            .collect();
+        let merged = roundtrip(&predict::merge(parts).unwrap());
+        assert_eq!(
+            merged.rows.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
         );
     }
 }

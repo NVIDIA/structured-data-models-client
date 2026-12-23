@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Reviewed SkillSpector exceptions for sdm-relational, applied by the NVSkills
+# Tier 1 runner. Suppressed findings stay in the report JSON, marked
+# `suppressed: true` with the reason below. Each rule matches only the shape
+# of a TP4 finding reviewed in structured-data-models-client#132 (pipeline
+# 87733093), not TP4 as a whole. A TP4 finding that names something an example
+# actually does, other than the reviewed source setup, still fails. Re-review
+# when SKILL.md's description or its examples change.
+version: 2
+rules:
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: no *"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The "behavior" reported is something an
+      example does not do: one snippet shows a schema, a query or an
+      explanation, and the judge lists the rest of the description as missing
+      from it. Something an example leaves out is not hidden behavior. Ten of
+      the reviewed findings began this way.
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: does not *"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The same omission finding, worded "does
+      not": a snippet that reads explanations or builds a source "does not"
+      run the whole query. Something an example leaves out is not hidden
+      behavior.
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: connects to databricks warehouse*"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The example opens a DatabricksSource, the
+      warehouse read the description names ("source or S3 reads") and
+      references/warehouses.md documents, with the user's own connection.

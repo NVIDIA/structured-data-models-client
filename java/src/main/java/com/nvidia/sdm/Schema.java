@@ -11,6 +11,7 @@ import com.nvidia.sdm.internal.Results;
 import com.nvidia.sdm.internal.Wording;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,29 +90,105 @@ public final class Schema {
     return RelBench.load(name, options);
   }
 
+  /** The values a frame schema's advice shows as this host holds them: a repeated key value. */
+  private static final Host.Call FRAME_ADVICE =
+      new Host.Call(null, null, Map.of("frame_key_example", fields -> fields.get("example")));
+
   /** Describe named in-memory Arrow tables, taking owned snapshots before returning. */
   public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables) {
+    return fromData(tables, new ColumnPermissions());
+  }
+
+  /** Review field metadata and permissions before taking any owned copies. */
+  public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables,
+      ColumnPermissions permissions) {
     Objects.requireNonNull(tables, "tables");
     if (tables.isEmpty()) throw new StructuredDataException(
         "an in-memory schema needs at least one table", "INVALID_REQUEST", Map.of(), null);
+    var rules = permissions.snapshot();
+    var projection = inputProjection(tables, rules, Map.of());
+    @SuppressWarnings("unchecked")
+    var removed = (Map<String,Object>) projection.get("excluded");
     Map<String, byte[]> data = new LinkedHashMap<>();
     Map<Integer, byte[]> imports = new LinkedHashMap<>();
     List<Integer> ids = new ArrayList<>();
     for (Map.Entry<String, org.apache.arrow.vector.table.Table> table : tables.entrySet()) {
-      if (table.getKey() == null || table.getKey().isEmpty()) throw new StructuredDataException(
-          "table names must be non-empty strings", "INVALID_REQUEST", Map.of(), null);
-      byte[] bytes = com.nvidia.sdm.internal.ArrowTabular.snapshot(table.getValue());
+      var excluded = (List<?>) removed.getOrDefault(table.getKey(), List.of());
+      if (excluded == null) continue;
+      byte[] bytes = com.nvidia.sdm.internal.ArrowTabular.snapshot(table.getValue(), excluded);
       data.put(table.getKey(), bytes);
       int id = imports.size() + 2;
       ids.add(id); imports.put(id, bytes);
     }
     Map<String, Object> operation = Map.of("op", "describe_frame_tables", "names", 1, "tables", ids);
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(operation,
-        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, Host.Call.none())) {
+        Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, FRAME_ADVICE)) {
       Schema schema = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       schema.data = java.util.Collections.unmodifiableMap(data);
+      if (projection.get("roles") instanceof Map<?, ?> roles && !roles.isEmpty()) {
+        schema.inference = new LinkedHashMap<>(schema.inference);
+        schema.inference.put("input_roles", roles);
+        schema.checkConsistent();
+      }
       return schema;
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> approvedRoles() {
+    return inference == null ? Map.of() : (Map<String, Object>) inference.getOrDefault("input_roles", Map.of());
+  }
+
+  static void checkDirect(org.apache.arrow.vector.table.Table context, org.apache.arrow.vector.table.Table predict,
+      RequestOptions options) {
+    Object roles = options.schema() == null ? Map.of()
+        : options.schema().approvedRoles().getOrDefault(options.entityTable(), Map.of());
+    var result = inputProjection(Map.of("context", context, "predict", predict), Map.of(),
+        Map.of("context", roles, "predict", roles));
+    if (result.get("excluded") instanceof Map<?, ?> excluded && !excluded.isEmpty()) {
+      var first = excluded.entrySet().iterator().next();
+      String problem = first.getValue() == null ? "possible secrets or no approved columns"
+          : "unapproved columns " + first.getValue();
+      String hint = first.getValue() == null ? ""
+          : " Remove them or supply a schema with column permissions for their intended use.";
+      throw new StructuredDataException("Cannot send " + first.getKey() + " with " + problem + "." + hint,
+          "INVALID_REQUEST", Map.of(), null);
+    }
+  }
+
+  private static Map<String, Object> inputProjection(
+      Map<String, org.apache.arrow.vector.table.Table> tables, Map<String, Map<String, Object>> rules, Map<String, Object> reviewed) {
+    Map<String, List<String>> names = new LinkedHashMap<>();
+    Map<String, Map<String, String>> sensitivity = new LinkedHashMap<>();
+    tables.forEach((table, data) -> {
+      if (table == null || table.isEmpty()) throw new StructuredDataException(
+          "table names must be non-empty strings", "INVALID_REQUEST", Map.of(), null);
+      var fields = data.getSchema().getFields();
+      names.put(table, fields.stream().map(f -> f.getName()).toList());
+      for (var field : fields) {
+        String tag = field.getMetadata().get("sdm_sensitivity");
+        if (tag != null) sensitivity.computeIfAbsent(table, k -> new LinkedHashMap<>()).put(field.getName(), tag);
+      }
+    });
+    checkSensitivity(sensitivity);
+    var input = Map.of("kind", "input_columns", "tables", names,
+        "policy", Map.of("permissions", rules, "sensitivity", sensitivity, "reviewed", reviewed));
+    try (var finished = Host.run(Map.of("op", "check_direct_preparation", "input", 1),
+        Map.of(1, Host.attachment(input)))) {
+      return com.nvidia.sdm.internal.ArrowTabular.value(finished);
+    }
+  }
+
+  /** Refuses a label other than "secret" or "personal" by its column, before the core reads the policy. */
+  static void checkSensitivity(Map<String, Map<String, String>> labels) {
+    labels.forEach((table, columns) -> {
+      if (columns == null) throw new StructuredDataException(
+          "Missing column sensitivities for " + table + ".", "INVALID_REQUEST", Map.of(), null);
+      columns.forEach((column, label) -> {
+        if (!"secret".equals(label) && !"personal".equals(label)) throw new StructuredDataException(
+            "Invalid column sensitivity for " + table + "." + column + ".", "INVALID_REQUEST", Map.of(), null);
+      });
+    });
   }
 
   /** Save this source-less schema and its owned frame snapshots; does not close/flush output. */
@@ -188,6 +265,10 @@ public final class Schema {
    *     refuses), or {@code PROVIDER_ERROR} when the database failed a read
    */
   public static Schema fromSource(Source source, FromSourceOptions options) {
+    return fromSource(source, options, Map.of(), Map.of());
+  }
+
+  private static Schema fromSource(Source source, FromSourceOptions options, Map<String, List<String>> projection, Map<String, Object> reviewed) {
     Objects.requireNonNull(source, "source");
     Objects.requireNonNull(options, "options");
     SourceRun chosen = SourceRun.of(source);
@@ -197,7 +278,7 @@ public final class Schema {
     operation.put("source", 1);
     operation.put("check_keys", options.checkKeys());
     Map<Integer, Object> attachments = new LinkedHashMap<>();
-    attachments.put(1, Host.attachment(options.spec()));
+    attachments.put(1, Host.attachment(options.spec(source, projection, reviewed)));
     // The source, which only this host holds, as the core's sentence of a source with no table
     // names it.
     Map<String, Function<Map<String, Object>, Object>> held = chosen.held();
@@ -205,37 +286,69 @@ public final class Schema {
         Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held))) {
       Results.Described described =
           (Results.Described) Results.expect(finished.result(), "describe_source");
-      return described(read(finished.bytes(described.description())), source)
+      return options.applyFormats(described(read(finished.bytes(described.description())), source))
           .withConversionNotes(described.notes());
     }
   }
 
   // --- what a schema holds ---------------------------------------------------------------
 
-  /** Snapshot existing descriptors without inference or source access. */
+  /**
+   * Snapshot existing descriptors without inference or source access, each marked with where its
+   * type and key came from where the schema recorded it; a schema built by hand records nothing.
+   */
   public MetadataReport metadataReport() {
     return new MetadataReport(tables().stream().map(Table::metadataReport).toList());
   }
 
-  /** Snapshot existing directed relationships. */
-  public LinkReport linkReport() {
-    return new LinkReport(relationships().stream().map(r -> new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())).toList());
-  }
-
-  /** Its tables, in order. */
-  public List<Table> tables() {
-    return tables;
+  /**
+   * {@code table} marked with where its types and key came from, as this schema recorded it, so its
+   * own {@link Table#metadataReport} says so, as a table of a schema does in Python.
+   */
+  private Table marked(Table table) {
+    Map<String, Object> record = inference == null ? Map.of() : inference;
+    boolean keyInferred = record.get("key_inferred") instanceof List<?> names && names.contains(table.name());
+    java.util.Set<String> declared = null;
+    if (record.get("stype_declared") instanceof List<?> columns) {
+      declared = new java.util.HashSet<>();
+      for (Object column : columns) {
+        Map<?, ?> at = (Map<?, ?>) column;
+        if (table.name().equals(at.get("table"))) declared.add((String) at.get("column"));
+      }
+    }
+    return table.marked(keyInferred, declared);
   }
 
   /**
-   * The table named {@code name}.
+   * Snapshot existing directed relationships. A link of several columns writes each end's columns
+   * {@code (a, b)}.
+   */
+  public LinkReport linkReport() {
+    return new LinkReport(relationships.stream().map(r -> r.columns().size() == 1
+        ? new LinkMetadata(r.sourceTable(), r.sourceColumn(), r.targetTable(), r.targetColumn())
+        : new LinkMetadata(r.sourceTable(), columnsText(r.columns().keySet()), r.targetTable(),
+            columnsText(r.columns().values()))).toList());
+  }
+
+  /** A key of several columns as a person reads it: {@code (a, b)}. */
+  static String columnsText(java.util.Collection<String> columns) {
+    return "(" + String.join(", ", columns) + ")";
+  }
+
+  /** Its tables, in order, each reporting where its types and key came from. */
+  public List<Table> tables() {
+    return tables.stream().map(this::marked).toList();
+  }
+
+  /**
+   * The table named {@code name}, reporting where its types and key came from.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the schema has no such table
    */
   public Table table(String name) {
     for (Table table : tables) {
       if (table.name().equals(name)) {
-        return table;
+        return marked(table);
       }
     }
     throw new StructuredDataException(
@@ -245,7 +358,10 @@ public final class Schema {
         null);
   }
 
-  /** The relationships between its tables, in order. */
+  /**
+   * The relationships between its tables: the links of one column, in order, then the links of
+   * several columns, each as its pairs in the order of the key it points at.
+   */
   public List<Relationship> relationships() {
     return relationships;
   }
@@ -307,7 +423,7 @@ public final class Schema {
       String origin = "unknown";
       if (inference != null) for (Object entry : (List<?>) inference.get("links")) {
         Map<String, Object> record = (Map<String, Object>) entry;
-        if (relationships(List.of(record.get("link"))).get(0).equals(relationship)) origin = (String) record.get("origin");
+        if (relationship(record.get("link")).equals(relationship)) origin = (String) record.get("origin");
       }
       result.add(new RelationshipOrigin(relationship, origin));
     }
@@ -319,8 +435,12 @@ public final class Schema {
     Schema candidate;
     if (source != null) {
       FromSourceOptions.Builder options = FromSourceOptions.builder();
-      for (Table table : tables) options.table(table.name(), table.sourceName());
-      candidate = fromSource(source, options.build());
+      Map<String, List<String>> projection = new LinkedHashMap<>();
+      for (Table table : tables) {
+        options.table(table.name(), table.sourceName());
+        projection.put(table.name(), table.columns().stream().map(Column::name).toList());
+      }
+      candidate = fromSource(source, options.build(), projection, approvedRoles());
     } else {
       if (data.isEmpty()) throw new StructuredDataException("inference requires table data", "INVALID_REQUEST", Map.of(), null);
       Map<Integer, byte[]> imports = new LinkedHashMap<>();
@@ -332,7 +452,7 @@ public final class Schema {
       }
       try (Host.Finished finished = com.nvidia.sdm.internal.ArrowFrames.run(
           Map.of("op", "describe_frame_tables", "names", 1, "tables", ids),
-          Map.of(1, Host.attachment(names)), imports, Host.Call.none())) {
+          Map.of(1, Host.attachment(names)), imports, FRAME_ADVICE)) {
         candidate = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       }
     }
@@ -340,6 +460,28 @@ public final class Schema {
   }
 
   // --- edits ----------------------------------------------------------------------------
+
+  /** Set a column's date pattern or Unix epoch unit. A null format restores the default. */
+  public Schema withTimestampFormat(String tableName, String columnName, String format) {
+    Table table = table(tableName);
+    Column column = table.column(columnName);
+    if (format != null && format.isBlank()) {
+      throw new StructuredDataException("timestamp format must be nonempty", "INVALID_REQUEST",
+          Map.of("table", tableName, "column", columnName), null);
+    }
+    List<Column> columns = new ArrayList<>(table.columns());
+    columns.set(columns.indexOf(column), new Column(column.name(), column.dtype(), column.stype(),
+        column.stypeBeforeKey(), column.source(), format));
+    List<Table> changed = new ArrayList<>(tables);
+    changed.set(changed.indexOf(table), new Table(table.name(), table.sourceName(), columns,
+        table.primaryKey(), table.timeColumn().orElse(null), table.endTimeColumn().orElse(null),
+        table.duplicateKeysOrNull(), table.calculatedColumns(), table.uniqueColumns(), table.laterTimeColumns(),
+        table.nullTimeRowsOrNull()));
+    Schema result = new Schema(changed, relationships, source, conversionNotes);
+    result.data = data;
+    result.inference = inference;
+    return result;
+  }
 
   /** This schema with {@code table}'s primary key set to {@code columns}, in order. */
   public Schema withPrimaryKey(String table, String... columns) {
@@ -359,12 +501,41 @@ public final class Schema {
     return edited(edit);
   }
 
-  /** This schema with {@code table}'s time column set to {@code column}. */
+  /**
+   * This schema with {@code columns} of {@code table} declared unique, in place of those declared
+   * before; none clears them. A relationship may point at a unique column, as at the key.
+   *
+   * @throws StructuredDataException {@code INVALID_REQUEST} when clearing a column a relationship
+   *     points at, or naming a column the table does not hold
+   */
+  public Schema withUniqueColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "unique_columns");
+    edit.put("table", table);
+    edit.put("columns", FromSourceOptions.given(List.of(columns)));
+    return edited(edit);
+  }
+
+  /** This schema with {@code table}'s one time column set to {@code column}; later ones are cleared. */
   public Schema withTimeColumn(String table, String column) {
     Map<String, Object> edit = new LinkedHashMap<>();
     edit.put("edit", "time_column");
     edit.put("table", table);
     edit.put("column", FromSourceOptions.given(Objects.requireNonNull(column, "column")));
+    return edited(edit);
+  }
+
+  /**
+   * This schema with {@code table}'s time columns set to {@code columns}, in order. The first says
+   * when a row is known: the anchor cuts by it, and a query that needs a date and names none uses
+   * it. A query's {@code ON} can name a later one, and its values after an example's date are
+   * blanked in the model input.
+   */
+  public Schema withTimeColumns(String table, String... columns) {
+    Map<String, Object> edit = new LinkedHashMap<>();
+    edit.put("edit", "time_column");
+    edit.put("table", table);
+    edit.put("column", FromSourceOptions.given(List.copyOf(Arrays.asList(columns))));
     return edited(edit);
   }
 
@@ -412,6 +583,16 @@ public final class Schema {
     edit.put("table", table);
     edit.put("column", FromSourceOptions.given(Objects.requireNonNull(column, "column")));
     return edited(edit);
+  }
+
+  /** Return complete ENTITY/ANCHOR_TIMESTAMP/TARGET outcomes for an explicit static range.
+   * The anchor is just before the first included outcome. Unknown outcomes are omitted with a warning.
+   * Feed these examples to materializeExamples with a regression task.
+   * Entity availability must reflect when its features were known, before the anchor.
+   * The returned Arrow table is caller-owned. No schema column or relationship is added.
+   */
+  public org.apache.arrow.vector.table.Table staticRangeLabels(StaticRangeTarget target) {
+    return StaticRanges.labels(this, target);
   }
 
   /** Gather a Relational request from caller-supplied ENTITY/ANCHOR_TIMESTAMP/TARGET examples. */
@@ -546,7 +727,8 @@ public final class Schema {
    * This schema as the contract's {@code HeldSchema} (the structure design's fix A): each table by
    * its name, its source's relation, its columns' data types, meanings and what each meant before
    * the schema joined on it, with what the source said of each, its key, time column and repeated
-   * keys, and the links. Nothing the core answered earlier is merged in.
+   * keys and rows with no date where counted, and the links. Nothing the core answered earlier is
+   * merged in.
    */
   Map<String, Object> toHeld() {
     List<Object> written = new ArrayList<>();
@@ -557,6 +739,7 @@ public final class Schema {
         each.put("name", column.name());
         each.put("dtype", column.dtype());
         each.put("stype", column.stype());
+        column.timestampFormat().ifPresent(format -> each.put("timestamp_format", format));
         each.put("stype_before_key", column.stypeBeforeKey());
         if (column.source() != null) {
           each.put("source", column.source());
@@ -569,7 +752,9 @@ public final class Schema {
       held.put("columns", columns);
       held.put("calculated_columns", table.calculatedColumns());
       held.put("primary_key", table.primaryKey());
+      if (!table.uniqueColumns().isEmpty()) held.put("unique_columns", table.uniqueColumns());
       held.put("time_column", table.timeColumn().orElse(null));
+      if (!table.laterTimeColumns().isEmpty()) held.put("later_time_columns", table.laterTimeColumns());
       held.put("end_time_column", table.endTimeColumn().orElse(null));
       if (table.duplicateKeysOrNull() != null) {
         Map<String, Object> count = new LinkedHashMap<>();
@@ -577,45 +762,42 @@ public final class Schema {
         count.put("v", Long.toUnsignedString(table.duplicateKeysOrNull()));
         held.put("duplicate_keys", count);
       }
+      if (table.nullTimeRowsOrNull() != null) {
+        Map<String, Object> count = new LinkedHashMap<>();
+        count.put("t", "u64");
+        count.put("v", Long.toUnsignedString(table.nullTimeRowsOrNull()));
+        held.put("null_time_rows", count);
+      }
       written.add(held);
     }
     Map<String, Object> schema = new LinkedHashMap<>();
     schema.put("tables", written);
-    schema.put("links", links(relationships));
+    // A link of several columns is held in the inference.
+    schema.put("links", links(relationships.stream().filter(r -> r.columns().size() == 1).toList()));
     if (inference != null) schema.put("inference", inference);
     return schema;
   }
 
-  @SuppressWarnings("unchecked")
-  Map<String, Object> queryShape() {
-    Map<String, String> dtypeNames = (Map<String, String>) NativeCore.load().get("dtype_names");
-    List<Object> named = new ArrayList<>();
-    for (Table table : tables) {
-      Map<String, Object> value = new LinkedHashMap<>();
-      value.put("name", table.name());
-      value.put("columns", table.columns().stream().filter(c -> dtypeNames.containsKey(c.dtype())).map(c ->
-          Map.of("name", c.name(), "dtype", dtypeNames.get(c.dtype()), "stype", c.stype())).toList());
-      value.put("primary_key", table.primaryKey().size() == 1 ? table.primaryKey().get(0) : null);
-      value.put("time_column", table.timeColumn().orElse(null));
-      value.put("end_time_column", table.endTimeColumn().orElse(null));
-      named.add(value);
-    }
-    return Map.of("tables", named, "links", links(relationships));
-  }
-
-  /** Relationships as the contract writes links, each {@code [foreign key, referenced key]}. */
+  /**
+   * Relationships as the contract writes links: the foreign key's columns, then the columns each
+   * names, pair by pair; {@code [foreign key, referenced key]} for one column.
+   */
   static List<List<Object>> links(List<Relationship> relationships) {
     List<List<Object>> links = new ArrayList<>();
     for (Relationship link : relationships) {
-      Map<String, Object> foreign = new LinkedHashMap<>();
-      foreign.put("table", link.sourceTable());
-      foreign.put("column", link.sourceColumn());
-      Map<String, Object> referenced = new LinkedHashMap<>();
-      referenced.put("table", link.targetTable());
-      referenced.put("column", link.targetColumn());
-      links.add(List.of(foreign, referenced));
+      List<Object> ends = new ArrayList<>();
+      for (String column : link.columns().keySet()) ends.add(end(link.sourceTable(), column));
+      for (String column : link.columns().values()) ends.add(end(link.targetTable(), column));
+      links.add(ends);
     }
     return links;
+  }
+
+  private static Map<String, Object> end(String table, String column) {
+    Map<String, Object> end = new LinkedHashMap<>();
+    end.put("table", table);
+    end.put("column", column);
+    return end;
   }
 
   private static Object read(byte[] json) {
@@ -669,12 +851,14 @@ public final class Schema {
                 (String) dtype,
                 (String) column.get("stype"),
                 (String) column.get("stype_before_key"),
-                facts));
+                facts,
+                (String) column.get("timestamp_format")));
       }
       tables.add(table(table, columns));
     }
-    Schema result = new Schema(tables, relationships(description.get("links")), source);
-    result.inference = (Map<String, Object>) description.get("inference");
+    Map<String, Object> inference = (Map<String, Object>) description.get("inference");
+    Schema result = new Schema(tables, relationships(description.get("links"), inference), source);
+    result.inference = inference;
     return result;
   }
 
@@ -694,12 +878,14 @@ public final class Schema {
                 (String) column.get("dtype"),
                 (String) column.get("stype"),
                 (String) column.get("stype_before_key"),
-                (Map<String, Object>) column.get("source")));
+                (Map<String, Object>) column.get("source"),
+                (String) column.get("timestamp_format")));
       }
       tables.add(table(table, columns));
     }
-    Schema result = new Schema(tables, relationships(answer.get("links")), source);
-    result.inference = (Map<String, Object>) answer.get("inference");
+    Map<String, Object> inference = (Map<String, Object>) answer.get("inference");
+    Schema result = new Schema(tables, relationships(answer.get("links"), inference), source);
+    result.inference = inference;
     return result;
   }
 
@@ -718,6 +904,11 @@ public final class Schema {
     if (table.get("duplicate_keys") instanceof Map<?, ?> count) {
       duplicates = Long.parseUnsignedLong(String.valueOf(count.get("v")));
     }
+    // Rows with no date, where the core counted them; it forgets the count when the time column moves.
+    Long undated = null;
+    if (table.get("null_time_rows") instanceof Map<?, ?> count) {
+      undated = Long.parseUnsignedLong(String.valueOf(count.get("v")));
+    }
     return new Table(
         (String) table.get("name"),
         sourceName,
@@ -726,26 +917,42 @@ public final class Schema {
         (String) table.get("time_column"),
         (String) table.get("end_time_column"),
         duplicates,
-        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()));
+        (List<Map<String, Object>>) table.getOrDefault("calculated_columns", List.of()),
+        (List<String>) table.getOrDefault("unique_columns", List.of()),
+        (List<String>) table.getOrDefault("later_time_columns", List.of()),
+        undated);
   }
 
+  /**
+   * The relationships of {@code links}, then those of several columns the core keeps in its
+   * {@code inference} ({@code composite-keys.md}).
+   */
   @SuppressWarnings("unchecked")
-  private static List<Relationship> relationships(Object links) {
+  private static List<Relationship> relationships(Object links, Map<String, Object> inference) {
     List<Relationship> read = new ArrayList<>();
-    for (Object item : (List<Object>) links) {
-      List<Object> link = (List<Object>) item;
-      Map<String, Object> foreign = (Map<String, Object>) link.get(0);
-      Map<String, Object> referenced = (Map<String, Object>) link.get(1);
-      read.add(
-          new Relationship(
-              (String) foreign.get("table"),
-              (String) foreign.get("column"),
-              (String) referenced.get("table"),
-              (String) referenced.get("column")));
+    for (Object link : (List<Object>) links) read.add(relationship(link));
+    if (inference != null && inference.get("composite_links") instanceof List<?> several) {
+      for (Object link : several) read.add(relationship(link));
     }
     return read;
   }
 
+  /** A link as the contract writes it: the foreign key's columns, then those each names, in order. */
+  @SuppressWarnings("unchecked")
+  private static Relationship relationship(Object link) {
+    List<Map<String, Object>> ends = (List<Map<String, Object>>) link;
+    int half = ends.size() / 2;
+    Map<String, String> pairs = new LinkedHashMap<>();
+    for (int at = 0; at < half; at++) {
+      pairs.put((String) ends.get(at).get("column"), (String) ends.get(half + at).get("column"));
+    }
+    return new Relationship((String) ends.get(0).get("table"), pairs, (String) ends.get(half).get("table"));
+  }
+
+  /**
+   * Two schemas are equal when their tables, relationships and source are; the rest of what the
+   * core recorded of their inference is not compared.
+   */
   @Override
   public boolean equals(Object other) {
     return other instanceof Schema schema
@@ -759,9 +966,18 @@ public final class Schema {
     return Objects.hash(tables, relationships, System.identityHashCode(source));
   }
 
+  /** Its tables, its links of one column, then those of several columns written by their columns. */
   @Override
   public String toString() {
-    return "Schema(" + tables + ", relationships=" + relationships + ")";
+    List<Relationship> one = new ArrayList<>();
+    List<String> several = new ArrayList<>();
+    for (Relationship r : relationships) {
+      if (r.columns().size() == 1) one.add(r);
+      else several.add(r.sourceTable() + " " + columnsText(r.columns().keySet()) + " -> "
+          + r.targetTable() + " " + columnsText(r.columns().values()));
+    }
+    return "Schema(" + tables + ", relationships=" + one
+        + (several.isEmpty() ? "" : ", composite links=" + several) + ")";
   }
 
   static String text(byte[] bytes) {

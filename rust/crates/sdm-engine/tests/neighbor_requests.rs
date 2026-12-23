@@ -23,6 +23,7 @@ fn column(name: &str, received: ColumnType, dtype: Dtype, stype: Stype) -> Descr
         received,
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -55,6 +56,8 @@ fn table(name: &str) -> Table {
         ],
         primary_key: Some("eid".into()),
         time_column: Some("ts".into()),
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
     }
 }
@@ -129,7 +132,16 @@ fn floating_seeds_carry_each_destination_columns_opaque_declaration() {
         attachment: AttachmentId(0),
         columns: vec![field("key", ColumnType::Float64, true)],
     };
+    let mut instant = seeds();
+    instant.columns[0].column_type = ColumnType::Timestamp {
+        unit: Unit::Us,
+        zone: None,
+    };
     let requests = [
+        (
+            by_pkey(&table, columns(), instant, true).unwrap(),
+            "my_entity_domain",
+        ),
         (
             by_fkey(&table, "uid", columns(), seeds(), 32, NullOrder::Last).unwrap(),
             "my_neighbor_domain",

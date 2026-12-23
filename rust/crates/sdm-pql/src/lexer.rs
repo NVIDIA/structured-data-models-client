@@ -16,8 +16,10 @@ pub enum Kind {
     Open,
     Close,
     Comma,
+    Arrow,
     Bool,
     FqnColumn,
+    TupleStart,
     WildcardColumn,
     Predict,
     Classify,
@@ -29,6 +31,7 @@ pub enum Kind {
     For,
     Where,
     Assuming,
+    On,
     And,
     Or,
     Not,
@@ -54,7 +57,9 @@ impl Kind {
             Kind::Open => "'('",
             Kind::Close => "')'",
             Kind::Comma => "','",
+            Kind::Arrow => "'->'",
             Kind::Bool => "a boolean",
+            Kind::TupleStart => "a tuple entity",
             Kind::FqnColumn => "a column",
             Kind::WildcardColumn => "a table's wildcard column",
             Kind::Predict => "PREDICT",
@@ -67,6 +72,7 @@ impl Kind {
             Kind::For => "FOR",
             Kind::Where => "WHERE",
             Kind::Assuming => "ASSUMING",
+            Kind::On => "ON",
             Kind::And => "AND",
             Kind::Or => "OR",
             Kind::Not => "NOT",
@@ -173,6 +179,7 @@ const WORDS: &[(Kind, &[&str])] = &[
     (Kind::For, &["for", "FOR"]),
     (Kind::Where, &["where", "WHERE"]),
     (Kind::Assuming, &["assuming", "ASSUMING"]),
+    (Kind::On, &["on", "ON"]),
     (Kind::And, &["and", "AND"]),
     (Kind::Or, &["or", "OR"]),
     (Kind::Not, &["not", "NOT"]),
@@ -420,7 +427,23 @@ impl At<'_> {
             (Kind::Open, usize::from(self.get(0) == Some('('))),
             (Kind::Close, usize::from(self.get(0) == Some(')'))),
             (Kind::Comma, usize::from(self.get(0) == Some(','))),
+            (
+                Kind::Arrow,
+                if self.get(0) == Some('-') && self.get(1) == Some('>') {
+                    2
+                } else {
+                    0
+                },
+            ),
             (Kind::Bool, self.longest_word(BOOLS)),
+            (Kind::TupleStart, {
+                let n = self.name(0);
+                if n != 0 && self.get(n) == Some('.') && self.get(n + 1) == Some('(') {
+                    n + 2
+                } else {
+                    0
+                }
+            }),
             (Kind::FqnColumn, fqn),
             (Kind::WildcardColumn, wildcard),
         ];
@@ -527,6 +550,15 @@ mod tests {
             ("'it\\'s'", &[(Str, "'it\\'s'")]),
             ("'a\\'", &[(Str, "'a\\'")]),
             ("'a\\\\' = 'b", &[(Str, "'a\\\\' = '"), (Id, "b")]),
+            // `->` beside a column and beside a negative number.
+            (
+                "a.b->c.d",
+                &[(FqnColumn, "a.b"), (Arrow, "->"), (FqnColumn, "c.d")],
+            ),
+            (
+                "t.a -> -1",
+                &[(FqnColumn, "t.a"), (Arrow, "->"), (Int, "-1")],
+            ),
         ];
         for (text, want) in cases {
             let want: Vec<(Kind, String)> = want.iter().map(|(k, t)| (*k, t.to_string())).collect();

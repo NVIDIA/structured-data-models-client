@@ -14,11 +14,13 @@
 use crate::ast;
 use crate::codes;
 use crate::dates::{Held, Reader};
-use crate::profiles::{Filters, Mode};
+use crate::profiles::{Mode, Permits};
 use crate::query::{ParsedQuery, ValidatedQuery};
 use crate::response::{ValidationError, ValidationResponse};
+use crate::routes::Routes;
 use crate::schema::SchemaDefinition;
 use crate::validator::predictive_query::PredictiveQueryValidator;
+use crate::validator::values::{self, ValueTable};
 use crate::visitor::{ParseError, parse_query_held};
 
 pub use crate::visitor::{DateWarning, LiteralWarning};
@@ -39,6 +41,7 @@ impl Parsed {
 
 /// What resolving a query gives.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "one a call, moved once")]
 pub enum Resolved {
     /// The validated query, and the warnings resolution gave.
     Accepted(ValidatedQuery),
@@ -89,25 +92,69 @@ pub fn parse_held(text: &str, mode: Mode, reader: Reader, held: Option<Held>) ->
     Parse { outcome, warnings }
 }
 
-/// `parsed` resolved against `schema` for `mode`, with the filter
-/// capabilities resolution consults. Where the reference raises instead of
-/// answering (a window that grows past int32 as it is merged into a join),
-/// the answer is a `PQL_VALUE_INT_OUT_OF_RANGE` error.
-pub fn resolve(
-    parsed: Parsed,
-    schema: &SchemaDefinition,
-    mode: Mode,
-    filters: Filters,
-) -> Resolved {
-    let validator = PredictiveQueryValidator::new(schema, mode, filters);
-    match validator.validate_predictive_query(parsed.query) {
+/// What a query is resolved with beside its text, which the caller works
+/// out first: the schema as it holds it, the schema with the tables of a
+/// column's values joined in, and those tables.
+pub struct Resolving<'a> {
+    /// The schema as the caller holds it, before its tables of values are
+    /// joined in. Nothing reads it since the entity filter is no longer
+    /// split.
+    pub schema: &'a SchemaDefinition,
+    /// `schema` with its tables of values joined in, each naming the
+    /// column it holds the values of ([`crate::schema::TableDefinition::values_of`]),
+    /// in place of the links between the columns holding them: the query
+    /// is resolved against it.
+    pub joined: &'a SchemaDefinition,
+    /// The tables of values, the entity's own, if it is one, naming its
+    /// column in [`ValueTable::entity`].
+    pub tables: Vec<ValueTable>,
+    /// The routes between the joined schema's tables.
+    pub routes: &'a dyn Routes,
+}
+
+/// `parsed` resolved for `mode`, with what the model validator permits.
+/// The entity was resolved and the tables of values joined in by the
+/// caller (`resolving`): the query is rewritten onto the entity's table of
+/// values, where it has one, and resolved against the joined schema.
+/// Where the reference raises instead of answering (a window that grows
+/// past int32 as it is merged into a join), the answer is a
+/// `PQL_VALUE_INT_OUT_OF_RANGE` error.
+pub fn resolve(parsed: Parsed, resolving: Resolving<'_>, mode: Mode, permits: Permits) -> Resolved {
+    let Resolving {
+        joined,
+        tables,
+        routes,
+        ..
+    } = resolving;
+    let mut asked = None;
+    let mut query = parsed.query;
+    let mut value_entity = None;
+    // A group across tables is resolved on the schema itself.
+    if query.group.is_none()
+        && let Some(table) = tables.iter().find(|t| t.entity.is_some())
+    {
+        match values::rewrite(&query, table) {
+            Ok(rewritten) => asked = Some(std::mem::replace(&mut query, rewritten)),
+            Err(response) => return Resolved::Refused(response),
+        }
+        value_entity = table.entity.clone();
+    }
+    let validator = PredictiveQueryValidator {
+        value_entity,
+        ..PredictiveQueryValidator::new(joined, routes, mode, permits)
+    };
+    match validator.validate_predictive_query(query) {
         Err(raised) => Resolved::Refused(ValidationResponse::error(ValidationError::new(
             "Unsupported constant",
             raised.0,
             codes::VALUE_INT_OUT_OF_RANGE,
             None,
         ))),
-        Ok((Some(resolved), response)) if response.ok() => Resolved::Accepted(resolved),
+        Ok((Some(mut resolved), response)) if response.ok() => {
+            resolved.values = tables;
+            resolved.asked = asked.map(Box::new);
+            Resolved::Accepted(resolved)
+        }
         Ok((_, response)) => Resolved::Refused(response),
     }
 }

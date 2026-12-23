@@ -11,6 +11,13 @@ eligible table. After that only the rows a prediction needs leave.
 
 Everything else is the same afterwards: the schema, the query, the request.
 
+This reference covers source setup, schema discovery and file reads as steps
+in the SDK. A warehouse or S3 read brings data into the client; HTTP prediction
+then sends the sampled rows, entity IDs and context to the configured SDM
+endpoint. Use the task's configured or authorized source and endpoint. The
+localhost examples assume the user's local SDM server; use HTTPS remotely.
+See [`../SKILL.md`](../SKILL.md) for choosing the inference destination.
+
 ## A source
 
 A source is a connection plus the namespace its tables live in. Each takes the
@@ -100,11 +107,13 @@ Given no `tables`, it discovers what the namespace holds. Given a mapping, it
 takes those and renames them: `Schema.from_source(source, {'people': 'users'})`
 gives a schema of one table called `people`.
 
-`primary_keys`, `time_columns` and `relationships` work as they do for
-`from_data`. Left out, a source infers more than a frame can: it reads the
-catalog's own primary and foreign keys first, and falls back to column names
-only where there are no constraints. `check_keys=False` skips the uniqueness
-check, which is one statement that scans each eligible table.
+`primary_keys`, `time_columns`, `unique_columns` and `relationships` work as
+they do for `from_data`. Left out, a source infers more than a frame can: it
+reads the catalog's own primary and foreign keys first, and falls back to
+column names only where there are no constraints. A link of several columns
+comes only from the catalog, and the catalog's own unique constraints declare
+no unique column: name those in `unique_columns`. `check_keys=False` skips the
+uniqueness check, which is one statement that scans each eligible table.
 
 **`duckdb.connect('shop.db')` creates the file if it is not there**, so a
 mistyped path gives an empty database, and describing it is refused for being
@@ -117,18 +126,23 @@ DuckDBSource() holds no table to describe
 Pass `read_only=True` and the connection refuses the missing path instead,
 which says what actually went wrong.
 
-## A warning from the engine to ignore
+## Missing-index performance advice
 
-Sampling a DuckDB or SQLite source prints a suggestion from the engine:
+Sampling a DuckDB or SQLite source can emit `MISSING_INDICES`, suggesting
+indexes that may improve query performance:
 
 ```
 we strongly suggest to create indices ... e.g., automatically by instantiating
 Kumo Relational via KumoRelational(graph, optimize=True).
 ```
 
-**That API is not this one.** `KumoRelational()` here takes no arguments and
-there is no graph object to pass it. The message is the engine talking about
-its own surface; nothing in this client acts on it.
+The `KumoRelational(graph, optimize=True)` suggestion names another API.
+`KumoRelational()` here takes no arguments and creates no indexes. Review the
+source's indexes on primary and foreign keys with its database tools; for
+SQLite, an index on a foreign key followed by the table's time column can
+serve temporal reads. Keep the warning visible while deciding whether to add
+indexes. This performance advice does not replace the client's data-quality
+warnings or refusals.
 
 ## Inside the warehouse's own notebook
 

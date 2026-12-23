@@ -58,37 +58,37 @@ def test_a_time_column_that_is_not_a_column_is_refused_at_assignment():
 
 def test_an_empty_composite_key_is_refused():
     with pytest.raises(StructuredDataError) as error:
-        schema()['users'].primary_key = []
+        schema()['users'].primary_key = ()
     assert 'empty primary key' in str(error.value)
 
 
 # --- the two roles are exclusive ---------------------------------------------
 
 
-def test_the_time_column_cannot_also_be_the_primary_key():
-    # A string column, so it *could* be a key, otherwise the dtype check
-    # fires first and this would not reach the question being asked.
+def test_the_time_column_can_also_be_the_primary_key():
+    """A table keyed by its time, as a table of days is: the key stays the
+    key, and the run reads a copy of it as the time (step 8)."""
     frame = users()
     frame['when'] = [f'2024-01-0{index + 1}' for index in range(len(frame))]
     built = Schema.from_data({'users': frame}, relationships=[])
     built['users'].time_column = 'when'
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].primary_key = 'when'
-    assert 'time column' in str(error.value)
+    built['users'].primary_key = 'when'
+    assert built['users'].primary_key == 'when'
+    assert built['users'].time_column == 'when'
 
 
-def test_a_timestamp_cannot_be_a_primary_key_at_all():
+def test_a_timestamp_can_be_a_primary_key():
+    """A key of one timestamp column identifies a row (`date-keys.md`)."""
     built = schema()
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].primary_key = 'joined'
-    assert 'cannot identify a row' in str(error.value)
+    built['users'].primary_key = 'joined'
+    assert built['users'].primary_key == 'joined'
 
 
-def test_the_primary_key_cannot_also_be_the_time_column():
+def test_the_primary_key_can_also_be_the_time_column():
     built = schema()
-    with pytest.raises(StructuredDataError) as error:
-        built['users'].time_column = 'user_id'
-    assert 'primary key' in str(error.value)
+    built['users'].time_column = 'user_id'
+    assert built['users'].time_column == 'user_id'
+    assert built['users'].primary_key == 'user_id'
 
 
 # --- a meaning the values cannot carry ---------------------------------------
@@ -176,10 +176,10 @@ def test_a_composite_key_is_checked_across_its_columns():
         {'a': [1, 1, 2, 2], 'b': [1, 2, 1, 2], 'v': [1.0, 2.0, 3.0, 4.0]}
     )
     built = Schema.from_data({'t': frame}, relationships=[])
-    built['t'].primary_key = ['a', 'b']
+    built['t'].primary_key = ('a', 'b')
     assert built['t'].primary_key == ('a', 'b')
     with pytest.raises(StructuredDataError):
-        built['t'].primary_key = ['a']
+        built['t'].primary_key = 'a'
 
 
 def test_an_empty_table_has_no_key_to_check():
@@ -274,7 +274,7 @@ def test_assigning_a_key_records_and_reports_what_it_tolerated():
 def test_a_composite_key_marks_every_column_it_names():
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     built = Schema.from_data({'t': frame}, relationships=[])
-    built['t'].primary_key = ['a', 'b']
+    built['t'].primary_key = ('a', 'b')
     assert built['t']['a'].stype == 'ID'
     assert built['t']['b'].stype == 'ID'
 
@@ -282,7 +282,7 @@ def test_a_composite_key_marks_every_column_it_names():
 def test_the_constructor_takes_a_composite_key_as_the_setter_does():
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     built = Schema.from_data(
-        {'t': frame}, primary_keys={'t': ['a', 'b']}, relationships=[]
+        {'t': frame}, primary_keys={'t': ('a', 'b')}, relationships=[]
     )
     assert built['t'].primary_key == ('a', 'b')
 
@@ -291,20 +291,41 @@ def test_a_composite_key_naming_a_missing_column_is_refused():
     frame = pd.DataFrame({'a': [1, 2], 'v': [1.0, 2.0]})
     with pytest.raises(StructuredDataError):
         Schema.from_data(
-            {'t': frame}, primary_keys={'t': ['a', 'nope']}, relationships=[]
+            {'t': frame}, primary_keys={'t': ('a', 'nope')}, relationships=[]
         )
 
 
 # --- a relationship has to be one an edge can express -----------------------
 
 
-def test_a_relationship_must_point_at_the_primary_key():
+def test_a_relationship_to_a_column_that_is_not_the_key_is_refused():
+    """A link to a column that is neither the key nor declared unique is
+    refused when the schema is built.
+
+    Assumptions:
+    - `users.age` holds each value once, but is not declared unique.
+    """
+    link = Relationship('orders', 'user_id', 'users', 'age')
     with pytest.raises(StructuredDataError) as error:
         Schema.from_data(
-            {'users': users(), 'orders': orders()},
-            relationships=[Relationship('orders', 'user_id', 'users', 'age')],
+            {'users': users(), 'orders': orders()}, relationships=[link]
         )
-    assert 'primary key' in str(error.value)
+    assert error.value.details['reason'] == 'not_the_key'
+
+
+def test_a_relationship_to_a_column_declared_unique_is_kept():
+    """The same link is kept once the column is declared unique.
+
+    Assumptions:
+    - `users` is keyed by `user_id`, not by `age`.
+    """
+    link = Relationship('orders', 'user_id', 'users', 'age')
+    schema = Schema.from_data(
+        {'users': users(), 'orders': orders()},
+        relationships=[link],
+        unique_columns={'users': ['age']},
+    )
+    assert schema.relationships == [link]
 
 
 def test_a_relationship_joining_incomparable_types_is_refused():
@@ -320,17 +341,22 @@ def test_a_relationship_joining_incomparable_types_is_refused():
     assert 'cannot match' in str(error.value)
 
 
-def test_a_relationship_into_a_composite_key_is_refused():
-    """An engine edge joins one column to one key; a pair is not expressible."""
+def test_a_relationship_into_one_column_of_a_composite_key_is_refused():
+    """A link to one column of a key of several, from a table that does not
+    hold the key's other columns, is refused when the schema is built.
+
+    Assumptions:
+    - `c` holds `a` but not `b`, and `t.a` is not declared unique.
+    """
     frame = pd.DataFrame({'a': [1, 1, 2], 'b': [1, 2, 1], 'v': [1.0, 2.0, 3.0]})
     child = pd.DataFrame({'child_id': [1, 2], 'a': [1, 2]})
     with pytest.raises(StructuredDataError) as error:
         Schema.from_data(
             {'t': frame, 'c': child},
-            primary_keys={'t': ['a', 'b'], 'c': 'child_id'},
+            primary_keys={'t': ('a', 'b'), 'c': 'child_id'},
             relationships=[Relationship('c', 'a', 't', 'a')],
         )
-    assert 'composite key' in str(error.value)
+    assert error.value.details['reason'] == 'composite_key'
 
 
 def test_a_key_column_that_cannot_identify_a_row_is_refused():

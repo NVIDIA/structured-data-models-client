@@ -17,6 +17,7 @@ from sdm_client._rust import codec, errors, results
 from sdm_client._rust.materialize import (
     TAKEN,
     VALUED,
+    MaterializedQuery,
     _anchor,
     _candidates,
     _context_anchor,
@@ -25,16 +26,39 @@ from sdm_client._rust.materialize import (
 )
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
-from sdm_client.context_report import ContextReport
 
 
 def _graph(materializer: Any) -> Any:
-    if materializer._core_frame_graph is not None:
+    schema = materializer.schema
+    formats = tuple(
+        (table.name, column.name, column.timestamp_format)
+        for table in schema.tables.values()
+        for column in table.columns.values()
+        if column.timestamp_format is not None
+    )
+    if (
+        materializer._core_frame_graph is not None
+        and materializer._core_frame_formats == formats
+    ):
         return materializer._core_frame_graph
     import pyarrow as pa
+    from pandas.api.types import is_unsigned_integer_dtype
 
-    schema = materializer.schema
+    from sdm_client.schema import composite_links_of
+
     names = list(schema.tables)
+    composite_columns = {
+        (table.name, column)
+        for table in schema.tables.values()
+        if isinstance(table.primary_key, (tuple, list))
+        and len(table.primary_key) > 1
+        for column in table.primary_key
+    }
+    composite_columns.update(
+        (end['table'], end['column'])
+        for link in composite_links_of(schema)
+        for end in link
+    )
     attachments: dict[int, Any] = {
         1: codec.attachment(held_schema(schema)),
         2: codec.attachment(names),
@@ -45,7 +69,14 @@ def _graph(materializer: Any) -> Any:
         arrays = []
         for column, description in table.columns.items():
             values = table.data[column]
-            if description.dtype == 'string':
+            # Wide unsigned keys retain their physical type until the native
+            # frame graph folds them. Its model-facing feature still uses text.
+            wide_unsigned = (
+                (name, column) in composite_columns
+                and is_unsigned_integer_dtype(values.dtype)
+                and values.dtype.itemsize == 8
+            )
+            if description.dtype == 'string' and not wide_unsigned:
                 # The schema already chose text semantics. Native object
                 # columns may mix numbers and strings; Arrow inference must
                 # not reinterpret them as a numeric column. Nullable string
@@ -72,22 +103,19 @@ def _graph(materializer: Any) -> Any:
     result = results.expect(finished.result, results.PreparedFrameGraph)
     materializer._sanitization_report = result.sanitization
     materializer._core_frame_graph = finished.take(result.graph)
+    materializer._core_frame_formats = formats
     return materializer._core_frame_graph
 
 
 def gather(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    results.QueryFacts,
-    results.CoreRequest,
-    ContextReport,
-]:
+    context_indices: Sequence[Any] | None = None,
+) -> MaterializedQuery:
     # Waiting here releases the GIL and does not occupy the Rust executor.
     # Include initialization: concurrent first callers must publish one graph.
     with materializer._core_frame_lock:
@@ -98,27 +126,49 @@ def gather(
             num_context_samples,
             options,
             candidates,
+            context_indices,
         )
 
 
 def _gather_locked(
     materializer: Any,
     query: Any,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None,
-) -> tuple[
-    tuple[dict[str, Any], ...],
-    results.QueryFacts,
-    results.CoreRequest,
-    ContextReport,
-]:
+    context_indices: Sequence[Any] | None,
+) -> MaterializedQuery:
+    return unpack(
+        gather_run(
+            materializer,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
+        )
+    )
+
+
+def gather_run(
+    materializer: Any,
+    query: Any,
+    indices: Sequence[Any] | None,
+    num_context_samples: int | None,
+    options: dict[str, Any],
+    candidates: Sequence[Any] | None,
+    context_indices: Sequence[Any] | None,
+    *,
+    candidate_prediction: dict[str, Any] | None = None,
+    model_endpoints: Any = None,
+) -> Any:
     from sdm_client import decompose
 
     anchor = options.get('anchor_time')
     call = {
-        'query': query.to_string(),
+        'query': query.question(),
         'candidates': None if candidates is None else _candidates(candidates),
         'anchor_time': _anchor(anchor),
         'anchor_entity': isinstance(anchor, str) and anchor == 'entity',
@@ -127,10 +177,11 @@ def _gather_locked(
         'options': sorted(set(options) - TAKEN),
         'most_parts': max(0, min(int(decompose.MOST_PARTS), 2**32 - 1)),
     }
+    if candidate_prediction is not None:
+        call['candidate_prediction'] = candidate_prediction
     attachments = {
         1: _graph(materializer),
         2: codec.attachment(call),
-        3: _indices(indices),
         4: codec.attachment(
             named=True,
             option_values=True,
@@ -144,19 +195,26 @@ def _gather_locked(
             },
         ),
     }
+    operation = {
+        'op': 'materialize_frames',
+        'graph': 1,
+        'input': 2,
+        'values': 4,
+    }
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
+    if context_indices is not None:
+        operation['context_indices'] = 5
+        attachments[5] = _indices(context_indices)
     with errors.holding(
         inference_option=lambda fields: options['inference_config'][
             fields['key']
         ]
     ):
         finished = run(
-            {
-                'op': 'materialize_frames',
-                'graph': 1,
-                'input': 2,
-                'indices': 3,
-                'values': 4,
-            },
+            operation,
             attachments,
+            model_endpoints=model_endpoints,
         )
-    return unpack(finished)
+    return finished

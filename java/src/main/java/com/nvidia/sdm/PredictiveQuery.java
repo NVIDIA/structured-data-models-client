@@ -43,8 +43,8 @@ public final class PredictiveQuery {
   }
 
   /**
-   * The query {@code text}, kept as given; nothing is resolved until it is materialized, as
-   * Python's constructor keeps it.
+   * The query {@code text}, kept as given; resolution happens in {@link #validate} or
+   * {@link #materialize}.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the text is null or blank
    */
@@ -66,14 +66,35 @@ public final class PredictiveQuery {
         .allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85);
   }
 
+  /**
+   * Check relational PQL against the schema without reading rows or contacting an endpoint.
+   * Only the relational profile is checked. Query refusals return an invalid result.
+   * Technical failures throw. Materialization checks data, IDs and model options.
+   */
+  public QueryValidationResult validate(Schema schema) {
+    return com.nvidia.sdm.internal.QueryValidation.preview(text, schema.toHeld());
+  }
+
   /** The query's text, as given. */
   public String text() {
     return text;
   }
 
+  /** The query as the shared contract reads it: its text; {@code ON} in it names a window's date. */
+  Object question() {
+    return text;
+  }
+
   /**
-   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call.
-   * The caller closes the returned owned Arrow table. Link targets are identifier lists;
+   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call: at most the
+   * options' {@code size} rows, drawn from at most {@code size * maxIterations} candidate
+   * examples. Each label covers the query's window after its anchor. An entity with no label there
+   * is absent, as for an average over a window that holds no row.
+   *
+   * <p>For past totals, call it once per past period, with {@code anchorTime} at the period's start
+   * and {@code size} at least the number of entities.
+   *
+   * <p>The caller closes the returned owned Arrow table. Link targets are identifier lists;
    * forecasts produce successive scalar-target rows for one selected entity.
    * Decimal categories use strings when observed values would collide numerically;
    * an empty output cannot observe such collisions.
@@ -89,10 +110,33 @@ public final class PredictiveQuery {
     SourceRun chosen = SourceRun.of(schema.source());
     try (Host.Finished finished = Host.run(
         Map.of("op", "labels_source", "provider", chosen.choice(), "schema", 1, "input", 2),
-        Map.of(1, Host.attachment(schema.toHeld()), 2, Host.attachment(options.input(text))),
+        Map.of(1, Host.attachment(schema.toHeld()), 2, Host.attachment(options.input(question()))),
         new Host.Call(chosen.provider(), null, chosen.held()))) {
       return labelTable(finished);
     }
+  }
+
+  /**
+   * Score a model on rows of this query's past whose answer is known, as Python's {@code
+   * accuracy_report}: hold back the options' {@code heldBack} such rows, a random sample drawn with
+   * their seed, hide their answers from the model as any prediction does, predict them with {@code
+   * client}, and compare. A yes/no or class prediction scores the share predicted right; a number,
+   * the mean absolute error.
+   *
+   * <p>Pass {@code data_coverage} in the materialize options to score the latest fully recorded
+   * period. An explicit anchor time must have a complete window. Where coverage is unknown, the
+   * report warns that answers may be incomplete and uses observed dates for the default.
+   * The report calls the model once per 10,000 held-back rows.
+   *
+   * @throws StructuredDataException {@code UNSUPPORTED_REQUEST} for a forecast or a ranking; {@code
+   *     INVALID_REQUEST} where no complete scoring window fits, no row has a known answer, or
+   *     holding back the rows leaves none for the model to learn from
+   */
+  public AccuracyReport accuracyReport(SdmClient client, Schema schema, AccuracyOptions options) {
+    Objects.requireNonNull(client, "client");
+    Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(options, "options");
+    return new HeldBack(this, client, schema, options).report();
   }
 
   static org.apache.arrow.vector.table.Table labelTable(Host.Finished finished) {
@@ -105,6 +149,28 @@ public final class PredictiveQuery {
     } catch (java.io.IOException error) {
       throw new StructuredDataException("could not read label output", "INTERNAL_ERROR", Map.of(), error);
     }
+  }
+
+  // A numeric key loses its original float width when written as decimal text.
+  private static List<Map<String, Object>> tabularKeys(Schema schema, List<Object> values) {
+    Table table = schema.tables().get(0);
+    Column key = table.primaryKey().size() == 1 ? table.column(table.primaryKey().get(0)) : null;
+    // Large unsigned integers can have a string wire type.
+    boolean integer = key != null && (("int64".equals(key.dtype()) || "int32".equals(key.dtype()))
+        || (key.source() != null && key.source().get("received") instanceof Map<?, ?> received
+            && received.get("type") instanceof String type && type.matches("u?int(8|16|32|64)")));
+    return values.stream().map(value -> {
+      if (integer && (value instanceof Double || value instanceof Float)) {
+        double id = ((Number) value).doubleValue();
+        boolean single = value instanceof Float;
+        if (id != Math.rint(id) || Math.abs(id) >= (single ? 0x1.0p24 : 0x1.0p53)) {
+          throw new StructuredDataException("Column '" + key.name()
+              + "' expects an integer ID but received an unsafe " + (single ? "float32" : "float64")
+              + ". Supply the original integer.", "INVALID_REQUEST", Map.of(), null);
+        }
+      }
+      return com.nvidia.sdm.internal.ArrowTabular.key(value);
+    }).toList();
   }
 
   /** Materialize one in-memory table using new Arrow rows to score. */
@@ -124,8 +190,10 @@ public final class PredictiveQuery {
     if (schema.data().size() != 1)
       throw new StructuredDataException("Arrow scoring requires one in-memory table", "INVALID_REQUEST", Map.of(), null);
     Map<String, Object> input = new LinkedHashMap<>();
-    input.put("schema", schema.toHeld()); input.put("query", text);
+    input.put("schema", schema.toHeld()); input.put("query", question());
     input.put("indices", List.of()); input.put("num_context_samples", options.numContextSamples());
+    if (options.contextIndices() != null)
+      input.put("context_indices", tabularKeys(schema, options.contextIndices()));
     input.put("task", options.task());
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run("materialize_predict", input,
         Map.of("table", schema.data().values().iterator().next(), "predict",
@@ -154,16 +222,24 @@ public final class PredictiveQuery {
   public Request materialize(Schema schema, MaterializeOptions options) {
     Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(options, "options");
-    if (options.indices() == null) {
+    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
+        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
+    if (!relational && !schema.data().isEmpty() && options.indices() == null) {
       throw new StructuredDataException(
-          "materialize() needs the rows to score: pass indices naming the entities. There is no"
-              + " all-rows default, because it would silently score an entire table",
+          "materialize() needs the rows to score: pass indices naming the entities, or use"
+              + " SdmClient.KUMO_RELATIONAL to score IDs named by FOR ... = or FOR ... IN."
+              + " There is no all-rows default, because it would silently score an entire table",
           "INVALID_REQUEST",
           Map.of(),
           null);
     }
-    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
-        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
+    if (!relational && !schema.data().isEmpty() && text.contains(".(")
+        && com.nvidia.sdm.internal.QueryValidation.validate(text, schema.toHeld(),
+            com.nvidia.sdm.internal.Profile.RELATIONAL).compositeEntity()) {
+      if (options.model() != null) throw new StructuredDataException(
+          "A composite entity query requires KumoRelational.", "UNSUPPORTED_REQUEST", Map.of(), null);
+      relational = true;
+    }
     if (!schema.data().isEmpty() && relational) {
       try (RelationalMaterializer materializer = new RelationalMaterializer(schema)) {
         return materialize(materializer, options);
@@ -176,8 +252,10 @@ public final class PredictiveQuery {
       if (schema.data().size() != 1) throw new StructuredDataException(
           "Tabular needs one table; choose kumo-relational for related tables", "INVALID_REQUEST", Map.of(), null);
       Map<String, Object> input = new LinkedHashMap<>();
-      input.put("schema", schema.toHeld()); input.put("query", text);
-      input.put("indices", options.indices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+      input.put("schema", schema.toHeld()); input.put("query", question());
+      input.put("indices", tabularKeys(schema, options.indices()));
+      if (options.contextIndices() != null)
+        input.put("context_indices", tabularKeys(schema, options.contextIndices()));
       input.put("num_context_samples", options.numContextSamples());
       input.put("task", options.task());
       if (options.candidates() != null || !options.options().isEmpty() || options.anchorTime() != null || options.contextAnchorGiven())
@@ -194,34 +272,7 @@ public final class PredictiveQuery {
             finished.arrow(((Number) result.get("predict")).intValue()), request, text);
       }
     }
-    SourceRun chosen = SourceRun.of(schema.source());
-    Object anchor = options.anchorTime();
-    Map<String, Object> operation = new LinkedHashMap<>();
-    operation.put("op", "materialize");
-    operation.put("provider", chosen.choice());
-    operation.put("schema", 1);
-    operation.put("query", 2);
-    operation.put("indices", 3);
-    operation.put("anchor_time", anchor == MaterializeOptions.EACH_ENTITY ? null : timestamp(anchor));
-    operation.put("seed", seed(options.options().get("random_seed")));
-    operation.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
-    operation.put("anchor_entity", anchor == MaterializeOptions.EACH_ENTITY);
-    operation.put("values", 5);
-    operation.put("options", List.of());
-    Map<Integer, Object> attachments = new LinkedHashMap<>();
-    attachments.put(1, Host.attachment(schema.toHeld()));
-    attachments.put(2, Host.attachment(text));
-    attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
-    attachments.put(5, Host.optionAttachment(values(options)));
-    if (options.candidates() != null) {
-      operation.put("candidates", 4);
-      attachments.put(4, Host.attachment(candidates(options.candidates())));
-    }
-    Map<String, Function<Map<String, Object>, Object>> held =
-        new LinkedHashMap<>(chosen.held());
-    held.put("query", fields -> text);
-    try (Host.Finished finished =
-        Host.run(operation, attachments, new Host.Call(chosen.provider(), null, held))) {
+    try (Host.Finished finished = gatherSource(schema, options, null, null)) {
       Results.Gathered gathered =
           (Results.Gathered) Results.expect(finished.result(), "materialize");
       if (gathered.query() == null) {
@@ -233,8 +284,55 @@ public final class PredictiveQuery {
           new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+          .withReports(finished.result().get("context"));
     }
+  }
+
+  Host.Finished gatherSource(Schema schema, MaterializeOptions options,
+      Map<String, Object> scoring, Host.Model model) {
+    SourceRun chosen = SourceRun.of(schema.source());
+    Object anchor = options.anchorTime();
+    Map<String, Object> operation = new LinkedHashMap<>();
+    operation.put("op", "materialize");
+    operation.put("provider", chosen.choice());
+    operation.put("schema", 1);
+    operation.put("query", 2);
+    operation.put("anchor_time", anchor == MaterializeOptions.EACH_ENTITY ? null : timestamp(anchor));
+    operation.put("seed", seed(options.options().get("random_seed")));
+    operation.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
+    operation.put("anchor_entity", anchor == MaterializeOptions.EACH_ENTITY);
+    operation.put("values", 5);
+    operation.put("options", List.of());
+    Map<Integer, Object> attachments = new LinkedHashMap<>();
+    attachments.put(1, Host.attachment(schema.toHeld()));
+    attachments.put(2, Host.attachment(question()));
+    if (options.indices() != null) {
+      operation.put("indices", 3);
+      attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    }
+    attachments.put(5, Host.optionAttachment(values(options)));
+    if (options.contextIndices() != null) {
+      operation.put("context_indices", 6);
+      attachments.put(6, Indices.column(options.contextIndices(), ArrowData.allocator()));
+    }
+    if (options.candidates() != null) {
+      operation.put("candidates", 4);
+      attachments.put(4, Host.attachment(candidates(options.candidates())));
+    }
+    Map<String, Function<Map<String, Object>, Object>> held =
+        new LinkedHashMap<>(chosen.held());
+    held.put("query", fields -> text);
+    if (scoring != null) operation.put("candidate_prediction", scoring);
+    candidateValues(held, options.candidates());
+    return Host.run(operation, attachments, new Host.Call(chosen.provider(), model, held));
+  }
+
+  static void candidateValues(Map<String, Function<Map<String, Object>, Object>> held, List<Object> candidates) {
+    if (candidates == null) return;
+    held.put("candidate", fields -> candidates.get(((Number) fields.get("candidate")).intValue()));
+    held.put("part_candidate", fields -> candidates.get(((Number) fields.get("ranking_candidate")).intValue()));
+    held.put("candidates", fields -> ((List<?>) fields.get("candidates")).stream()
+        .map(at -> candidates.get(((Number) at).intValue())).toList());
   }
 
   /** Reuse an in-memory graph and its continuing sampler across queries. */

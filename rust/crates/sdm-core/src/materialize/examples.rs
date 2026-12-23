@@ -19,7 +19,9 @@ pub(crate) fn start(
 ) -> Result<Run, CoreError> {
     match &request.source {
         ExampleSource::Sql { provider, .. } => {
-            let data = root.data_access(provider)?;
+            let data = root
+                .data_access(provider)?
+                .reading_text_by(crate::describe::text_reader(&facts)?);
             Ok(Run::with_data(data, move |asker| async move {
                 run(asker, request, attachments, facts).await
             }))
@@ -205,6 +207,24 @@ async fn run(
                 .ok_or_else(|| internal("example source not initialized"))?
         }
     };
+    super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&facts)?;
+    super::composite::prepare(&asker, &description, frames.as_ref(), &reader).await?;
+
+    // Each table whose time the run derives given its hidden time column,
+    // held once times are read (below); a frame graph's has it already.
+    let (description, derived_times) = if frames.is_none() {
+        super::derived::validate_paths(&asker, &description).await?;
+        super::derived::operational(&asker, &description)?
+    } else {
+        (description, Vec::new())
+    };
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
+    if frames.is_none() {
+        crate::kept::keep_first_of(&asker, &description, &[], &derived_times);
+        crate::kept::drop_undated(&asker, &description, &derived_times);
+    }
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
@@ -212,6 +232,7 @@ async fn run(
     let entity = graph
         .table(&call.task.entity_table)
         .ok_or_else(|| refuse("entity_table is absent from the schema"))?;
+    asker.scores_entities_of(&entity.source);
     let key = entity
         .primary_key
         .as_ref()
@@ -239,7 +260,7 @@ async fn run(
         memo: SamplerMemo::default(),
     };
     if frames.is_none() {
-        table_rows(&mut memo, &graph).await?;
+        table_rows(&mut memo, &graph.tables).await?;
     }
     let mut times = Times::new(
         crate::describe::text_reader(&facts)?,
@@ -252,12 +273,19 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    times.name_routes(&graph);
+    super::derived::register(&asker, &graph, &times, &derived_times)?;
+    super::derived::warn_unread(&asker, &graph, &times, frames.is_none()).await?;
     let bounded = graph
         .tables
         .iter()
         .filter(|t| t.time_column.is_some())
         .collect::<Vec<_>>();
-    let default = time_bounds(&mut memo, &times, &bounded).await?.max;
+    // Where no table holds a time the engine can hold, the examples are
+    // refused as frames refuse such a table, as `materialize` refuses
+    // them, before an anchor is taken from the times.
+    let bounds = time_bounds(&mut memo, &times, &bounded).await?;
+    let default = dated(&asker, &times, &bounded, bounds).await?.max;
     let train_anchors = anchors(&context, temporal, default)?;
     let predict_anchors = anchors(&predict, temporal, default)?;
     if let Some((step, count)) = forecast {
@@ -279,8 +307,8 @@ async fn run(
             .received
             .to_arrow()
     };
-    let train_keys = keys::cast(named(&context, "ENTITY")?, &key_type)?;
-    let test_keys = keys::cast(named(&predict, "ENTITY")?, &key_type)?;
+    let train_keys = keys::cast_named(named(&context, "ENTITY")?, &key_type, "context.ENTITY")?;
+    let test_keys = keys::cast_named(named(&predict, "ENTITY")?, &key_type, "predict.ENTITY")?;
     if keys::read(&train_keys)?
         .iter()
         .chain(keys::read(&test_keys)?.iter())
@@ -318,6 +346,19 @@ async fn run(
             .collect()
     });
     let hops = options::neighbors(&asked, mode)?;
+    // Each column declared unique that a link the walk may follow points
+    // at holds each value once, as `materialize` checks it.
+    let walked = walkable(&graph, &entity.name, hops.len());
+    lookups::validate(
+        &asker,
+        frames.as_ref(),
+        &graph,
+        &description,
+        &[],
+        &walked,
+        &[],
+    )
+    .await?;
     let lookback = if frames.is_some() {
         vec![]
     } else {
@@ -360,7 +401,7 @@ async fn run(
                 entity,
                 one_batch(
                     &ask(
-                        &asker,
+                        &asker.with_undated(),
                         sample::by_pkey(
                             entity,
                             names.clone(),
@@ -411,6 +452,8 @@ async fn run(
                 link_entity: call.task.link_target_table.as_deref(),
                 asker: &asker,
                 graph: &graph,
+                // The graph of the caller's own tables: no table of values.
+                values: &std::collections::BTreeSet::new(),
                 times: &times,
                 anchors: &anchors,
                 nulls,
@@ -461,9 +504,13 @@ async fn run(
                 forecast,
             },
         )?;
-        calls.push((built.bytes, count as u64));
+        calls.push((
+            super::identity::retain(built.bytes, entity, frames.as_ref(), &[])?,
+            count as u64,
+        ));
     }
     warn_of_unread_columns(&asker, &sent, &unread);
+    times.warn_far_counted(&asker).await;
     let mut calls = calls.into_iter();
     let (first, _) = calls.next().ok_or_else(|| internal("no example payload"))?;
     let (payload, query) = attach_request(&asker, first, "")?;
@@ -477,6 +524,7 @@ async fn run(
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
     Ok(OperationResult::Materialize(Materialized {
+        selected: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,
             payload,
@@ -488,12 +536,12 @@ async fn run(
         query: None,
         // The caller's own examples: nothing was drawn.
         context: Vec::new(),
-        examples: Some(sdm_contract::examples::ExampleFacts {
+        examples: Some(Box::new(sdm_contract::examples::ExampleFacts {
             entity_table: entity.name.clone(),
             kind: call.task.kind,
             windowed: temporal,
             num_forecasts: forecast.map_or(1, |(_, count)| count),
-        }),
+        })),
     }))
 }
 
@@ -526,7 +574,7 @@ fn link_labels(
                 ));
             }
         };
-        let values = keys::cast(&values, &dtype)?;
+        let values = keys::cast_named(&values, &dtype, "context.TARGET")?;
         let values = sdm_engine::frame_labels::identifier_values(&values)?
             .into_iter()
             .collect::<Option<Vec<_>>>()
@@ -582,7 +630,7 @@ async fn validate_link_references(
         },
         |f| f.column_type(&table.name, key),
     )?;
-    let values = keys::cast(&values, &dtype)?;
+    let values = keys::cast_named(&values, &dtype, "context.TARGET")?;
     let columns = vec![key.clone()];
     let rows = if let Some(f) = frames {
         f.lookup(table, &values, &columns)?

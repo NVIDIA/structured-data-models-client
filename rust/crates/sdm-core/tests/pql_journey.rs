@@ -9,20 +9,21 @@
 )]
 mod pql_support;
 use pql_support::{NoZones, facts, profile};
-use sdm_contract::ops::{Dtype, QueryColumn, QuerySchema, Severity, Span, Stype};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{Dtype, HeldSchema, Severity, Span, Stype};
 use sdm_core::pql::resolve;
 use serde_json::json;
 
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name":"orders", "primary_key":"order_id", "time_column":"ts", "end_time_column":null,
+            {"name":"orders", "source": {"source": ["orders"]}, "primary_key": ["order_id"], "time_column":"ts", "end_time_column":null,
              "columns":[
                  {"name":"order_id","dtype":"int","stype":"ID"},
                  {"name":"user_id","dtype":"int","stype":"ID"},
                  {"name":"price","dtype":"float","stype":"numerical"},
                  {"name":"ts","dtype":"time","stype":"timestamp"}]},
-            {"name":"users", "primary_key":"user_id", "time_column":null, "end_time_column":null,
+            {"name":"users", "source": {"source": ["users"]}, "primary_key": ["user_id"], "time_column":null, "end_time_column":null,
              "columns":[
                  {"name":"user_id","dtype":"int","stype":"ID"},
                  {"name":"age","dtype":"int","stype":"numerical"},
@@ -30,11 +31,12 @@ fn shop() -> QuerySchema {
         ],
         "links":[[{"table":"orders","column":"user_id"},{"table":"users","column":"user_id"}]]
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 const SUM: &str = "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id";
-fn accepts(schema: &QuerySchema, query: &str) {
+fn accepts(schema: &SchemaGraph, query: &str) {
     let result = resolve(query, schema, &profile("RELATIONAL"), &facts(), &NoZones).unwrap();
     assert!(result.query.is_some(), "{query}: {:?}", result.diagnostics);
     assert!(
@@ -66,12 +68,12 @@ fn key_types_and_renamed_relationships_resolve() {
     }
     let mut schema = shop();
     schema.tables[0].columns[0].name = "oid".into();
-    schema.tables[0].primary_key = Some("oid".into());
+    schema.tables[0].key = vec!["oid".into()];
     schema.tables[0].columns[1].name = "buyer".into();
     schema.tables[1].columns[0].name = "uid".into();
-    schema.tables[1].primary_key = Some("uid".into());
-    schema.links[0][0].column = "buyer".into();
-    schema.links[0][1].column = "uid".into();
+    schema.tables[1].key = vec!["uid".into()];
+    schema.links[0].child_columns = vec!["buyer".into()];
+    schema.links[0].parent_columns = vec!["uid".into()];
     accepts(
         &schema,
         "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.uid",
@@ -87,11 +89,13 @@ fn feature_types_and_declared_text_times_resolve() {
         ("f", Dtype::Time, Stype::Timestamp),
     ] {
         let mut schema = shop();
-        schema.tables[1].columns.push(QueryColumn {
-            name: name.into(),
-            dtype,
-            stype,
-        });
+        schema.tables[1]
+            .columns
+            .push(sdm_contract::graph::GraphColumn {
+                name: name.into(),
+                dtype,
+                stype,
+            });
         accepts(
             &schema,
             if name == "tier" {
@@ -112,11 +116,13 @@ fn feature_types_and_declared_text_times_resolve() {
     }
     let mut schema = shop();
     for name in ["f_date", "f_ts"] {
-        schema.tables[1].columns.push(QueryColumn {
-            name: name.into(),
-            dtype: Dtype::Time,
-            stype: Stype::Timestamp,
-        });
+        schema.tables[1]
+            .columns
+            .push(sdm_contract::graph::GraphColumn {
+                name: name.into(),
+                dtype: Dtype::Time,
+                stype: Stype::Timestamp,
+            });
     }
     schema.tables[1].time_column = Some("f_date".into());
     accepts(&schema, SUM);

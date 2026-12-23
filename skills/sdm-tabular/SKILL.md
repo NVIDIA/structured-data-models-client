@@ -14,6 +14,10 @@ question is about an entity and the records linked to it. The two models share
 this client's objects -- `Schema`, `PredictiveQuery`, `Request` -- and the
 language. What differs is almost everything that can be asked in it.
 
+Answer with the code first, then one short line for each fact the answer
+turns on: the `task=` it states, the outputs it asks for, the column to join
+on, what is refused and why. Say each of those outright.
+
 ## What it can be asked
 
 Read it, do not recall it:
@@ -45,14 +49,14 @@ regression, and asking for the wrong one comes back as
 `422 UNSUPPORTED_OUTPUT`. `quantiles` gives a column per decile,
 `quantile_0.1` through `quantile_0.9`, beside the point prediction.
 
-Gradient-capable models also accept `outputs=['prediction', 'explanation']` or `EXPLAIN PREDICT`.
+Gradient-capable models also accept `outputs=['prediction', 'explanation']`
+or `EXPLAIN PREDICT`.
 Read per-row gradients with `result.explanations.gradients.to_pandas()`; these describe preprocessed numerical features, not causal effects.
 Each entry has `outputs` and `instance`, with numerical `columns` and `gradients[output][column]`; there are no related tables.
 Keys are unique entity IDs, or `row_index` when IDs are missing or repeated.
 The client imposes no separate explanation row limit; the endpoint must support gradients.
 The optional Python model runtime also supports them.
 `EXPLAIN` adds explanation output without dropping ordinary outputs; `outputs=[]` remains invalid.
-See [the result contract](https://github.com/NVIDIA/structured-data-models-client/blob/main/docs/reference/prediction-output.md).
 
 ```python
 # With missing or repeated IDs, keys are row_index values.
@@ -139,7 +143,9 @@ rather than assuming an order.
 Every example here points at a NIM. With none to point at, the same client
 runs the model in this process: `SDMClient.in_process()` in place of the URL,
 and the rest unchanged. It is an extra, it loads the published weights, and on
-a CPU its numbers differ from a GPU's. All of that is in
+a CPU its numbers differ from a GPU's, sometimes by a tenth or more of a
+probability. So score every row you compare on one device, and set a threshold
+from scores made on the device that will apply it. All of that is in
 [`references/in-process.md`](references/in-process.md).
 
 ## Choosing the task
@@ -152,6 +158,11 @@ guesses that way and names the argument that settles it.
 - `task='classification'` for a label, however it is spelled: `0`/`1`,
   `'churned'`/`'stayed'`, more than two classes.
 - `task='regression'` for a quantity.
+
+A regression that wants a range rather than a point asks for
+`outputs=['prediction', 'quantiles']`, and gets `quantile_0.1` through
+`quantile_0.9` beside the prediction. `probabilities` is for a
+classification: on a regression it is `422 UNSUPPORTED_OUTPUT`.
 
 ## Which rows get scored
 
@@ -250,7 +261,26 @@ one: `FittedModel(...)` raises and names `fit()`.
 
 A session pins the context into one process's memory on the endpoint, so a
 deployment behind several replicas needs requests for one session to reach the
-same one.
+same one. `fit()` is answered by whichever replica takes it, so turn on
+sticky sessions (cookie or client affinity) on the load balancer, or run one
+replica. A call that reaches a replica without the session is refused, since
+that replica holds no such session: fit again, and check the affinity.
+`fitted.session_id` is the id to look for in the endpoint's logs.
+
+In short, for batches against one context:
+
+1. `fitted = client.fit(request, model=KumoTabular())` once.
+2. `fitted.predict(batch)` for each batch, where `batch` is a `Request`.
+3. `fitted.close()` when done; closing the client closes it too.
+4. Sticky sessions, or one replica, behind a load balancer.
+
+## How well it answers
+
+`PredictiveQuery.accuracy_report(client, model=KumoTabular(), held_back=5)`
+holds back labelled rows, predicts them with their answers hidden, and
+compares. A class is scored by the share predicted right, and a number by the
+mean absolute error. Some labelled rows must stay as context: holding back
+every one is refused, and the refusal says how many fewer to hold back.
 
 ## When it refuses
 

@@ -641,7 +641,8 @@ def test_the_schema_s_warnings_are_worded_here_as_the_reference_words_them() -> 
             "[LINK_CANNOT_JOIN] orders.user_id names the key of 'users' and "
             "holds 'string' where that key holds 'int64', which cannot match, "
             'so no relationship was made from it. Store the two as one type '
-            'if they are the same identifier.',
+            'if they are the same identifier. If an ID lost leading zeros, '
+            'reload the original data with both key columns as text.',
         )
     ]
     assert _shown(
@@ -683,11 +684,9 @@ def test_the_schema_s_warnings_are_worded_here_as_the_reference_words_them() -> 
         'not having a single one. Declare whichever of the two a question is '
         'about and leave the other out.',
         "[TWO_WAYS_TO_A_TABLE] 'refunds' reaches 'accounts' through "
-        "'account_id' and 'payer', and an aggregation across the two tables "
-        'has to be resolved to one of them, so a query that crosses this pair '
-        'is refused until it is. They are all kept because they are all real, '
-        'and which one a question means is not something this can decide. To '
-        "keep 'account_id', drop the others: schema.relationships = [link for "
+        "'account_id' and 'payer'. They are all kept because they are all "
+        "real. To keep only 'account_id' in the schema, drop the others: "
+        'schema.relationships = [link for '
         'link in schema.relationships if not (link.source_table == '
         "'refunds' and link.target_table == 'accounts' and "
         "link.source_column in ['payer'])].",

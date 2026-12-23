@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from sdm_client._rust import (
@@ -13,8 +14,134 @@ from sdm_client._rust import (
     direct,
     direct_admission,
     direct_schema,
+    errors,
     spec,
 )
+
+
+def key_count(frame: Any, names: Sequence[str]) -> dict[str, Any]:
+    """The count of a frame's key the core decides its uniqueness by: its
+    rows, those missing a part, its distinct values, and the first value
+    repeated, as the contract's scalars in the key's order, which a refusal
+    shows."""
+    from sdm_client.schema import _key_quality
+
+    return _counted(frame, names, _key_quality(frame, names))
+
+
+def _counted(frame: Any, names: Sequence[str], quality: Any) -> dict[str, Any]:
+    return {
+        'rows': len(frame),
+        'missing': quality.nulls,
+        'missing_columns': [
+            column for column in names if bool(frame[column].isna().any())
+        ],
+        'distinct': len(frame) - quality.nulls - quality.duplicates,
+        'example': _example(frame, names, quality.example),
+    }
+
+
+def _example(frame: Any, names: Sequence[str], example: Any) -> Any:
+    """A repeated key value as the contract's scalars, each typed as its
+    column is read; none where no value repeats."""
+    if example is None:
+        return None
+    import pyarrow as pa
+
+    from sdm_client import provider
+    from sdm_client._rust.host_providers import write_value
+
+    parts = example if len(names) > 1 else (example,)
+    written = []
+    try:
+        for name, part in zip(names, parts, strict=True):
+            kind = pa.Array.from_pandas(frame[name].dropna().iloc[:1]).type
+            # pandas' strings convert as Arrow's large text; a value of
+            # either is the same contract scalar.
+            if pa.types.is_large_string(kind):
+                kind = pa.string()
+            elif pa.types.is_large_binary(kind):
+                kind = pa.binary()
+            plain = pa.scalar(part, type=kind).as_py()
+            written.append(write_value(provider.Value(value=plain, type=kind)))
+    except (pa.ArrowException, TypeError, ValueError):
+        # A column of mixed objects has no one Arrow type: the refusal
+        # then counts the repeats without showing one.
+        return None
+    return written
+
+
+def _observed(
+    built: dict[str, Any],
+    report_empty: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the core's advice on a schema of frames reads of their rows, and
+    the values its words show as Python holds them.
+
+    Each column another table also holds is counted as a key of one column,
+    and each text column is asked whether its every value reads as a date.
+    The core decides which advice applies; the date conversion that works
+    and a repeated value are shown as pandas reads them.
+    """
+    from sdm_client.core import dates
+    from sdm_client.schema import _key_quality
+
+    holders: dict[Any, int] = {}
+    for table in built.values():
+        for column in table.columns:
+            holders[column] = holders.get(column, 0) + 1
+    observed: dict[str, Any] = {}
+    conversions: dict[tuple[str, str], str] = {}
+    examples: dict[tuple[str, str], Any] = {}
+    for name, table in built.items():
+        frame = table.data
+        if frame is None or frame.empty:
+            continue
+        shared = {}
+        for column in table.columns:
+            if holders[column] < 2:
+                continue
+            quality = _key_quality(frame, (column,))
+            shared[column] = _counted(frame, (column,), quality)
+            examples[(name, column)] = quality.example
+        empty = []
+        dated = []
+        for column, meta in table.columns.items():
+            if column in shared and shared[column]['missing'] == len(frame):
+                empty.append(column)
+                continue
+            if meta.dtype != 'string':
+                if (
+                    report_empty
+                    and column not in shared
+                    and frame[column].isna().all()
+                ):
+                    empty.append(column)
+                continue
+            present = frame[column].dropna()
+            if present.empty:
+                empty.append(column)
+                continue
+            if not dates.looks_unambiguous(present):
+                continue
+            how = dates.conversion_that_works(present)
+            if how is None:
+                continue
+            dated.append(column)
+            conversions[(name, column)] = str(how)
+        observed[name] = {
+            'shared': shared,
+            'dates_as_text': dated,
+            'empty': empty if report_empty else [],
+        }
+    return observed, {
+        'direct_date_arguments': lambda fields: conversions[
+            (fields['table'], fields['column'])
+        ],
+        'frame_key_example': lambda fields: examples[
+            (fields['table'], fields['column'])
+        ],
+    }
 
 
 def infer_tables(tables: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -23,7 +150,6 @@ def infer_tables(tables: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     times: list[dict[str, Any]] = []
     for name, frame in tables.items():
         direct_admission.table_entry_name(name, direct._native_calls)
-        direct_admission.names(frame, name, direct._native_calls)
         single = direct_schema.infer_frame_schema(
             frame,
             name,
@@ -44,13 +170,16 @@ def assemble(
     primary_keys: Any = None,
     time_columns: Any = None,
     relationships: Any = None,
+    unique_columns: Any = None,
+    excluded: Any = None,
+    report_empty: bool = True,
 ) -> Any:
     """Let Rust settle relationships and time roles, then bind native owners.
 
     Public input validation and key-quality observations precede this step.
     No table data or public column owner is copied during result binding.
     """
-    from sdm_client.schema import Relationship, _key_quality, _Links
+    from sdm_client.schema import _Links, relationships_of
 
     held: dict[str, Any] = {'tables': [], 'links': []}
     for table in built.values():
@@ -58,18 +187,49 @@ def assemble(
     links = (
         None
         if relationships is None
-        else [
-            [
-                {'table': link.source_table, 'column': link.source_column},
-                {'table': link.target_table, 'column': link.target_column},
-            ]
-            for link in relationships
-        ]
+        else [codec.given_link(link) for link in relationships]
     )
     # Read iterable key declarations once, before observations and encoding.
     keys = {
-        name: codec.given_key(key) for name, key in (primary_keys or {}).items()
+        name: codec.given_key(key, name, 'primary_keys')
+        for name, key in (primary_keys or {}).items()
     }
+    clocks = {
+        name: codec.given_time_columns(value)
+        for name, value in (time_columns or {}).items()
+    }
+    unique = {
+        name: codec.given_names(value)
+        for name, value in (unique_columns or {}).items()
+    }
+    encoded_keys = {name: encoded for name, (encoded, _) in keys.items()}
+    if excluded:
+        from sdm_client._rust.inputs import invalid
+
+        for name, blocked in excluded.items():
+            if not blocked:
+                continue
+            required = {
+                end['column']
+                for link in links or ()
+                for end in link
+                if end['table'] == name
+            }
+            for declarations in (encoded_keys, clocks, unique):
+                declaration = declarations.get(name)
+                if not isinstance(declaration, dict):
+                    continue  # The core reports unreadable declarations.
+                value = declaration.get('value')
+                if value:
+                    required.update(
+                        [value] if isinstance(value, str) else value
+                    )
+            for column in blocked:
+                if column in required:
+                    raise invalid(
+                        f"'{name}.{column}' is excluded but required by a key, "
+                        'relationship or time column. Review the column permissions.'
+                    )
     counts = {}
     for name, (_, key) in keys.items():
         names = [key] if isinstance(key, str) else key
@@ -85,32 +245,22 @@ def assemble(
             for column in names
         ):
             continue
-        quality = _key_quality(frame, names)
-        counts[name] = {
-            'rows': len(frame),
-            'missing': quality.nulls,
-            'missing_columns': [
-                column for column in names if bool(frame[column].isna().any())
-            ],
-            'distinct': len(frame) - quality.nulls - quality.duplicates,
-            'example': None,
-        }
-    description = direct._call(
-        'assemble_frame_schema',
-        {
-            'schema': held,
-            'times': times,
-            'key_counts': counts,
-            'primary_keys': {
-                name: encoded for name, (encoded, _) in keys.items()
+        counts[name] = key_count(frame, names)
+    observed, held_values = _observed(built, report_empty)
+    with errors.holding(**held_values):
+        description = direct._call(
+            'assemble_frame_schema',
+            {
+                'schema': held,
+                'times': times,
+                'key_counts': counts,
+                'primary_keys': encoded_keys,
+                'time_columns': clocks,
+                **({'unique_columns': unique} if unique else {}),
+                'relationships': links,
+                'observed': observed,
             },
-            'time_columns': {
-                name: codec.given_name_or_none(value)
-                for name, value in (time_columns or {}).items()
-            },
-            'relationships': links,
-        },
-    )
+        )
     result = cls.__new__(cls)
     rebound = {}
     for definition in description['tables']:
@@ -144,21 +294,7 @@ def assemble(
         ('_core_origin', 'frames'),
         ('_engine_tables', None),
         ('_conversion_notes', ()),
-        (
-            'relationships',
-            _Links(
-                [
-                    Relationship(
-                        source_table=left['table'],
-                        source_column=left['column'],
-                        target_table=right['table'],
-                        target_column=right['column'],
-                    )
-                    for left, right in description['links']
-                ],
-                result,
-            ),
-        ),
+        ('relationships', _Links(relationships_of(description), result)),
     ):
         object.__setattr__(result, name, value)
     return result
@@ -170,13 +306,17 @@ def from_data(
     *,
     primary_keys: Any = None,
     time_columns: Any = None,
+    timestamp_formats: Any = None,
     relationships: Any = None,
+    unique_columns: Any = None,
+    column_permissions: Any = None,
+    reviewed: Any = None,
+    report_empty: bool = True,
 ) -> Any:
     """Public frame admission followed by core inference and assembly."""
     import pandas as pd
 
     from sdm_client.errors import StructuredDataError
-    from sdm_client.schema import Relationship
 
     if not tables:
         raise StructuredDataError(
@@ -196,15 +336,56 @@ def from_data(
     if relationships is not None:
         relationships = list(relationships)
         for link in relationships:
-            if not isinstance(link, Relationship):
+            codec.given_link(link)
+    from sdm_client._rust import inputs
+
+    for name, frame in tables.items():
+        direct_admission.names(frame, name, direct._native_calls)
+    projection = inputs.frame_projection(tables, column_permissions, reviewed)
+    removed = projection['excluded']
+    if removed:
+        omitted = {name for name, columns in removed.items() if columns is None}
+        tables = {
+            name: inputs.project(frame, removed.get(name, []))
+            for name, frame in tables.items()
+            if name not in omitted
+        }
+        primary_keys = {
+            n: k for n, k in (primary_keys or {}).items() if n not in omitted
+        }
+        time_columns = {
+            n: k for n, k in (time_columns or {}).items() if n not in omitted
+        }
+        unique_columns = {
+            n: k for n, k in (unique_columns or {}).items() if n not in omitted
+        }
+        timestamp_formats = {
+            n: k
+            for n, k in (timestamp_formats or {}).items()
+            if n not in omitted
+        }
+        if relationships is not None:
+            relationships = [
+                link
+                for link in relationships
+                if link.source_table not in omitted
+                and link.target_table not in omitted
+            ]
+    built, times = infer_tables(tables)
+    if timestamp_formats:
+        for table, formats in timestamp_formats.items():
+            if table not in built:
                 raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}. Build one with '
-                    'Relationship(source_table, source_column, '
-                    'target_table, target_column)',
+                    f'timestamp format names unknown table {table!r}',
                     code='INVALID_REQUEST',
                 )
-    built, times = infer_tables(tables)
+            for name, pattern in formats.items():
+                if name not in built[table].columns:
+                    raise StructuredDataError(
+                        f'timestamp format names unknown column {table}.{name}',
+                        code='INVALID_REQUEST',
+                    )
+                built[table][name].timestamp_format = pattern
     result = assemble(
         cls,
         built,
@@ -212,24 +393,12 @@ def from_data(
         primary_keys=primary_keys,
         time_columns=time_columns,
         relationships=relationships,
+        unique_columns=unique_columns,
+        excluded=removed,
+        report_empty=report_empty,
     )
-    # Advice sees the final schema, after explicit key/time/link overrides.
-    # Native date parsing and user-facing remedies stay in the host.
-    from sdm_client.schema import (
-        _warn_dates_stored_as_text,
-        _warn_one_key_name_keys_several_tables,
-        _warn_repeats_cost_the_table_its_key,
-        _warn_table_cannot_be_linked_to,
-    )
-
-    dates = {
-        name: named
-        for name, table in result.tables.items()
-        if (named := _warn_dates_stored_as_text(table)) is not None
-    }
-    if relationships is None:
-        spoken_for = _warn_repeats_cost_the_table_its_key(result.tables)
-        _warn_table_cannot_be_linked_to(result.tables, dates, spoken_for)
-        _warn_one_key_name_keys_several_tables(result.tables)
+    if projection['roles']:
+        result._inference['input_roles'] = projection['roles']
+        result.check_consistent()
     direct_schema.categorical_advice(result, direct._native_calls)
     return result

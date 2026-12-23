@@ -13,7 +13,9 @@ from sdm_client._rust import (
     NativeBoundaryError,
     codec,
     direct,
+    direct_dtypes,
     direct_options,
+    direct_schema,
     results,
 )
 from sdm_client._rust.run import run
@@ -190,12 +192,15 @@ def fit(
             f'that is the key you mean',
             code='INVALID_REQUEST',
         )
+    from sdm_client._rust.codec import id_not_a_tuple
+
+    held = list(() if holdout is None else holdout)
+    for key in held:
+        if isinstance(key, list):
+            raise id_not_a_tuple(key, 'holdout')
     holdout_rows = [
-        [
-            key_part(part)
-            for part in (key if isinstance(key, (tuple, list)) else [key])
-        ]
-        for key in (() if holdout is None else holdout)
+        [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
+        for key in held
     ]
     finished = direct._run(
         'prepare_tabular_fit',
@@ -336,9 +341,30 @@ def predict(fitted: Any, request: Any) -> Any:
     try:
         _require_frames(request)
         request.schema.check_consistent()
-        scoring = encode_table(
-            request.predict.instance_table, state['columns'], 'predict'
-        )
+        frame = request.predict.instance_table
+        table = request.schema[request.entity_table]
+        keys = state['primary_key']
+        for name, pinned in state['columns']['dtypes']:
+            if name not in frame.columns:
+                continue
+            # A wider pinned type is sufficient for a feature, but a key must
+            # still identify a single row in the original table.
+            expected = table[name].dtype if name in keys else pinned
+            series = frame[name]
+            if str(series.dtype) == expected:
+                continue
+            finding = direct_dtypes.observe(series, direct._native_calls)
+            if finding['dtype'] != expected:
+                direct_schema.check_scored_column(
+                    request.schema,
+                    request.entity_table,
+                    name,
+                    series,
+                    finding,
+                    direct._native_calls,
+                    direct._flags,
+                )
+        scoring = encode_table(frame, state['columns'], 'predict')
         inference_present = bool(request.inference)
         options = (
             direct_options.observe(request.inference, direct._call)

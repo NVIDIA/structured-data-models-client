@@ -201,6 +201,99 @@ pub struct Base {
     pub location: Option<Location>,
 }
 
+/// An item written before a column, `->` after it: one column, or a key of
+/// several written `t.(a, b)`, its columns as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathItem {
+    pub key: HopKey,
+    pub location: Option<Location>,
+}
+
+/// A key: a table and its columns, one or several. A hop's sides are in
+/// their link's pair order; a link's parent side in the key's declared order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HopKey {
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+impl HopKey {
+    /// `column` alone.
+    pub fn column(column: &ColumnKey) -> Self {
+        HopKey {
+            table: column.table_name.clone(),
+            columns: vec![column.col_name.clone()],
+        }
+    }
+
+    /// Whether `other` has the same table and columns, in any order.
+    pub fn same(&self, other: &HopKey) -> bool {
+        self.table == other.table
+            && self.columns.len() == other.columns.len()
+            && self.columns.iter().all(|c| other.columns.contains(c))
+            && other.columns.iter().all(|c| self.columns.contains(c))
+    }
+
+    /// The one column, where there is one.
+    pub fn single(&self) -> Option<ColumnKey> {
+        match self.columns.as_slice() {
+            [column] => Some(ColumnKey::new(&self.table, column)),
+            _ => None,
+        }
+    }
+
+    /// Each column, with its table.
+    pub fn column_keys(&self) -> Vec<ColumnKey> {
+        self.columns
+            .iter()
+            .map(|column| ColumnKey::new(&self.table, column))
+            .collect()
+    }
+
+    /// As a query writes it, `t.c` or `t.(a, b)`, a name quoted where it
+    /// needs to be.
+    pub fn written(&self) -> String {
+        let table = names::quote_name(&self.table);
+        match self.columns.as_slice() {
+            [column] => format!("{table}.{}", names::quote_name(column)),
+            columns => {
+                let quoted: Vec<String> = columns.iter().map(|c| names::quote_name(c)).collect();
+                format!("{table}.({})", quoted.join(", "))
+            }
+        }
+    }
+}
+
+/// `t.c` or `t.(a, b)`, unquoted, as a message names a key.
+impl std::fmt::Display for HopKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.columns.as_slice() {
+            [column] => write!(f, "{}.{column}", self.table),
+            columns => write!(f, "{}.({})", self.table, columns.join(", ")),
+        }
+    }
+}
+
+/// One link a join follows, read from the entity's side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinHop {
+    pub start: HopKey,
+    pub end: HopKey,
+}
+
+/// Where a window's date is read, from the rows the aggregation counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dated {
+    /// The aggregated row's own date.
+    Own,
+    /// The one row these hops reach from the aggregated row.
+    Row(Vec<JoinHop>),
+    /// The rows of the table the route's hop `n` ends on, from 1, which the
+    /// window counts, each dated on the one row these hops reach from it;
+    /// none for its own date.
+    Route(usize, Vec<JoinHop>),
+}
+
 #[derive(Clone, Debug)]
 pub enum ConstValue {
     /// The constant as the query wrote it.
@@ -216,6 +309,12 @@ pub enum Kind {
         name: ColumnKey,
         /// Whether a `COUNT` aggregates this column (`_count_col`).
         count_col: bool,
+        /// The items written before this column, its first on the table it
+        /// is read on; empty where none is written. Not children.
+        path: Vec<PathItem>,
+        /// The path the validator followed where none was written and one
+        /// route was found, as `path` would write it; empty otherwise.
+        followed: Vec<PathItem>,
     },
     Constant {
         value: ConstValue,
@@ -243,13 +342,34 @@ pub enum Kind {
         target: NodeRef,
         aggr: AggregationType,
         aggr_time_range: Option<DorRef>,
-        group_by: Option<ColumnKey>,
+        /// The window as written: merging windows may rewrite
+        /// `aggr_time_range`'s unit in place, as Python does.
+        written_range: Option<DateOffsetRange>,
+        /// The date the window counts by, of the aggregated table or another.
         time_col: Option<ColumnKey>,
+        /// `ON` as written, the date last; empty where none is written. Not
+        /// children.
+        on: Vec<PathItem>,
+        /// How each aggregated row reaches the row holding its date.
+        dated: Dated,
+        /// The items written before the aggregated column, in order; empty
+        /// where none is written. Not children: no check reads them as such.
+        path: Vec<PathItem>,
+        /// The path the validator followed where none was written and one
+        /// route was found, as `path` would write it; empty otherwise.
+        followed: Vec<PathItem>,
+        /// The path to the date `ON` names that the validator followed where
+        /// only the date was written and one route was found, the date not
+        /// among them; empty otherwise.
+        followed_on: Vec<PathItem>,
     },
     Join {
         rhs_target: NodeRef,
-        lhs_key: ColumnKey,
-        rhs_key: ColumnKey,
+        lhs_key: HopKey,
+        rhs_key: HopKey,
+        /// The entity's side first: `lhs_key` is the first hop's start,
+        /// `rhs_key` the last hop's end.
+        hops: Vec<JoinHop>,
     },
 }
 
@@ -311,12 +431,14 @@ fn base_at(location: Option<Location>) -> Base {
 /// `Column(fqn=..., location=...)`: the table and the column held apart,
 /// so neither is split on a dot, where the reference splits
 /// `fqn` and refuses one that is not two parts.
-pub fn column(name: ColumnKey, location: Option<Location>) -> Built {
+pub fn column(name: ColumnKey, path: Vec<PathItem>, location: Option<Location>) -> Built {
     finish(wrap(
         base_at(location),
         Kind::Column {
             name,
             count_col: false,
+            path,
+            followed: Vec::new(),
         },
     ))
 }
@@ -429,6 +551,11 @@ fn like_to_str_op(value: &NodeRef, negate: bool) -> Result<(StrOp, String), Buil
                 .to_string(),
         ));
     };
+    if text.trim_matches('%').contains(['%', '_', '\\']) {
+        return Err(BuildError::Syntax(
+            "LIKE supports % only at the start or end. Internal wildcards, _ and escapes are not supported. Use CONTAINS, STARTS WITH or ENDS WITH for literal text.".to_owned(),
+        ));
+    }
     let raw = match &value.borrow().kind {
         Kind::Constant {
             value: ConstValue::Text(raw),
@@ -483,6 +610,8 @@ pub fn aggregation(
     target: NodeRef,
     aggr: AggregationType,
     aggr_time_range: Option<DorRef>,
+    path: Vec<PathItem>,
+    on: Vec<PathItem>,
     location: Option<Location>,
 ) -> Built {
     let base = Base {
@@ -490,27 +619,40 @@ pub fn aggregation(
         location,
         ..Base::default()
     };
+    let written_range = aggr_time_range.as_ref().map(|range| *range.borrow());
     finish(wrap(
         base,
         Kind::Aggregation {
             target,
             aggr,
             aggr_time_range,
-            group_by: None,
+            written_range,
             time_col: None,
+            on,
+            dated: Dated::Own,
+            path,
+            followed: Vec::new(),
+            followed_on: Vec::new(),
         },
     ))
 }
 
-/// `Join(rhs_target=..., lhs_key=..., rhs_key=...)`, which takes its types
-/// and location from what it joins.
-pub fn join(rhs_target: NodeRef, lhs_key: ColumnKey, rhs_key: ColumnKey) -> Built {
+/// `Join(rhs_target=..., lhs_key=..., rhs_key=...)`: its keys are the first
+/// hop's start and the last hop's end; its types and location, the target's.
+pub fn join(rhs_target: NodeRef, hops: Vec<JoinHop>) -> Built {
+    let (Some(first), Some(last)) = (hops.first(), hops.last()) else {
+        return Err(BuildError::Syntax(
+            "a join follows one hop or more".to_string(),
+        ));
+    };
+    let (lhs_key, rhs_key) = (first.start.clone(), last.end.clone());
     let node = finish(wrap(
         Base::default(),
         Kind::Join {
             rhs_target: rhs_target.clone(),
             lhs_key,
             rhs_key,
+            hops,
         },
     ))?;
     {
@@ -534,6 +676,108 @@ pub fn or(left: NodeRef, right: NodeRef) -> Built {
 
 pub fn not(node: NodeRef) -> Built {
     logical(node, BoolOp::Not, None, None)
+}
+
+/// A fresh copy of a parsed tree, sharing no node or window with `node`,
+/// each column renamed where `rename` names it otherwise: how a query is
+/// rewritten onto the table of a column's values
+/// (`crate::validator::values`). A constant keeps its type and its date
+/// reading; every other node is built again, so its derived state is its
+/// constructor's.
+pub fn copy(node: &NodeRef, rename: &dyn Fn(&ColumnKey) -> Option<ColumnKey>) -> Built {
+    let n = node.borrow();
+    let location = n.base.location;
+    match &n.kind {
+        Kind::Column { name, path, .. } => column(
+            rename(name).unwrap_or_else(|| name.clone()),
+            path.clone(),
+            location,
+        ),
+        Kind::Constant {
+            value,
+            time,
+            day_first,
+        } => {
+            let value = match value {
+                ConstValue::Text(text) => ConstValue::Text(text.clone()),
+                ConstValue::List(items) => ConstValue::List(
+                    items
+                        .iter()
+                        .map(|item| copy(item, rename))
+                        .collect::<Result<_, _>>()?,
+                ),
+            };
+            Ok(wrap(
+                Base {
+                    date_offset_range: None,
+                    dtype: n.base.dtype,
+                    stype: n.base.stype,
+                    location,
+                },
+                Kind::Constant {
+                    value,
+                    time: *time,
+                    day_first: *day_first,
+                },
+            ))
+        }
+        Kind::Condition {
+            target,
+            op,
+            value,
+            input_op,
+        } => finish(wrap(
+            base_at(location),
+            Kind::Condition {
+                target: copy(target, rename)?,
+                op: *op,
+                value: copy(value, rename)?,
+                input_op: input_op.clone(),
+            },
+        )),
+        Kind::Logical { left, op, right } => logical(
+            copy(left, rename)?,
+            *op,
+            right.as_ref().map(|r| copy(r, rename)).transpose()?,
+            location,
+        ),
+        Kind::Filter { target, condition } => {
+            filter(copy(target, rename)?, copy(condition, rename)?, location)
+        }
+        Kind::Aggregation {
+            target,
+            aggr,
+            aggr_time_range,
+            written_range,
+            path,
+            on,
+            ..
+        } => {
+            let copied = aggregation(
+                copy(target, rename)?,
+                *aggr,
+                aggr_time_range
+                    .as_ref()
+                    .map(|range| Rc::new(RefCell::new(*range.borrow()))),
+                // A path's columns are as written, never renamed.
+                path.clone(),
+                on.clone(),
+                location,
+            )?;
+            // The window as written, not as merging left it.
+            if let Kind::Aggregation {
+                written_range: slot,
+                ..
+            } = &mut copied.borrow_mut().kind
+            {
+                *slot = *written_range;
+            }
+            Ok(copied)
+        }
+        Kind::Join {
+            rhs_target, hops, ..
+        } => join(copy(rhs_target, rename)?, hops.clone()),
+    }
 }
 
 // --- Reading nodes -----------------------------------------------------------
@@ -667,6 +911,14 @@ pub fn aggr_time_range(node: &NodeRef) -> Option<DorRef> {
     }
 }
 
+/// An aggregation's window as the query writes it.
+pub fn written_range(node: &NodeRef) -> Option<DateOffsetRange> {
+    match &node.borrow().kind {
+        Kind::Aggregation { written_range, .. } => *written_range,
+        _ => None,
+    }
+}
+
 pub fn aggr(node: &NodeRef) -> Option<AggregationType> {
     match &node.borrow().kind {
         Kind::Aggregation { aggr, .. } => Some(*aggr),
@@ -706,74 +958,141 @@ pub fn maybe_bold(text: &str, rich: bool) -> String {
 /// `node.to_string(rich=rich)`: the query text that would build the node,
 /// its keywords in bold for a rich console when `rich`.
 pub fn render(node: &NodeRef, rich: bool) -> String {
-    let n = node.borrow();
-    match &n.kind {
-        Kind::Column { name, .. } => names::fqn(name),
-        Kind::Constant { value, .. } => match value {
-            ConstValue::Text(text) => text.clone(),
-            ConstValue::List(items) => format!(
-                "({})",
-                items.iter().map(to_string).collect::<Vec<_>>().join(", ")
+    Writer {
+        rich,
+        followed: false,
+    }
+    .node(node)
+}
+
+/// How nodes are written back as query text.
+#[derive(Debug, Clone, Copy)]
+pub struct Writer {
+    /// Keywords in bold, for a rich console.
+    pub rich: bool,
+    /// Each path the validator followed where none was written, written
+    /// out: the query as the engine read it.
+    pub followed: bool,
+}
+
+impl Writer {
+    /// The query text that would build `node`.
+    pub fn node(self, node: &NodeRef) -> String {
+        let n = node.borrow();
+        match &n.kind {
+            Kind::Column {
+                name,
+                path,
+                followed,
+                ..
+            } => {
+                let mut written = items_written(self.path(path, followed));
+                written.push(names::fqn(name));
+                written.join(" -> ")
+            }
+            Kind::Constant { value, .. } => match value {
+                ConstValue::Text(text) => text.clone(),
+                ConstValue::List(items) => format!(
+                    "({})",
+                    items.iter().map(to_string).collect::<Vec<_>>().join(", ")
+                ),
+            },
+            Kind::Condition {
+                target, op, value, ..
+            } => {
+                let mut op_text = op.value().to_string();
+                let value_text = if value.borrow().base.dtype.is_none() {
+                    if *op == Op::Rel(RelOp::Eq) {
+                        op_text = "IS".to_string();
+                    }
+                    if *op == Op::Rel(RelOp::Neq) {
+                        op_text = "IS NOT".to_string();
+                    }
+                    op_text = self.bold(&op_text);
+                    self.bold("NULL")
+                } else {
+                    self.node(value)
+                };
+                format!("{} {op_text} {value_text}", self.node(target))
+            }
+            Kind::Logical { left, op, right } => match right {
+                None => format!("{} ({})", self.bold("NOT"), self.node(left)),
+                Some(right) => format!(
+                    "({}) {} ({})",
+                    self.node(left),
+                    self.bold(op.value()),
+                    self.node(right)
+                ),
+            },
+            Kind::Filter { target, condition } => format!(
+                "{} {} {}",
+                self.node(target),
+                self.bold("WHERE"),
+                self.node(condition)
             ),
-        },
-        Kind::Condition {
-            target, op, value, ..
-        } => {
-            let mut op_text = op.value().to_string();
-            let value_text = if value.borrow().base.dtype.is_none() {
-                if *op == Op::Rel(RelOp::Eq) {
-                    op_text = "IS".to_string();
+            Kind::Aggregation {
+                target,
+                aggr,
+                aggr_time_range,
+                path,
+                on,
+                followed,
+                followed_on,
+                ..
+            } => {
+                let name = self.bold(aggr.value());
+                let mut target = self.node(target);
+                let path = self.path(path, followed);
+                if !path.is_empty() {
+                    target = format!("{} -> {target}", items_written(path).join(" -> "));
                 }
-                if *op == Op::Rel(RelOp::Neq) {
-                    op_text = "IS NOT".to_string();
-                }
-                op_text = maybe_bold(&op_text, rich);
-                maybe_bold("NULL", rich)
-            } else {
-                render(value, rich)
-            };
-            format!("{} {op_text} {value_text}", render(target, rich))
-        }
-        Kind::Logical { left, op, right } => match right {
-            None => format!("{} ({})", maybe_bold("NOT", rich), render(left, rich)),
-            Some(right) => format!(
-                "({}) {} ({})",
-                render(left, rich),
-                maybe_bold(op.value(), rich),
-                render(right, rich)
-            ),
-        },
-        Kind::Filter { target, condition } => format!(
-            "{} {} {}",
-            render(target, rich),
-            maybe_bold("WHERE", rich),
-            render(condition, rich)
-        ),
-        Kind::Aggregation {
-            target,
-            aggr,
-            aggr_time_range,
-            ..
-        } => {
-            let name = maybe_bold(aggr.value(), rich);
-            let target = render(target, rich);
-            match aggr_time_range {
-                None => format!("{name}({target})"),
-                Some(range) => {
-                    let range = range.borrow();
-                    let start = range
-                        .start
-                        .map_or_else(|| "-INF".to_string(), |s| s.to_string());
-                    format!(
-                        "{name}({target}, {start}, {}, {})",
-                        range.end,
-                        range.unit.value()
-                    )
+                match aggr_time_range {
+                    None => format!("{name}({target})"),
+                    Some(range) => {
+                        let range = range.borrow();
+                        let start = range
+                            .start
+                            .map_or_else(|| "-INF".to_string(), |s| s.to_string());
+                        let route: &[PathItem] = if self.followed { followed_on } else { &[] };
+                        let on = match on.as_slice() {
+                            [] => String::new(),
+                            items => {
+                                let mut written = items_written(route);
+                                written.extend(items_written(items));
+                                format!(" {} {}", self.bold("ON"), written.join(" -> "))
+                            }
+                        };
+                        format!(
+                            "{name}({target}, {start}, {}, {}{on})",
+                            range.end,
+                            range.unit.value()
+                        )
+                    }
                 }
             }
+            Kind::Join { rhs_target, .. } => self.node(rhs_target),
         }
-        Kind::Join { rhs_target, .. } => render(rhs_target, rich),
     }
+
+    /// `text`, in bold for a rich console.
+    pub fn bold(self, text: &str) -> String {
+        maybe_bold(text, self.rich)
+    }
+
+    /// The path written before a column: the one written, else the one the
+    /// validator followed where those are written out.
+    fn path<'a>(self, written: &'a [PathItem], followed: &'a [PathItem]) -> &'a [PathItem] {
+        if self.followed && written.is_empty() {
+            followed
+        } else {
+            written
+        }
+    }
+}
+
+/// Each item of a path as a query writes it.
+fn items_written(items: &[PathItem]) -> Vec<String> {
+    items.iter().map(|item| item.key.written()).collect()
 }
 
 /// `Constant.typed_value`: what the constant stands for.
@@ -879,7 +1198,8 @@ pub fn all_query_columns(node: &NodeRef) -> Vec<ColumnKey> {
     out
 }
 
-/// `all_join_columns`: the keys of every join in the subtree, each once.
+/// `all_join_columns`: the columns of every join's keys in the subtree,
+/// each once.
 pub fn all_join_columns(node: &NodeRef) -> Vec<ColumnKey> {
     let mut out: Vec<ColumnKey> = Vec::new();
     let mut push = |key: ColumnKey| {
@@ -891,13 +1211,19 @@ pub fn all_join_columns(node: &NodeRef) -> Vec<ColumnKey> {
         rhs_target,
         lhs_key,
         rhs_key,
+        ..
     } = &node.borrow().kind
     {
         for key in all_join_columns(rhs_target) {
             push(key);
         }
-        push(lhs_key.clone());
-        push(rhs_key.clone());
+        for key in lhs_key
+            .column_keys()
+            .into_iter()
+            .chain(rhs_key.column_keys())
+        {
+            push(key);
+        }
         return out;
     }
     for child in children(node) {
@@ -988,6 +1314,7 @@ mod tests {
         let (table, column_name) = name.split_once('.').unwrap();
         column(
             ColumnKey::new(table, column_name),
+            Vec::new(),
             Some(Location::new(1, 0, 1, 0)),
         )
         .unwrap()
@@ -1013,13 +1340,21 @@ mod tests {
             "((t.a > 1) AND (NOT (t.b IS NULL))) OR (t.c != 2)"
         );
         let window = DateOffsetRange::from_i64(None, 3, TimeUnit::Days).unwrap();
-        let count = aggregation(col("t.*"), AggregationType::Count, Some(window), None).unwrap();
+        let count = aggregation(
+            col("t.*"),
+            AggregationType::Count,
+            Some(window),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(to_string(&count), "COUNT(t.*, -INF, 3, days)");
         assert_eq!(
             get_target_column_name(&count),
             Some(ColumnKey::new("t", "*"))
         );
-        let dotted = column(ColumnKey::new("a", "b.c"), None).unwrap();
+        let dotted = column(ColumnKey::new("a", "b.c"), Vec::new(), None).unwrap();
         assert_eq!(to_string(&dotted), "a.`b.c`");
         assert_eq!(fqn(&dotted), "a.b.c");
     }
@@ -1035,7 +1370,7 @@ mod tests {
         .0
         .unwrap();
         let target = &query.target_ast;
-        let range = |r: Option<DorRef>| r.map(|r| r.borrow().clone());
+        let range = |r: Option<DorRef>| r.map(|r| *r.borrow());
         let hours = |start, end| {
             Some(crate::dor::DateOffsetRange {
                 start,
@@ -1056,10 +1391,16 @@ mod tests {
 
     #[test]
     fn joins_and_locations() {
+        let side = |table: &str, column: &str| HopKey {
+            table: table.to_string(),
+            columns: vec![column.to_string()],
+        };
         let joined = join(
             col("b.x"),
-            ColumnKey::new("a", "id"),
-            ColumnKey::new("b", "a_id"),
+            vec![JoinHop {
+                start: side("a", "id"),
+                end: side("b", "a_id"),
+            }],
         )
         .unwrap();
         let mut keys = all_join_columns(&joined);
