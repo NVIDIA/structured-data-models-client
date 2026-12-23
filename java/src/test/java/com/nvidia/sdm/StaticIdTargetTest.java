@@ -66,6 +66,8 @@ class StaticIdTargetTest {
       }
       for (Request retained : retainedRequests) {
         assertEquals(3, retained.predictRows());
+        assertEquals(2, retained.payloads().size());
+        assertEquals(List.of(9L, 10L, 11L), PartialSourceJourneyTest.scoredIds(retained));
         for (int i = 0; i < retained.payloads().size(); i++) {
           var payload = RelationalTest.payload(retained, i);
           var target = map(map(payload.get("task")).get("target"));
@@ -124,6 +126,7 @@ class StaticIdTargetTest {
               .indices(List.of(9, 10, 11)).numContextSamples(20).option("rows_per_call", 1).build());
       assertEquals(3, request.predictRows());
       assertEquals(3, request.payloads().size());
+      assertEquals(List.of(9L, 10L, 11L), PartialSourceJourneyTest.scoredIds(request));
       for (int i = 0; i < 3; i++) {
         var payload = RelationalTest.payload(request, i);
         var context = RelationalTest.instance(payload, "context");

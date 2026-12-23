@@ -1261,8 +1261,8 @@ fn a_larger_page_can_displace_the_sample_index_without_losing_rows() {
         None,
         |_| {
             let last = second.replace(!second.get());
-            let len = if last { 256 } else { 128 };
-            let values = Arc::new(Int64Array::from(vec![1; len])) as ArrayRef;
+            let (id, len) = if last { (2, 256) } else { (1, 128) };
+            let values = Arc::new(Int64Array::from(vec![id; len])) as ArrayRef;
             let batch =
                 RecordBatch::try_from_iter([("user", values.clone()), ("v", values)]).unwrap();
             let data = ArrowData::new(batch.schema(), vec![batch]);
@@ -1276,8 +1276,12 @@ fn a_larger_page_can_displace_the_sample_index_without_losing_rows() {
             }
         },
     );
-    assert_eq!(int64(&ran.answer.unwrap(), "user"), vec![Some(1); 3]);
-    assert_eq!(ran.asked.len(), 4);
+    // NumPy default_rng(7).permutation(384)[:3] selects ranks 99, 125 and 311.
+    assert_eq!(
+        int64(&ran.answer.unwrap(), "user"),
+        [Some(1), Some(1), Some(2)]
+    );
+    assert_eq!(ran.asked.len(), 6); // initial pass, retry and rank lookup
 }
 
 #[test]

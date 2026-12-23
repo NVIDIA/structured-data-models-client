@@ -463,7 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggestions_keep_the_first_five_distinct_spellings_from_admitted_rows() {
+    fn suggestions_keep_the_five_lexicographically_smallest_admitted_spellings() {
         let mut search = Search {
             wanted: BTreeMap::from([("paid".into(), labels::Constant::Text("paid".into()))]),
             text: true,

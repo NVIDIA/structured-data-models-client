@@ -1497,16 +1497,16 @@ mod tests {
         use sdm_contract::{CoreError, Detail, Sentence};
         let error = |sentence| CoreError::new(sentence, "x");
         assert!(falls_back(&error(Sentence::ProviderFailed)));
-        let undeclared =
-            error(Sentence::Undeclared).with_field("request", Detail::text("column_ranges"));
-        assert!(falls_back(&undeclared));
+        let ranges =
+            |sentence| error(sentence).with_field("request", Detail::text("column_ranges"));
+        assert!(falls_back(&ranges(Sentence::Undeclared)));
+        assert!(!falls_back(&ranges(Sentence::FallbackLimit)));
         // Another request undeclared, a rule not ported, a plan's refusal,
         // a mismatch and an internal error stay the core's.
         let other = error(Sentence::Undeclared).with_field("request", Detail::text("preview"));
         assert!(!falls_back(&other));
         let rule = error(Sentence::NotYetDescribe).with_field("rule", Detail::text("column_type"));
         assert!(!falls_back(&rule));
-        assert!(!falls_back(&error(Sentence::FallbackLimit)));
         assert!(!falls_back(&error(Sentence::DataRequestRefused)));
         assert!(!falls_back(&error(Sentence::ProviderSchemaMismatch)));
         assert!(!falls_back(&error(Sentence::Internal)));
