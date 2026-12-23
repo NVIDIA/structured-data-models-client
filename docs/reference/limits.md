@@ -47,7 +47,7 @@ More entities than one call scores is refused for both, before anything is gathe
 ## One table in its source, asked of the tabular model
 
 `query.materialize(..., model=KumoTabular())` on a `Schema.from_source` schema of one table gathers the request in the source.
-The table is not read whole, with two exceptions said below. One is a source of your own that declares no `Compare`. The other is SQLite where a float target among the rows drawn is infinite.
+The table is not read whole, with three exceptions said below. One is a source of your own whose sample the core answers from its scans. Another is a source of your own that answers the sample itself and declares no `Compare`. The last is SQLite where a float target among the rows drawn is infinite.
 Name the model, because a schema over a source goes to the relational model otherwise.
 
 The source answers three requests: a lookup of the rows to score by key, one count of the rows that have a target, and one sample of those rows for the context.
@@ -61,8 +61,8 @@ SQLite stores a NaN as NULL, so `IS NOT NULL` already leaves it out, and SQLite 
 A source of your own that does not declare `Compare` in `Capabilities.filters` is sent `IS NOT NULL` alone, whether it answers the count and the sample itself or the core answers them from its scans.
 Its count then includes NaN rows. A source may also return more rows than a comparison holds for. Whenever a row drawn has no target, every row with a non-null target is read, and the rows that have a target are counted and reduced in the core, so the context is of labelled rows whatever the source declares.
 A source that was sent the comparisons is first asked for one more count, of the rows with a non-null target. A source that was sent `IS NOT NULL` alone has given that count already and is asked for no other.
-So for a source that declares no `Compare`, one NaN or infinite target among the rows drawn means every row with a non-null target is read, which can be most of the table. Declare `Compare` to keep the read to the context. On SQLite one infinite target among the rows drawn means the same read.
-A source of your own that declares none of the three is answered from its scans, within its `Capabilities.fallback`, and refused with `UNSUPPORTED_REQUEST` past it. The core orders the rows of a scan by every column before it draws, so the draw does not depend on the order the scan returned them in. A table that holds a text column is therefore refused unless the source declares `Capabilities.fallback_text_order`.
+So for a source that answers the sample itself and declares no `Compare`, one NaN or infinite target among the rows drawn means every row with a non-null target is read, which can be most of the table. Declare `Compare` to keep the read to the context. On SQLite one infinite target among the rows drawn means the same read.
+A request that a source of your own does not declare is answered from its scans, within its `Capabilities.fallback`, and refused with `UNSUPPORTED_REQUEST` past it. A scan is not reduced to the context, so a sample answered from scans reads every row with a non-null target. Declaring `Compare` leaves only the NaN rows out of that read. The core orders the rows of a scan by every column before it draws, so the draw does not depend on the order the scan returned them in. A table that holds a text column is therefore refused unless the source declares `Capabilities.fallback_text_order`, which is unset by default.
 
 The rows returned for a context of `size` rows:
 

@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Value filters ([`sdm_contract::data::FilterKind`]) held against rows in
-//! memory, where the in-memory fallback answers a sample for a provider
-//! that does not apply them itself.
+//! memory, where the in-memory fallback answers a sample or a count from a
+//! provider's scans. It applies every one, those the provider declares
+//! too, since a provider may return more rows than a filter holds for.
 //!
 //! A value filter narrows a read and never decides a result: the core
 //! checks every row it keeps by the query's own rules. So this reads a
