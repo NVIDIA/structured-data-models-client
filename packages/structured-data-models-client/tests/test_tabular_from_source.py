@@ -1062,6 +1062,15 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
         'indices',
         1,
     ),
+    'number-in-every-row-gathered-among-text': (
+        (
+            'ALTER TABLE users ADD COLUMN zip NUMERIC',
+            "UPDATE users SET zip = CASE WHEN label IS NULL THEN 'K1A ' || id "
+            'ELSE 90000 + id END',
+        ),
+        'indices',
+        1,
+    ),
     'number-of-a-key-among-text': (
         ("UPDATE users SET id = 'A' || id WHERE id % 2 = 1",),
         'indices',
@@ -1084,13 +1093,20 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
         'indices',
         5,
     ),
-    'real-of-a-key-among-text': (
+    'text-that-is-no-number-of-a-key-among-numbers': (
+        ("UPDATE users SET id = 'nan' WHERE id = 7",),
+        'indices',
+        '2',
+    ),
+    'text-written-as-a-real-of-a-key-declared-text': (
         (
-            "UPDATE users SET id = CASE WHEN id % 2 = 1 THEN 'A' || id "
-            'ELSE id + 0.5 END',
+            'ALTER TABLE users RENAME COLUMN id TO was',
+            'ALTER TABLE users ADD COLUMN id TEXT',
+            "UPDATE users SET id = CASE was WHEN 7 THEN '1.500000e+00' "
+            'ELSE was END',
         ),
         'indices',
-        '2.500000e+00',
+        '2',
     ),
 }
 
@@ -1112,20 +1128,31 @@ def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
     assert there == _outcome(shop, shop.in_memory(schema), **how)
 
 
-def test_a_sqlite_key_of_integers_reals_and_text_is_not_scored(
-    request: pytest.FixtureRequest, tmp_path: Path
+@pytest.mark.parametrize(
+    ('held', 'scored'),
+    [
+        ("CASE WHEN id % 2 = 1 THEN 'A' || id ELSE id + 0.5 END", '2.5'),
+        (
+            "CASE WHEN id = 32 THEN 'A32' WHEN id % 2 = 1 THEN id "
+            'ELSE id + 0.5 END',
+            '5',
+        ),
+    ],
+    ids=['alone', 'beside-integers'],
+)
+def test_a_sqlite_key_of_reals_and_text_is_not_scored(
+    held: str, scored: str, request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
-    r"""The driver writes a whole number read after a real as that real,
-    so the row scored and the same row drawn can be two keys."""
+    r"""The driver writes a real beside text one way in the rows it types
+    a read by and another way after them, and a whole number read after a
+    real as that real, so the row scored and the same row drawn can be two
+    keys."""
     shop = _sqlite(request, tmp_path, _duck(USERS))
     with shop.source._connection.cursor() as cursor:
-        cursor.execute(
-            "UPDATE users SET id = CASE WHEN id = 32 THEN 'A32' "
-            'WHEN id % 2 = 1 THEN id ELSE id + 0.5 END'
-        )
+        cursor.execute(f'UPDATE users SET id = {held}')
     shop.source._connection.commit()
-    with pytest.raises(StructuredDataError, match='integers, reals and text'):
-        _ask(shop, shop.in_source(), indices=['5'])
+    with pytest.raises(StructuredDataError, match='reals beside text'):
+        _ask(shop, shop.in_source(), indices=[scored])
 
 
 class TypedByValue(SqlSource):
@@ -1379,10 +1406,11 @@ def test_what_the_call_alone_refuses_is_refused_before_the_source_is_asked(
 
 
 def _unchecked(*extra: str) -> Shop:
-    r"""Ten labelled rows and ``extra``, its keys left unchecked."""
+    r"""Two hundred labelled rows and ``extra``, its keys left unchecked:
+    enough that a key missing or repeated once still reads as a key."""
     return _duckdb(
         'CREATE TABLE users AS SELECT i AS id, i * 2 AS age, i % 2 AS label '
-        'FROM range(10) t(i)',
+        'FROM range(200) t(i)',
         *extra,
         check_keys=False,
     )

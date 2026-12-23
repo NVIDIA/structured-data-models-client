@@ -561,23 +561,18 @@ fn exponent_form(real: f64) -> String {
     }
 }
 
-/// Whether text keys hold a whole number as its digits beside a number as
-/// [`exponent_form`] writes one. A driver that types a fetch by its values
-/// writes a whole number either way, by what it read before it, so one row
-/// can be two keys in two fetches.
-fn spelled_two_ways<'a>(keys: impl Iterator<Item = &'a Key>) -> bool {
-    let (mut digits, mut real) = (false, false);
-    for key in keys {
-        if let Key::Text(text) = key {
-            digits |= text
-                .parse::<i64>()
-                .is_ok_and(|whole| whole.to_string() == *text);
-            real |= text
-                .parse::<f64>()
-                .is_ok_and(|number| exponent_form(number) == *text);
-        }
-    }
-    digits && real
+/// Whether a text key is a number as [`exponent_form`] writes one. A driver
+/// that types a fetch by its values writes a real beside text that way only
+/// in the rows it types the fetch by, and a whole number that way by what it
+/// read before it, so one row can be two keys in two fetches. `nan` is
+/// text, SQLite storing no real that is not a number. A column declared
+/// text holds no number, so its keys are not asked.
+fn written_as_a_real<'a>(mut keys: impl Iterator<Item = &'a Key>) -> bool {
+    keys.any(|key| {
+        matches!(key, Key::Text(text) if text
+            .parse::<f64>()
+            .is_ok_and(|real| !real.is_nan() && exponent_form(real) == *text))
+    })
 }
 
 /// The one type that holds what two types of a column hold, as a source
@@ -618,21 +613,28 @@ fn joined(one: &DataType, other: &DataType) -> Option<DataType> {
 /// values, as SQLite's does, holds a column of no value as integers: one
 /// no fetch holds a value of is what `described` says where that is text,
 /// a time or a float, each of which such a driver holds as text or a
-/// double.
-fn one_type(described: Dtype, fetched: &[&ArrayRef]) -> Option<DataType> {
+/// double. Numbers such a driver read (`by_value`) from a column `described`
+/// as text are text, as they are in a fetch that holds a row of its text.
+fn one_type(described: Dtype, by_value: bool, fetched: &[&ArrayRef]) -> Option<DataType> {
     let mut held = fetched
         .iter()
         .filter(|column| column.logical_null_count() < column.len())
         .map(|column| column.data_type());
-    match (held.next(), held.next()) {
-        (Some(one), Some(other)) if one != other => joined(one, other),
-        (Some(one), _) => Some(one.clone()),
-        (None, _) => Some(match (fetched[0].data_type(), described) {
-            (DataType::Int64, Dtype::String | Dtype::Date | Dtype::Time) => DataType::Utf8,
-            (DataType::Int64, Dtype::Float | Dtype::Float32 | Dtype::Float64) => DataType::Float64,
-            (came, _) => came.clone(),
-        }),
-    }
+    let came = match (held.next(), held.next()) {
+        (Some(one), Some(other)) if one != other => joined(one, other)?,
+        (Some(one), _) => one.clone(),
+        (None, _) => {
+            return Some(match (fetched[0].data_type(), described) {
+                (DataType::Int64, Dtype::String | Dtype::Date | Dtype::Time) => DataType::Utf8,
+                (DataType::Int64, Dtype::Float | Dtype::Float32 | Dtype::Float64) => {
+                    DataType::Float64
+                }
+                (came, _) => came.clone(),
+            });
+        }
+    };
+    let text = by_value && matches!(described, Dtype::String) && came.is_numeric();
+    Some(if text { DataType::Utf8 } else { came })
 }
 
 /// `batch` with column `name` in the type `wanted`: no value of it where
@@ -679,6 +681,7 @@ fn retyped(batch: RecordBatch, name: &str, wanted: &DataType) -> Result<RecordBa
 /// one table.
 fn alike(
     table: &Table,
+    by_value: bool,
     mut drawn: RecordBatch,
     mut looked: Option<RecordBatch>,
 ) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
@@ -691,7 +694,7 @@ fn alike(
         if fetched.is_empty() {
             continue;
         }
-        let wanted = one_type(described.dtype, &fetched).ok_or_else(|| unmade(name))?;
+        let wanted = one_type(described.dtype, by_value, &fetched).ok_or_else(|| unmade(name))?;
         drawn = retyped(drawn, name, &wanted)?;
         looked = looked
             .map(|rows| retyped(rows, name, &wanted))
@@ -831,7 +834,8 @@ async fn gather(
             held = labels(named(&drawn, &target)?);
         }
     }
-    let (drawn, looked_rows) = alike(&table, drawn, looked_rows)?;
+    let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
+    let (drawn, looked_rows) = alike(&table, by_value, drawn, looked_rows)?;
     let scored_keys: BTreeSet<Key> = match &looked_rows {
         Some(rows) => crate::subgraph::key_values(&table, &key, named(rows, &key)?)?
             .into_iter()
@@ -840,15 +844,19 @@ async fn gather(
         None => BTreeSet::new(),
     };
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
-    let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
+    let declared_text = table
+        .column(&key)
+        .and_then(|column| column.catalog.as_ref())
+        .is_some_and(|declared| declared.dtype == Some(Dtype::String));
     if by_value
+        && !declared_text
         && !scored_keys.is_empty()
-        && spelled_two_ways(scored_keys.iter().chain(keys.iter().flatten()))
+        && written_as_a_real(scored_keys.iter().chain(keys.iter().flatten()))
     {
         return Err(refused(&format!(
-            "key {key} holds integers, reals and text, and its source writes a whole number \
-             there in two ways, so a row scored cannot be told from the rows drawn. Key the \
-             table on a column of one type"
+            "key {key} holds reals beside text, and its source writes a number there in \
+             more than one way, so a row scored cannot be told from the rows drawn. Key \
+             the table on a column of one type"
         )));
     }
     if unfiltered {
@@ -958,9 +966,12 @@ mod tests {
         let nothing: ArrayRef = Arc::new(NullArray::new(2));
         let whole: ArrayRef = Arc::new(Int64Array::from(vec![7]));
         assert_eq!(
-            one_type(Dtype::Int64, &[&nothing, &whole]),
+            one_type(Dtype::Int64, false, &[&nothing, &whole]),
             Some(DataType::Int64)
         );
+        for (by_value, held) in [(true, DataType::Utf8), (false, DataType::Int64)] {
+            assert_eq!(one_type(Dtype::String, by_value, &[&whole]), Some(held));
+        }
     }
 
     #[test]

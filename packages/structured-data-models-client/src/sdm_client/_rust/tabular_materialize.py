@@ -788,12 +788,16 @@ def _said(table: Any, rows: pd.DataFrame) -> Any:
     each column meaning what ``table``, left in its source, says it means.
     A column holding no value in ``rows`` has no type of its own, a
     decimal's being objects and SQLite's integers, so it is of the type
-    ``table`` says. No rows, and the request refuses them itself."""
+    ``table`` says. What reading ``rows`` would warn of a key missing or
+    repeated in them is not said: they are the context, and such a row is
+    in it. No rows, and the request refuses them itself."""
     from sdm_client._rust.frame_schema import infer_tables
 
     if rows.empty:
         return None
-    read = infer_tables({table.name: rows})[0][table.name]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', SDMWarning)
+        read = infer_tables({table.name: rows})[0][table.name]
     read.primary_key = table.primary_key
     for name, column in table.columns.items():
         if name in read.columns:

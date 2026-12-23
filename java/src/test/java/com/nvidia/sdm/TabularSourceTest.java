@@ -428,7 +428,8 @@ class TabularSourceTest {
         "country | NULL WHERE age IS NOT NULL | 8",
         "country | NULL WHERE age IS NOT NULL | 1",
         "spend | NULL WHERE age IS NOT NULL | 1",
-        "spend | 'n/a' WHERE user_id > 4 | 1"
+        "spend | 'n/a' WHERE user_id > 4 | 1",
+        "zip | 'K1A' WHERE age IS NULL | 1"
       })
   void aColumnSqliteTypesByEachFetchIsSentAsItsRowsInMemoryAre(
       String column, String held, long scored) throws Exception {
@@ -439,6 +440,8 @@ class TabularSourceTest {
       try (Statement statement = connection.createStatement()) {
         statement.execute("ALTER TABLE users ADD COLUMN spend REAL");
         statement.execute("UPDATE users SET spend = user_id + 0.5");
+        statement.execute("ALTER TABLE users ADD COLUMN zip NUMERIC");
+        statement.execute("UPDATE users SET zip = 90000 + user_id");
         statement.execute("UPDATE users SET " + column + " = " + held);
       }
       Schema source =
