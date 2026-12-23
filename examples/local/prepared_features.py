@@ -139,19 +139,18 @@ def _prior_scores(keys, scores, model):
 
 def _status(keys, statuses):
     rows = _dated(statuses, 'ValidFrom', 'ValidTo', 'KnownAt', 'ValidToKnownAt')
-    undated = rows[['ValidFrom', 'KnownAt']].isna().any(axis=1).sum()
-    if undated:
+    rows = rows.dropna(subset=['ValidFrom', 'KnownAt'])
+    if undated := len(statuses) - len(rows):
         warnings.warn(
             f'Excluded {undated} status rows with unknown availability.',
             stacklevel=3,
         )
-    rows = rows.dropna(subset=['ValidFrom', 'KnownAt']).sort_values('ValidFrom')
+    rows = rows.sort_values('ValidFrom')
     if rows.ValidFrom.ge(rows.ValidTo).any():
         raise ValueError('ValidTo must be later than ValidFrom.')
-    if (
-        rows.duplicated(['EntityId', 'ValidFrom']).any()
-        or rows.ValidFrom.lt(rows.groupby('EntityId').ValidTo.shift()).any()
-    ):
+    next_start = rows.groupby('EntityId').ValidFrom.shift(-1)
+    still_active = rows.ValidTo.isna() | (rows.ValidTo > next_start)
+    if (next_start.notna() & still_active).any():
         raise ValueError('Status intervals for one entity overlap.')
     if (rows.ValidTo.notna() & rows.ValidToKnownAt.isna()).any():
         raise ValueError('Supply ValidToKnownAt for each recorded status end.')

@@ -21,7 +21,7 @@ in UTC or with a time zone and use the same integer or text ID type throughout.
 | Cutoffs | Set `Complete` to true only if the event history available for that entity and date covers its whole lifetime. Unknown coverage counts as incomplete. |
 | Sales | Supply unique `id`, `EntityId`, `SoldAt`, `KnownAt` and integer `Amount` in one unit such as cents. Both dates must have passed. Complete history with no eligible sales gives zero. |
 | Reports | When history is incomplete, use a documented `Source` with `Scope='lifetime'`, `Through <= KnownAt <= AsOf` and an `Amount`. Choose the latest covered period, then the latest revision available for it. `SpendThrough` shows how old the total is. |
-| Statuses | Use `Status` from `ValidFrom` inclusive, once `KnownAt` has passed. A missing `ValidTo` means the status is still open. Otherwise the status ends at `ValidTo` exclusive, once `ValidToKnownAt` has passed. Supply nonoverlapping intervals. A gap leaves the status unknown and keeps the store. |
+| Statuses | For each entity, a status must end on or before the next one starts. Only the last status can have a blank `ValidTo`. A gap leaves the status unknown and keeps the store. |
 | Scores | Omitted by default. For a task needing a previous prediction, pass `scores` and an explicit `score_model` version. Use only the latest eligible `Score` from that `Model`. |
 
 A February sales report published March 3 repeats the sale. Keep the original
@@ -29,13 +29,13 @@ sale. Never add a report to its source events or use a monthly report as a
 lifetime total. The helper warns when it excludes reports with no publication
 date. Without either complete history or a suitable report, spend stays missing.
 
-Status tables often fill `ValidTo` only when the next status arrives. Record
-that time in `ValidToKnownAt`, so a status that later ended looks the same at
-an earlier cutoff as one that is still open. The audit also shows `ValidTo`
-only once it was known. Every recorded end needs a publication date. If an
-end was scheduled and known at the start, use the status publication date.
-The helper excludes statuses with no
-`ValidFrom` or `KnownAt` and warns about them too.
+A status takes effect when both `ValidFrom` and `KnownAt` are reached.
+The helper warns and skips rows missing either date. For each `ValidTo`,
+record when you learned of the end in `ValidToKnownAt`. The status ends
+as soon as both dates are reached. If a store closed March 10 but you
+learned of it March 20, a March 15 prediction still sees it as open.
+The audit hides the end date until March 20. For a scheduled closure
+known from the start, use the original `KnownAt`.
 
 Record the exact source snapshot and definition of each report. For a score,
 record the actual input snapshot in `Inputs`. Both `TrainingCutoff` and

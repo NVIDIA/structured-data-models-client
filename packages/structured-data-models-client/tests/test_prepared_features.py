@@ -242,8 +242,13 @@ def test_status_needs_both_availability_and_validity():
     with pytest.raises(ValueError, match='ValidTo'):
         prepare(cutoffs, sales, statuses=statuses().assign(ValidTo=MARCH))
     later = statuses().assign(ValidFrom=MARCH + pd.Timedelta(days=1))
-    still_open = statuses().assign(ValidTo=pd.NaT)
-    for pair in [(statuses(), later), (still_open, still_open)]:
+    still_open = statuses().assign(ValidTo=pd.NaT, ValidToKnownAt=pd.NaT)
+    for pair in [
+        (statuses(), later),
+        (still_open, still_open),
+        (still_open.assign(ValidFrom=APRIL), still_open),
+        (later, still_open),
+    ]:
         with pytest.raises(ValueError, match='overlap'):
             prepare(cutoffs, sales, statuses=pd.concat(pair))
 
