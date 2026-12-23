@@ -77,6 +77,7 @@ public final class FromSourceOptions {
     Map<String, Object> spec = new LinkedHashMap<>();
     if (!timestampFormats.isEmpty()) spec.put("timestamp_formats", timestampFormats);
     var labels = provider.columnSensitivity();
+    Schema.checkSensitivity(labels);
     if (!permissions.isEmpty() || !labels.isEmpty() || !reviewed.isEmpty()) {
       spec.put("input_policy", Map.of(
           "permissions", permissions, "sensitivity", labels, "reviewed", reviewed));

@@ -1249,7 +1249,8 @@ class Schema:
             column_permissions: Decisions by table and column before inference.
                 Use "secret" to omit a table, "exclude" to omit a column,
                 or {"key": purpose} or {"feature": purpose} to approve a
-                personal identifier for a specific use. Secrets always win.
+                personal identifier for a specific use. Excluding a column
+                overrides a name match, but a secret label omits the table.
             primary_keys: Overrides for the inferred key of a table: a
                 column's name, or a tuple of names for a key of several
                 columns, such as ``('StoreKey', 'Month')``. A list names
@@ -1392,7 +1393,8 @@ class Schema:
             column_permissions: Decisions by table and column before inference.
                 Use "secret" to omit a table, "exclude" to omit a column,
                 or {"key": purpose} or {"feature": purpose} to approve a
-                personal identifier for a specific use. Secrets always win.
+                personal identifier for a specific use. Excluding a column
+                overrides a name match, but a secret label omits the table.
             primary_keys: Overrides for a table's key: a column's name, or
                 a tuple of names for a key of several columns. A list is
                 refused as a key. ``None`` says the table has no key.

@@ -1181,8 +1181,8 @@ def _check_scored_values_mean_what_the_schema_says(
             f'{column.stype!r}, which {arriving!r} cannot mean. Sent, the '
             f'column would be described as both at once and answered with '
             f'numbers that are wrong without saying so. Convert it before '
-            f'scoring: predict[{name!r}] = pd.to_numeric(predict[{name!r}]) '
-            f'or say what the column really is with '
+            f'scoring: review NumericConversion(predict[{name!r}]) and assign '
+            f'what accept() returns, or say what the column really is with '
             f'schema[{entity_table!r}][{name!r}].stype = ...',
             code='INVALID_REQUEST',
         )

@@ -690,27 +690,30 @@ def test_net_sales_require_known_links_and_consistent_amounts(prepare):
     build = prepare['net_sales_events']
     options = dict(refund_date='IssuedAt', currency='USD', unit='dollars')
     for bad, reason in [
-        (pd.concat([refunds, refunds.iloc[:1]]), 'ID'),
-        (refunds.assign(SaleID='missing'), 'SaleID'),
-        (refunds.assign(RefundID=['S1', 'R2', 'R3', 'R4']), 'ID'),
-        (refunds.assign(IssuedAt=pd.NaT), 'IssuedAt'),
-        (refunds.assign(CustomerKey='C1'), 'CustomerKey'),
+        (pd.concat([refunds, refunds.iloc[:1]]), 'unique event IDs'),
+        (refunds.assign(SaleID='missing'), 'known SaleID'),
+        (
+            refunds.assign(RefundID=['S1', 'R2', 'R3', 'R4']),
+            'unique event IDs',
+        ),
+        (refunds.assign(IssuedAt=pd.NaT), 'parsed IssuedAt'),
+        (refunds.assign(CustomerKey='C1'), 'match the original sale'),
         (refunds.assign(IssuedAt=pd.Timestamp('2024-04-04')), 'before'),
-        (refunds.assign(Currency='EUR'), 'currency'),
-        (refunds.assign(Unit='cents'), 'unit'),
-        (refunds.assign(Amount=-1), 'amount'),
+        (refunds.assign(Currency='EUR'), 'single currency'),
+        (refunds.assign(Unit='cents'), 'single unit'),
+        (refunds.assign(Amount=-1), 'finite, nonnegative'),
         (
             refunds.assign(Amount=pd.Series([0, 10, None, 2], dtype='UInt8')),
-            'amount',
+            'known amount',
         ),
-        (refunds.assign(Amount=2**63), 'amount'),
-        (refunds.assign(Amount=float('inf')), 'amount'),
+        (refunds.assign(Amount=2**63), '64-bit'),
+        (refunds.assign(Amount=float('inf')), 'finite, nonnegative'),
     ]:
         with pytest.raises(ValueError, match=reason):
             build(customers, sales, bad, **options)
-    with pytest.raises(ValueError, match='CustomerKey'):
+    with pytest.raises(ValueError, match='to one customer'):
         build(customers.iloc[:1], sales, refunds, **options)
-    with pytest.raises(ValueError, match='SaleID'):
+    with pytest.raises(ValueError, match='identify one sale'):
         build(customers, pd.concat([sales, sales.iloc[:1]]), refunds, **options)
 
 

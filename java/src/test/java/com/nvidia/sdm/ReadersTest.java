@@ -121,6 +121,31 @@ class ReadersTest {
     }
   }
 
+  @Test void csvKeepsBlankAndMarkerOnlyColumnsAsText() throws Exception {
+    Path path = directory.resolve("blank.csv");
+    Files.writeString(path, "id,blank,marked\n1,,NA\n2,,NA\n");
+    var options = ReadOptions.builder().csvMissingValues(Map.of("marked", Set.of("NA"))).build();
+    try (var allocator = new RootAllocator(); var rows = Readers.read(path.toUri(), options, allocator)) {
+      for (int column = 1; column < 3; column++) {
+        assertEquals(org.apache.arrow.vector.types.pojo.ArrowType.Utf8.INSTANCE,
+            rows.getSchema().getFields().get(column).getType());
+        for (int row = 0; row < 2; row++) assertNull(value(rows, column, row));
+      }
+    }
+  }
+
+  @Test void csvDeclaredTypeFailureNamesTheColumnRowAndValue() throws Exception {
+    Path path = directory.resolve("declared.csv");
+    Files.writeString(path, "amount\n1.5\nNA\n");
+    var options = ReadOptions.builder().csvTypes(Map.of("amount", ReadOptions.CsvType.FLOAT64)).build();
+    try (var allocator = new RootAllocator()) {
+      var error = assertThrows(IllegalArgumentException.class,
+          () -> Readers.read(path.toUri(), options, allocator));
+      assertEquals("CSV column 'amount' holds 'NA' in data row 2, which is not FLOAT64. "
+          + "Name its missing markers in csvMissingValues, or read the column as STRING.", error.getMessage());
+    }
+  }
+
   @Test void csvRulesRejectUnknownColumnsAndOtherFormats() throws Exception {
     Path path = directory.resolve("data.csv");
     Files.writeString(path, "amount\n3\n");

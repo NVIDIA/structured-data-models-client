@@ -27,11 +27,23 @@ these packages. The three Python distributions share one version.
   for missing numbers now need per-column markers. For example, pass
   `csv_missing_values={'amount': ['NA']}` in Python or
   `.csvMissingValues(Map.of("amount", Set.of("NA")))` in Java.
-  This leaves `NA` in the country column unchanged.
+  This leaves `NA` in the country column unchanged. Python `read()` also
+  accepts `csv_text_columns` for columns that must remain text. Java rejects
+  `csvTypes` for Parquet. Entirely blank CSV columns default to text.
+- Exact `=` and `IN` filters on text and categorical columns now reject
+  unknown values. A known value with no matching events in the window
+  still yields zero for a sum. Relational queries with an explicit
+  `FOR customers.id IN (1, 2)` can score those IDs without `indices`.
+- Databricks and Snowflake support date and timestamp keys. For text IDs
+  in a named time zone, include an offset or `Z`. Both providers disable
+  `neighbor_lookback` so older eligible rows remain visible. This can
+  increase reads and change model inputs.
 - Schema discovery now samples across a source table when its first rows
   could give a misleading type. This can change inferred categories and
   timestamps and may require additional source reads. Empty columns are
   retained. A later numeric conversion that would lose values fails.
+  Source limits stop required key and time range checks. If only an
+  optional sample exceeds a limit, inference warns and uses the preview.
 - Context selection is independent of the entities being scored. Explicit
   `context_indices` must be eligible, labelled examples; scored answers are
   excluded when they would leak the target. Historical examples require a
@@ -50,7 +62,7 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–106 are internal matching-build
+- Native host/core contract versions 76–107 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are

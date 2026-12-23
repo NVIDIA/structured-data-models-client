@@ -34,7 +34,7 @@ use crate::plan::{SqlParam, SqlPlan, SqlStatement};
 use arrow_array::cast::AsArray;
 use arrow_array::types::TimestampNanosecondType;
 use arrow_array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Field as ArrowField, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Field as ArrowField, Schema, SchemaRef, TimeUnit};
 use sdm_contract::data::{
     AttachmentId, BoundFetch, BoundRequest, DataRequest, KeyData, SEED_BATCH, SEED_KEY,
 };
@@ -350,7 +350,7 @@ pub(crate) fn coerced(
             } else {
                 let times = arrow_cast(
                     column,
-                    &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
+                    &DataType::Timestamp(TimeUnit::Nanosecond, None),
                     integer_range_error,
                 )?;
                 let times = times.as_primitive::<TimestampNanosecondType>();
@@ -456,30 +456,30 @@ impl PartBinding {
                 )
             }
             PartBinding::Date => {
-                let nanos = ::arrow_cast::cast(
-                    column,
-                    &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
-                )
-                .map_err(|_| unbound())?;
+                let days = ::arrow_cast::cast(column, &DataType::Date32).map_err(|_| unbound())?;
                 Arc::new(
-                    nanos
-                        .as_primitive::<TimestampNanosecondType>()
+                    days.as_primitive::<t::Date32Type>()
                         .iter()
-                        .map(|v| v.map(|v| wall_clock_text(v)[..10].to_owned()))
+                        .map(|v| v.map(|v| date_text(v.into())))
                         .collect::<StringArray>(),
                 )
             }
             PartBinding::Timestamp { .. } => {
-                let nanos = ::arrow_cast::cast(
-                    column,
-                    &DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
-                )
-                .map_err(|_| unbound())?;
+                let DataType::Timestamp(unit, _) = column.data_type() else {
+                    return Err(unbound());
+                };
+                let per_second = match unit {
+                    TimeUnit::Second => 1,
+                    TimeUnit::Millisecond => 1_000,
+                    TimeUnit::Microsecond => 1_000_000,
+                    TimeUnit::Nanosecond => 1_000_000_000,
+                };
+                let ticks = ::arrow_cast::cast(column, &DataType::Int64).map_err(|_| unbound())?;
                 Arc::new(
-                    nanos
-                        .as_primitive::<TimestampNanosecondType>()
+                    ticks
+                        .as_primitive::<t::Int64Type>()
                         .iter()
-                        .map(|v| v.map(exact_clock_text))
+                        .map(|v| v.map(|v| exact_clock_text(v, per_second)))
                         .collect::<StringArray>(),
                 )
             }
@@ -510,16 +510,17 @@ fn decimal_text(value: i128, scale: i8) -> String {
     }
 }
 
-/// A wall clock in nanoseconds since the epoch as its exact text,
-/// `%Y-%m-%d %H:%M:%S` then the fraction of a second it holds, if any.
-pub(crate) fn exact_clock_text(nanos: i64) -> String {
-    let fraction = nanos.rem_euclid(1_000_000_000);
-    let text = wall_clock_text(nanos);
+/// A wall clock in ticks since the epoch, `per_second` (a power of ten) to
+/// the second, as its exact text: `%Y-%m-%d %H:%M:%S` then the fraction of a
+/// second it holds, if any. Read in its own unit, so no time overflows.
+fn exact_clock_text(ticks: i64, per_second: i64) -> String {
+    let fraction = ticks.rem_euclid(per_second);
+    let text = clock_text(ticks.div_euclid(per_second));
     if fraction == 0 {
         return text;
     }
-    let digits = format!("{fraction:09}");
-    format!("{text}.{}", digits.trim_end_matches('0'))
+    let digits = (per_second + fraction).to_string();
+    format!("{text}.{}", digits[1..].trim_end_matches('0'))
 }
 
 /// Single keys keep their original numeric binding. Date and timestamp keys
@@ -671,16 +672,25 @@ fn text_cell(column: &ArrayRef, row: usize) -> Option<Option<String>> {
 /// A wall clock in nanoseconds since the epoch as its text to the second,
 /// `%Y-%m-%d %H:%M:%S`, as the reference writes a bound.
 pub(crate) fn wall_clock_text(nanos: i64) -> String {
-    let seconds = nanos.div_euclid(1_000_000_000);
-    let days = seconds.div_euclid(86_400);
+    clock_text(nanos.div_euclid(1_000_000_000))
+}
+
+/// A wall clock in seconds since the epoch as `%Y-%m-%d %H:%M:%S`.
+fn clock_text(seconds: i64) -> String {
     let of_day = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
     format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        "{} {:02}:{:02}:{:02}",
+        date_text(seconds.div_euclid(86_400)),
         of_day / 3600,
         (of_day % 3600) / 60,
         of_day % 60
     )
+}
+
+/// The date `days` after 1970-01-01 as `%Y-%m-%d`.
+fn date_text(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// The proleptic Gregorian date `days` after 1970-01-01.

@@ -167,62 +167,6 @@ The SDK warns if the prediction date is in the future or an inferred forecast
 ends entirely in the past. It keeps the dates it shows. An explicit historical
 date allows backtesting without a stale forecast warning.
 
-## Prepare monthly totals from separate columns
-
-Suppose March sales were $30, published on April 3. April sales are missing.
-Using the publication date as the time column would put $30 in April.
-Keep the amount in the source under March and check when that exact value
-became available.
-
-The [preparation example](../../examples/local/prepared_monthly_totals.py)
-previews one customer across three or more columns named `sales_YYYY_MM`.
-It rejects ambiguous names such as `sales_03_04`. Use the same `prefix` for
-both calls if your columns have another name.
-
-```python
-from examples.local.prepared_monthly_totals import (
-    preview_monthly_totals, prepare_monthly_totals,
-)
-
-print(preview_monthly_totals(totals))
-```
-
-Confirm the dates with the reporting team before preparing the table.
-This example requires midnight UTC on the first day of the following month.
-A different schedule needs matching prediction windows. Both input tables
-have one row per `CustomerKey` and the same monthly columns. Supply numeric
-totals in one unit and parsed publication timestamps in `published`. Times
-without a zone mean UTC. Use a missing timestamp when availability is unknown.
-
-```python
-import pandas as pd
-from sdm_client import PredictiveQuery, Relationship, Schema
-
-cutoffs = {
-    'sales_2024_02': pd.Timestamp('2024-03-01'),
-    'sales_2024_03': pd.Timestamp('2024-04-01'),
-    'sales_2024_04': pd.Timestamp('2024-05-01'),
-}
-sales = prepare_monthly_totals(totals, published, confirmed_cutoffs=cutoffs)
-schema = Schema.from_data(
-    {'Customers': totals[['CustomerKey']], 'Sales': sales},
-    primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleID'},
-    relationships=[Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')],
-    time_columns={'Sales': 'Cutoff'},
-)
-query = PredictiveQuery(
-    'PREDICT LAST(Sales.Amount, 0, 1, months) FOR EACH Customers.CustomerKey',
-    schema,
-)
-april = query.labels(10, anchor_time=pd.Timestamp('2024-04-01'))
-```
-
-Reuse the prepared table. Each row is dated at its own cutoff. March's $30
-missed April 1, so its amount stays blank. April's window excludes April 1
-and includes May 1. With one total per customer per month, `LAST` skips a
-missing answer and keeps a recorded zero. `SUM` would turn both into zero.
-Keep the original columns and publication times out of the model inputs.
-
 ## Show historical totals beside a monthly forecast
 
 Suppose June 2026 is the last closed month. Two customers in group F spent
@@ -241,10 +185,14 @@ If the source stores transactions, first assign each sale to its business
 month. For example, a June 30 sale gets the June 1 label. Use an explicit
 close date from the source. A partial July must not move the forecast.
 
+[Prepared monthly totals](prepared-event-history.md#prepare-monthly-totals-from-separate-columns)
+use a different date, the first day of the following month. To plot them here,
+aggregate them by group and set `month` to `Cutoff - pd.offsets.MonthBegin()`.
+
 Use existing totals from the reporting system when available. Supply columns
 `group`, `month` and `amount`, with one row per group and month. Otherwise
-aggregate the same filtered rows in the source or use the
-[local example](../../examples/local/monthly_forecast.py) on data frames.
+aggregate the same filtered rows in the source or, from the repository root,
+use the [local example](../../examples/local/monthly_forecast.py) on data frames.
 
 ```python
 from examples.local.monthly_forecast import sales_totals

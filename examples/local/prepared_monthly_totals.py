@@ -5,6 +5,7 @@
 """Prepare one customer total per closed month for a first-of-month UTC calendar."""
 
 import re
+import warnings
 from collections.abc import Mapping
 
 import pandas as pd
@@ -92,7 +93,8 @@ def prepare_monthly_totals(
             confirmed = confirmed.tz_convert(None)
         if confirmed != cutoff:
             raise ValueError(
-                f'Align the query windows with the reporting cutoff for {field}.'
+                f'{field}: only a cutoff of {cutoff} UTC is supported. '
+                'Supply later publication times in published.'
             )
         if field not in published or not types.is_datetime64_any_dtype(
             published[field]
@@ -108,21 +110,33 @@ def prepare_monthly_totals(
             'Match CustomerKey values in totals and publication times.'
         )
     dates = dates.reindex(totals.CustomerKey)
-    parts = []
+    customers = totals.CustomerKey.astype(str)
+    if not customers.is_unique:
+        raise ValueError('Use CustomerKey values that remain distinct as text.')
+    parts, blanked = [], []
     for field, cutoff in cutoffs.items():
         available = dates[field]
         if available.dt.tz is not None:
             available = available.dt.tz_convert(None)
         eligible = available.le(cutoff).to_numpy(dtype=bool, na_value=False)
         amount = _amounts(totals[field]).where(eligible)
+        late = (totals[field].notna() & ~eligible).sum()
+        if late:
+            blanked.append(f'{field} ({late})')
         parts.append(
             pd.DataFrame(
                 {
                     'CustomerKey': totals.CustomerKey.array,
                     'Cutoff': cutoff,
                     'Amount': amount.array,
+                    'SaleID': (customers + f'_{cutoff:%Y-%m-%d}').array,
                 }
             )
+        )
+    if blanked:
+        warnings.warn(
+            f'Blanked totals not known by their cutoff: {", ".join(blanked)}.',
+            stacklevel=2,
         )
     sales = pd.concat(parts, ignore_index=True)
     if types.is_float_dtype(sales.Amount):
@@ -135,5 +149,4 @@ def prepare_monthly_totals(
                 raise ValueError(
                     'Mixed numeric types risk losing precision. Use a common unit and integer type.'
                 )
-    sales['SaleID'] = sales.index
     return sales

@@ -30,6 +30,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class SourceStreamingTest {
   static final class GeneratedSource implements Source, AutoCloseable {
     private BufferAllocator buffers;
+    private final long libraryBytes =
+        com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
     final boolean partial;
     final boolean fail;
     final long maxBytes;
@@ -114,6 +116,8 @@ class SourceStreamingTest {
       try (var owned = buffers) {
         assertEquals(0, owned.getAllocatedMemory(), "the Source must release all its buffers");
       }
+      assertEquals(libraryBytes, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory(),
+          "the library must release the buffers it allocated for the read");
     }
   }
 

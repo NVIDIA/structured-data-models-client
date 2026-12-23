@@ -35,6 +35,13 @@ use crate::run::{
     ArrowData, Ask, Asker, Attachment, FetchResult, Reply, internal, schema_mismatch,
 };
 
+pub(crate) fn all_excluded<'a>(names: impl Iterator<Item = &'a String>) -> CoreError {
+    let names = names.map(String::as_str).collect::<Vec<_>>().join(", ");
+    sdm_schema::inputs::invalid(format!(
+        "No table remains after excluding secrets and unapproved columns from {names}. Review the column permissions."
+    ))
+}
+
 /// The reader of text times for a run whose clock is `facts.now`: its
 /// year, in UTC, places a two-digit year, as the date literals' reader
 /// placed one before; date literals now read the year in the local
@@ -319,16 +326,10 @@ pub(crate) async fn run(
     }
 
     if tables.is_empty() {
-        return Err(sdm_schema::inputs::invalid(
-            "No table remains after excluding secrets and unapproved columns.",
-        ));
+        return Err(all_excluded(excluded.iter()));
     }
     if let Some(links) = &mut spec.relationships {
-        links.retain(|link| {
-            !link
-                .first()
-                .is_some_and(|end| excluded.contains(&end.table))
-        });
+        links.retain(|link| link.iter().all(|end| !excluded.contains(&end.table)));
     }
     let asking: Vec<DataRequest> = tables
         .iter()

@@ -488,6 +488,21 @@ def infer_frame_schema(
     return schema
 
 
+def integer_id(table: Any, name: str) -> bool:
+    from sdm_client.schema import _as_key_tuple
+
+    column = table.columns[name]
+    if column.stype != 'ID' and name not in _as_key_tuple(table.primary_key):
+        return False
+    # Unsigned values outside int64 are represented as text on the wire.
+    data = getattr(table, 'data', None)
+    return pd.api.types.is_integer_dtype(column.dtype) or (
+        data is not None
+        and name in data
+        and pd.api.types.is_integer_dtype(data[name].dtype)
+    )
+
+
 def check_scored_column(
     schema: Any,
     entity: str,
@@ -497,8 +512,6 @@ def check_scored_column(
     call: Callable[..., Any],
     flags: Callable[..., Any],
 ) -> None:
-    from sdm_client.schema import _as_key_tuple
-
     table = schema[entity]
     column = table.columns[name]
     if (
@@ -511,11 +524,7 @@ def check_scored_column(
         )
     ):
         return
-    if (
-        column.dtype in ('int32', 'int64')
-        and finding['dtype'] in ('float32', 'float64')
-        and name in _as_key_tuple(table.primary_key)
-    ):
+    if finding['dtype'] in ('float32', 'float64') and integer_id(table, name):
         direct_dtypes.check_integer_ids(name, series)
     call(
         'check_direct_preparation',

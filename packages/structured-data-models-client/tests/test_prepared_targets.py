@@ -91,3 +91,39 @@ def test_opposite_durations_cancel_exactly(prepare):
     values = pd.Series(pd.to_timedelta([177_463, -177_463], unit='ns'))
     seconds = prepare['duration_seconds'](values)
     assert seconds.tolist() == [0.000177463, -0.000177463]
+
+
+def test_each_cutoff_uses_the_latest_answer_known_by_then(prepare):
+    split = prepare['examples_by_cutoff']
+    answers = pd.DataFrame(
+        {
+            'ENTITY': [1, 1, 1, 2, 2],
+            'ANCHOR_TIMESTAMP': pd.Timestamp('2024-01-01'),
+            'WINDOW_END': pd.Timestamp('2024-01-31'),
+            'KNOWN_AT': pd.to_datetime(
+                [
+                    '2024-03-10',
+                    '2024-02-05',
+                    '2024-03-03',
+                    '2024-02-05',
+                    '2024-03-20',
+                ]
+            ),
+            'TARGET': [55, 40, 50, 7, None],
+        }
+    )
+    scoring = pd.DataFrame(
+        {
+            'ENTITY': 9,
+            'ANCHOR_TIMESTAMP': pd.to_datetime(
+                ['2024-04-01', '2024-03-01', '2024-03-03']
+            ),
+        }
+    )
+    used = [
+        list(zip(training.ENTITY, training.TARGET, strict=True))
+        for training, _ in split(answers, scoring)
+    ]
+    assert used == [[(1, 55)], [(1, 40), (2, 7)], [(1, 50), (2, 7)]]
+    with pytest.raises(ValueError, match='one answer per'):
+        next(split(pd.concat([answers, answers.iloc[:1]]), scoring))

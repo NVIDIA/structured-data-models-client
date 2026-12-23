@@ -56,16 +56,24 @@ public final class CsvTypes {
             if (raw.isNull(row)) { output.setNull(row); continue; }
             String text = raw.getObject(row).toString();
             if (markers.contains(text)) { output.setNull(row); continue; }
-            if (output instanceof VarCharVector v) v.copyFromSafe(row, row, raw);
-            else if (output instanceof BigIntVector v) v.setSafe(row, Long.parseLong(text.strip()));
-            else if (output instanceof UInt8Vector v) {
-              BigInteger integer = new BigInteger(text.strip());
-              if (integer.signum() < 0 || integer.compareTo(MAX_UNSIGNED) > 0) throw new IllegalArgumentException("CSV value exceeds uint64");
-              v.setSafe(row, integer.longValue());
-            } else if (output instanceof Float8Vector v) v.setSafe(row, floating(text));
-            else if (output instanceof BitVector v) {
-              if (!text.equalsIgnoreCase("true") && !text.equalsIgnoreCase("false")) throw new IllegalArgumentException("CSV value is not boolean");
-              v.setSafe(row, text.equalsIgnoreCase("true") ? 1 : 0);
+            try {
+              if (output instanceof VarCharVector v) v.copyFromSafe(row, row, raw);
+              else if (output instanceof BigIntVector v) v.setSafe(row, Long.parseLong(text.strip()));
+              else if (output instanceof UInt8Vector v) {
+                BigInteger integer = new BigInteger(text.strip());
+                if (integer.signum() < 0 || integer.compareTo(MAX_UNSIGNED) > 0) throw new IllegalArgumentException("CSV value exceeds uint64");
+                v.setSafe(row, integer.longValue());
+              } else if (output instanceof Float8Vector v) v.setSafe(row, floating(text));
+              else if (output instanceof BitVector v) {
+                if (!text.equalsIgnoreCase("true") && !text.equalsIgnoreCase("false")) throw new IllegalArgumentException("CSV value is not boolean");
+                v.setSafe(row, text.equalsIgnoreCase("true") ? 1 : 0);
+              }
+            } catch (IllegalArgumentException unreadable) {
+              String preview = text.length() > 80 ? text.substring(0, 80) + "..." : text;
+              preview = preview.replaceAll("\\p{Cntrl}", " ");
+              throw new IllegalArgumentException("CSV column '" + name + "' holds '" + preview + "' in data row "
+                  + (row + 1) + ", which is not " + type + ". Name its missing markers in csvMissingValues,"
+                  + " or read the column as STRING.", unreadable);
             }
           }
           output.setValueCount(raw.getValueCount());
@@ -111,7 +119,7 @@ public final class CsvTypes {
         try { floating(token); } catch (NumberFormatException error) { return CsvType.STRING; }
       }
     }
-    if (type == null) return CsvType.FLOAT64;
+    if (type == null) return CsvType.STRING;
     if (type == CsvType.BOOLEAN) return type;
     if (type == CsvType.FLOAT64) return floatWouldRound ? CsvType.STRING : type;
     if (unsigned && negative) return CsvType.STRING;

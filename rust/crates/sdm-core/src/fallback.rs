@@ -90,6 +90,7 @@ pub(crate) async fn answer(
         asker: &asker,
         request: &request,
         limits,
+        profile_order: None,
         bytes: 0,
     };
     match answered(&mut held, seeds).await {
@@ -118,6 +119,7 @@ struct Held<'a> {
     asker: &'a Asker,
     request: &'a DataRequest,
     limits: FallbackLimits,
+    profile_order: Option<&'a [String]>,
     bytes: u64,
 }
 
@@ -379,7 +381,12 @@ impl Held<'_> {
                 inference: true,
                 key,
                 ..
-            } => key.iter().map(String::as_str).collect(),
+            } => self
+                .profile_order
+                .unwrap_or(key)
+                .iter()
+                .map(String::as_str)
+                .collect(),
             DataRequest::ColumnRanges { columns, .. }
             | DataRequest::SampleEntities { columns, .. } => {
                 columns.iter().map(String::as_str).collect()

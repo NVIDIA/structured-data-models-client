@@ -180,14 +180,16 @@ def resolve(
             },
         )['dtypes'][0][1]
         declared_dtypes[name] = declared
-    from sdm_client.schema import _as_key_tuple
-
-    keys = _as_key_tuple(table.primary_key)
     for name in scoring.columns:
         if name in declared_dtypes:
             series = scoring[name]
             before = declared_dtypes[name]
-            arriving = raw_dtype(series, before, call, integer_key=name in keys)
+            arriving = raw_dtype(
+                series,
+                before,
+                call,
+                integer_key=direct_schema.integer_id(table, name),
+            )
             if before != arriving['dtype']:
                 direct_schema.check_scored_column(
                     schema,

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import io
+import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -19,24 +20,44 @@ import pyarrow.csv as csv
 
 from sdm_connectors.sql import ConnectorError
 
+_CODECS = {'.gz': 'gzip', '.bz2': 'bz2', '.zst': 'zstd'}
+
 
 def _fields(path: str, storage_options: dict[str, Any] | None) -> pa.Table:
     """Decode once as text so even a late padded ID survives type inference."""
+    lowered = path.lower()
     if (
         hasattr(csv.ConvertOptions, 'default_column_type')
         and not path.startswith('s3://')
-        and path.lower().endswith(('.csv', '.txt', '.gz', '.bz2', '.zst'))
-        and not path.lower().endswith(('.tar.gz', '.tar.bz2'))
+        and lowered.endswith(('.csv', '.txt', *_CODECS))
+        and not lowered.endswith(('.tar.gz', '.tar.bz2'))
     ):
-        return csv.read_csv(
-            path,
-            parse_options=csv.ParseOptions(newlines_in_values=True),
-            convert_options=csv.ConvertOptions(
-                default_column_type=pa.string(),
-                strings_can_be_null=True,
-                null_values=[''],
-            ),
-        )
+        # Arrow detects compression by exact-case suffix, so name the codec.
+        codec = _CODECS.get(os.path.splitext(lowered)[1])
+        short_row = False
+
+        def invalid_row(row: Any) -> str:
+            nonlocal short_row
+            short_row = row.actual_columns < row.expected_columns
+            return 'error'
+
+        try:
+            with pa.input_stream(path, compression=codec) as source:
+                return csv.read_csv(
+                    source,
+                    parse_options=csv.ParseOptions(
+                        newlines_in_values=True, invalid_row_handler=invalid_row
+                    ),
+                    convert_options=csv.ConvertOptions(
+                        default_column_type=pa.string(),
+                        strings_can_be_null=True,
+                        null_values=[''],
+                    ),
+                )
+        except pa.ArrowInvalid:
+            # Only pandas pads omitted trailing fields. Never skip a row.
+            if not short_row:
+                raise
     # Older Arrow versions lack a default column type. Pandas also handles
     # archives and the caller's S3 storage options.
     frame = pd.read_csv(

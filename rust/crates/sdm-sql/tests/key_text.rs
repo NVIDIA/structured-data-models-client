@@ -977,6 +977,68 @@ fn single_temporal_keys_keep_their_type_and_fraction_on_warehouses() {
 }
 
 #[test]
+fn temporal_keys_past_the_nanosecond_range_are_written_exactly_on_warehouses() {
+    use arrow_array::{Date32Array, TimestampMicrosecondArray};
+    let cases: [(&str, ArrayRef, [&str; 2]); 2] = [
+        (
+            r#"{"type":"date32"}"#,
+            Arc::new(Date32Array::from(vec![2_932_896, -719_162])),
+            ["9999-12-31", "0001-01-01"],
+        ),
+        (
+            r#"{"type":"timestamp","unit":"us","zone":null}"#,
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                253_402_300_799_999_999,
+                -1,
+            ])),
+            ["9999-12-31 23:59:59.999999", "1969-12-31 23:59:59.999999"],
+        ),
+    ];
+    for (dialect, table) in [
+        ("databricks", DATABRICKS_USERS),
+        ("snowflake", r#""DB","SHOP","USERS""#),
+    ] {
+        for (kind, keys, expected) in &cases {
+            let (_, bound) = bind_on(dialect, &lookup(kind, table), seeds(Arc::clone(keys)));
+            let sent: Vec<String> = serde_json::from_str(&texts(&bound)[0]).unwrap();
+            assert_eq!(sent, expected, "{dialect}: {kind}");
+        }
+    }
+}
+
+#[test]
+fn databricks_reads_a_zoneless_timestamp_key_by_its_declared_type() {
+    let single = lookup(
+        r#"{"type":"timestamp","unit":"us","zone":null}"#,
+        DATABRICKS_USERS,
+    );
+    let (several, _) = several_parts(DATABRICKS_USERS);
+    for (request, at, value) in [(single, 0, "col"), (several, 3, "col.key_4")] {
+        for (declared, instant) in [
+            ("timestamp", true),
+            ("TIMESTAMP_LTZ", true),
+            ("timestamp_ntz", false),
+        ] {
+            let mut request = request.clone();
+            let DataRequest::Lookup { seeds, .. } = &mut request else {
+                unreachable!()
+            };
+            seeds.columns[at]
+                .metadata
+                .insert(sdm_contract::data::SEED_KEY_TYPE.into(), declared.into());
+            let plan = Sql::new().plan(&request, &choice("databricks")).unwrap();
+            let sql = &statements(&plan).last().unwrap().text;
+            let cast = if instant {
+                format!("CAST(CONCAT({value}, 'Z') AS TIMESTAMP) AS")
+            } else {
+                format!("CAST({value} AS TIMESTAMP_NTZ) AS")
+            };
+            assert!(sql.contains(&cast), "{declared}: {sql}");
+        }
+    }
+}
+
+#[test]
 fn snowflake_reconstructs_utc_instants_after_the_driver_drops_the_zone() {
     let mut request = lookup(
         r#"{"type":"timestamp","unit":"us","zone":null}"#,

@@ -280,9 +280,8 @@ class OptimizedSource(InMemorySource):
         else:
             return super().answer(request, expected)
         self.rows += table.num_rows
-        return table.take(list(reversed(range(table.num_rows)))).to_reader(
-            max_chunksize=3
-        )
+        indices = pa.array(range(table.num_rows - 1, -1, -1), type=pa.int64())
+        return table.take(indices).to_reader(max_chunksize=3)
 
 
 def fixture(joined=False, **capabilities):

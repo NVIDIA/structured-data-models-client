@@ -4,8 +4,6 @@
 
 //! One bounded scan for schema evidence, independent of prediction sampling.
 
-use std::hash::{DefaultHasher, Hasher};
-
 use arrow_select::interleave::interleave_record_batch;
 use sdm_schema::infer::{Floats, NumericCount};
 
@@ -35,10 +33,17 @@ pub(crate) async fn profile(
     else {
         return Err(internal("expected an inference sample"));
     };
+    // Hashing the sample identity requires no collation. Counting keys and
+    // finding the earliest and latest clocks do compare values.
+    let mut compared = clocks.to_vec();
+    if count_key {
+        compared.extend_from_slice(key);
+    }
     let mut held = Held {
         asker,
         request,
         limits: asker.fallback_limits()?,
+        profile_order: Some(&compared),
         bytes: 0,
     };
     let mut sample = Sample::default();
@@ -120,6 +125,18 @@ pub(crate) async fn profile(
     })
 }
 
+// FNV-1a over a fixed seed encoding, then the SplitMix64 finalizer to
+// disperse consecutive IDs. The selection must not depend on Rust's hasher.
+fn sample_rank(seed: i128, identity: &[u8]) -> u64 {
+    let mut rank = 0xcbf2_9ce4_8422_2325u64;
+    for byte in seed.to_le_bytes().iter().chain(identity) {
+        rank = (rank ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    rank = (rank ^ (rank >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    rank = (rank ^ (rank >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    rank ^ (rank >> 31)
+}
+
 #[derive(Default)]
 struct Sample {
     rows: Option<RecordBatch>,
@@ -153,10 +170,7 @@ impl Sample {
             .copied()
             .filter(|_| self.ranks.len() == limit);
         for i in 0..page.num_rows() {
-            let mut hash = DefaultHasher::new();
-            hash.write_i128(seed);
-            hash.write(ids.row(i).as_ref());
-            let rank = hash.finish();
+            let rank = sample_rank(seed, ids.row(i).as_ref());
             if cutoff.is_none_or(|last| rank < last) {
                 ranked.push((rank, 1, i));
             }

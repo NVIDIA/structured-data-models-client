@@ -1267,6 +1267,74 @@ fn sample_seed_admission_matches_dialect_capabilities() {
 }
 
 #[test]
+fn inference_samples_order_by_a_seeded_key_hash_then_the_key() {
+    let request = |seed| DataRequest::SampleEntities {
+        inference: true,
+        rows: None,
+        table: relation(&["t"]),
+        key: names(&["a", "b"]),
+        columns: names(&["a", "b", "x"]),
+        n: 5,
+        seed,
+        filters: vec![not_null("a")],
+        key_dtype: None,
+    };
+    for (dialect, table, hash) in [
+        ("duckdb", r#""t""#, r#"HASH(42, "a", "b")"#),
+        (
+            "postgres",
+            r#""public"."t""#,
+            r#"hashtextextended(ROW("a", "b")::text, 42)"#,
+        ),
+        ("databricks", "`t`", "xxhash64(42, `a`, `b`)"),
+        ("snowflake", r#""db"."public"."t""#, r#"HASH(42, "a", "b")"#),
+        (
+            "sqlite",
+            r#""t""#,
+            r#"CAST(ROW_NUMBER() OVER (ORDER BY "a", "b") AS BIGINT)"#,
+        ),
+    ] {
+        let provider = settled_provider(dialect);
+        let plan = Sql::new()
+            .plan(&request(Scalar::UInt64(42)), &provider)
+            .unwrap();
+        let [statement] = &plan.statements[..] else {
+            panic!("{dialect}: one statement")
+        };
+        let (a, b, x) = if dialect == "databricks" {
+            ("`a`", "`b`", "`x`")
+        } else {
+            (r#""a""#, r#""b""#, r#""x""#)
+        };
+        let (read, order) = statement.text.split_once(" ORDER BY ").unwrap();
+        assert_eq!(
+            read,
+            format!("SELECT {a}, {b}, {x} FROM {table}\nWHERE {a} IS NOT NULL"),
+            "{dialect}"
+        );
+        let ranked = order.strip_suffix(&format!(", {a}, {b} LIMIT 5")).unwrap();
+        if dialect == "sqlite" {
+            assert!(ranked.contains(hash), "{ranked}");
+            let other = Sql::new()
+                .plan(&request(Scalar::UInt64(43)), &provider)
+                .unwrap();
+            assert_ne!(other.statements[0].text, statement.text);
+        } else {
+            assert_eq!(ranked, hash, "{dialect}");
+        }
+
+        let error = Sql::new()
+            .plan(&request(Scalar::Int64(-1)), &provider)
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["fields"]["field"],
+            json!({"t": "utf8", "v": "seed"}),
+            "{dialect}"
+        );
+    }
+}
+
+#[test]
 fn neighbor_windows_and_per_seed_order_keep_endpoint_semantics() {
     use sdm_sql::plan::SqlPlan;
     for dialect in RENDERED {

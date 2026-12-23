@@ -5,6 +5,7 @@
 """A late monthly total must never become the following month's answer."""
 
 import runpy
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -98,7 +99,7 @@ def test_preview_and_confirmation_protect_the_source():
     assert sample.Amount.iloc[:2].tolist() == [20, 30] and pd.isna(
         sample.Amount.iloc[2]
     )
-    with pytest.raises(ValueError, match='cutoff'):
+    with pytest.raises(ValueError, match='2024-04-01.*is supported'):
         prepare(
             totals,
             published,
@@ -129,6 +130,40 @@ def test_preview_and_confirmation_protect_the_source():
     prepare(totals, published, confirmed_cutoffs=CUTOFFS)
     pd.testing.assert_frame_equal(totals, original)
     pd.testing.assert_frame_equal(published, reports()[1])
+
+
+def test_blanked_totals_are_counted_by_month():
+    totals, published = reports()
+    prepare = runpy.run_path(EXAMPLE)['prepare_monthly_totals']
+    late = published.assign(
+        sales_2024_03=pd.Timestamp('2024-04-03'),
+        sales_2024_04=pd.Timestamp('2024-05-03'),
+    )
+    with pytest.warns(
+        UserWarning, match=r': sales_2024_03 \(3\), sales_2024_04 \(2\)\.$'
+    ):
+        prepare(totals, late, confirmed_cutoffs=CUTOFFS)
+    on_time = published.assign(sales_2024_03=pd.Timestamp('2024-04-01'))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UserWarning)
+        prepare(totals, on_time, confirmed_cutoffs=CUTOFFS)
+
+
+def test_sale_ids_survive_new_customers_and_reordered_rows():
+    totals, published = reports()
+    prepare = runpy.run_path(EXAMPLE)['prepare_monthly_totals']
+    before = prepare(totals, published, confirmed_cutoffs=CUTOFFS)
+    assert before.SaleID.is_unique
+    grown = [
+        pd.concat([table.iloc[1:2].assign(CustomerKey='A0'), table.iloc[::-1]])
+        for table in (totals, published)
+    ]
+    after = prepare(*grown, confirmed_cutoffs=CUTOFFS)
+    keys = ['CustomerKey', 'Cutoff']
+    pd.testing.assert_frame_equal(
+        after.set_index('SaleID').loc[before.SaleID, keys],
+        before.set_index('SaleID')[keys],
+    )
 
 
 def test_masking_a_late_integer_keeps_other_amounts_exact():

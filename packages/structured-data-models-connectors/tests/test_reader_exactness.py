@@ -75,6 +75,25 @@ def test_csv_decides_type_from_the_whole_column_without_numeric_padding(
     assert frame.iloc[-1].tolist() == ['007', '8', 0.5]
 
 
+def test_csv_compression_suffix_is_matched_in_any_case(tmp_path):
+    path = tmp_path / 'SALES.CSV.GZ'
+    with gzip.open(path, 'wt') as stream:
+        stream.write('id,amount\n007,0.5\n')
+    assert read(path).iloc[0].tolist() == ['007', 0.5]
+
+
+def test_csv_pads_only_missing_trailing_fields(tmp_path):
+    path = tmp_path / 'short.csv'
+    path.write_text('id,amount,note\n001,2.5,NA\n002,3.5\n')
+    loaded = read(path)
+    assert loaded['id'].tolist() == ['001', '002']
+    assert loaded['note'].iloc[0] == 'NA'
+    assert pd.isna(loaded['note'].iloc[1])
+    path.write_text('id,amount\n1,2.5\n2,3.5,extra\n')
+    with pytest.raises(ConnectorError):
+        read(path)
+
+
 def test_csv_exact_markers_do_not_change_similar_values_or_valid_strings(
     tmp_path,
 ):
@@ -98,6 +117,7 @@ def test_csv_exact_markers_do_not_change_similar_values_or_valid_strings(
     assert frame['token'].dropna().tolist() == ['n,a ', 'NULL', 'None']
     assert frame['marker'].dropna().tolist() == ['na', 'NaN', 'N/A']
     assert frame['empty'].isna().all()
+    assert pd.api.types.is_string_dtype(frame['empty'].dtype)
 
 
 @pytest.mark.parametrize(

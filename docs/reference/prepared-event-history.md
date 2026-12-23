@@ -5,7 +5,8 @@
 # Prepare event history
 
 The [preparation examples](../../examples/local/prepared_event_history.py)
-operate on small pandas tables before schema creation. Save the prepared data
+operate on small pandas tables before schema creation. Run the examples on
+this page from the repository root. Save the prepared data
 and use the same keys on every read. For large tables, perform these joins in
 the source and preserve the same rules.
 
@@ -55,8 +56,9 @@ the currency and the unit with the reporting team first.
 Use stable IDs that are unique across sales and refunds. Several refunds can
 reference one sale. Each needs its own ID. Supply nonnegative amounts on
 both sides. Convert currencies and units upstream if needed. Integer minor
-units such as cents preserve exact amounts. Use parsed dates known at the
-time of each event. Times without a zone mean UTC.
+units such as cents keep the prepared table exact. `SUM` answers are float32,
+so a total beyond 16,777,216 units ($167,772.16 in cents) can be rounded. Use
+parsed dates known at the time of each event. Times without a zone mean UTC.
 
 ```python
 import pandas as pd
@@ -84,6 +86,68 @@ Prepare Events once and reuse it. The helper matches each refund to its sale,
 uses that sale's customer and stores the refund as a negative amount. Keep the
 original sales and refunds outside this schema so each event appears once.
 The query excludes April 1 and includes May 1.
+
+## Prepare monthly totals from separate columns
+
+Suppose March sales were $30, published on April 3. April sales are missing.
+Using the publication date as the time column would put $30 in April.
+Keep the amount in the source under March and check when that exact value
+became available.
+
+The [preparation example](../../examples/local/prepared_monthly_totals.py)
+previews one customer across three or more columns named `sales_YYYY_MM`.
+It rejects ambiguous names such as `sales_03_04`. Use the same `prefix` for
+both calls if your columns have another name.
+
+```python
+from examples.local.prepared_monthly_totals import (
+    preview_monthly_totals, prepare_monthly_totals,
+)
+
+print(preview_monthly_totals(totals))
+```
+
+Each total is dated at its cutoff, midnight UTC on the first day of the
+following month. Confirm with the reporting team that this cutoff suits the
+data. The helper supports no other schedule. Both input tables have one row
+per `CustomerKey` and the same monthly columns. Supply numeric totals in one
+unit and parsed publication timestamps in `published`. Times without a zone
+mean UTC. Use a missing timestamp when availability is unknown.
+
+```python
+import pandas as pd
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+cutoffs = {
+    'sales_2024_02': pd.Timestamp('2024-03-01'),
+    'sales_2024_03': pd.Timestamp('2024-04-01'),
+    'sales_2024_04': pd.Timestamp('2024-05-01'),
+}
+sales = prepare_monthly_totals(totals, published, confirmed_cutoffs=cutoffs)
+schema = Schema.from_data(
+    {'Customers': totals[['CustomerKey']], 'Sales': sales},
+    primary_keys={'Customers': 'CustomerKey', 'Sales': 'SaleID'},
+    relationships=[Relationship('Sales', 'CustomerKey', 'Customers', 'CustomerKey')],
+    time_columns={'Sales': 'Cutoff'},
+)
+query = PredictiveQuery(
+    'PREDICT LAST(Sales.Amount, 0, 1, months) FOR EACH Customers.CustomerKey',
+    schema,
+)
+april = query.labels(10, anchor_time=pd.Timestamp('2024-04-01'))
+```
+
+Reuse the prepared table. Each `SaleID` combines the customer and the cutoff,
+so it keeps its meaning when customers or months are added. March's $30
+missed April 1, so its amount stays blank. The helper warns with the number
+of totals it blanked in each month. April's window excludes April 1
+and includes May 1. With one total per customer per month, `LAST` skips a
+missing answer and keeps a recorded zero. `SUM` would turn both into zero.
+Keep the original columns and publication times out of the model inputs.
+
+The [monthly forecast chart](date-rules.md#show-historical-totals-beside-a-monthly-forecast)
+labels a month with its own first day instead. April's total has the cutoff
+May 1 here and the label April 1 there.
 
 ## Use the region recorded at purchase
 

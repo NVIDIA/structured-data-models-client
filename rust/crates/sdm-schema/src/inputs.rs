@@ -133,12 +133,19 @@ pub fn exclusions<'a>(
         let decision = rules.and_then(|r| r.get(name));
         let tag = tags.and_then(|r| r.get(name));
         let detected = classify(name);
-        if tag == Some(&Sensitivity::Secret)
-            || detected == Some(Sensitivity::Secret)
-            || decision == Some(&Permission::Secret)
-        {
+        let secret = tag == Some(&Sensitivity::Secret) || decision == Some(&Permission::Secret);
+        let omitted = match decision {
+            Some(rule) => *rule == Permission::Exclude,
+            None => reviewed.and_then(|r| r.get(name)) == Some(&InputRole::Excluded),
+        };
+        if secret || (detected == Some(Sensitivity::Secret) && !omitted) {
+            let hint = if secret {
+                ""
+            } else {
+                " If only this field is sensitive, set its permission to 'exclude' to keep the remaining columns."
+            };
             warn(excluded(format!(
-                "Excluded table '{table}' because '{name}' may contain a secret."
+                "Excluded table '{table}' because '{name}' may contain a secret.{hint}"
             )));
             return Ok(None);
         }
@@ -150,10 +157,7 @@ pub fn exclusions<'a>(
                     )));
                 }
             }
-            _ if reviewed.and_then(|r| r.get(name)) == Some(&InputRole::Excluded) => {
-                removed.insert(name.to_owned());
-            }
-            Some(Permission::Exclude) => {
+            _ if omitted => {
                 removed.insert(name.to_owned());
             }
             None if (tag.is_some() || detected.is_some())
@@ -341,7 +345,13 @@ pub fn check_required(
                 _ => continue,
             }
         }
-        if key || link || time.is_some_and(|columns| columns.names().contains(name)) {
+        let unique = spec
+            .unique_columns
+            .get(table)
+            .and_then(|g| g.value())
+            .and_then(Option::as_ref)
+            .is_some_and(|columns| columns.contains(name));
+        if key || unique || link || time.is_some_and(|columns| columns.names().contains(name)) {
             return Err(invalid(format!(
                 "'{table}.{name}' is excluded but required by a key, relationship or time column. Review the column permissions."
             )));
@@ -353,6 +363,33 @@ pub fn check_required(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_previous_exclusion_cannot_authorize_a_secret() {
+        let mut policy = InputPolicy::default();
+        policy
+            .reviewed
+            .entry("users".into())
+            .or_default()
+            .insert("api_token".into(), InputRole::Excluded);
+        let project = |policy: &InputPolicy| {
+            exclusions(
+                policy,
+                "users",
+                "users",
+                ["id", "api_token"].into_iter(),
+                |_| {},
+            )
+            .unwrap()
+        };
+        assert_eq!(project(&policy), Some(BTreeSet::from(["api_token".into()])));
+        policy
+            .permissions
+            .entry("users".into())
+            .or_default()
+            .insert("api_token".into(), Permission::Feature("approved".into()));
+        assert_eq!(project(&policy), None);
+    }
 
     #[test]
     fn credential_and_contact_names_are_distinct_from_metrics() {

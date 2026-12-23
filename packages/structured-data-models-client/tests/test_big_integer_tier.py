@@ -129,9 +129,30 @@ def test_the_sample_widens_the_preview_when_column_ranges_fail(
     assert _materialized(_described(_connection(witness)))._payloads
     _FailingRanges.asked = []
     monkeypatch.setattr(_rust_providers, 'DuckDBProvider', _FailingRanges)
-    schema = _described(_connection(witness))
+    connection = _connection(witness)
+    schema = _described(connection)
     assert any('f' in r.get('columns', []) for r in _FailingRanges.asked), (
         _FailingRanges.asked
     )
     assert schema['users']['f']._source.received['type'] == 'decimal128'
-    assert _materialized(schema)._payloads
+    for _ in range(2):
+        assert _materialized(schema)._payloads
+
+    # Keep the only wide value outside both the preview and the seeded sample.
+    missing = connection.execute(
+        'SELECT user_id FROM users WHERE user_id < 200 EXCEPT '
+        'SELECT user_id FROM (SELECT user_id FROM users '
+        'ORDER BY hash(42, user_id), user_id LIMIT 1000) LIMIT 1'
+    ).fetchone()[0]
+    connection.execute(
+        'UPDATE users SET f = CASE WHEN user_id = ? THEN ?::HUGEINT ELSE user_id END',
+        [missing, WIDE],
+    )
+    schema = _described(connection)
+    assert schema['users']['f']._source.received['type'] == 'int64'
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(QUERY, schema).materialize(
+            indices=[missing], anchor_time=ANCHOR
+        )
+    assert refused.value.code == 'VALUE_OUT_OF_RANGE'
+    assert refused.value.details['column'] == 'f'

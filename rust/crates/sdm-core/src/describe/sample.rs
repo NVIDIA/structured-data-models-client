@@ -292,9 +292,28 @@ pub(super) async fn collect(
             && !key.is_empty()
             && !caps.optional.contains(&OptionalRequest::KeyCounts)
             && !first.table().enforces(key);
-        let profile =
-            crate::fallback::profile::profile(asker, &request, evidence.counted_key, needed)
-                .await?;
+        let profile = match crate::fallback::profile::profile(
+            asker,
+            &request,
+            evidence.counted_key,
+            needed,
+        )
+        .await
+        {
+            Ok(profile) => profile,
+            Err(error)
+                if error.sentence == sdm_contract::Sentence::FallbackLimit
+                    && !evidence.counted_key
+                    && needed.is_empty() =>
+            {
+                asker.warn(infer::observation(format!(
+                    "{} reached a source limit during sampling. The {rows} preview rows can miss rare values.",
+                    table.name
+                )));
+                return Ok((first, evidence));
+            }
+            Err(error) => return Err(error),
+        };
         evidence.confirmed.extend(
             evidence
                 .missing

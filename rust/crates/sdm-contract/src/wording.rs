@@ -1306,10 +1306,10 @@ pub fn template(sentence: Sentence) -> Template {
             "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
         ),
         S::UnknownFilterValue => said(
-            "Unknown value {value!r} for {table}.{column}. Use an existing value with the same case and spacing.",
+            "Unknown value {shown!r} for {table}.{column}. Use an existing value from this column.",
         ),
         S::UnknownFilterValueWithMatches => {
-            said("Unknown value {value!r} for {table}.{column}. Did you mean {suggestions!r}?")
+            said("Unknown value {shown!r} for {table}.{column}. Did you mean {suggestions!r}?")
         }
         S::NotInTable => said(
             r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,

@@ -171,6 +171,7 @@ def assemble(
     time_columns: Any = None,
     relationships: Any = None,
     unique_columns: Any = None,
+    excluded: Any = None,
     report_empty: bool = True,
 ) -> Any:
     """Let Rust settle relationships and time roles, then bind native owners.
@@ -193,6 +194,39 @@ def assemble(
         name: codec.given_key(key, name, 'primary_keys')
         for name, key in (primary_keys or {}).items()
     }
+    clocks = {
+        name: codec.given_time_columns(value)
+        for name, value in (time_columns or {}).items()
+    }
+    unique = {
+        name: codec.given_names(value)
+        for name, value in (unique_columns or {}).items()
+    }
+    encoded_keys = {name: encoded for name, (encoded, _) in keys.items()}
+    if excluded:
+        from sdm_client._rust.inputs import invalid
+
+        for name, blocked in excluded.items():
+            if not blocked:
+                continue
+            required = {
+                end['column']
+                for link in links or ()
+                for end in link
+                if end['table'] == name
+            }
+            for declarations in (encoded_keys, clocks, unique):
+                value = declarations.get(name, {}).get('value')
+                if value:
+                    required.update(
+                        [value] if isinstance(value, str) else value
+                    )
+            for column in blocked:
+                if column in required:
+                    raise invalid(
+                        f"'{name}.{column}' is excluded but required by a key, "
+                        'relationship or time column. Review the column permissions.'
+                    )
     counts = {}
     for name, (_, key) in keys.items():
         names = [key] if isinstance(key, str) else key
@@ -217,23 +251,9 @@ def assemble(
                 'schema': held,
                 'times': times,
                 'key_counts': counts,
-                'primary_keys': {
-                    name: encoded for name, (encoded, _) in keys.items()
-                },
-                'time_columns': {
-                    name: codec.given_time_columns(value)
-                    for name, value in (time_columns or {}).items()
-                },
-                **(
-                    {
-                        'unique_columns': {
-                            name: codec.given_names(value)
-                            for name, value in unique_columns.items()
-                        }
-                    }
-                    if unique_columns
-                    else {}
-                ),
+                'primary_keys': encoded_keys,
+                'time_columns': clocks,
+                **({'unique_columns': unique} if unique else {}),
                 'relationships': links,
                 'observed': observed,
             },
@@ -346,6 +366,7 @@ def from_data(
                 link
                 for link in relationships
                 if link.source_table not in omitted
+                and link.target_table not in omitted
             ]
     built, times = infer_tables(tables)
     if timestamp_formats:
@@ -370,6 +391,7 @@ def from_data(
         time_columns=time_columns,
         relationships=relationships,
         unique_columns=unique_columns,
+        excluded=removed,
         report_empty=report_empty,
     )
     if projection['roles']:

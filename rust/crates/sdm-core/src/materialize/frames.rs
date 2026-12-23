@@ -113,6 +113,10 @@ impl FrameGraph {
         self.0.snapshot.admitted(table)
     }
 
+    pub(super) fn admitted_indices(&self, table: &str) -> Result<&[usize], CoreError> {
+        self.0.snapshot.admitted_indices(table)
+    }
+
     pub(super) fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
         self.0.snapshot.column(table, column)
     }

@@ -96,7 +96,9 @@ def check_direct(context: Any, predict: Any, schema: Any, entity: str) -> None:
             )
         columns = ', '.join(blocked)
         raise invalid(
-            f'Remove unapproved columns from {part} before prediction ({columns}).'
+            f'Remove unapproved columns from {part} before prediction '
+            f'({columns}), or approve them with column_permissions on a '
+            f'schema passed as schema=.'
         )
 
 

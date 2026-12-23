@@ -640,7 +640,10 @@ def error_from_core(
         and fields.get('stype') == 'numerical'
         and fields.get('arriving') == 'string'
     ):
-        said += ' Use pd.to_numeric on the scoring column.'
+        said += (
+            ' Review the scoring column with NumericConversion before '
+            'converting it.'
+        )
     part = error.get('part')
     if part is not None:
         # The part of a question asked in parts it happened in, the core's

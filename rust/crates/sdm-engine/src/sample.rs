@@ -608,8 +608,8 @@ pub fn by_pkey(
 }
 
 /// `seeds`, their key column naming the destination key's catalog declaration
-/// ([`SEED_KEY_TYPE`]) when the destination retains one and the seed is floating
-/// or a wide decimal.
+/// ([`SEED_KEY_TYPE`]) for floating, wide decimal and timestamp seeds.
+/// Timestamps may have lost their zone in transit.
 /// Only the data layer interprets that opaque declaration: a floating seed
 /// must retain the destination's float coercion without rounding integer keys,
 /// and a wide decimal must compare exactly with an opaque big integer.
@@ -621,6 +621,7 @@ pub fn typed(mut seeds: KeySet, table: &Table, key: &str) -> KeySet {
                     c.column_type,
                     ColumnType::Float32
                         | ColumnType::Float64
+                        | ColumnType::Timestamp { .. }
                         | ColumnType::Decimal128 {
                             precision: 38,
                             scale: 0

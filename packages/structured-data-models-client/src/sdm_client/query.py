@@ -469,8 +469,10 @@ class PredictiveQuery:
         if not relational and indices is None and predict is None:
             raise StructuredDataError(
                 'materialize() needs the rows to score: pass indices=[...] '
-                'naming the entities. There is no all-rows default, because '
-                'it would silently score an entire table',
+                'naming the entities, or pass model=KumoRelational() to score '
+                'the IDs a FOR ... = or FOR ... IN query names. There is no '
+                'all-rows default, because it would silently score an entire '
+                'table',
                 code='INVALID_REQUEST',
             )
 

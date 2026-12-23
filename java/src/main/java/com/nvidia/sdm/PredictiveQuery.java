@@ -155,7 +155,10 @@ public final class PredictiveQuery {
   private static List<Map<String, Object>> tabularKeys(Schema schema, List<Object> values) {
     Table table = schema.tables().get(0);
     Column key = table.primaryKey().size() == 1 ? table.column(table.primaryKey().get(0)) : null;
-    boolean integer = key != null && ("int64".equals(key.dtype()) || "int32".equals(key.dtype()));
+    // Large unsigned integers can have a string wire type.
+    boolean integer = key != null && (("int64".equals(key.dtype()) || "int32".equals(key.dtype()))
+        || (key.source() != null && key.source().get("received") instanceof Map<?, ?> received
+            && received.get("type") instanceof String type && type.matches("u?int(8|16|32|64)")));
     return values.stream().map(value -> {
       if (integer && (value instanceof Double || value instanceof Float)) {
         double id = ((Number) value).doubleValue();
@@ -223,8 +226,9 @@ public final class PredictiveQuery {
         || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
     if (!relational && !schema.data().isEmpty() && options.indices() == null) {
       throw new StructuredDataException(
-          "materialize() needs the rows to score: pass indices naming the entities. There is no"
-              + " all-rows default, because it would silently score an entire table",
+          "materialize() needs the rows to score: pass indices naming the entities, or use"
+              + " SdmClient.KUMO_RELATIONAL to score IDs named by FOR ... = or FOR ... IN."
+              + " There is no all-rows default, because it would silently score an entire table",
           "INVALID_REQUEST",
           Map.of(),
           null);

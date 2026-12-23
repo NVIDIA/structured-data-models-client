@@ -266,7 +266,7 @@ def check_mixed_ids(name: str, values: Sequence[Any]) -> None:
         if isinstance(value, np.float32) and abs(float(value)) >= 2**24:
             raise StructuredDataError(
                 f'Mixed values in {name} contain an ambiguous integer ID in float32. '
-                'Supply original integers or use a single floating type.',
+                'Supply original integers.',
                 code='INVALID_REQUEST',
             )
 

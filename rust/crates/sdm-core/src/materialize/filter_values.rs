@@ -13,27 +13,31 @@ pub(crate) struct Checks(BTreeMap<(String, String), BTreeMap<String, PqlLiteral>
 impl Checks {
     pub(super) fn collect(query: &CheckedQuery) -> Self {
         let mut checks = Self::default();
-        checks.visit(&query.entity, false);
-        checks.visit(&query.target, false);
+        checks.visit(&query.entity, None);
+        checks.visit(&query.target, None);
         if let Some(condition) = &query.assuming {
-            checks.visit(condition, true);
+            checks.visit(condition, Some(true));
         }
         checks
     }
 
-    fn visit(&mut self, node: &PqlNode, filtering: bool) {
+    // None outside a filter. NOT reverses the polarity of a filter, but a
+    // nested WHERE always starts a new predicate.
+    fn visit(&mut self, node: &PqlNode, positive: Option<bool>) {
         match &node.kind {
             NodeKind::Filter { target, condition } => {
-                self.visit(target, filtering);
-                self.visit(condition, true);
+                self.visit(target, positive);
+                self.visit(condition, Some(true));
             }
             NodeKind::Aggregation { target, .. } | NodeKind::Join { target, .. } => {
-                self.visit(target, filtering);
+                self.visit(target, positive);
             }
             NodeKind::Logical { left, right, .. } => {
-                self.visit(left, filtering);
                 if let Some(right) = right {
-                    self.visit(right, filtering);
+                    self.visit(left, positive);
+                    self.visit(right, positive);
+                } else {
+                    self.visit(left, positive.map(|value| !value));
                 }
             }
             NodeKind::Condition {
@@ -42,14 +46,20 @@ impl Checks {
                 value,
                 from_like,
             } => {
-                self.visit(target, filtering);
+                self.visit(target, positive);
                 let operand = match &target.kind {
                     NodeKind::Join { target, .. } => target.as_ref(),
                     _ => target.as_ref(),
                 };
-                if filtering
+                let exact = matches!(
+                    (positive, op),
+                    (
+                        Some(true),
+                        ConditionOp::Eq | ConditionOp::In | ConditionOp::IsIn
+                    ) | (Some(false), ConditionOp::Ne)
+                );
+                if exact
                     && !from_like
-                    && matches!(op, ConditionOp::Eq | ConditionOp::In | ConditionOp::IsIn)
                     && let Some(column) = column_of(operand)
                     && let NodeKind::Constant { literal } = &value.kind
                 {
@@ -144,14 +154,14 @@ pub(super) async fn missing_id(
     table: &Table,
     key: &str,
     error: CoreError,
-) -> Result<CoreError, CoreError> {
+) -> CoreError {
     if error.sentence == Sentence::NotInTable
         && !names::is_value_table(&table.name)
         && !names::is_reserved(key)
-        && text_column(frames, table, key)?
         && let Some(Detail::List(keys)) = error.fields.get("keys")
-        && let Some(Scalar::Utf8(value)) = keys.first()
-        && let Some(mut unknown) = check(
+        && let [Scalar::Utf8(value)] = keys.as_slice()
+        && matches!(text_column(frames, table, key), Ok(true))
+        && let Ok(Some(mut unknown)) = check(
             asker,
             frames,
             table,
@@ -160,13 +170,13 @@ pub(super) async fn missing_id(
             true,
             "indices",
         )
-        .await?
+        .await
         && unknown.sentence == Sentence::UnknownFilterValueWithMatches
     {
         unknown.fields.extend(error.fields);
-        return Ok(unknown);
+        return unknown;
     }
-    Ok(error)
+    error
 }
 
 struct Search {
@@ -182,18 +192,100 @@ impl Search {
         column: &str,
         taken: &BTreeSet<FilterKind>,
         width: usize,
-    ) -> Option<Filter> {
-        let test = if taken.contains(&FilterKind::Compare)
-            && (width == 1 || !taken.contains(&FilterKind::In))
+    ) -> Option<(Filter, usize)> {
+        let supported =
+            |test| pushdown::kept(pushdown::tested(table, column, &test, false)?, taken);
+        // Numeric membership may need AnyOf even on a Source that takes IN.
+        if taken.contains(&FilterKind::In)
+            && (width > 1 || !taken.contains(&FilterKind::Compare))
+            && let Some(filter) = supported(Test::In(
+                self.wanted.values().take(width).cloned().collect(),
+            ))
         {
-            Test::Compare(labels::RelOp::Eq, self.wanted.values().next().cloned())
-        } else {
-            Test::In(self.wanted.values().take(width).cloned().collect())
-        };
-        pushdown::kept(pushdown::tested(table, column, &test, false)?, taken)
+            return Some((filter, width));
+        }
+        let first = self.wanted.values().next()?.clone();
+        Some((supported(Test::Compare(labels::RelOp::Eq, Some(first)))?, 1))
     }
 
-    fn observe(&mut self, array: &ArrayRef) -> Result<(), CoreError> {
+    /// True when all literals were checked. Otherwise scan the visible column.
+    async fn probe_values(
+        &mut self,
+        asker: &Asker,
+        table: &Table,
+        column: &str,
+    ) -> Result<bool, CoreError> {
+        // Filtering before choosing the first row could keep a later duplicate.
+        if asker.keeps_first(&table.source) {
+            return Ok(false);
+        }
+        let taken = &asker.capabilities()?.filters;
+        let mut width = self.wanted.len();
+        let mut absent = BTreeMap::new();
+        while !self.wanted.is_empty() {
+            let Some((filter, count)) = self.probe(table, column, taken, width) else {
+                self.wanted.append(&mut absent);
+                return Ok(false);
+            };
+            let before = self.wanted.len();
+            let exhausted = scan(
+                asker,
+                table,
+                column,
+                Read::Probe(filter.clone(), count),
+                self,
+            )
+            .await?;
+            let found = before - self.wanted.len();
+            if found > 0 {
+                // A page of duplicates can hide rarer matches.
+                width = found.min(self.wanted.len());
+                continue;
+            }
+            if width < before && count == width && taken.contains(&FilterKind::In) {
+                width = before;
+                continue;
+            }
+            // The source can return extra rows and applies its limit before
+            // missing dates and incomplete keys are removed.
+            if !exhausted || asker.drops_rows(&table.source) || asker.dates_rows_of(&table.source) {
+                scan(asker, table, column, Read::Verify(Some(filter)), self).await?;
+            }
+            if count == before {
+                break;
+            }
+            // A Source without a usable membership filter checks one literal at a time.
+            if self.wanted.len() == before
+                && let Some((name, value)) = self.wanted.pop_first()
+            {
+                absent.insert(name, value);
+            }
+            width = self.wanted.len();
+        }
+        self.wanted.append(&mut absent);
+        Ok(true)
+    }
+
+    fn observe(&mut self, array: &ArrayRef, admitted: Option<&[usize]>) -> Result<(), CoreError> {
+        // Expand only referenced dictionary entries, one bounded slice at a time.
+        const CHUNK: usize = 8192;
+        let admitted = admitted.filter(|rows| rows.len() != array.len());
+        let len = admitted.map_or(array.len(), <[usize]>::len);
+        for start in (0..len).step_by(CHUNK) {
+            let end = (start + CHUNK).min(len);
+            let chunk = match admitted {
+                Some(rows) => take(array, &rows[start..end])?,
+                None => array.slice(start, end - start),
+            };
+            self.observe_chunk(&chunk)?;
+            if self.wanted.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_chunk(&mut self, array: &ArrayRef) -> Result<(), CoreError> {
         if !self.text {
             let rows = (0..array.len()).collect::<Vec<_>>();
             let column = condition_column(array, &rows)?;
@@ -240,27 +332,10 @@ async fn check(
         text,
         suggestions: BTreeMap::new(),
     };
-    // A filtered first read could choose a later duplicate as the row to keep.
-    if frames.is_none() && field == "query" && !asker.keeps_first(&table.source) {
-        let taken = &asker.capabilities()?.filters;
-        // Duplicates can fill a page. Shrink the next probe to the number
-        // of distinct matches, and stop if the source returns no new value.
-        let mut width = search.wanted.len();
-        while let Some(filter) = search.probe(table, column, taken, width) {
-            let before = search.wanted.len();
-            scan(asker, table, column, Some(filter), &mut search).await?;
-            if search.wanted.is_empty() {
-                return Ok(None);
-            }
-            let found = before - search.wanted.len();
-            if found == 0 {
-                break;
-            }
-            width = found.min(search.wanted.len());
-        }
-    }
+    let confirmed = frames.is_none()
+        && (field == "indices" || search.probe_values(asker, table, column).await?);
     if text {
-        for value in search.wanted.keys() {
+        for value in search.wanted.keys().take(5) {
             search
                 .suggestions
                 .entry(value.trim().to_lowercase())
@@ -268,9 +343,15 @@ async fn check(
         }
     }
     if let Some(graph) = frames {
-        search.observe(&graph.column(&table.name, column)?)?;
-    } else {
-        scan(asker, table, column, None, &mut search).await?;
+        search.observe(
+            &graph.column(&table.name, column)?,
+            Some(graph.admitted_indices(&table.name)?),
+        )?;
+    } else if !confirmed {
+        scan(asker, table, column, Read::Verify(None), &mut search).await?;
+    } else if text && !search.wanted.is_empty() {
+        // Diagnostics must never replace a proven absence with a read error.
+        let _ = scan(asker, table, column, Read::Suggest, &mut search).await;
     }
     let Some(value) = search.wanted.keys().next() else {
         return Ok(None);
@@ -279,7 +360,21 @@ async fn check(
         .suggestions
         .remove(&value.trim().to_lowercase())
         .unwrap_or_default();
-    Ok(Some(unknown(table, column, value, field, matches)))
+    let mut error = unknown(table, column, value, field, matches);
+    if search.wanted.len() > 1 {
+        let values: Vec<_> = search.wanted.into_keys().map(Scalar::Utf8).collect();
+        let mut shown = values.iter().take(5).cloned().collect::<Vec<_>>();
+        if values.len() > shown.len() {
+            shown.push(Scalar::Utf8(format!(
+                "and {} more",
+                values.len() - shown.len()
+            )));
+        }
+        error = error
+            .with_field("shown", Detail::List(shown))
+            .with_field("values", Detail::List(values));
+    }
+    Ok(Some(error))
 }
 
 fn unknown(
@@ -298,35 +393,48 @@ fn unknown(
         .with_field("table", Detail::text(&table.name))
         .with_field("column", Detail::text(column))
         .with_field("value", Detail::text(value))
+        .with_field("shown", Detail::text(value))
         .with_field(
             "suggestions",
             Detail::List(matches.into_iter().map(Scalar::Utf8).collect()),
         )
 }
 
+enum Read {
+    Probe(Filter, usize),
+    Verify(Option<Filter>),
+    Suggest,
+}
+
+/// A filtered read proves absence only when it exhausted the matching rows.
+/// A full page can contain duplicates or non-exact collation matches.
 async fn scan(
     asker: &Asker,
     table: &Table,
     column: &str,
-    filter: Option<Filter>,
+    read: Read,
     search: &mut Search,
-) -> Result<(), CoreError> {
+) -> Result<bool, CoreError> {
     let limits = asker.fallback_limits()?;
-    // A narrow probe can confirm values, never prove absence. A source may
-    // return extra rows or the same matching value multiple times.
-    let limit = match &filter {
-        Some(Filter::In { values, .. }) => Some(limits.max_rows.min(values.len() as u64)),
-        Some(_) => Some(1),
-        None => limits.max_rows.checked_add(1),
+    let suggest = matches!(read, Read::Suggest);
+    let max_rows = if suggest {
+        limits.max_rows.min(4096)
+    } else {
+        limits.max_rows
+    };
+    let (filters, limit) = match read {
+        Read::Probe(filter, width) => (vec![filter], Some(limits.max_rows.min(width as u64))),
+        Read::Suggest => (vec![], Some(max_rows)),
+        Read::Verify(filter) => (filter.into_iter().collect(), limits.max_rows.checked_add(1)),
     };
     let request = DataRequest::Scan {
         table: table.source.clone(),
         columns: vec![column.to_owned()],
-        filters: filter.into_iter().collect(),
+        filters,
         limit,
     };
     let mut budget = Budget {
-        rows: limits.max_rows,
+        rows: max_rows,
         bytes: limits.max_bytes,
         copies: 2,
         per_row: if search.text { 0 } else { 40 },
@@ -336,13 +444,18 @@ async fn scan(
     let mut read = asker.fetch_within(request, budget.clone())?;
     while let Some(reply) = read.next_page(budget.clone()).await {
         for page in crate::describe::data(reply, "scan")?.batches {
+            let page = if suggest && page.num_rows() as u64 > budget.rows {
+                page.slice(0, budget.rows as usize)
+            } else {
+                page
+            };
             budget.rows = budget.rows.saturating_sub(page.num_rows() as u64);
             let (page, _) = conform_batch(table, page)?;
-            search.observe(named(&page, column)?)?;
-            if search.wanted.is_empty() {
-                return Ok(());
+            search.observe(named(&page, column)?, None)?;
+            if search.wanted.is_empty() || (suggest && budget.rows == 0) {
+                return Ok(false);
             }
         }
     }
-    Ok(())
+    Ok(limit.is_some_and(|n| max_rows - budget.rows < n))
 }

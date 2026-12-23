@@ -4270,13 +4270,22 @@ fn typed_indices(
                                 DataType::Timestamp(_, zone) => zone.clone(),
                                 _ => None,
                             };
-                            Some(
-                                arrow_cast::cast(
-                                    indices,
-                                    &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
-                                )
-                                .map_err(|_| uncast())?,
+                            let malformed = || {
+                                invalid(
+                                Sentence::EntityUncast, "invalid date or timestamp", field,
+                            ).with_field("hint", Detail::text(
+                                "Supply an ISO date (YYYY-MM-DD) or timestamp within the supported range."
+                            ))
+                            };
+                            let parsed = arrow_cast::cast(
+                                indices,
+                                &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
                             )
+                            .map_err(|_| malformed())?;
+                            if parsed.null_count() > indices.null_count() {
+                                return Err(malformed());
+                            }
+                            Some(parsed)
                         }
                         _ => None,
                     };
@@ -7008,7 +7017,7 @@ pub(crate) async fn one(
     }) {
         // A row left out for a date too far to hold is said.
         read_times.warn_far_counted(asker).await;
-        return Err(filter_values::missing_id(asker, frames.as_ref(), entity, &key, error).await?);
+        return Err(filter_values::missing_id(asker, frames.as_ref(), entity, &key, error).await);
     }
     // The rows each link of the routes leaves unlinked, said once the run
     // has its answer.

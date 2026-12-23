@@ -175,12 +175,14 @@ pub(crate) fn scored_arrow_column(
         return Ok(());
     }
     scored_column(table, flags, name, Some(dtype), supports)?;
-    if matches!(dtype, Dtype::Float32 | Dtype::Float64)
-        && table.primary_key.iter().any(|key| key == name)
-        && table
-            .columns
-            .iter()
-            .any(|c| c.name == name && matches!(c.dtype, Dtype::Int32 | Dtype::Int64))
+    if matches!(dtype, Dtype::Float | Dtype::Float32 | Dtype::Float64)
+        && let Some(column) = table.columns.iter().find(|c| c.name == name)
+        && (column.stype == Stype::Id || table.primary_key.iter().any(|key| key == name))
+        && (column.received.to_arrow().is_integer()
+            || matches!(
+                column.dtype,
+                Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+            ))
     {
         for batch in scoring {
             sdm_engine::keys::check_integer_ids(

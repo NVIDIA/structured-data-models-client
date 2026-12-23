@@ -67,12 +67,19 @@ def score(schema):
 @pytest.mark.parametrize('backend', SOURCES)
 def test_exclude_secrets_and_personal_data_before_inference(backend, tmp_path):
     data = inputs()
+    graph = {
+        **GRAPH,
+        'relationships': [
+            *GRAPH['relationships'],
+            Relationship('Customers', 'CustomerKey', 'Credentials', 'Key'),
+        ],
+    }
     with (
         warnings.catch_warnings(record=True) as notices,
         described(
             backend,
             data,
-            {**GRAPH, 'unique_columns': {'Credentials': ['Key']}},
+            {**graph, 'unique_columns': {'Credentials': ['Key']}},
             tmp_path,
         ) as schema,
     ):
@@ -184,7 +191,7 @@ def contacts():
 
 def test_personal_key_requires_key_approval(contacts):
     graph = dict(primary_keys={'Customers': 'Email'})
-    with pytest.raises(StructuredDataError, match='Email'):
+    with pytest.raises(StructuredDataError, match='Email.*excluded.*required'):
         Schema.from_data(contacts, **graph)
     with pytest.raises(StructuredDataError, match='Email'):
         Schema.from_data(
@@ -210,6 +217,22 @@ def test_secret_beats_permission_even_if_missing(name):
                 'Credentials': {name: {'feature': 'group customers'}}
             },
         )
+
+
+def test_explicit_exclusion_handles_a_name_match_but_never_a_secret_label():
+    data = inputs()
+    data['Customers']['has_password'] = True
+    data['Credentials'].attrs['sdm_sensitivity'] = {'ApiToken': 'secret'}
+    schema = Schema.from_data(
+        data,
+        **GRAPH,
+        column_permissions={
+            'Customers': {'has_password': 'exclude'},
+            'Credentials': {'ApiToken': 'exclude'},
+        },
+    ).infer_links()
+    assert list(schema.tables) == ['Customers']
+    assert 'has_password' not in schema['Customers']
 
 
 def test_source_labels_apply_to_physical_tables_even_under_aliases():
@@ -259,9 +282,11 @@ def test_unapproved_catalog_key_fails_before_preview():
             source,
             column_permissions={'users': {'email': {'key': 'match signups'}}},
         )
-        assert schema['users']['email'].stype == 'ID'
+        refined = schema.infer_links().infer_metadata()
+        assert refined['users']['email'].stype == 'ID'
+        assert refined._inference['input_roles']['users']['email'] == 'key'
         with pytest.raises(StructuredDataError, match='approved'):
-            schema.infer_links().with_sql_column('users', 'copy', '"email"')
+            refined.with_sql_column('users', 'copy', '"email"')
 
 
 @pytest.mark.parametrize('backend', ['frames', 'partial'])

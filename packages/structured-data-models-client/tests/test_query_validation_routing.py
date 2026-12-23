@@ -162,6 +162,17 @@ def test_ordinary_tabular_argument_errors_still_precede_query_validation(
     assert validations == []
 
 
+def test_tabular_refusal_names_the_model_that_scores_ids_in_the_query(
+    validations,
+):
+    with pytest.raises(
+        StructuredDataError, match=r'model=KumoRelational\(\)'
+    ) as error:
+        PredictiveQuery('PREDICT t.y FOR t.id IN (1, 2)', plain()).materialize()
+    assert error.value.code == 'INVALID_REQUEST'
+    assert validations == []
+
+
 def test_tuple_capable_schema_keeps_tabular_argument_refusal_order():
     with pytest.raises(
         StructuredDataError, match='gathering options apply only'

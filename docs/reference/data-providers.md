@@ -149,7 +149,9 @@ var schema =
 When you build a schema, the SDK checks column names, sensitivity labels and
 your permissions before requesting row previews or samples. It skips an
 entire table if a column looks like a secret, even if you approved the
-column. A personal identifier such as an email address stays out unless
+column. If only the name triggered the check, explicitly exclude that
+column to keep the other fields. A secret label always removes the table.
+A personal identifier such as an email address stays out unless
 you approve how to use it. Warnings name the table or column without
 showing values.
 
@@ -248,6 +250,24 @@ The client keeps declared types and reuses counts it already has. It previews up
 The built-in SQL sources order rows by a seeded hash using the key or, for keyless tables, the retained columns. SQLite hashes positions in key order. A custom source can provide seeded, stable `sample_entities` for keyed tables. Otherwise a bounded scan can collect a sample, check for missing values and share work with key and time checks. A keyed scan reuses measures identified by name and numeric columns with 1,000 distinct values in the preview. For other numeric columns, the scan stops counting distinct values at 1,000. Reaching that threshold anywhere in the table confirms a numerical column even when the sample contains mostly repeats. If neither method is available, the client warns when it has to rely on the preview.
 
 A blank sample alone cannot prove a column is empty. The client checks whole-table counts when available and warns if it cannot confirm. An empty column stays in the schema. In Python, `column.untyped` marks a column with neither a type declaration nor a type from the source. Its string placeholder carries nulls. Describe the table again when values appear. A later read that would lose numeric precision when converted to the saved type fails with the column name.
+
+An optional sample that exceeds a source limit falls back to the preview
+with a warning. A required key count or time range must finish within the
+source limits. Hashing a row for sampling does not require a text ordering.
+
+### Checking filter values
+
+For `=` and `IN` filters on text or categorical columns, the client checks each
+literal against the visible rows, across all dates. It leaves exclusions,
+patterns and target comparisons unchanged. The source can return extra
+rows, so the client checks exact matches locally.
+
+If the source supports comparisons or membership tests, the client asks for
+matching rows first. A source without those filters may have to scan the
+column. When a key repeats, the client must keep the first row before
+testing its value. If a source limit prevents verification, the request
+stops instead of guessing whether a value exists. Spelling suggestions
+are optional. A separate lookup for suggestions reads at most 4,096 rows.
 
 ### Prediction sampling
 

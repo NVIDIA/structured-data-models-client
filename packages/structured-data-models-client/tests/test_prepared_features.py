@@ -76,6 +76,7 @@ def statuses():
             'Status': 'Closed',
             'ValidFrom': MARCH,
             'ValidTo': APRIL,
+            'ValidToKnownAt': APRIL,
             'KnownAt': MARCH,
         }
     )
@@ -223,18 +224,58 @@ def test_status_needs_both_availability_and_validity():
     states.loc[2, 'ValidTo'] = pd.NaT
     states.loc[3, 'ValidFrom'] = MARCH + pd.Timedelta(seconds=1)
     states.loc[3, 'ValidTo'] = APRIL + pd.Timedelta(seconds=1)
-    history, _ = prepare(cutoffs, sales, statuses=states.iloc[::-1])
+    with pytest.raises(ValueError, match='ValidToKnownAt'):
+        prepare(
+            cutoffs, sales, statuses=statuses().drop(columns='ValidToKnownAt')
+        )
+    with pytest.warns(UserWarning, match='unknown availability'):
+        history, _ = prepare(cutoffs, sales, statuses=states.iloc[::-1])
     assert history.loc[history.Status.notna(), 'EntityId'].tolist() == [
+        3,
         5,
         6,
         7,
+        3,
         4,
     ]
     assert len(history) == len(cutoffs)
     with pytest.raises(ValueError, match='ValidTo'):
         prepare(cutoffs, sales, statuses=statuses().assign(ValidTo=MARCH))
-    with pytest.raises(ValueError, match='overlap'):
-        prepare(cutoffs, sales, statuses=pd.concat([statuses(), statuses()]))
+    later = statuses().assign(ValidFrom=MARCH + pd.Timedelta(days=1))
+    still_open = statuses().assign(ValidTo=pd.NaT)
+    for pair in [(statuses(), later), (still_open, still_open)]:
+        with pytest.raises(ValueError, match='overlap'):
+            prepare(cutoffs, sales, statuses=pd.concat(pair))
+
+
+def test_status_does_not_reveal_an_end_before_it_is_known():
+    _, sales = inputs()
+    days = pd.to_datetime(['2024-02-15', '2024-03-15', '2024-04-01'])
+    cutoffs = pd.DataFrame(
+        {
+            'EntityId': [0, 1, 2] * 3,
+            'AsOf': days.repeat(3),
+            'Complete': True,
+        }
+    )
+    dates = ['ValidFrom', 'ValidTo', 'KnownAt', 'ValidToKnownAt']
+    states = pd.DataFrame(
+        [
+            (0, 'Open', '2024-01-01', '2024-03-10', '2024-01-01', '2024-03-20'),
+            (0, 'Closed', '2024-03-10', None, '2024-03-20', None),
+            (1, 'Shut', '2023-12-01', '2024-01-01', '2024-03-01', '2024-03-01'),
+            (1, 'Open', '2024-01-01', None, '2024-01-01', None),
+            (2, 'Open', '2024-01-01', '2024-03-10', '2024-01-01', '2024-02-01'),
+        ],
+        columns=['EntityId', 'Status', *dates],
+    )
+    states[dates] = states[dates].apply(pd.to_datetime)
+    history, audit = prepare(cutoffs, sales, statuses=states)
+    status = history.Status.fillna('unknown').tolist()
+    assert status[:3] == ['Open', 'Open', 'Open']
+    assert status[3:6] == ['Open', 'Open', 'unknown']
+    assert status[6:] == ['Closed', 'Open', 'unknown']
+    assert audit.ValidTo.notna().tolist() == [False, False, True] + [False] * 6
 
 
 def data():

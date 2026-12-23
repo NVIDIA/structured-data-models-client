@@ -138,20 +138,43 @@ def _prior_scores(keys, scores, model):
 
 
 def _status(keys, statuses):
-    rows = _dated(statuses, 'ValidFrom', 'ValidTo', 'KnownAt')
-    rows = rows.dropna(subset=['ValidFrom', 'ValidTo', 'KnownAt']).sort_values(
-        'ValidFrom'
-    )
+    rows = _dated(statuses, 'ValidFrom', 'ValidTo', 'KnownAt', 'ValidToKnownAt')
+    undated = rows[['ValidFrom', 'KnownAt']].isna().any(axis=1).sum()
+    if undated:
+        warnings.warn(
+            f'Excluded {undated} status rows with unknown availability.',
+            stacklevel=3,
+        )
+    rows = rows.dropna(subset=['ValidFrom', 'KnownAt']).sort_values('ValidFrom')
     if rows.ValidFrom.ge(rows.ValidTo).any():
         raise ValueError('ValidTo must be later than ValidFrom.')
-    if rows.ValidFrom.lt(rows.groupby('EntityId').ValidTo.shift()).any():
+    if (
+        rows.duplicated(['EntityId', 'ValidFrom']).any()
+        or rows.ValidFrom.lt(rows.groupby('EntityId').ValidTo.shift()).any()
+    ):
         raise ValueError('Status intervals for one entity overlap.')
+    if (rows.ValidTo.notna() & rows.ValidToKnownAt.isna()).any():
+        raise ValueError('Supply ValidToKnownAt for each recorded status end.')
     rows['Available'] = rows.ValidFrom.where(
         rows.ValidFrom >= rows.KnownAt, rows.KnownAt
     )
-    rows = rows[rows.Available < rows.ValidTo]
+    # An end applies once reached and known. Open intervals have none.
+    rows['Expires'] = rows.ValidTo.where(
+        ~rows.ValidToKnownAt.gt(rows.ValidTo), rows.ValidToKnownAt
+    )
+    rows = rows.sort_values(['Available', 'ValidFrom'])
+    # An older status learned late cannot replace a more recent one.
+    current = rows.ValidFrom.eq(rows.groupby('EntityId').ValidFrom.cummax())
     return _latest(
-        keys, rows, 'Available', 'ValidFrom', 'ValidTo', 'KnownAt', 'Status'
+        keys,
+        rows[current],
+        'Available',
+        'ValidFrom',
+        'ValidTo',
+        'KnownAt',
+        'ValidToKnownAt',
+        'Expires',
+        'Status',
     )
 
 
@@ -199,9 +222,11 @@ def prepare_features(
             audit[name] = prior[name]
     if statuses is not None:
         state = _status(keys, statuses)
-        valid = keys.AsOf.lt(state.ValidTo)
+        valid = ~keys.AsOf.ge(state.Expires)
         history['Status'] = state.Status.where(valid)
         audit['StatusKnownAt'] = state.KnownAt.where(valid)
         audit['ValidFrom'] = state.ValidFrom.where(valid)
-        audit['ValidTo'] = state.ValidTo.where(valid)
+        audit['ValidTo'] = state.ValidTo.where(
+            valid & state.ValidToKnownAt.le(keys.AsOf)
+        )
     return history, audit

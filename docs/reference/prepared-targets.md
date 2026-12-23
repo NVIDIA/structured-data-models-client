@@ -6,7 +6,7 @@
 
 Some targets need a data-preparation step before schema creation. The runnable
 [examples](../../examples/local/prepared_targets.py) leave the SDK's numeric and
-relationship rules unchanged.
+relationship rules unchanged. Run them from the repository root.
 
 For stable row IDs, historical regions, shipment dates and list expansion,
 see [Prepare event history](prepared-event-history.md).
@@ -48,16 +48,19 @@ on the entire scoring list before making requests.
 
 - Use matching integer or text `ENTITY` keys and parsed `ANCHOR_TIMESTAMP`
   values in both tables. Use UTC or timezone-aware timestamps.
-- In the training table, supply one final `TARGET` per entity and date.
-  `WINDOW_END` is the actual end of the future outcome period. `KNOWN_AT`
-  is when that version of the complete answer first became available.
+- In the training table, supply one row for each published version of an
+  answer. `WINDOW_END` is the actual end of the future outcome period.
+  `KNOWN_AT` is when that version of the complete answer first became available.
+- Each prediction date uses the latest version known by then. A version with a
+  missing `TARGET` withdraws the earlier answer. Two versions of one answer
+  with the same `KNOWN_AT` are refused.
 - Keep only complete rows with `ANCHOR_TIMESTAMP < WINDOW_END <= KNOWN_AT`.
   For each prediction date, the helper uses answers known by that instant,
   including an answer published exactly then. A missing answer stays out.
   Zero is a valid answer.
 
 ```python
-from prepared_targets import examples_by_cutoff
+from examples.local.prepared_targets import examples_by_cutoff
 from sdm_client import RelationalTask
 
 task = RelationalTask('regression', 'Customers')

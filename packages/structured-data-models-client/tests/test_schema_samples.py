@@ -101,6 +101,31 @@ def test_one_shared_sample_and_exact_counts_across_pages(partial):
         ).labels(1)
 
 
+@pytest.mark.parametrize('max_rows', [1100, 2000])
+def test_optional_sampling_needs_no_text_order_and_respects_limits(max_rows):
+    class Partial(BatchedSource):
+        def capabilities(self):
+            return replace(
+                super().capabilities(),
+                optional=frozenset(
+                    {p.OptionalRequest.PREVIEW, p.OptionalRequest.LOOKUP}
+                ),
+                fallback_text_order=None,
+            )
+
+    data = pa.table(
+        {'name': ['a', 'b'] * 1000, 'units': [1] * 1000 + list(range(1000))}
+    )
+    source = Partial({'sales': data}, max_rows=max_rows, max_bytes=2**20)
+    with pytest.warns(
+        match='preview rows' if max_rows < len(data) else 'shared sample'
+    ):
+        sales = Schema.from_source(source, primary_keys={'sales': None})[
+            'sales'
+        ]
+    assert 'name' in sales
+
+
 def test_distinct_numbers_outside_the_sample_match_a_distinct_preview():
     values = list(range(1000)) + [0] * 39000
     data = pa.table(

@@ -28,6 +28,7 @@ def examples_by_cutoff(
     """Yield completed training answers and scoring rows for each prediction date.
 
     Supply the actual end and publication time of each future outcome.
+    Each date uses the latest version of an answer published by then.
     The scoring index returned here is its position in the original request.
     """
     keys = ['ENTITY', 'ANCHOR_TIMESTAMP']
@@ -45,8 +46,8 @@ def examples_by_cutoff(
         raise ValueError(
             'Supply an ENTITY and ANCHOR_TIMESTAMP for each prediction.'
         )
-    train = train.dropna()
-    if train.empty:
+    train = train.dropna(subset=[*keys, *dates])
+    if train.TARGET.isna().all():
         raise ValueError('No complete training answers with known dates.')
     for table, times in [
         (train, ['ANCHOR_TIMESTAMP', *dates]),
@@ -72,11 +73,22 @@ def examples_by_cutoff(
         ~pd.MultiIndex.from_frame(train[keys]).isin(held_out)
         & train.ANCHOR_TIMESTAMP.lt(train.WINDOW_END)
         & train.WINDOW_END.le(train.KNOWN_AT)
-    ]
-    earliest = predict.ANCHOR_TIMESTAMP.min()
-    if not eligible.KNOWN_AT.le(earliest).any():
+    ].sort_values('KNOWN_AT')
+    if eligible.duplicated([*keys, 'KNOWN_AT']).any():
         raise ValueError(
-            f'No completed training answers were known by {earliest}.'
+            'Supply one answer per ENTITY, ANCHOR_TIMESTAMP and KNOWN_AT.'
         )
+
+    def known_by(cutoff):
+        rows = eligible.loc[eligible.KNOWN_AT.le(cutoff), labels]
+        # Drop missing targets last so a withdrawn answer stays withdrawn.
+        rows = rows.drop_duplicates(keys, keep='last').dropna().sort_index()
+        if rows.empty:
+            raise ValueError(
+                f'No completed training answers were known by {cutoff}.'
+            )
+        return rows
+
+    known_by(predict.ANCHOR_TIMESTAMP.min())
     for cutoff, rows in predict.groupby('ANCHOR_TIMESTAMP', sort=False):
-        yield eligible.loc[eligible.KNOWN_AT.le(cutoff), labels], rows
+        yield known_by(cutoff), rows

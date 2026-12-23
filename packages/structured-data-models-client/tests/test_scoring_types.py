@@ -93,6 +93,32 @@ def test_supplied_integer_key_requires_a_safe_whole_number(dtype, value):
         )
 
 
+@pytest.mark.parametrize('dtype,primary', [('uint64', True), ('int16', False)])
+def test_integer_identifiers_are_checked_before_nullable_conversion(
+    dtype, primary
+):
+    context = training()
+    last = 2**63 + 9 if primary else 4
+    context['StoreId'] = pd.Series([1, 2, 3, last], dtype=dtype)
+    schema = Schema.from_data(
+        {'Sales': context},
+        primary_keys={'Sales': 'StoreId' if primary else None},
+    )
+    if not primary:
+        schema['Sales']['StoreId'].stype = 'ID'
+    scoring = context.drop(columns='Spend').iloc[:2].copy()
+    scoring['StoreId'] = [None, float(WIDE)]
+    with pytest.raises(StructuredDataError, match='StoreId.*integer.*float64'):
+        Request(
+            context,
+            scoring,
+            target='Spend',
+            task='regression',
+            schema=schema,
+            entity_table='Sales',
+        )
+
+
 def training():
     return pd.DataFrame(
         {
@@ -120,8 +146,9 @@ def test_scoring_text_requires_an_explicit_conversion(column, text, expected):
         Request(context, scoring, target='Spend', task='regression')
     message = str(caught.value)
     assert column in message and expected in message and 'string' in message
+    assert 'pd.to_numeric' not in message
     if column != 'Amount':
-        assert 'pd.to_numeric' not in message
+        assert 'NumericConversion' not in message
 
 
 def test_preserve_nulls_instants_and_cents_and_recheck_edited_requests():

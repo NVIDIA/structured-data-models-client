@@ -435,6 +435,10 @@ def test_timestamp_context_ids_use_the_same_precision_as_scoring(
         '2024-01-01', periods=len(data), freq='us'
     )
     with described(source, tmp_path, data) as schema:
+        with pytest.raises(StructuredDataError, match='ISO'):
+            PredictiveQuery(QUERY, schema).materialize(
+                indices=['01/17/2024'], model=KumoRelational()
+            )
         request = PredictiveQuery(QUERY, schema).materialize(
             indices=[data.CustomerKey.iloc[80]],
             context_indices=data.CustomerKey.iloc[

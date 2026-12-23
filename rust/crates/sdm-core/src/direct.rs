@@ -334,9 +334,7 @@ pub(crate) fn check_preparation(
             if !tables.is_empty()
                 && excluded.values().filter(|v| v.is_none()).count() == tables.len()
             {
-                return Err(sdm_schema::inputs::invalid(
-                    "No table remains after excluding secrets and unapproved columns.",
-                ));
+                return Err(crate::describe::all_excluded(tables.keys()));
             }
             #[derive(serde::Serialize)]
             struct Projection<'a> {

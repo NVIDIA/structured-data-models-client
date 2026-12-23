@@ -149,7 +149,9 @@ public final class Schema {
       var first = excluded.entrySet().iterator().next();
       String problem = first.getValue() == null ? "possible secrets or no approved columns"
           : "unapproved columns " + first.getValue();
-      throw new StructuredDataException("Cannot send " + first.getKey() + " with " + problem + ".",
+      String hint = first.getValue() == null ? ""
+          : " Remove them or supply a schema with column permissions for their intended use.";
+      throw new StructuredDataException("Cannot send " + first.getKey() + " with " + problem + "." + hint,
           "INVALID_REQUEST", Map.of(), null);
     }
   }
@@ -168,12 +170,25 @@ public final class Schema {
         if (tag != null) sensitivity.computeIfAbsent(table, k -> new LinkedHashMap<>()).put(field.getName(), tag);
       }
     });
+    checkSensitivity(sensitivity);
     var input = Map.of("kind", "input_columns", "tables", names,
         "policy", Map.of("permissions", rules, "sensitivity", sensitivity, "reviewed", reviewed));
     try (var finished = Host.run(Map.of("op", "check_direct_preparation", "input", 1),
         Map.of(1, Host.attachment(input)))) {
       return com.nvidia.sdm.internal.ArrowTabular.value(finished);
     }
+  }
+
+  /** Refuses a label other than "secret" or "personal" by its column, before the core reads the policy. */
+  static void checkSensitivity(Map<String, Map<String, String>> labels) {
+    labels.forEach((table, columns) -> {
+      if (columns == null) throw new StructuredDataException(
+          "Missing column sensitivities for " + table + ".", "INVALID_REQUEST", Map.of(), null);
+      columns.forEach((column, label) -> {
+        if (!"secret".equals(label) && !"personal".equals(label)) throw new StructuredDataException(
+            "Invalid column sensitivity for " + table + "." + column + ".", "INVALID_REQUEST", Map.of(), null);
+      });
+    });
   }
 
   /** Save this source-less schema and its owned frame snapshots; does not close/flush output. */

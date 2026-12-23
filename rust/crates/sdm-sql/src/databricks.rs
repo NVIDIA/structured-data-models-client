@@ -56,8 +56,8 @@ use arrow_schema::SchemaRef;
 use sdm_contract::catalog::{CatalogAnswer, CatalogColumn, CatalogForeignKey, CatalogKey, KeyKind};
 use sdm_contract::data::{
     DataRequest, DescribePart, Determinism, ExpectedSchema, MARKED, MATCHES_COLUMN, NullOrder,
-    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_UNIQUE,
-    TextTimes, TieTerm, refused, seed_integer, views_unread,
+    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_TYPE,
+    SEED_KEY_UNIQUE, TextTimes, TieTerm, refused, seed_integer, views_unread,
 };
 use sdm_contract::ops::Dtype;
 #[cfg(test)]
@@ -733,11 +733,18 @@ fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
                 "the seeds lack a key column",
             ));
         };
-        let binding = if parts.len() == 1 {
+        let mut binding = if parts.len() == 1 {
             key_text::key_type(&column.column_type)
         } else {
             key_text::part_binding_of(&column.column_type)
         };
+        // A driver may return an instant as UTC without its zone.
+        if let key_text::PartBinding::Timestamp { zoned } = &mut binding {
+            *zoned |= column
+                .metadata
+                .get(SEED_KEY_TYPE)
+                .is_some_and(|declared| instant_type(declared));
+        }
         bound.push((part.as_str(), binding));
     }
     let times: Vec<&str> = read
@@ -809,6 +816,12 @@ fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
         selects.join(", "),
         fields.join(",")
     ))
+}
+
+/// Whether the declared type `name` holds instants rather than wall clocks.
+fn instant_type(name: &str) -> bool {
+    let kind = name.trim().to_uppercase();
+    kind.starts_with("TIMESTAMP") && !kind.starts_with("TIMESTAMP_NTZ")
 }
 
 /// The JSON type a key part of `binding` is read from, and the expression

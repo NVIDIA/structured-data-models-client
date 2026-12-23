@@ -156,6 +156,27 @@ class TabularTest {
     }
   }
 
+  @Test void floatingIndicesAreCheckedAgainstUnsignedKeys() {
+    try (RootAllocator allocator = new RootAllocator();
+        var id = new org.apache.arrow.vector.UInt8Vector("id", allocator);
+        var x = new Float8Vector("x", allocator); var y = new Float8Vector("y", allocator)) {
+      for (int row = 0; row < 3; row++) {
+        id.setSafe(row, row == 2 ? Long.MIN_VALUE : row + 1L);
+        x.setSafe(row, row);
+        y.setSafe(row, 2 * row);
+      }
+      id.setValueCount(3); x.setValueCount(3); y.setValueCount(3);
+      try (Table data = new Table(List.of(id, x, y))) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+        assertEquals("string", schema.table("data").column("id").dtype());
+        var error = assertThrows(StructuredDataException.class,
+            () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+                .materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
+        assertTrue(error.getMessage().contains("unsafe float64"), error.getMessage());
+      }
+    }
+  }
+
   @Test void roundedIdCannotScoreADifferentRow() {
     try (RootAllocator allocator = new RootAllocator(); Table context = table(allocator, true, 1, 2);
         var id = new Float8Vector("id", allocator); var x = new Float8Vector("x", allocator)) {
