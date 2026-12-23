@@ -4,9 +4,10 @@
 
 r"""Asking a question in PQL, and gathering the data that answers it.
 
-A predictive query says *what* to predict. It never says *which rows* to
-predict for. That is always an explicit argument because a query can only
-enumerate rows that are already in the tables:
+A predictive query says *what* to predict. A relational query can also name
+the rows to score with ``FOR users.user_id IN (1, 2, 3)``. If you also pass
+``indices``, only IDs in both lists are scored. With ``FOR EACH``, pass
+``indices`` when you materialize the query.
 
 >>> query = PredictiveQuery(
 ... 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id',

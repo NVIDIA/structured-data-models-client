@@ -457,3 +457,31 @@ async fn scan(
     }
     Ok(limit.is_some_and(|n| max_rows - budget.rows < n))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_keep_the_first_five_distinct_spellings_from_admitted_rows() {
+        let mut search = Search {
+            wanted: BTreeMap::from([("paid".into(), labels::Constant::Text("paid".into()))]),
+            text: true,
+            suggestions: BTreeMap::from([("paid".into(), BTreeSet::new())]),
+        };
+        let values = Arc::new(arrow_array::StringArray::from(vec![
+            "paid", " paid ", "Paid", "pAid", "paId", "paiD", "PAID", "PAid", "Paid",
+        ])) as ArrayRef;
+        search
+            .observe(&values, Some(&[2, 3, 4, 5, 6, 7, 8]))
+            .unwrap();
+        assert!(search.wanted.contains_key("paid"));
+        assert_eq!(
+            search.suggestions["paid"]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["PAID", "PAid", "Paid", "pAid", "paId"]
+        );
+    }
+}

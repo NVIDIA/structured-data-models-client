@@ -1506,6 +1506,7 @@ mod tests {
         assert!(!falls_back(&other));
         let rule = error(Sentence::NotYetDescribe).with_field("rule", Detail::text("column_type"));
         assert!(!falls_back(&rule));
+        assert!(!falls_back(&error(Sentence::FallbackLimit)));
         assert!(!falls_back(&error(Sentence::DataRequestRefused)));
         assert!(!falls_back(&error(Sentence::ProviderSchemaMismatch)));
         assert!(!falls_back(&error(Sentence::Internal)));

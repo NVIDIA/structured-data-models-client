@@ -1252,6 +1252,35 @@ fn sampled_ranks_use_the_whole_row_even_with_shared_prefixes_and_tight_limits() 
 }
 
 #[test]
+fn a_larger_page_can_displace_the_sample_index_without_losing_rows() {
+    // The second page fits on its own but not alongside 128 retained prefixes.
+    let second = Cell::new(false);
+    let ran = run_with(
+        host(&[], Some(limits(384, 27_500))),
+        sample(3, 7),
+        None,
+        |_| {
+            let last = second.replace(!second.get());
+            let len = if last { 256 } else { 128 };
+            let values = Arc::new(Int64Array::from(vec![1; len])) as ArrayRef;
+            let batch =
+                RecordBatch::try_from_iter([("user", values.clone()), ("v", values)]).unwrap();
+            let data = ArrowData::new(batch.schema(), vec![batch]);
+            if last {
+                FetchResult::Data(data)
+            } else {
+                FetchResult::Page {
+                    data,
+                    continuation: "128".into(),
+                }
+            }
+        },
+    );
+    assert_eq!(int64(&ran.answer.unwrap(), "user"), vec![Some(1); 3]);
+    assert_eq!(ran.asked.len(), 4);
+}
+
+#[test]
 fn a_shrinking_source_cannot_return_a_partial_sample() {
     let first = Cell::new(true);
     let ran = run_with(

@@ -4066,7 +4066,9 @@
           "packages/structured-data-models-client/tests/test_context_indices.py::test_tabular_empty_selection_is_refused",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_complete_tuple_context_keys_keep_both_identity_parts",
           "packages/structured-data-models-client/tests/test_context_indices.py::test_timestamp_context_ids_use_the_same_precision_as_scoring",
-          "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows"
+          "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows",
+          "packages/structured-data-models-client/tests/test_for_in_narrows_the_entities_scored.py::test_query_alone_selects_scored_ids_but_keeps_context",
+          "packages/structured-data-models-client/tests/test_scoring_types.py::test_scoring_text_requires_an_explicit_conversion"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#directSchemaAndOptionsAreOwnedAndInferenceTravelsOnPredictAndScore",
@@ -4089,7 +4091,11 @@
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#inferenceAdmissionIsSharedAcrossPredictionAndSessions",
           "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken",
           "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#selectedContextExcludesScoredAndUnlabelledCustomers",
-          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch"
+          "java/src/test/java/com/nvidia/sdm/ContextIndicesTest.java#singleTableSelectionKeepsTabularDispatch",
+          "java/src/test/java/com/nvidia/sdm/TabularTest.java#textCannotReplaceBooleanTimestampOrAmount",
+          "java/src/test/java/com/nvidia/sdm/PartialSourceJourneyTest.java#explicitQueryIdsAndTextValues",
+          "java/src/test/java/com/nvidia/sdm/StaticIdTargetTest.java#floatCategoryIdsKeepTheirExactClassesAndSavedPayloads",
+          "java/src/test/java/com/nvidia/sdm/StaticIdTargetTest.java#categoryAnswersAndLinksAreHiddenAcrossBatches"
         ]
       },
       "gate": "local",
@@ -5767,7 +5773,8 @@
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_missing_grouping_values_do_not_create_a_required_relationship",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_multi_hop_entity_filter_does_not_inherit_target_integrity",
           "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_path_validation_is_fresh_for_the_next_request",
-          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_operators_sharing_a_window_reuse_integrity_reads"
+          "packages/structured-data-models-client/tests/test_target_path_completeness.py::test_target_operators_sharing_a_window_reuse_integrity_reads",
+          "packages/structured-data-models-client/tests/test_filter_values.py::test_validate_each_literal_outside_the_target_window"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/LabelsTest.java",
@@ -7407,6 +7414,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_labels.py::test_shared_ground_truth",
             "behavior": "Labels match independent expected entities and ground-truth targets for each fixture."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_filter_values.py::test_validate_each_literal_outside_the_target_window",
+            "behavior": "Reject unknown positive filter values. A value present only outside the target window is valid and contributes zero to the sum."
           }
         ]
       },
@@ -7456,6 +7467,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_context_indices.py::test_selected_temporal_context_keeps_scored_entities_past_windows",
             "behavior": "An explicit temporal context can retain the scored entities' earlier windows, bounded by the context anchor."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_for_in_narrows_the_entities_scored.py::test_query_alone_selects_scored_ids_but_keeps_context",
+            "behavior": "Without indices, a relational FOR IN query scores the listed IDs in order, including repeats, and retains other entities for context."
           }
         ]
       },
@@ -7545,7 +7560,13 @@
         ]
       },
       "sdm_client.Request": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_scoring_types.py::test_scoring_text_requires_an_explicit_conversion",
+            "behavior": "Reject text in scoring columns that were boolean, timestamp or numeric in training and name the affected column."
+          }
+        ]
       },
       "sdm_client.Request.asked": {
         "capability": "direct-dtypes-options"
@@ -12185,10 +12206,22 @@
         ]
       },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder indices(java.lang.Object...);": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticIdTargetTest.java#floatCategoryIdsKeepTheirExactClassesAndSavedPayloads",
+            "behavior": "Score all three IDs supplied as separate arguments across batches of up to two rows."
+          }
+        ]
       },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder indices(java.util.List<?>);": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/StaticIdTargetTest.java#categoryAnswersAndLinksAreHiddenAcrossBatches",
+            "behavior": "Score the three IDs supplied as a list in separate batches and keep their answers out of context."
+          }
+        ]
       },
       "com.nvidia.sdm.MaterializeOptions$Builder#public com.nvidia.sdm.MaterializeOptions$Builder inferenceConfig(com.nvidia.sdm.InferenceConfig);": {
         "capability": "typed-inference-settings"
@@ -12448,7 +12481,13 @@
         "capability": "direct-dtypes-options"
       },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.Schema, com.nvidia.sdm.MaterializeOptions);": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PartialSourceJourneyTest.java#explicitQueryIdsAndTextValues",
+            "behavior": "A relational FOR IN query supplies the scoring IDs when indices are omitted. FOR EACH requires indices. Unknown filter values fail with matching spellings when available."
+          }
+        ]
       },
       "com.nvidia.sdm.PredictiveQuery#public com.nvidia.sdm.Request materialize(com.nvidia.sdm.Schema, org.apache.arrow.vector.table.Table);": {
         "capability": "direct-dtypes-options"
@@ -12815,7 +12854,13 @@
         ]
       },
       "com.nvidia.sdm.Request#public com.nvidia.sdm.Request(org.apache.arrow.vector.table.Table, org.apache.arrow.vector.table.Table, java.lang.String, java.lang.String);": {
-        "capability": "direct-dtypes-options"
+        "capability": "direct-dtypes-options",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/TabularTest.java#textCannotReplaceBooleanTimestampOrAmount",
+            "behavior": "Reject text in scoring columns that were boolean, timestamp or numeric in training and name the affected column."
+          }
+        ]
       },
       "com.nvidia.sdm.Request#public com.nvidia.sdm.Request(org.apache.arrow.vector.table.Table, org.apache.arrow.vector.table.Table, java.lang.String, java.lang.String, com.nvidia.sdm.RequestOptions);": {
         "capability": "direct-dtypes-options"
@@ -15782,6 +15827,16 @@
       "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
       "record": "api_contracts/data-providers",
       "reason": "A Source can supply column sensitivity metadata before schema discovery and can opt into stable samples. Existing Sources can use bounded fallback reads."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Allow a relational FOR IN query to supply scoring IDs while FOR EACH still requires indices. Both clients reject text in place of boolean, timestamp or numeric scoring values to avoid silently changing features."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/labels-only",
+      "reason": "Validate positive filter values against the visible column to catch typos. A valid value absent from the target window still yields a zero sum."
     },
     {
       "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",

@@ -128,6 +128,18 @@ def test_a_tuple_entity_that_is_not_the_key_is_refused(name):
         ).labels(1)
 
 
+def test_inline_tuple_ids_fail_as_invalid_pql_before_scoring():
+    schema = Schema.from_data(
+        {'Budget': budgets()}, primary_keys={'Budget': ('StoreKey', 'Month')}
+    )
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(
+            f"PREDICT Budget.Target FOR {ENTITY} IN (('S1', 1))", schema
+        ).materialize(model=KumoRelational())
+    assert caught.value.code == 'INVALID_REQUEST'
+    assert 'indices' not in str(caught.value)
+
+
 def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
     """`Budget.(Month, StoreKey)` names the key too: each budget's label is
     its target, and each ID lists the store, then the month.
