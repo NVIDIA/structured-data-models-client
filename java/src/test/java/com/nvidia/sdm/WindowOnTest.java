@@ -15,13 +15,15 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * One clock per window ({@code docs/development/designs/window-clock.md}), as Python's
- * {@code test_window_on.py}: products bought are timed by their order; with products timed too,
- * the query is refused until {@link PredictiveQuery#windowOn} picks one.
+ * The date a window counts by, as Python's {@code test_window_on.py}. Products with no date are
+ * counted by their order's date, named with {@code ON}. Products with a date of their own count by
+ * it; an order's date for them is refused. A middle table's date plays no part.
  */
 class WindowOnTest {
   static final LocalDate ANCHOR = LocalDate.of(2024, 3, 1);
-  static final String QUERY = "PREDICT COUNT(products.*, 0, 30, days) FOR EACH customers.cid";
+  /** Each customer's products, along the route customers, orders, items, products. */
+  static final String QUERY = "PREDICT COUNT(orders.cid -> orders.oid -> items.oid -> items.pid -> products.pid "
+      + "-> products.*, 0, 30, days) FOR EACH customers.cid";
   /** Each order: its customer and its day from ANCHOR. */
   static final long[][] ORDERS = {{0, 5}, {0, 40}, {1, 10}, {1, -5}, {2, 29}, {2, 31}, {3, 1}};
   /** Each item: its order and its product. */
@@ -78,7 +80,15 @@ class WindowOnTest {
     return out;
   }
 
-  /** Distinct products bought by the cutoff, counted where the chosen clock is in the window. */
+  /** {@code query} with its window counting by {@code date}. */
+  static String on(String query, String date) {
+    return query.replace(", 0, 30, days)", ", 0, 30, days ON " + date + ")");
+  }
+
+  /**
+   * Distinct products bought, counted where the date counted by is in the window: the order's
+   * date or the product's own. An order's date does not gate a product counted by its own.
+   */
   static Map<Long, Long> expected(Set<Long> customers, boolean byOrder) {
     Map<Long, Set<Long>> bought = new TreeMap<>();
     for (long c : customers) bought.put(c, new HashSet<>());
@@ -88,7 +98,7 @@ class WindowOnTest {
       long[] order = ORDERS[(int) item[0]];
       var placed = ANCHOR.plusDays(order[1]).atTime(1, 0);
       var clock = byOrder ? placed : ANCHOR.plusDays(CREATED[(int) item[1]]).atTime(1, 0);
-      if (!placed.isAfter(upper) && clock.isAfter(lower) && !clock.isAfter(upper))
+      if (clock.isAfter(lower) && !clock.isAfter(upper))
         bought.get(order[0]).add(item[1]);
     }
     Map<Long, Long> out = new TreeMap<>();
@@ -96,26 +106,54 @@ class WindowOnTest {
     return out;
   }
 
+  /**
+   * Products with no date are counted by the date of their order, named with {@code ON}.
+   *
+   * <p>Assumptions: orders are the one timed table on the route; products have no time column.
+   */
   @Test
   void productsBoughtAreTimedByTheirOrder() {
-    Map<Long, Long> got = labels(PredictiveQuery.parse(QUERY), schema(false));
+    Map<Long, Long> got = labels(PredictiveQuery.parse(on(QUERY, "orders.placed")), schema(false));
     assertFalse(got.isEmpty());
     assertEquals(expected(got.keySet(), true), got);
   }
 
+  /**
+   * With no {@code ON}, products with a date of their own count by it, whenever their order is
+   * placed.
+   *
+   * <p>Assumptions: a middle table's date plays no part. Product 2, created on day 20, counts for
+   * customers 0 and 2, though they order it on days 40 and 31, after the window.
+   */
   @Test
-  void twoClocksAreRefusedUntilWindowOnPicksOne() {
-    Schema schema = schema(true);
-    StructuredDataException refused =
-        assertThrows(StructuredDataException.class, () -> labels(PredictiveQuery.parse(QUERY), schema));
-    assertTrue(refused.getMessage().contains("window_on"), refused.getMessage());
-    Map<Long, Long> byOrder = labels(PredictiveQuery.parse(QUERY).windowOn("orders"), schema);
-    assertEquals(expected(byOrder.keySet(), true), byOrder);
-    Map<Long, Long> byCreation = labels(PredictiveQuery.parse(QUERY).windowOn("products"), schema);
-    // Product 2 was created on day 20, inside the chosen window, but
-    // customers 0 and 2 bought it on days 40 and 31. Those dated orders
-    // are unavailable at the day-30 cutoff, leaving only product 0.
-    assertEquals(Map.of(0L, 1L, 1L, 0L, 2L, 1L, 3L, 0L), byCreation);
+  void timedProductsAreCountedByTheirOwnTime() {
+    Map<Long, Long> byCreation = labels(PredictiveQuery.parse(QUERY), schema(true));
+    assertEquals(Map.of(0L, 2L, 1L, 0L, 2L, 2L, 3L, 0L), byCreation);
+    assertEquals(expected(byCreation.keySet(), false), byCreation);
+  }
+
+  /**
+   * Products with a date of their own are not counted by their order's date: {@code ON
+   * orders.placed} is refused.
+   *
+   * <p>Assumptions: products and orders each have a time column.
+   */
+  @Test
+  void timedProductsAreNotCountedByTheirOrderDate() {
+    var refused = assertThrows(StructuredDataException.class,
+        () -> labels(PredictiveQuery.parse(on(QUERY, "orders.placed")), schema(true)));
+    assertEquals("PQL_TIME_WINDOW_ON_NOT_A_CANDIDATE", refused.details().get("reason"), refused.getMessage());
+  }
+
+  /**
+   * {@code ON products.created} counts the products created in the window, as leaving it out does.
+   *
+   * <p>Assumptions: {@code products.created} is the one date of products.
+   */
+  @Test
+  void onPicksTheProductCreationDate() {
+    Map<Long, Long> byCreation = labels(PredictiveQuery.parse(on(QUERY, "products.created")), schema(true));
+    assertEquals(Map.of(0L, 2L, 1L, 0L, 2L, 2L, 3L, 0L), byCreation);
     assertEquals(expected(byCreation.keySet(), false), byCreation);
   }
 
@@ -134,17 +172,23 @@ class WindowOnTest {
           .withTimeColumn("orders", "placed")
           .withRelationships(List.of(new Relationship("orders", "cid", "customers", "cid")));
       PredictiveQuery query = PredictiveQuery.parse("PREDICT customers.age FOR EACH customers.cid "
-          + "WHERE COUNT(orders.*, -INF, 0, days) > 0").windowOn("orders");
+          + "WHERE COUNT(orders.*, -INF, 0, days) > 0");
       // Only customer 1 has an order before ANCHOR (day -5). The other
       // customers' future orders cannot qualify them for this static label.
       assertEquals(Map.of(1L, 41L), labels(query, schema));
     }
   }
 
+  /**
+   * Each forecast part keeps the date its query names, through a snapshot of the request and of
+   * the part.
+   *
+   * <p>Assumptions: the query names {@code products.created}, the products' own date.
+   */
   @Test
   void forecastPartsKeepTheChosenClock() throws Exception {
-    String query = QUERY.replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH");
-    Request request = PredictiveQuery.parse(query).windowOn("orders")
+    String query = on(QUERY, "products.created").replace(" FOR EACH", " FORECAST 2 TIMEFRAMES FOR EACH");
+    Request request = PredictiveQuery.parse(query)
         .materialize(schema(true), MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
             .indices(0L).anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     var snapshot = new java.io.ByteArrayOutputStream();
@@ -165,12 +209,6 @@ class WindowOnTest {
       assertEquals(part.problemType(), restored.problemType());
       assertEquals(part.targetMovesWithTime(), restored.targetMovesWithTime());
     }
-  }
-
-  @Test
-  void windowOnNamesATable() {
-    assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(QUERY).windowOn(" "));
-    assertEquals("orders", PredictiveQuery.parse(QUERY).windowOn("orders").windowOn());
   }
 
   static long[] longs(long... values) {

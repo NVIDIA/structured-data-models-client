@@ -81,7 +81,12 @@ class SchemaTest {
       }
       Schema schema = Schema.fromSource(Shop.source(database, connection));
       assertEquals(List.of(), schema.table("events").primaryKey());
-      assertEquals(List.of(), schema.withoutPrimaryKey("users").table("users").primaryKey());
+      // Links point at users.user_id: its key clears once the column is declared unique.
+      StructuredDataException underLinks =
+          assertThrows(StructuredDataException.class, () -> schema.withoutPrimaryKey("users"));
+      assertEquals("no_key", underLinks.details().get("reason"), underLinks.getMessage());
+      assertEquals(List.of(), schema.withUniqueColumns("users", "user_id").withoutPrimaryKey("users")
+          .table("users").primaryKey());
       StructuredDataException empty =
           assertThrows(
               StructuredDataException.class,

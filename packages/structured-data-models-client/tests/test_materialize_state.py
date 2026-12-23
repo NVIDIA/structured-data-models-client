@@ -645,12 +645,12 @@ def test_a_call_the_core_refuses_before_its_check_leaves_it_to_the_next() -> (
         num_hops=0,
         expected_error='INVALID_REQUEST',
     ) == [(0, 0)]
-    assert _calls([query], connection, indices=[0, 1]) == [(6, 1)]
+    assert _calls([query], connection, indices=[0, 1]) == [(9, 1)]
     other = PredictiveQuery(QUERY, schema)
     assert _calls(
         [other], connection, indices=[None, 1], expected_error='INVALID_REQUEST'
     ) == [(1, 1)]
-    assert _calls([other], connection, indices=[0, 1]) == [(5, 0)]
+    assert _calls([other], connection, indices=[0, 1]) == [(8, 0)]
 
 
 @pytest.mark.parametrize(
@@ -668,8 +668,8 @@ def test_a_state_the_core_refuses_is_not_handed_back_again(
     assert refused.value.code in ('INVALID_REQUEST', 'INVALID_MESSAGE')
     assert 'held' not in query._relational_materializer._core_sampler_state
     assert _calls([query, query], connection, indices=[0, 1]) == [
-        (6, 1),
-        (5, 0),
+        (9, 1),
+        (8, 0),
     ]
 
 
@@ -811,8 +811,8 @@ def test_a_schema_edited_between_two_calls_is_sampled_as_edited(
 ) -> None:
     core = _edited_between_calls(edit)
     assert [made[:2] for made in core] == [
-        (7, 1),
-        (6, 1) if edit == 'link' else (7, 1),
+        (10, 1),
+        (9, 1) if edit == 'link' else (10, 1),
     ]
     assert core[0][2] != core[1][2]
     with warnings.catch_warnings():
@@ -835,7 +835,7 @@ def test_a_second_call_reuses_the_index_check_but_refreshes_data() -> None:
         return _calls([query] * 3, connection, indices=[0, 1])
 
     found = made()
-    assert found == [(6, 1), (5, 0), (5, 0)]
+    assert found == [(9, 1), (8, 0), (8, 0)]
 
 
 def test_two_materializers_each_check_their_source_once() -> None:
@@ -847,7 +847,7 @@ def test_two_materializers_each_check_their_source_once() -> None:
         return _calls([one, two, one, two], connection, indices=[0, 1])
 
     found = made()
-    assert found == [(6, 1), (6, 1), (5, 0), (5, 0)]
+    assert found == [(9, 1), (9, 1), (8, 0), (8, 0)]
 
 
 _DEEPER = (
@@ -987,7 +987,7 @@ def test_every_foreign_key_looked_up_null_is_the_reference_s_request() -> None:
         return _calls([query, query], connection, indices=[0, 1])
 
     found = made()
-    assert found == [(7, 1), (6, 0)]
+    assert found == [(10, 1), (9, 0)]
     core = _deeper('UPDATE orders SET item_id = NULL', edit=False)._payloads[0]
     for half in ('context', 'predict'):
         tables = core[half]['related_tables']

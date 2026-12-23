@@ -2,39 +2,25 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A query as a host asks it: its PQL text, the `via` given with it, the
-//! link columns its paths must use (`path-choice.md`), and the `window_on`
-//! given with it, the table whose time its target's windows count by
-//! (`window-clock.md`). The PQL text is never changed to carry either, so
-//! it stays the language Kumo reads.
+//! A query as a host asks it: its PQL text.
 //!
-//! On the wire a question with neither is the text alone, a JSON string,
-//! as every query was before (contract 89); one with either is an object,
-//! `{"text": ..., "via": [...], "window_on": ...}`. Either reads back as the
-//! same question.
+//! On the wire a question is the text alone, a JSON string, or an object
+//! holding only it, `{"text": ...}`. Either reads back as the same
+//! question.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A query's text and the link columns its paths must use, each
-/// `table.column`, in order; none, and the rules choose every path.
+/// A query's text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Question {
     pub text: String,
-    pub via: Vec<String>,
-    /// The table whose time the target's windows count by, where the
-    /// query's path holds several; none, and the one there is.
-    pub window_on: Option<String>,
 }
 
 impl Question {
-    /// The query `text`, with no `via`.
+    /// The query `text`.
     pub fn text(text: impl Into<String>) -> Question {
-        Question {
-            text: text.into(),
-            via: Vec::new(),
-            window_on: None,
-        }
+        Question { text: text.into() }
     }
 }
 
@@ -62,49 +48,26 @@ impl From<&str> for Question {
     }
 }
 
-/// How a [`Question`] is written: its text alone, or its text and `via`.
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
+/// How a [`Question`] is written: its text alone, or an object holding
+/// only its text.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
 #[schemars(rename = "Question")]
 enum Written {
     Text(String),
-    Asked {
-        text: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        via: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        window_on: Option<String>,
-    },
+    Asked { text: String },
 }
 
 impl Serialize for Question {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.via.is_empty() && self.window_on.is_none() {
-            serializer.serialize_str(&self.text)
-        } else {
-            Written::Asked {
-                text: self.text.clone(),
-                via: self.via.clone(),
-                window_on: self.window_on.clone(),
-            }
-            .serialize(serializer)
-        }
+        serializer.serialize_str(&self.text)
     }
 }
 
 impl<'de> Deserialize<'de> for Question {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Question, D::Error> {
         Ok(match Written::deserialize(deserializer)? {
-            Written::Text(text) => Question::text(text),
-            Written::Asked {
-                text,
-                via,
-                window_on,
-            } => Question {
-                text,
-                via,
-                window_on,
-            },
+            Written::Text(text) | Written::Asked { text } => Question::text(text),
         })
     }
 }
@@ -124,33 +87,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_question_with_no_via_is_its_text() {
+    fn a_question_is_written_as_its_text() {
         let question = Question::text("PREDICT x");
         let wire = serde_json::to_string(&question).unwrap();
         assert_eq!(wire, "\"PREDICT x\"");
         assert_eq!(serde_json::from_str::<Question>(&wire).unwrap(), question);
     }
 
+    /// A question that still gives `window_on`, now removed, is refused as
+    /// any other field is; the object holding only its text is read.
+    ///
+    /// Assumptions:
+    /// - `ON` in the query text names a window's date in its place.
     #[test]
-    fn a_question_with_via_reads_back_as_it_was() {
-        let question = Question {
-            text: "PREDICT x".into(),
-            via: vec!["orders.store_id".into()],
-            window_on: None,
-        };
-        let wire = serde_json::to_string(&question).unwrap();
-        assert_eq!(serde_json::from_str::<Question>(&wire).unwrap(), question);
+    fn a_question_with_window_on_is_refused() {
+        let wire = r#"{"text":"PREDICT x","window_on":"orders"}"#;
+        assert!(serde_json::from_str::<Question>(wire).is_err());
+        let text = r#"{"text":"PREDICT x"}"#;
+        assert_eq!(
+            serde_json::from_str::<Question>(text).unwrap(),
+            Question::text("PREDICT x")
+        );
     }
 
+    /// A question written as an object with a field other than `text`,
+    /// such as a `via`, is refused, not read without it.
+    ///
+    /// Assumptions:
+    /// - The object is otherwise a valid question.
     #[test]
-    fn a_question_with_window_on_reads_back_as_it_was() {
-        let question = Question {
-            text: "PREDICT x".into(),
-            via: Vec::new(),
-            window_on: Some("orders".into()),
-        };
-        let wire = serde_json::to_string(&question).unwrap();
-        assert_eq!(wire, r#"{"text":"PREDICT x","window_on":"orders"}"#);
-        assert_eq!(serde_json::from_str::<Question>(&wire).unwrap(), question);
+    fn a_question_with_another_field_is_refused() {
+        for wire in [
+            r#"{"text":"PREDICT x","via":["orders.store_id"]}"#,
+            r#"{"text":"PREDICT x","window_on":"orders","via":["orders.store_id"]}"#,
+        ] {
+            assert!(serde_json::from_str::<Question>(wire).is_err(), "{wire}");
+        }
     }
 }

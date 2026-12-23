@@ -71,14 +71,10 @@ class LabelArithmeticTest {
           assertTrue(mismatch.details().get("remedies").toString().contains("Sales.Amount = 7"));
           NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.* WHERE Sales.Amount = 7" + suffix,
               NestedCountFiltersTest.ANCHOR, Map.of(0L, 0.0, 1L, 1.0, 2L, 0.0));
-          var notices = AmbiguousLinksTest.warningsOf("FILTER_CHOSE_EXAMPLES", () -> {
-              NestedCountFiltersTest.assertLabels(schema,
-                  "PREDICT COUNT(Sales.*" + suffix + " WHERE NOT (Sales.Channel = 'web')",
-                  java.time.LocalDateTime.of(2024, 3, 31, 0, 0), Map.of(2L, 0.0));
-              return null;
-          });
-          assertEquals(1, notices.size());
-          assertTrue(notices.get(0).contains("NOT (COUNT("), notices.toString());
+          // A column many sales hold for one customer is filtered as a count of them, written out.
+          NestedCountFiltersTest.assertLabels(schema, "PREDICT COUNT(Sales.*" + suffix
+                  + " WHERE NOT (COUNT(Sales.* WHERE Sales.Channel = 'web', -INF, 0, days) > 0)",
+              java.time.LocalDateTime.of(2024, 3, 31, 0, 0), Map.of(2L, 0.0));
           var error = assertThrows(StructuredDataException.class,
               () -> PredictiveQuery.parse("PREDICT SUM(Sales.WideAmount" + suffix).labels(schema,
                   LabelsOptions.builder(100).anchorTime(NestedCountFiltersTest.ANCHOR).build()));

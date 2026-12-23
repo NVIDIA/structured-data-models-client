@@ -114,6 +114,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
                 }],
                 primary_keys: BTreeMap::new(),
                 time_columns: BTreeMap::new(),
+                unique_columns: BTreeMap::new(),
                 relationships: None,
             }),
         )]),
@@ -134,6 +135,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
 
 fn validate() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -239,6 +241,10 @@ fn every_operation_dispatches_to_a_run() {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            group_memberships: false,
+            group_member_reads: false,
+            group_member_paths: false,
+            grouped_parts: false,
             derived_times: false,
             join_paths: false,
             neighbor_lookback: false,
@@ -293,6 +299,10 @@ fn capabilities(optional: &[OptionalRequest]) -> ProviderCapabilities {
         reads_nan_as_missing: false,
         derived_relations: false,
         grouped_relations: false,
+        group_memberships: false,
+        group_member_reads: false,
+        group_member_paths: false,
+        grouped_parts: false,
         derived_times: false,
         join_paths: false,
         neighbor_lookback: false,
@@ -626,6 +636,10 @@ fn materialize(seed: Option<Seed>) -> Operation {
                 reads_nan_as_missing: false,
                 derived_relations: false,
                 grouped_relations: false,
+                group_memberships: false,
+                group_member_reads: false,
+                group_member_paths: false,
+                grouped_parts: false,
                 derived_times: false,
                 join_paths: false,
                 neighbor_lookback: false,
@@ -708,6 +722,7 @@ fn describe_named(tables: &[(&str, &str)]) -> Result<sdm_core::Run, CoreError> {
             .collect(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     };
     start(

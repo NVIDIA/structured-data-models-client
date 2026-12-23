@@ -42,6 +42,12 @@ class StaticRangeLabelsTest {
     return result;
   }
 
+  /**
+   * Explicit ranges feed static predictions with no realized outcome in their inputs.
+   *
+   * <p>Assumptions: promotions and sales each point at their product; a link at the repeating
+   * {@code Promotions.ProductKey} is refused as the schema is built.
+   */
   @ParameterizedTest @ValueSource(strings = {"frames", "duckdb", "custom", "partial"})
   void explicitRangesFeedStaticPredictionsWithoutRealizedOutcomes(String backend) throws Exception {
     try (var db = DriverManager.getConnection("jdbc:duckdb:");
@@ -53,15 +59,23 @@ class StaticRangeLabelsTest {
       sql.execute("INSERT INTO Sales VALUES (101,10,5,'2024-03-01 12:00:00'),"
           + "(102,10,5,'2024-03-03 12:00:00'),(103,10,10,'2024-03-07 23:59:00'),"
           + "(104,10,7,'2024-03-08 00:00:00'),(105,10,999,'2024-04-02 00:00:00')");
+      sql.execute("CREATE TABLE Products AS SELECT * FROM (VALUES (10::BIGINT), (20::BIGINT)) t(ProductKey)");
       Map<String, Table> tables = new LinkedHashMap<>();
       try {
-        for (String name : List.of("Promotions", "Sales")) tables.put(name, Readers.readTable(db, name, allocator));
+        for (String name : List.of("Promotions", "Sales", "Products")) tables.put(name, Readers.readTable(db, name, allocator));
         Source source = backend.equals("duckdb") ? DuckDbSource.of(db)
             : backend.equals("frames") ? null : new GeneratedCasesTest.TablesSource(tables, backend.equals("partial"));
-        Schema schema = (source == null ? Schema.fromData(tables) : Schema.fromSource(source))
+        Schema keyed = (source == null ? Schema.fromData(tables) : Schema.fromSource(source))
             .withPrimaryKey("Promotions", "PromotionKey").withPrimaryKey("Sales", "SaleKey")
-            .withoutTimeColumn("Promotions").withTimeColumn("Sales", "SoldAt")
-            .withRelationships(List.of(new Relationship("Sales", "ProductKey", "Promotions", "ProductKey")));
+            .withPrimaryKey("Products", "ProductKey")
+            .withoutTimeColumn("Promotions").withTimeColumn("Sales", "SoldAt");
+        // Promotions.ProductKey repeats, so a link cannot point at it; both point at the product.
+        var repeated = assertThrows(StructuredDataException.class, () -> keyed.withRelationships(
+            List.of(new Relationship("Sales", "ProductKey", "Promotions", "ProductKey"))));
+        assertEquals("not_the_key", repeated.details().get("reason"), repeated.getMessage());
+        Schema schema = keyed.withRelationships(List.of(
+            new Relationship("Promotions", "ProductKey", "Products", "ProductKey"),
+            new Relationship("Sales", "ProductKey", "Products", "ProductKey")));
         try (Table context = schema.staticRangeLabels(target(StaticRangeTarget.Overlap.EACH));
             Table prediction = CustomExamplesTest.arrow(allocator,
                 Map.of("columns", List.of("ENTITY", "ANCHOR_TIMESTAMP"),

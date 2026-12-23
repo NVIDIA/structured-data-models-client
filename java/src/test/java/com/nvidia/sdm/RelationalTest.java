@@ -57,6 +57,84 @@ class RelationalTest {
     }
   }
 
+  /**
+   * A negative hop of {@code num_neighbors}, given as a number or as text, is refused before
+   * anything is read, in memory and on DuckDB alike: reason {@code negative}, naming the field, the
+   * hop and the size given, the size written as the caller gave it.
+   *
+   * <p>Assumptions: the in-memory fixture and the DuckDB shop; the second hop is given -1.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aNegativeHopOfNumNeighborsIsRefused(String route) throws Exception {
+    try (java.sql.Connection connection = Shop.open("duckdb")) {
+      Schema schema = route.equals("frames") ? fixture(true, false) : Schema.fromSource(Shop.source("duckdb", connection));
+      PredictiveQuery query = PredictiveQuery.parse("PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.user_id");
+      for (Object given : List.of(-1, "-1")) {
+        StructuredDataException refused = assertThrows(StructuredDataException.class,
+            () -> query.materialize(schema, options(1L, 2L).option("num_neighbors", List.of(8, given)).build()));
+        assertEquals("INVALID_REQUEST", refused.code(), refused.getMessage());
+        assertEquals("negative", refused.details().get("reason"), refused.getMessage());
+        assertEquals("num_neighbors", refused.details().get("field"), refused.getMessage());
+        assertEquals(1, ((Number) refused.details().get("hop")).intValue(), refused.getMessage());
+        String written = given instanceof String ? "\"-1\"" : "-1";
+        assertEquals(written, refused.details().get("given"), refused.getMessage());
+        assertEquals("each hop of num_neighbors is a number of neighbors, zero or more, and one given is " + written,
+            refused.getMessage());
+      }
+    }
+  }
+
+  /** {@link #FORECAST} asked with an assumption. */
+  static final String FORECAST_ASSUMING = "PREDICT SUM(orders.price, 0, 30, days) FORECAST 2 TIMEFRAMES "
+      + "FOR EACH users.user_id ASSUMING COUNT(orders.*, 0, 30, days) > 0";
+
+  /**
+   * A forecast asked with an assumption is refused before anything is read, on materialize, labels
+   * and validation alike, in memory and on DuckDB: each step would be asked without the assumption.
+   *
+   * <p>Assumptions: the in-memory fixture and the DuckDB shop, users 1 and 2; validation that ends
+   * with an error throws it, as a run does.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aForecastWithAnAssumptionIsRefused(String route) throws Exception {
+    try (java.sql.Connection connection = Shop.open("duckdb")) {
+      Schema schema = route.equals("frames") ? fixture(true, false) : Schema.fromSource(Shop.source("duckdb", connection));
+      PredictiveQuery query = PredictiveQuery.parse(FORECAST_ASSUMING);
+      List<StructuredDataException> refused = List.of(
+          assertThrows(StructuredDataException.class, () -> query.materialize(schema, options(1L, 2L).build())),
+          assertThrows(StructuredDataException.class, () -> query.labels(schema, LabelsOptions.builder(10).build())),
+          assertThrows(StructuredDataException.class, () -> com.nvidia.sdm.internal.QueryValidation.validate(
+              FORECAST_ASSUMING, schema.toHeld(), com.nvidia.sdm.internal.Profile.RELATIONAL)));
+      for (StructuredDataException each : refused) {
+        assertEquals("INVALID_REQUEST", each.code(), each.getMessage());
+        assertEquals("forecast_assuming", each.details().get("rule"), each.getMessage());
+        assertTrue(each.getMessage().startsWith("FORECAST and ASSUMING cannot be asked together: each step would be "
+            + "asked without the assumption. Ask each step as a query of its own, with one window and the ASSUMING "
+            + "clause"), each.getMessage());
+      }
+    }
+  }
+
+  /**
+   * A forecast alone and an assumption alone are still asked, in memory and on DuckDB: the forecast
+   * in its two steps, the assumption for both users.
+   *
+   * <p>Assumptions: the in-memory fixture and the DuckDB shop, users 1 and 2.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void aForecastAloneAndAnAssumptionAloneAreStillAsked(String route) throws Exception {
+    try (java.sql.Connection connection = Shop.open("duckdb")) {
+      Schema schema = route.equals("frames") ? fixture(true, false) : Schema.fromSource(Shop.source("duckdb", connection));
+      assertEquals(2, PredictiveQuery.parse(FORECAST).materialize(schema, options(1L, 2L).build()).parts()
+          .orElseThrow().size());
+      assertEquals(2, PredictiveQuery.parse(TEMPORAL + " ASSUMING COUNT(orders.*, 0, 30, days) > 0")
+          .materialize(schema, options(1L, 2L).build()).predictRows());
+    }
+  }
+
   @Test void sanitizationReportSurvivesRequestPersistence() throws Exception {
     Schema schema = fixture(false, false);
     Request request = PredictiveQuery.parse(SCALAR).materialize(schema, options(1L, 2L).build());
@@ -348,8 +426,9 @@ class RelationalTest {
         fixture.source.requests.clear();
         List<Long> candidates = java.util.stream.LongStream.range(0, 201).boxed().toList();
         StructuredDataException error = assertThrows(StructuredDataException.class,
-            () -> PredictiveQuery.parse("PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days) "
-                + "RANK TOP 25 FOR EACH Customers.CustomerKey").materialize(fixture.schema,
+            () -> PredictiveQuery.parse("PREDICT LIST_DISTINCT(Sales.CustomerKey -> Sales.ProductKey -> "
+                + "Products.ProductKey -> Products.CategoryKey, 0, 30, days ON " + PartialSourceJourneyTest.ORDER_DATE
+                + ") RANK TOP 25 FOR EACH Customers.CustomerKey").materialize(fixture.schema,
                 options(1L).candidates(candidates).numContextSamples(3)
                     .anchorTime(PartialSourceJourneyTest.ANCHOR.plusDays(60)).build()));
         assertEquals("INVALID_REQUEST", error.code());
@@ -371,8 +450,9 @@ class RelationalTest {
           .withRelationships(List.of(new Relationship("purchases", "user_id", "customers", "user_id"),
               new Relationship("purchases", "item_id", "products", "user_id")));
       LocalDate first = LocalDate.of(2024, 1, 1);
-      Request ranked = PredictiveQuery.parse("PREDICT LIST_DISTINCT(products.group WHERE purchases.price > 13, "
-          + "0, 30, days) RANK TOP 2 FOR EACH customers.user_id").materialize(schema,
+      Request ranked = PredictiveQuery.parse("PREDICT LIST_DISTINCT(purchases.user_id -> purchases.item_id -> "
+          + "products.user_id -> products.group WHERE purchases.price > 13, 0, 30, days ON purchases.time) "
+          + "RANK TOP 2 FOR EACH customers.user_id").materialize(schema,
               options(2L, 1L).candidates(List.of("b", "a", "b")).numContextSamples(20)
                   .anchorTime(first.plusDays(200)).contextAnchorTime(first.plusDays(152)).build());
       List<Request> parts = ranked.parts().orElseThrow();
@@ -585,6 +665,10 @@ class RelationalTest {
     final AtomicInteger deletes = new AtomicInteger();
     final AtomicInteger deleteFailures = new AtomicInteger();
     final AtomicInteger scoreCalls = new AtomicInteger();
+    /** Every model call received, session or not. */
+    final AtomicInteger modelCalls = new AtomicInteger();
+    /** How long each model call waits before it is answered. */
+    volatile long delayMillis;
     volatile int failScoreOn;
     boolean gradients;
     final Map<String, Map<String, Object>> sessions = new java.util.concurrent.ConcurrentHashMap<>();
@@ -605,6 +689,8 @@ class RelationalTest {
             created.add(body); String id = "s" + created.size(); sessions.put(id, body);
             answer = Json.write(Map.of("session_id", id));
           } else {
+            modelCalls.incrementAndGet();
+            if (delayMillis > 0) Thread.sleep(delayMillis);
             boolean session = path.contains("/sessions/");
             if (session) {
               scored.add(body);

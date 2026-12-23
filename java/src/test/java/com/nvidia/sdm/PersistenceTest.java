@@ -140,6 +140,26 @@ class PersistenceTest {
     assertThrows(IOException.class, () -> Request.readFrom(new ByteArrayInputStream(unsupported)));
   }
 
+  /**
+   * A snapshot that saved a route or a window's date beside its query is refused, naming the key:
+   * both are now written in the query.
+   *
+   * <p>Assumptions: the snapshot is otherwise a valid direct request; older clients saved these keys.
+   */
+  @Test void aRouteOrDateSavedBesideTheQueryIsRefusedByName() throws Exception {
+    Request direct;
+    try (RootAllocator allocator = new RootAllocator(); Table context = TabularTest.table(allocator, true, 1, 2);
+        Table scoring = TabularTest.table(allocator, false, 3)) { direct = new Request(context, scoring, "y", "regression"); }
+    byte[] bytes = save(direct);
+    for (String key : List.of("query_via", "query_window_on")) {
+      Object saved = key.equals("query_via") ? List.of("orders.store_id") : "orders";
+      byte[] older = change(bytes, manifest -> manifest.put(key, saved));
+      IOException refused = assertThrows(IOException.class, () -> Request.readFrom(new ByteArrayInputStream(older)));
+      assertTrue(refused.getMessage().contains(key), refused.getMessage());
+      assertTrue(refused.getMessage().contains("now written in the query"), refused.getMessage());
+    }
+  }
+
   @Test void liveSourcesAreExplicitlyExcluded() throws Exception {
     try (var connection = java.sql.DriverManager.getConnection("jdbc:duckdb:"); var statement = connection.createStatement()) {
       statement.execute("CREATE TABLE data(id BIGINT PRIMARY KEY, value DOUBLE)");

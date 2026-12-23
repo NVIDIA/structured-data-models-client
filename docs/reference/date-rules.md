@@ -17,6 +17,8 @@ Older pandas investigations remain in Git history at `0b3afe8fa:docs/design/date
 | PQL date literals | [`sdm-pql` date reader](../../rust/crates/sdm-pql/src/dates.rs), reached through [`sdm-core`](../../rust/crates/sdm-core/src/pql.rs) |
 | Already typed Arrow timestamps | Their declared unit and timezone; no text guessing |
 | Provider data | The provider's declared `text_times` capability, never a guess based on connector name |
+| `anchor_time` given as text in Python | `pandas.Timestamp`, in the client: `'2024-07-11'` is that timestamp, and text it reads as no date, such as `'soon'`, is refused |
+| `context_anchor_time` given as text in Python | As `anchor_time` is: `pandas.Timestamp`, in the client; `'entity'` keeps its meaning |
 
 A string column is not automatically a timestamp merely because its values resemble dates.
 Timestamp inference and declared timestamp roles decide whether these conversions apply.
@@ -49,29 +51,82 @@ In Java, use `FromSourceOptions.builder().timestampFormat(table, column, format)
 or `schema.withTimestampFormat(table, column, format)`. The latter returns an
 edited schema. Retrieve its setting with `Column.timestampFormat()`.
 
-## Time columns read through relationships
+## Several dates, and dates on linked tables
 
-`time_columns={'Sales': 'OrderDateKey.Date'}` reads each sale's time from
-the `Date` column of the parent reached by `OrderDateKey`. A longer path,
-such as `OrderDateKey.DateKey.Date`, follows each declared relationship in order.
-The Sales table does not need an inline timestamp.
+`time_columns={'Sales': ['OrderDate', 'ShipDate']}` gives a table several
+dates. The first says when a row is known. Each later one is blank on a row
+while it is after the example's anchor. A later date outside the years 1677
+to 2262 is always blank, and its row stays. A window over such a table names the
+date it counts by with `ON`, as in `COUNT(Sales.*, 0, 30, days ON
+Sales.ShipDate)`. In Java, use `FromSourceOptions.builder().timeColumns("Sales",
+"OrderDate", "ShipDate")` or `schema.withTimeColumns("Sales", "OrderDate",
+"ShipDate")`.
 
-Every parent key on the path must be unique in the current source data,
+A table with no date of its own can count by a date of a linked table. The
+window names that date with `ON`, and can carry the path to it:
+`SUM(Sales.Amount, 0, 30, days ON Sales.OrderDateKey -> Dates.DateKey ->
+Dates.Date)`. The dotted form `time_columns={'Sales': 'OrderDateKey.Date'}` is
+not read: it is refused as a column the table does not hold.
+[Writing a query across tables](queries.md#the-date-a-window-counts-by) gives
+the rules for `ON`.
+
+Every parent key on the way must be unique in the current source data,
 including when `check_keys=False` was used at schema creation. Repeated
-parent keys are refused with the path and parent key named; no parent row
-is chosen by ordering or by the earliest date.
+parent keys are refused with the written path and the parent key named; no
+parent row is chosen by ordering or by the earliest date.
 
-Missing links, unmatched keys, missing parent dates and invalid numeric
-`YYYYMMDD` dates leave a fact without a time. `TIME_VALUES_UNREAD` reports
-the affected source fact rows and total source rows for each path.
-Malformed linked date text is refused as `INVALID_REQUEST`, naming the
-fact's dotted time path and asking for explicitly parsed timestamps.
+Missing links, unmatched keys and missing parent dates leave a row without a
+time, and the run leaves it out. `TIME_VALUES_UNREAD` reports the affected
+rows and the table's total rows. Linked date text that does not read as a
+date is refused as `INVALID_REQUEST`, naming the column and an example value.
 
 Target windows exclude their lower endpoint and include their upper endpoint.
 Linked clocks use the same precision and UTC instants as inline clocks;
 history supplied to the model includes only rows at or before its anchor.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
+
+## Rows with no date
+
+A row of a dated table whose date is empty is left out of the labels and of
+the model's input, in memory and on a database. The run says how many, under
+`FRAME_SCHEMA`: `[orders: 2 of 60 rows dropped (2 with no time)]`. On a
+database the rows are counted once per table. A source that cannot count them
+says instead that they were left out and not counted.
+[Your own source](data-providers.md#rows-with-no-date) says what a source
+declares to count them.
+
+An entity whose own date is empty is still answered on a database. In memory
+it is refused: its row "had no usable time".
+
+## Whole numbers and far dates
+
+A whole number can be read as a date written `YYYYMMDD`, such as `20240131`.
+A number that names no date, such as `20240231`, stops the run with
+`INVALID_REQUEST`, naming the column and the value. Leave the cell empty if
+the row has no date.
+
+The engine holds dates from the years 1677 to 2262. A row whose first date is
+outside them is left out of the run, which goes on: also out of a window that
+counts by a later date, and out of a path through its table. A later date
+outside them is read as empty, and its row stays. `TIME_VALUES_UNREAD` says how
+many rows of which table were left out, and how many dates were read as empty.
+This holds for the entity's own table too. Where the first date is held as a
+whole number (`YYYYMMDD`), in a set format, or as text that does not read, a
+far first date is not yet left out of a window by a later date or of a path.
+An entity asked for in `indices` whose own date is out of range is refused:
+its row "had no usable time". A table left with no usable date at all is
+refused as `Found no valid rows in table 'Sales'`, with a count of the rows
+that had no usable time. On a database, the entity's own table left so is
+refused as holding no row to sample.
+
+A time outside those years in a column that is not a time column stops a
+query only when the model's input would hold it. The refusal,
+`VALUE_OUT_OF_RANGE`, names the table and the column: `column
+'orders.shipped_at' holds a time past what nanoseconds since the epoch hold,
+the years 1677 to 2262`. A far date in a `DATE` column is treated the same
+way. On SQLite, and for a column stored as text, the query stops when such a
+row is read.
 
 ## Complete historical examples
 
@@ -113,13 +168,42 @@ starts on July 11. Since query windows exclude their start and include their
 end, the historical cutoff is one nanosecond before June 1. Future rows are
 excluded from that example's model inputs.
 
+Past examples are dated one window apart, from the newest date back. Ask
+`context_step` for another step, such as `{'days': 7}` or `{'months': 1}`: one
+unit and a whole number from 1. A month step moves by calendar months, and a
+forecast's every step walks back by the same step. The newest date does not
+move, so an entity or group first seen after it, later than the anchor less the
+window's end, gets no past example whatever the step.
+
+With `ASSUMING`, the newest past example is also dated the assumption's window
+before the prediction date. So no assumption reads a row after it. Where no
+past example is left, the request is refused as too restrictive.
+
 An explicit `context_anchor_time` is preserved if its window is complete and
-refused otherwise. If no complete period exists, materialization stops. If
-coverage for a needed table is unknown, the client warns and keeps the existing
-selection. It does not infer missing records from days without sales. For
-confirmed coverage, calendar month steps use the actual month lengths,
-including leap years. Unknown coverage keeps the previous sampling schedule.
-Neither mode changes the windows specified by the query.
+refused otherwise. In Python it may be a date as text, such as `'2024-06-01'`,
+read as `anchor_time` is. If no complete period exists, materialization stops. If
+coverage is missing for some tables, the client warns, checks every interval
+you supplied and keeps examples within the observed target history. It does
+not infer missing records from days without sales. Default month steps use
+calendar months when all periods are confirmed. Otherwise the existing step
+size is preserved. Neither mode changes the windows specified by the query.
+
+`accuracy_report()` also checks the period used to score the model. By
+default it chooses the latest date whose answer and condition windows fit
+within the confirmed intervals. This includes periods with no sales.
+If no complete window fits, or a requested `anchor_time` crosses a gap,
+the report stops before calling the model. It never moves an explicit date.
+A time filter on a static target also fixes the prediction date. For example,
+when scoring a customer attribute for people who bought something last month,
+the model only sees purchases through the scoring date.
+If a table lacks coverage, the report warns that answers may be incomplete.
+It uses the usual date based on observed events as the upper limit for the
+default and still checks every known interval.
+
+`labels()` warns under `ANCHOR_AFTER_DATA` where its anchor is after the
+latest time in the data, in the words `materialize()` uses. It warns too where
+its window ends after that time, since such labels count only the data up to
+then.
 
 ## The core's text formats
 

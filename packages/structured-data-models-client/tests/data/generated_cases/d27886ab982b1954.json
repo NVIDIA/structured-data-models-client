@@ -3,14 +3,43 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 22.5}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 38.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 43.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 0.0}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 1.5}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-01-31": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 10.5}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 54.0}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 19.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 25.5}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 20.5}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 95.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 90.5}],
+     [{"type": "int", "value": 3}, {"type": "float", "value": 74.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 130.5}],
+     [{"type": "int", "value": 5}, {"type": "float", "value": 32.5}],
+     [{"type": "int", "value": 6}, {"type": "float", "value": 0.0}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {
@@ -88,7 +117,7 @@
   ]
  ],
  "name": "d1_bridge_plain_int_entity-key_time-timestamp_hub-sum-float-numerical-nulls-0..30-frames-s0",
- "query": "PREDICT SUM(facts.value, 0, 30, days) FOR EACH promos.promos_id",
+ "query": "PREDICT SUM(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

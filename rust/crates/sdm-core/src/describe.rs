@@ -15,10 +15,10 @@ use std::task::{Context, Poll};
 
 use arrow_schema::TimeUnit;
 use sdm_contract::catalog::{CatalogAnswer, CatalogForeignKey, KeyKind};
-use sdm_contract::data::{DataRequest, DescribePart, ProviderError, Relation, TableKey};
+use sdm_contract::data::{DataRequest, DescribePart, Filter, ProviderError, Relation, TableKey};
 use sdm_contract::ops::{
-    CatalogDeclaration, ColumnRef, DescribedSource, HeldSchema, HeldTable, NamedTable,
-    OperationResult, SourceDescription, SourceFacts, SourceSpec,
+    CatalogDeclaration, ColumnRef, DescribedSource, DescribedTable, HeldSchema, HeldTable,
+    NamedTable, OperationResult, SourceDescription, SourceFacts, SourceSpec,
 };
 use sdm_contract::{CoreError, Detail, ErrorCode, HostFacts, Scalar, Sentence, Unit};
 use sdm_engine::time::text::Reader;
@@ -302,7 +302,12 @@ pub(crate) async fn run(
             }
         }
     }
-    assemble::apply_keys_and_times(&mut tables, &spec.primary_keys, &spec.time_columns)?;
+    assemble::apply_keys_and_times(
+        &mut tables,
+        &spec.primary_keys,
+        &spec.time_columns,
+        &spec.unique_columns,
+    )?;
 
     // The keys counted and held to the reference's rules, before the links
     // are inferred: a declined key is one no link can point at.
@@ -364,10 +369,21 @@ pub(crate) async fn run(
                 .map(|(_, declared)| declared.clone());
         }
     }
-    // Each table's repeated keys, as the reference's count sets them.
+    // Each table's repeated keys, as the reference's count sets them; and
+    // its rows with no date, where it has a time column of its own, which
+    // a run then leaves out as frames do (`crate::kept`).
     if let Some(counted) = counted {
         for (table, repeats) in description.tables.iter_mut().zip(counted) {
             table.duplicate_keys = Some(Scalar::UInt64(repeats));
+        }
+        for table in &mut description.tables {
+            // A count the source fails leaves the rows uncounted, as a
+            // whole-table read it fails falls back to the preview.
+            table.null_time_rows = match undated(&asker, table).await {
+                Ok(rows) => rows.map(Scalar::UInt64),
+                Err(failed) if failed.code == ErrorCode::ProviderError => None,
+                Err(failed) => return Err(failed),
+            };
         }
     }
     let bytes = serde_json::to_vec(&description)
@@ -811,6 +827,33 @@ async fn count_keys(
             None => refused.saying(Sentence::KeyNotUniqueColumn),
         }
     })
+}
+
+/// How many rows of `table` hold no value of its time column, by one count
+/// the source makes itself; none where it has no time column of its own,
+/// or does not count such rows itself.
+async fn undated(asker: &Asker, table: &DescribedTable) -> Result<Option<u64>, CoreError> {
+    let Some(time) = table
+        .time_column
+        .as_ref()
+        .filter(|time| table.columns.iter().any(|c| &c.name == *time))
+    else {
+        return Ok(None);
+    };
+    let count = |filters: Vec<Filter>| async {
+        let counted = DataRequest::CountRows {
+            table: table.source.clone(),
+            filters,
+        };
+        crate::materialize::row_count(&ask(asker, counted).await?)
+    };
+    // A source that does not count them itself, in one count it declares,
+    // is sent nothing: the rows stay uncounted.
+    if !asker.counts_nulls()? {
+        return Ok(None);
+    }
+    let column = time.clone();
+    Ok(Some(count(vec![Filter::IsNull { column }]).await?))
 }
 
 /// The data a request's answer holds, or the provider's error.

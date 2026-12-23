@@ -62,8 +62,12 @@ __all__ = [
     'PATH_LOW',
     'PATH_VALUE',
     'Grouped',
+    'GroupedPart',
     'GroupedSide',
     'Masked',
+    'Membership',
+    'MembershipPart',
+    'MembershipStep',
     'DerivedTimeColumn',
     'DerivedTimeStep',
     'TimeReading',
@@ -385,6 +389,25 @@ class Capabilities:
         grouped_relations: Whether the source reads typed grouped and masked
             relations exactly, including member filters and cutoffs. Unlike
             scan filters, these filters must not return extra members.
+        group_memberships: Whether the source reads the core's typed
+            membership relations of a group across tables exactly
+            (:attr:`Relation.membership`). Left out, the core builds them
+            from its own bounded reads.
+        group_member_reads: Whether the source answers every read of a
+            membership relation as of a table: its grouping, and its rows
+            by seeds, windows and limits. With ``group_memberships`` and
+            ``grouped_relations``, and ``grouped_parts`` for a group of
+            several parts, the core never holds the group's rows. Left out,
+            the source is sent only the one ``scan`` of them
+            ``group_memberships`` declares.
+        group_member_paths: Whether the source reads membership relations
+            whose key, or a link a step follows, has several columns
+            (:attr:`Membership.key_columns`, :class:`MembershipStep`). Left
+            out, the core builds such relations from its own reads.
+        grouped_parts: Whether the source reads grouped relations of
+            several columns exactly (:attr:`Grouped.parts`). Left out, the
+            core builds such tables itself and never asks the source for
+            one.
         derived_times: Whether the source reads typed derived time columns,
             following every link and preserving missing values.
         join_paths: Whether the source answers :class:`PathTotals` exactly,
@@ -446,6 +469,10 @@ class Capabilities:
     grouped_relations: bool = False
     derived_times: bool = False
     join_paths: bool = False
+    group_memberships: bool = False
+    grouped_parts: bool = False
+    group_member_reads: bool = False
+    group_member_paths: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -493,6 +520,10 @@ class Capabilities:
             'reread_tables_every_run',
             'derived_relations',
             'grouped_relations',
+            'group_memberships',
+            'group_member_reads',
+            'group_member_paths',
+            'grouped_parts',
             'derived_times',
             'join_paths',
             'sample_by_row_count',
@@ -612,6 +643,9 @@ class Relation:
         group: A typed grouped relation; requires ``grouped_relations``.
         mask: A typed exact column mask; requires ``grouped_relations``.
         derived_time: A typed appended clock; requires ``derived_times``.
+        membership: The typed membership rows of a group across tables;
+            requires ``group_memberships``, and any read of them but one
+            ``scan``, ``group_member_reads``.
     """
 
     parts: tuple[str, ...]
@@ -621,6 +655,7 @@ class Relation:
     group: Grouped | None = None
     mask: Masked | None = None
     derived_time: DerivedTimeColumn | None = None
+    membership: Membership | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'parts', tuple(self.parts))
@@ -677,6 +712,16 @@ class GroupedSide:
 
 
 @dataclass(frozen=True)
+class GroupedPart:
+    """How one column of a grouping by several columns is ordered and
+    read: text by its UTF-8 bytes when ``binary_order``; a float with -0.0
+    read as 0.0 when ``floats``."""
+
+    binary_order: bool = False
+    floats: bool = False
+
+
+@dataclass(frozen=True)
 class Grouped:
     """Distinct non-null values across sides, member counts, and first time.
 
@@ -684,6 +729,13 @@ class Grouped:
     Count only member rows at or before ``cutoff`` (zone-less nanoseconds),
     or ``stored`` for sources comparing stored text clocks. Text uses UTF-8
     byte order when ``binary_order``; ``floats`` normalizes -0.0 to 0.0.
+
+    With ``parts``, one entry for each column of a grouping by several
+    columns, in the key's order: the key is then the first as many of
+    ``columns``, and each side's values the first as many of its
+    ``columns``, before the count and time columns; a row missing any part
+    is in no group. ``binary_order`` and ``floats`` are then each part's.
+    Sent only to a source declaring ``Capabilities.grouped_parts``.
     """
 
     columns: tuple[str, ...]
@@ -692,10 +744,12 @@ class Grouped:
     stored: Value | None = None
     binary_order: bool = False
     floats: bool = False
+    parts: tuple[GroupedPart, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
         object.__setattr__(self, 'sides', tuple(self.sides))
+        object.__setattr__(self, 'parts', tuple(self.parts))
 
 
 @dataclass(frozen=True)
@@ -711,6 +765,95 @@ class Masked:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'columns', tuple(self.columns))
+
+
+@dataclass(frozen=True)
+class MembershipStep:
+    """The rows of ``table`` whose ``to_columns`` equal the ``from_columns``
+    of the rows so far, column by column in order, up a link or down it
+    alike.
+
+    A link of several columns is sent only to a source declaring
+    ``Capabilities.group_member_paths``. A name alone is one column.
+    """
+
+    from_columns: tuple[str, ...]
+    table: Relation
+    to_columns: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'from_columns', _names(self.from_columns))
+        object.__setattr__(self, 'to_columns', _names(self.to_columns))
+
+    @property
+    def from_(self) -> str:
+        r"""The link's one column on the rows so far; a ``ValueError``
+        where it has several."""
+        return _only(self.from_columns, 'from_columns')
+
+    @property
+    def to(self) -> str:
+        r"""The link's one column on ``table``; a ``ValueError`` where it
+        has several."""
+        return _only(self.to_columns, 'to_columns')
+
+
+@dataclass(frozen=True)
+class MembershipPart:
+    """One part of a group across tables: the ``steps`` from the summed
+    table, none for its own column, and the ``column`` read on the rows the
+    last step reaches."""
+
+    steps: tuple[MembershipStep, ...]
+    column: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'steps', tuple(self.steps))
+
+
+@dataclass(frozen=True)
+class Membership:
+    """The membership rows of a group across tables, each once.
+
+    Every row of ``summed`` is followed along each part's steps to the rows
+    they reach, joined on equal values; a row missing any of
+    ``key_columns``, a null or a link naming no row on a step, or a missing
+    part value gives none. ``columns`` names its columns in order: the
+    summed row's ``key_columns``, each part's value, then, where ``time`` is
+    given, the summed row's ``time``, each as the source holds it.
+    ``summed`` is read as any relation is, its derived time included.
+
+    A key of several columns is sent only to a source declaring
+    ``Capabilities.group_member_paths``. A name alone is one column.
+    """
+
+    summed: Relation
+    key_columns: tuple[str, ...]
+    parts: tuple[MembershipPart, ...]
+    columns: tuple[str, ...]
+    time: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'key_columns', _names(self.key_columns))
+        object.__setattr__(self, 'parts', tuple(self.parts))
+        object.__setattr__(self, 'columns', tuple(self.columns))
+
+    @property
+    def key(self) -> str:
+        r"""The key's one column; a ``ValueError`` where it has several."""
+        return _only(self.key_columns, 'key_columns')
+
+
+def _names(given: str | Iterable[str]) -> tuple[str, ...]:
+    r"""The column names given; a name alone is one column."""
+    return (given,) if isinstance(given, str) else tuple(given)
+
+
+def _only(columns: tuple[str, ...], accessor: str) -> str:
+    r"""The one name of ``columns``; several are read from ``accessor``."""
+    if len(columns) != 1:
+        raise ValueError(f'{len(columns)} columns {columns}: read {accessor}')
+    return columns[0]
 
 
 class KeySet:

@@ -190,12 +190,15 @@ def fit(
             f'that is the key you mean',
             code='INVALID_REQUEST',
         )
+    from sdm_client._rust.codec import id_not_a_tuple
+
+    held = list(() if holdout is None else holdout)
+    for key in held:
+        if isinstance(key, list):
+            raise id_not_a_tuple(key, 'holdout')
     holdout_rows = [
-        [
-            key_part(part)
-            for part in (key if isinstance(key, (tuple, list)) else [key])
-        ]
-        for key in (() if holdout is None else holdout)
+        [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
+        for key in held
     ]
     finished = direct._run(
         'prepare_tabular_fit',

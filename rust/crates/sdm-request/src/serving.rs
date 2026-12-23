@@ -86,6 +86,7 @@ pub fn envelope(endpoint: &str, max_request_bytes: u64, call: &[u8]) -> Result<V
             "the wire JSON writer returned invalid UTF-8",
         )
     })?;
+    let unwrapped = payload.len() as u64;
     let out = Value::Object(vec![(
         "dataframe_records".into(),
         Value::Array(vec![Value::Object(vec![(
@@ -96,15 +97,115 @@ pub fn envelope(endpoint: &str, max_request_bytes: u64, call: &[u8]) -> Result<V
     .to_bytes();
     let size = out.len() as u64;
     if size > max_request_bytes {
+        let shares = TableShares::of(&read, unwrapped);
         return Err(CoreError::new(
             Sentence::ServingPastLimit,
             "the call is larger than the serving endpoint takes",
         )
         .with_field("endpoint", Detail::text(endpoint))
         .with_field("bytes", count(size))
-        .with_field("limit", count(max_request_bytes)));
+        .with_field("limit", count(max_request_bytes))
+        .with_field("tables", shares.names())
+        .with_field("table_bytes", shares.bytes())
+        .with_field("table_shares", shares.said()));
     }
     Ok(out)
+}
+
+/// The name a call's examples go by where the call names no entity table:
+/// a Tabular call's one table.
+const UNNAMED_TABLE: &str = "the table";
+
+/// Each table of a call and its bytes as the call writes it, the context and
+/// predict halves together, largest first; the examples (`instance_table`)
+/// counted with the entity table they are of. Names and sizes only.
+struct TableShares {
+    tables: Vec<(String, u64)>,
+    total: u64,
+}
+
+impl TableShares {
+    /// The tables of `call`, whose JSON before wrapping is `total` bytes.
+    fn of(call: &Value, total: u64) -> TableShares {
+        let entity = match call.get("task").and_then(|t| t.get("entity_table_names")) {
+            Some(Value::Array(names)) => names.first().and_then(Value::as_text),
+            _ => None,
+        };
+        let mut tables: Vec<(String, u64)> = Vec::new();
+        let mut add = |name: &str, table: &Value| {
+            let bytes = table.to_bytes().len() as u64;
+            match tables.iter_mut().find(|(known, _)| known == name) {
+                Some((_, sum)) => *sum += bytes,
+                None => tables.push((name.to_owned(), bytes)),
+            }
+        };
+        for half in ["context", "predict"] {
+            let Some(half) = call.get(half) else {
+                continue;
+            };
+            if let Some(examples) = half.get("instance_table") {
+                add(entity.unwrap_or(UNNAMED_TABLE), examples);
+            }
+            if let Some(Value::Object(related)) = half.get("related_tables") {
+                for (name, table) in related {
+                    add(name, table);
+                }
+            }
+        }
+        tables.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        TableShares { tables, total }
+    }
+
+    fn names(&self) -> Detail {
+        Detail::List(
+            self.tables
+                .iter()
+                .map(|(name, _)| Scalar::Utf8(name.clone()))
+                .collect(),
+        )
+    }
+
+    fn bytes(&self) -> Detail {
+        Detail::List(
+            self.tables
+                .iter()
+                .map(|(_, bytes)| Scalar::UInt64(*bytes))
+                .collect(),
+        )
+    }
+
+    /// Each table as said: `orders 9,812,345 bytes (61.3%)`, the share of
+    /// the call before wrapping in tenths of a percent, rounded half up.
+    fn said(&self) -> Detail {
+        Detail::List(
+            self.tables
+                .iter()
+                .map(|(name, bytes)| {
+                    let tenths = (u128::from(*bytes) * 1000 + u128::from(self.total) / 2)
+                        / u128::from(self.total.max(1));
+                    Scalar::Utf8(format!(
+                        "{name} {} bytes ({}.{}%)",
+                        grouped(*bytes),
+                        tenths / 10,
+                        tenths % 10
+                    ))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// `n` with its thousands grouped by commas.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The served model's answer in the endpoint's reply `body` (a 2xx), a JSON

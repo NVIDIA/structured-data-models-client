@@ -1,5 +1,10 @@
 # One clock per window (`window_on`)
 
+Superseded: `window_on` is removed.
+`ON` in the window names the date it counts by, as in `COUNT(sales.*, 0, 30, days ON sales.shipped_at)`, including a date on a linked table or a table on the route.
+`time_columns` takes several dates of one table as a list, and no longer reads a dotted path through a link.
+See [the date a window counts by](../../reference/queries.md#the-date-a-window-counts-by).
+
 Owner decision D2, 4 Dec.
 
 ## Problem

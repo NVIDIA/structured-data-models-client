@@ -10,7 +10,7 @@ import os
 
 import pytest
 from customer_journeys import materialized
-from test_linked_dates import QUERY, canonical, described, linked_data
+from test_linked_dates import QUERY, canonical, described, linked_data, query
 
 from sdm_client import KumoRelational, SDMClient
 
@@ -32,14 +32,14 @@ def test_linked_dates_measure_independent_holdout(
     )
     asked = [23, 20, 22, 19, 21, 18]
     requests = []
-    for tables, times in [
-        (inline, {'Sales': 'PurchasedAt'}),
-        (data, options['time_columns']),
+    for tables, times, text in [
+        (inline, {'Sales': 'PurchasedAt'}, QUERY),
+        (data, options['time_columns'], query(2)),
     ]:
         with described(
             source, tables, {**options, 'time_columns': times}, tmp_path
         ) as schema:
-            requests.append(materialized(QUERY, schema, asked))
+            requests.append(materialized(text, schema, asked))
     assert canonical(requests[0]) == canonical(requests[1])
     # Independent purchase schedule: 2+3+3+5 units per 30-day future window.
     expected = [(customer + 1) * 13.0 for customer in asked]

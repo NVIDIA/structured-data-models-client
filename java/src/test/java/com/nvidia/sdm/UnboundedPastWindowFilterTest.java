@@ -126,12 +126,18 @@ class UnboundedPastWindowFilterTest {
   /** One context example: an entity and its anchor as days from START. */
   record Example(long uid, int anchor) {}
 
-  static List<Example> kept(Schema schema, String aggregation, String start) throws Exception {
+  /** The route written before each events column: through sessions on a chain, none otherwise. */
+  static String path(boolean chain) {
+    return chain ? "sessions.uid -> sessions.sid -> events.sid -> " : "";
+  }
+
+  static List<Example> kept(Schema schema, boolean chain, String aggregation, String start) throws Exception {
+    String path = path(chain);
     String filter = aggregation.equals("count")
-        ? "COUNT(events.*, " + start + ", 0, days) > 0"
-        : "SUM(events.amt, " + start + ", 0, days) > 0";
+        ? "COUNT(" + path + "events.*, " + start + ", 0, days) > 0"
+        : "SUM(" + path + "events.amt, " + start + ", 0, days) > 0";
     Request request = PredictiveQuery
-        .parse("PREDICT SUM(events.amt, 0, 30, days) FOR EACH users.uid WHERE " + filter)
+        .parse("PREDICT SUM(" + path + "events.amt, 0, 30, days) FOR EACH users.uid WHERE " + filter)
         .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
             .indices(List.of(101L, 102L)).numContextSamples(CONTEXT).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
@@ -165,8 +171,8 @@ class UnboundedPastWindowFilterTest {
   void anUnboundedPastWindowInMemoryKeepsWhatADirectCountKeeps(String aggregation, boolean chain)
       throws Exception {
     Schema schema = inMemory(chain);
-    var covering = kept(schema, aggregation, COVERING);
-    assertKeptByADirectCount(kept(schema, aggregation, "-INF"), covering);
+    var covering = kept(schema, chain, aggregation, COVERING);
+    assertKeptByADirectCount(kept(schema, chain, aggregation, "-INF"), covering);
   }
 
   @ParameterizedTest
@@ -175,8 +181,8 @@ class UnboundedPastWindowFilterTest {
       throws Exception {
     try (Connection connection = duckDb(chain)) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection));
-      var covering = kept(schema, aggregation, COVERING);
-      assertKeptByADirectCount(kept(schema, aggregation, "-INF"), covering);
+      var covering = kept(schema, chain, aggregation, COVERING);
+      assertKeptByADirectCount(kept(schema, chain, aggregation, "-INF"), covering);
     }
   }
 }

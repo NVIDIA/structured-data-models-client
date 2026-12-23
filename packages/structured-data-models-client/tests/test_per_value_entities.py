@@ -8,14 +8,20 @@
 a link, makes the entity the distinct non-null values of the column: one
 prediction per city. Each city's members are the customers holding it, and
 a target reached through them, such as the amount of their transactions, is
-added up per city. The graph the model sees gains a table of the values, with
-a size feature that counts only the members it may see, and a link from each
-member to its value.
+added up per city. The graph the model sees gains a table of the values, which
+holds each value as its key and once more as a feature typed as the column,
+and a link from each member to its value.
 
-A `WHERE` on another customer column filters which members count; one on the
-value or on an aggregate filters which values are predicted. A link that
-points at a column that is not unique (issue 5) goes through the same table of
-values.
+The column's semantic type must be an ID, a category or a time. A column
+read as another, such as numerical, is refused until declared one of these.
+A date column's groups are its dates' midnights, on DuckDB, SQLite and the
+sources read by the in-memory fallback as on frames.
+
+A `WHERE` on another customer column is refused; written inside the
+aggregation, it picks which members count. One on the value or on an
+aggregate filters which values are predicted. A link that
+points at a column that is neither its table's key nor declared unique
+(issue 5) is refused when the schema is built.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds. The same fixture as `PerValueEntitiesTest.java`; the
@@ -73,9 +79,8 @@ CITIES = [
     'Nice ',
 ]
 CORPORATE = {1, 2, 4, 5, 7, 11}
-# Days from ANCHOR. Three customers join inside the window at ANCHOR, so the
-# size feature counts fewer members than the table holds; every city has a
-# member before ANCHOR.
+# Days from ANCHOR. Three customers join inside the window at ANCHOR; every
+# city has a member before ANCHOR.
 JOINED = [-100, -90, -80, 5, -70, 15, -60, -50, 25, -40, 10, -10, -20]
 SCORES = [1.5, -0.0, 0.0, 2.5, 1.5, None, 0.0, 2.5, -0.0, 1.5, 0.0, None, 2.5]
 _BORN = [pd.Timestamp('1990-01-01'), pd.Timestamp('1985-06-15'), None]
@@ -118,6 +123,14 @@ def customers() -> pd.DataFrame:
             'vip': [i % 3 == 0 for i in range(CUSTOMERS)],
         }
     )
+
+
+def with_cohorts() -> pd.DataFrame:
+    """The customers, each with `cohort`, the first day of the month it
+    joined, held as a date."""
+    frame = customers()
+    frame['cohort'] = [day.replace(day=1).date() for day in frame.joined]
+    return frame
 
 
 def transactions() -> pd.DataFrame:
@@ -261,11 +274,20 @@ ALL_CITIES = sorted({c for c in CITIES if c is not None})
 def test_sales_alone_preserves_repeated_purchases_per_customer(
     source, tmp_path
 ):
+    """Each value of `Sales.CustomerKey` adds up its sales, repeated
+    purchases included.
+
+    Assumptions:
+    - `Sales` alone is given, so `CustomerKey` links nothing.
+    - `CustomerKey` is declared categorical, as the sources other than
+      frames infer it. Frames infer it numerical, which `FOR EACH` refuses.
+    """
     tables = {'Sales': purchases()['Sales']}
     asked = list(reversed(range(24)))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         with described(source, tables, tmp_path) as schema:
+            schema['Sales']['CustomerKey'].stype = 'categorical'
             request = materialized(
                 CUSTOMER_SUM + 'Sales.CustomerKey', schema, asked
             )
@@ -334,30 +356,45 @@ def test_a_target_through_the_members_is_added_up_per_city():
     assert any(want), 'nothing was reached'
 
 
-# --- the size feature does not leak ------------------------------------------
+# --- the table of groups ------------------------------------------------------
 
 
-def test_the_size_feature_counts_only_members_up_to_the_earliest_anchor():
-    request, _ = materialize(SUM_PER_CITY + CITY, schema(), ALL_CITIES)
-    anchors = [
-        pd.to_datetime(instances(request, part)['__kumo_anchor_time'])
-        .dt.tz_localize(None)
-        .min()
-        for part in ('context', 'predict')
-    ]
-    earliest = min(anchors)
-    frame = customers()
-    seen = frame[frame.joined <= earliest].groupby('city').size()
-    every = frame.groupby('city').size()
-    assert not seen.reindex(every.index, fill_value=0).equals(every), (
-        'the fixture no longer has members joining after the earliest anchor'
+@pytest.mark.parametrize(
+    'column, asked, stype',
+    [
+        ('city', ALL_CITIES, 'categorical'),
+        ('cohort', [pd.Timestamp('2024-01-01')], 'timestamp'),
+    ],
+    ids=['city', 'cohort'],
+)
+def test_the_table_of_groups_holds_its_key_and_the_value_typed_as_its_column(
+    column, asked, stype
+):
+    """The table of groups the model sees holds each value twice: as its
+    key, and as `__kumo_group_<column>`, a feature of the column's type.
+    No feature counts its members.
+
+    Assumptions:
+    - Every related table also carries `instance_id`, its instance.
+    - A value is asked, so both parts hold the table.
+    - `city` is text, read as a category; `cohort` holds dates, read as
+      timestamps.
+    """
+    request, _ = materialize(
+        f'{SUM_PER_CITY}customers.{column}',
+        schema(customers=with_cohorts()),
+        asked,
     )
     name, key = value_table(request)
+    feature = f'__kumo_group_{column}'
+    declared = request.payloads[0]['schema']['related_tables'][name]['columns']
+    assert declared[feature]['stype'] == stype, declared
+    assert declared[feature]['dtype'] == declared[key]['dtype'], declared
     for part in ('context', 'predict'):
         rows = related(request, part, name)
         assert len(rows), part
-        for value, size in zip(rows[key], rows['__kumo_rows'], strict=True):
-            assert size == seen.get(value, 0), (part, value, size)
+        assert rows.columns.tolist() == ['instance_id', key, feature], part
+        assert rows[feature].tolist() == rows[key].tolist(), part
 
 
 # --- nulls, empty strings and near matches ------------------------------------
@@ -407,39 +444,91 @@ def test_the_case_variants_are_named_in_one_order_whatever_the_rows_order():
 
 # --- WHERE ------------------------------------------------------------------
 
-RETAIL = f'{SUM_PER_CITY}{CITY} WHERE customers.segment="retail"'
+AT_LEAST_ONE = 'COUNT(transactions.*, -INF, 0, days) > 0'
+# The retail condition inside the sum: only retail customers' amounts count.
+RETAIL_INSIDE = (
+    'PREDICT SUM(transactions.amount WHERE customers.segment="retail", '
+    f'0, 30, days) FOR EACH {CITY}'
+)
 
 
-def test_a_member_filter_counts_only_the_members_that_pass():
-    request, caught = materialize(RETAIL, schema(), ['Paris'])
+def count_of(segment: str) -> str:
+    """The count a refusal of `customers.segment="<segment>"` says to
+    write: some customer of the city is in `segment` by the anchor."""
+    return (
+        f'COUNT(customers.* WHERE customers.segment = "{segment}", -INF, 0) > 0'
+    )
+
+
+@pytest.mark.parametrize(
+    'condition, segment',
+    [
+        ('customers.segment="retail"', 'retail'),
+        (f'customers.segment="corporate" OR {AT_LEAST_ONE}', 'corporate'),
+    ],
+    ids=['alone', 'beside-an-aggregate'],
+)
+def test_a_condition_on_another_customer_column_is_refused_with_its_count(
+    condition, segment
+):
+    """A `WHERE` on another customer column, alone or beside an aggregate
+    under OR, is refused. The refusal names the count to write instead.
+
+    Assumptions:
+    - Customers are dated by `joined`, so a count can be written.
+    - Labels carry the reason; a materialized request's refusal does not.
+    """
+    query = f'{SUM_PER_CITY}{CITY} WHERE {condition}'
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(query, schema()).labels(10, anchor_time=ANCHOR)
+    said = str(refused.value)
+    reason = refused.value.details['reason']
+    assert reason == 'PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER', said
+    assert said.endswith(
+        'To select entities that have matching events, '
+        f"use '{count_of(segment)}'."
+    ), said
+
+
+def test_a_condition_inside_the_sum_counts_only_the_members_that_hold_it():
+    """With the retail condition inside the sum, each city adds up only its
+    retail customers' amounts. Every city is predicted; Lyon, which has no
+    retail customer, gets 0.
+
+    Assumptions:
+    - Lyon's customers, 1 and 5, are corporate.
+    - The labels are computed in pandas from the retail customers alone.
+    """
+    request, _ = materialize(RETAIL_INSIDE, schema(), ['Paris'])
     labels = labels_of(request)
-    retail = members('retail')
-    assert at_anchor(labels) == values_at(ANCHOR, who=retail)
-    assert 'Lyon' not in set(labels.entity), 'Lyon has no retail customer'
-    want = expected(labels, who=retail)
+    assert at_anchor(labels) == values_at(ANCHOR)
+    lyon = labels[(labels.entity == 'Lyon') & (labels.anchor == ANCHOR)]
+    assert lyon.label.tolist() == [0.0], 'Lyon has no retail customer'
+    want = expected(labels, who=members('retail'))
     assert labels.label.tolist() == want
-    assert want != expected(labels), 'the filter changes no label'
-    assert not mentioning(caught, 'some member'), caught
+    assert want != expected(labels), 'the condition changes no label'
 
 
-def test_the_model_graph_links_only_the_members_that_pass():
-    request, _ = materialize(RETAIL, schema(), ['Paris', 'Nice'])
-    retail = members('retail')
-    seen = 0
-    for part in ('context', 'predict'):
-        value = dict(
-            zip(
-                instances(request, part).instance_id,
-                instances(request, part)['__kumo_entity_ref_0'],
-                strict=True,
-            )
-        )
-        rows = related(request, part, 'customers')
-        for instance, cid in zip(rows.instance_id, rows.cid, strict=True):
-            holding = retail[retail.city == value[instance]].cid
-            assert cid in set(holding), (part, value[instance], cid)
-            seen += 1
-    assert seen, 'no member reached the graph'
+def test_the_count_a_refusal_names_keeps_the_cities_with_a_retail_customer():
+    """The count the refusal of `customers.segment="retail"` names keeps a
+    city with a retail customer by the anchor; Lyon, with none, is not
+    predicted. Every customer of a kept city counts.
+
+    Assumptions:
+    - Customers are dated by `joined`, the time the count reads.
+    - The labels are computed in pandas from every customer.
+    """
+    request, _ = materialize(
+        f'{SUM_PER_CITY}{CITY} WHERE {count_of("retail")}',
+        schema(),
+        ['Paris'],
+    )
+    labels = labels_of(request)
+    kept = values_at(ANCHOR, who=members('retail'))
+    assert kept != values_at(ANCHOR), 'the count keeps every city'
+    assert at_anchor(labels) == kept
+    assert 'Lyon' not in set(labels.entity), 'Lyon has no retail customer'
+    assert labels.label.tolist() == expected(labels)
 
 
 def test_a_filter_on_the_value_filters_values():
@@ -454,39 +543,47 @@ def test_a_filter_on_the_value_filters_values():
     assert labels.label.tolist() == expected(labels)
 
 
-AT_LEAST_ONE = 'COUNT(transactions.*, -INF, 0, days) > 0'
-
-
 def with_a_transaction_by(anchor: pd.Timestamp) -> list[str]:
+    """The values at `anchor` some customer of which has a transaction by
+    it, whenever that customer joined."""
     frame, rows = customers(), transactions()
     active = rows[rows['at'] <= anchor].cid
-    present = frame[
-        frame.cid.isin(active) & frame.city.notna() & (frame.joined <= anchor)
-    ]
+    present = frame[frame.cid.isin(active) & frame.city.notna()]
     return sorted(set(present.city) & set(values_at(anchor)))
 
 
 def test_a_filter_on_an_aggregate_filters_values():
+    """`COUNT(transactions.*, -INF, 0) > 0` keeps a city with a transaction
+    by the anchor, and every customer of a kept city counts.
+
+    Assumptions:
+    - A middle table's time plays no part: Lyon is kept by customer 5's
+      transaction of February 10, though customer 5 joined on March 16,
+      after the March 1 anchor.
+    """
     request, _ = materialize(
         f'{SUM_PER_CITY}{CITY} WHERE {AT_LEAST_ONE}', schema(), ['Paris']
     )
     labels = labels_of(request)
     kept = with_a_transaction_by(ANCHOR)
-    # Lyon's only past transaction is February 10 for customer 5, whose
-    # March 16 membership is unavailable at the March 1 history cutoff.
-    assert 'Lyon' not in kept
+    assert 'Lyon' in kept
     assert 0 < len(kept) < len(values_at(ANCHOR)), 'the filter keeps all'
     assert at_anchor(labels) == kept
     assert labels.label.tolist() == expected(labels)
 
 
-def test_a_mixed_condition_is_read_as_some_member_holds_and_warns():
-    """`segment = "corporate" OR COUNT(...) > 0` keeps a city when some
-    customer of it is corporate or it has a transaction; no member filter
-    applies, so every customer of a kept city counts."""
-    request, caught = materialize(
-        f'{SUM_PER_CITY}{CITY} WHERE customers.segment="corporate" '
-        f'OR {AT_LEAST_ONE}',
+def test_a_mixed_condition_written_with_its_count_keeps_what_some_member_holds():
+    """`segment = "corporate" OR COUNT(...) > 0`, written with the count its
+    refusal names, keeps a city when some customer of it is corporate by
+    the anchor or it has a transaction. Every customer of a kept city
+    counts.
+
+    Assumptions:
+    - Customers are dated by `joined`, the time the count reads.
+    - The labels are computed in pandas from every customer.
+    """
+    request, _ = materialize(
+        f'{SUM_PER_CITY}{CITY} WHERE {count_of("corporate")} OR {AT_LEAST_ONE}',
         schema(),
         ['Paris'],
     )
@@ -499,7 +596,6 @@ def test_a_mixed_condition_is_read_as_some_member_holds_and_warns():
     assert kept != with_a_transaction_by(ANCHOR), 'the fixture cannot tell'
     assert at_anchor(labels) == kept
     assert labels.label.tolist() == expected(labels)
-    assert mentioning(caught, 'customers.segment', CITY), caught
 
 
 # --- columns of other types ------------------------------------------------
@@ -514,11 +610,62 @@ def normal(column: str, value: Any) -> Any:
     return float(value)
 
 
-@pytest.mark.parametrize('column', ['score', 'born', 'vip'])
-def test_a_float_timestamp_or_boolean_column_is_a_value_entity(column):
+def assert_no_groups(
+    query: str, described: Schema, column: str, stype: str
+) -> None:
+    """`query`, for each value of `column`, is refused: the refusal names
+    `column` and its semantic type `stype`, and says to declare its
+    semantic type. Labels carry the code; a materialized request's refusal
+    does not."""
+    with pytest.raises(StructuredDataError) as refused:
+        PredictiveQuery(query, described).labels(10, anchor_time=ANCHOR)
+    said = str(refused.value)
+    reason = refused.value.details['reason']
+    assert reason == 'PQL_SCHEMA_GROUP_COLUMN_TYPE', said
+    assert f'but {column} is {stype}.' in said, said
+    assert (
+        'Declare its semantic type as one of these where its values name '
+        'groups.'
+    ) in said, said
+
+
+def test_a_column_of_numbers_is_refused_until_declared_to_name_groups():
+    """`FOR EACH customers.score` is refused while the score is read as
+    numerical, saying to declare its semantic type.
+
+    Assumptions:
+    - `score` holds floats, inferred numerical.
+    """
+    assert_no_groups(
+        f'{SUM_PER_CITY}customers.score',
+        schema(),
+        'customers.score',
+        'numerical',
+    )
+
+
+@pytest.mark.parametrize(
+    'column, declared',
+    [('score', 'categorical'), ('born', None), ('vip', None)],
+    ids=['score', 'born', 'vip'],
+)
+def test_a_float_timestamp_or_boolean_column_is_a_value_entity(
+    column, declared
+):
+    """Each value of a float, a timestamp or a boolean column is an entity,
+    and adds up its members' amounts.
+
+    Assumptions:
+    - The float `score` is declared categorical: it is otherwise read as
+      numerical, which `FOR EACH` refuses.
+    - The timestamp and the boolean keep their inferred types.
+    """
+    described = schema()
+    if declared is not None:
+        described['customers'][column].stype = declared
     request, _ = materialize(
         f'{SUM_PER_CITY}customers.{column}',
-        schema(),
+        described,
         customers()[column].tolist()[:1],
     )
     labels = labels_of(request)
@@ -530,7 +677,14 @@ def test_a_float_timestamp_or_boolean_column_is_a_value_entity(column):
 
 
 def test_minus_zero_and_zero_are_one_value():
-    request, _ = materialize(f'{SUM_PER_CITY}customers.score', schema(), [0.0])
+    """-0.0 and 0.0 of `score` are one value, written 0.0.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
+    described = schema()
+    described['customers']['score'].stype = 'categorical'
+    request, _ = materialize(f'{SUM_PER_CITY}customers.score', described, [0.0])
     labels = labels_of(request)
     zeros = labels[(labels.anchor == ANCHOR) & (labels.entity == 0.0)]
     assert len(zeros) == 1, labels
@@ -542,6 +696,13 @@ def test_minus_zero_and_zero_are_one_value():
 
 
 def test_a_column_that_can_change_is_read_as_it_is_now_and_warns():
+    """A value column is read as it is now, and the run says so; it advises
+    a column of another table only where the query counts that table.
+
+    Assumptions:
+    - The status count counts transactions alone; the city sum counts
+      transactions.
+    """
     request, caught = materialize(
         'PREDICT COUNT(transactions.*, 0, 30, days) '
         'FOR EACH transactions.status',
@@ -562,8 +723,15 @@ def test_a_column_that_can_change_is_read_as_it_is_now_and_warns():
     assert mentioning(caught, 'transactions.status', 'is read as it is now'), (
         caught
     )
+    # The query counts only the table holding the status, so no other
+    # table's column is advised.
+    assert not mentioning(caught, 'transactions.status', 'use a column of'), (
+        caught
+    )
     _, said = materialize(SUM_PER_CITY + CITY, schema(), ['Paris'])
     assert mentioning(said, CITY, 'is read as it is now'), said
+    # It counts transactions, whose own column keeps each row's value.
+    assert mentioning(said, CITY, "use a column of 'transactions'"), said
 
 
 # --- explicit indices that name no value ------------------------------------
@@ -648,48 +816,31 @@ def region_schema() -> Schema:
         )
 
 
-def test_a_link_to_a_repeated_column_counts_each_row_once():
-    request, caught = materialize(
-        'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
-        region_schema(),
-        [3],
-    )
-    labels = labels_of(request)
-    # Store 4 holds no region, so it reaches no value and gets no label, as
-    # a null link to a shared parent does (`aggregation-along-a-chain.md`).
-    assert at_anchor(labels) == list(range(4)), labels
-    shop, rows = stores(), targets()
-    want = []
-    for sid, anchor in zip(labels.entity, labels.anchor, strict=True):
-        region = shop.region[sid]
-        hits = rows[(rows.region == region) & in_window(rows['at'], anchor)]
-        want.append(float(hits.amount.sum()))
-    assert labels.label.tolist() == want
-    # The store whose region no target holds is labelled 0, not left out.
-    assert set(labels[labels.entity == 3].label) == {0.0}
-    # Two stores share north, and each gets north's sum once.
-    north = labels[labels.entity.isin([0, 2]) & (labels.anchor == ANCHOR)]
-    assert len(set(north.label)) == 1 and north.label.iloc[0] > 0
-    assert mentioning(caught, 'stores.region', 'targets.region'), caught
+def test_a_link_to_a_repeated_column_is_refused():
+    """`stores.region -> targets.region` points at a column that is neither
+    the key of `targets` nor declared unique: the schema is refused when it
+    is built.
+
+    Assumptions:
+    - `targets.region` repeats.
+    """
+    with pytest.raises(StructuredDataError) as refused:
+        region_schema()
+    assert refused.value.details['reason'] == 'not_the_key'
 
 
-def test_the_table_of_values_is_the_union_of_both_sides():
-    request, _ = materialize(
-        'PREDICT SUM(targets.amount, 0, 30, days) FOR EACH stores.sid',
-        region_schema(),
-        [3],
-    )
-    name, key = value_table(request)
-    links = {
-        (link.get('source_table'), tuple(link['source_columns']))
-        for link in request.payloads[0]['schema']['relationships']
-        if link['target_table'] == name
-    }
-    assert links == {('stores', ('region',)), ('targets', ('region',))}
-    # Store 3 predicted: its region, held by no target, is a value of size 0.
-    rows = related(request, 'predict', name)
-    east = rows[rows[key] == 'east']
-    assert east['__kumo_rows'].tolist() == [0], rows
+def test_the_refusal_names_the_link_the_key_and_the_remedy():
+    """The refusal names the link, the key of `targets`, and declaring the
+    column unique.
+
+    Assumptions:
+    - `targets` is keyed by `gid`.
+    """
+    with pytest.raises(StructuredDataError) as refused:
+        region_schema()
+    said = str(refused.value)
+    assert 'stores.region -> targets.region' in said, said
+    assert "'gid'" in said and "Declare 'region' unique" in said, said
 
 
 # --- the same values read from a database -------------------------------------
@@ -699,13 +850,16 @@ def _arrow(frame: pd.DataFrame) -> pa.Table:
     return pa.Table.from_pandas(frame, preserve_index=False)
 
 
-def duckdb_schema(with_tags: bool = False) -> Schema:
+def duckdb_schema(
+    with_tags: bool = False, frame: pd.DataFrame | None = None
+) -> Schema:
+    """The customers, `frame` if given, and their transactions in DuckDB."""
     import duckdb
 
     from sdm_client import DuckDBSource
 
     connection = duckdb.connect()
-    frame = customers()
+    frame = customers() if frame is None else frame
     if with_tags:
         frame['tags'] = pd.Series(TAGS, dtype=object)
     for name, table in (('customers', frame), ('transactions', transactions())):
@@ -755,8 +909,13 @@ def sorted_rows(labels: pd.DataFrame) -> list[tuple[Any, pd.Timestamp, float]]:
     return sorted(labels.itertuples(index=False, name=None))
 
 
-@pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL])
+@pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL_INSIDE])
 def test_a_database_source_gives_the_labels_frames_give(query):
+    """DuckDB gives the labels frames give, each as computed in pandas.
+
+    Assumptions:
+    - The query with a `WHERE` in its sum counts only retail customers.
+    """
     pytest.importorskip('duckdb')
     request, _ = materialize(query, duckdb_schema(), ['Paris'])
     labels = labels_of(request)
@@ -764,6 +923,116 @@ def test_a_database_source_gives_the_labels_frames_give(query):
     assert labels.label.tolist() == expected(labels, who=who)
     frames, _ = materialize(query, schema(), ['Paris'])
     assert sorted_rows(labels) == sorted_rows(labels_of(frames))
+
+
+# Each cohort's label at ANCHOR, counted by hand. Transactions 1-3, 7-9,
+# 13-15, 19-21, 25-27, 31-33 and 37-39 fall in the window (days 5, 15 and
+# 25); each amounts to its number plus one, for customer number % 13.
+# By customer: 0: 14 + 27 + 40; 1: 2 + 15 + 28; 2: 3 + 16; 4: none;
+# 6: 20 + 33; 7: 8 + 21 + 34; 9: 10; 11: 38; 12: 26 + 39.
+COHORT_LABELS = [
+    (pd.Timestamp('2023-11-01'), 81.0),  # customer 0
+    (pd.Timestamp('2023-12-01'), 64.0),  # customers 1, 2, 4: 45 + 19 + 0
+    (pd.Timestamp('2024-01-01'), 126.0),  # customers 6, 7, 9: 53 + 63 + 10
+    (pd.Timestamp('2024-02-01'), 103.0),  # customers 11, 12: 38 + 65
+]
+
+
+def test_a_date_column_gives_the_same_groups_and_labels_on_duckdb_as_on_frames():
+    """Each date of a DATE column is one group, its ID the date's midnight.
+    DuckDB gives the groups and labels frames give.
+
+    Assumptions:
+    - DuckDB holds `cohort` as DATE; frames hold it as Python dates.
+    - The 2024-03-01 cohort's customers all join after the anchor, so it
+      is no example at it.
+    - The labels are counted by hand (`COHORT_LABELS`).
+    """
+    query = f'{SUM_PER_CITY}customers.cohort'
+    asked = [pd.Timestamp('2024-01-01')]
+    found = []
+    for held in (
+        schema(customers=with_cohorts()),
+        duckdb_schema(frame=with_cohorts()),
+    ):
+        labels = labels_of(materialize(query, held, asked)[0])
+        groups = pd.to_datetime(labels.entity, utc=True).dt.tz_localize(None)
+        rows = zip(groups, labels.anchor, labels.label, strict=True)
+        assert sorted(rows) == [
+            (day, ANCHOR, label) for day, label in COHORT_LABELS
+        ]
+        found.append(sorted_rows(labels))
+    assert found[0] == found[1]
+
+
+#: Sources the core reads by its in-memory fallback.
+FALLBACK_SOURCES = ['custom', 'partner', 'partial']
+
+
+@pytest.mark.parametrize(
+    'source', ['frames', 'duckdb', 'sqlite', *FALLBACK_SOURCES]
+)
+def test_a_date_group_s_labels_name_each_date_by_its_midnight(source, tmp_path):
+    """`labels` names each group of a DATE column by the timestamp of its
+    midnight, on DuckDB, SQLite and the sources read by the in-memory
+    fallback as on frames, each with the hand count.
+
+    Assumptions:
+    - DuckDB holds `cohort` as DATE, SQLite as text, frames as dates, and
+      the custom, partner and partial sources as Arrow dates.
+    - The labels are counted by hand (`COHORT_LABELS`).
+    """
+    from test_linked_dates import described
+
+    data = {'customers': with_cohorts(), 'transactions': transactions()}
+    options = {
+        'relationships': [LINK],
+        'primary_keys': KEYS,
+        'time_columns': TIMES,
+    }
+    with described(source, data, options, tmp_path) as held:
+        labels = PredictiveQuery(
+            f'{SUM_PER_CITY}customers.cohort', held
+        ).labels(30, anchor_time=ANCHOR)
+    assert all(type(day) is pd.Timestamp for day in labels.ENTITY), labels
+    assert sorted(zip(labels.ENTITY, labels.TARGET, strict=True)) == (
+        COHORT_LABELS
+    )
+
+
+@pytest.mark.parametrize('source', FALLBACK_SOURCES)
+def test_a_date_group_is_materialized_on_a_fallback_source_as_on_frames(
+    source, tmp_path
+):
+    """A materialized request names each group of a DATE column by its
+    midnight on a source read by the in-memory fallback: its context holds
+    the groups and labels frames give, each with the hand count.
+
+    Assumptions:
+    - The custom, partner and partial sources hold `cohort` as Arrow dates.
+    - The 2024-03-01 cohort's customers all join after the anchor, so it
+      is no example at it.
+    - The labels are counted by hand (`COHORT_LABELS`).
+    """
+    from test_linked_dates import described
+
+    data = {'customers': with_cohorts(), 'transactions': transactions()}
+    options = {
+        'relationships': [LINK],
+        'primary_keys': KEYS,
+        'time_columns': TIMES,
+    }
+    query = f'{SUM_PER_CITY}customers.cohort'
+    asked = [pd.Timestamp('2024-01-01')]
+    with described(source, data, options, tmp_path) as held:
+        labels = labels_of(materialize(query, held, asked)[0])
+    groups = pd.to_datetime(labels.entity, utc=True).dt.tz_localize(None)
+
+    assert sorted(zip(groups, labels.anchor, labels.label, strict=True)) == [
+        (day, ANCHOR, label) for day, label in COHORT_LABELS
+    ]
+    on_frames, _ = materialize(query, schema(customers=with_cohorts()), asked)
+    assert sorted_rows(labels) == sorted_rows(labels_of(on_frames))
 
 
 def test_a_list_column_is_refused_saying_why_and_what_to_do():
@@ -861,11 +1130,16 @@ def test_the_same_seed_draws_the_same_values(database, tmp_path):
     assert context_draw(build(1), 11) == first
 
 
-@pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL])
+@pytest.mark.parametrize('query', [SUM_PER_CITY + CITY, RETAIL_INSIDE])
 def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
-    """DuckDB builds the table of values in SQL, the member filter as a
-    masked column, and gives the labels, the sizes and the draw of values
-    the frames give."""
+    """DuckDB builds the table of values in SQL, which the engine reads and
+    draws from itself, and gives the labels, the values of that table and
+    the draw of values the frames give.
+
+    Assumptions:
+    - DuckDB's reads are recorded where the SQL kit answers them.
+    - Only the key of the table of values is compared, not its typed copy.
+    """
     pytest.importorskip('duckdb')
     from sdm_client._rust import sql_kit
 
@@ -879,15 +1153,15 @@ def test_a_database_builds_the_values_itself_as_frames_do(query, monkeypatch):
     monkeypatch.setattr(sql_kit.KitRun, '_answer_wire', counted)
     request, _ = materialize(query, duckdb_schema(), ['Paris', 'Nice'])
     frames, _ = materialize(query, schema(), ['Paris', 'Nice'])
-    assert {'sample_entities', 'lookup'} <= set(asked), asked
+    assert {'scan', 'lookup'} <= set(asked), asked
     assert sorted_rows(labels_of(request)) == sorted_rows(labels_of(frames))
     name, key = value_table(request)
     for part in ('context', 'predict'):
-        sizes = [
-            related(each, part, name)[[key, '__kumo_rows']].values.tolist()
+        values = [
+            related(each, part, name)[[key]].values.tolist()
             for each in (request, frames)
         ]
-        assert sizes[0] == sizes[1], part
+        assert values[0] == values[1], part
     assert context_draw(duckdb_schema(), 11) == context_draw(schema(), 11)
 
 
@@ -898,6 +1172,12 @@ def test_missing_values_name_original_numeric_strings_and_bound_the_message(
     field,
     tmp_path,
 ):
+    """Values asked for that no row holds are refused by their text as
+    given, the first five named and the rest counted.
+
+    Assumptions:
+    - `score` is declared categorical, so its values name groups.
+    """
     ids = ['0099.0', '0078.00', '064.0', '0123', '0909.0', '0811.0', '0701.00']
     options = {'context_indices': ids} if field == 'context_indices' else {}
     from test_linked_dates import described as describe_tables
@@ -907,6 +1187,7 @@ def test_missing_values_name_original_numeric_strings_and_bound_the_message(
         relationships=[LINK], primary_keys=KEYS, time_columns=TIMES
     )
     with describe_tables(source, data, options_schema, tmp_path) as held:
+        held['customers']['score'].stype = 'categorical'
         with pytest.raises(StructuredDataError) as raised:
             materialize(
                 SUM_PER_CITY + 'customers.score',

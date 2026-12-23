@@ -77,6 +77,7 @@ fn json(value: &impl serde::Serialize) -> Attachment {
 
 fn validate_op() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -334,6 +335,7 @@ fn fetching_run() -> Run {
                     severity: sdm_contract::ops::Severity::Warning,
                     span: None,
                     remedy: None,
+                    refusal_reason: None,
                 })
                 .collect(),
             query: None,
@@ -807,6 +809,10 @@ fn fetching_provider() -> ProviderChoice {
             reads_nan_as_missing: false,
             derived_relations: false,
             grouped_relations: false,
+            group_memberships: false,
+            group_member_reads: false,
+            group_member_paths: false,
+            grouped_parts: false,
             derived_times: false,
             join_paths: false,
             neighbor_lookback: false,

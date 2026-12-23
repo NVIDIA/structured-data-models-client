@@ -133,17 +133,23 @@ def in_duckdb(chain: bool) -> Schema:
 
 PATHS = {'in_memory': in_memory, 'duckdb': in_duckdb}
 ROUTES = {'one_link': False, 'chain': True}
+#: The path each route's queries write from a user to its events.
+WRITTEN = {
+    'one_link': '',
+    'chain': 'sessions.uid -> sessions.sid -> events.sid -> ',
+}
 
 FILTERS = {
-    'count': 'COUNT(events.*, {start}, 0, days) > 0',
-    'sum': 'SUM(events.amt, {start}, 0, days) > 0',
+    'count': 'COUNT({path}events.*, {start}, 0, days) > 0',
+    'sum': 'SUM({path}events.amt, {start}, 0, days) > 0',
 }
 
 
-def context(schema: Schema, start: Any, kind: str) -> pd.DataFrame:
+def context(schema: Schema, start: Any, kind: str, route: str) -> pd.DataFrame:
+    path = WRITTEN[route]
     query = (
-        'PREDICT SUM(events.amt, 0, 30, days) FOR EACH users.uid WHERE '
-        + FILTERS[kind].format(start=start)
+        f'PREDICT SUM({path}events.amt, 0, 30, days) FOR EACH users.uid WHERE '
+        + FILTERS[kind].format(path=path, start=start)
     )
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
@@ -177,7 +183,7 @@ def test_an_unbounded_past_window_keeps_what_a_direct_count_keeps(
     path: str, kind: str, route: str
 ) -> None:
     schema = PATHS[path](ROUTES[route])
-    kept = context(schema, '-INF', kind)
+    kept = context(schema, '-INF', kind, route)
 
     assert len(kept) > 0
     assert kept_by_a_direct_count(kept).all(), kept[
@@ -188,7 +194,7 @@ def test_an_unbounded_past_window_keeps_what_a_direct_count_keeps(
     assert not kept['uid'].ge(100 + WITH_EVENTS).any()
     assert kept.groupby('anchor')['uid'].nunique().nunique() > 1
     # A finite window longer than all of the data keeps the same examples.
-    covering = context(schema, COVERING, kind)
+    covering = context(schema, COVERING, kind, route)
     key = ['anchor', 'uid']
     assert (
         kept.sort_values(key)

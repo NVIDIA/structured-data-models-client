@@ -44,7 +44,7 @@ final class SchemaVisualization {
         List<String> marks = new ArrayList<>();
         if (table.primaryKey().contains(column.name())) marks.add("PK");
         if (schema.relationships().stream().anyMatch(r -> r.sourceTable().equals(table.name())
-            && r.sourceColumn().equals(column.name()))) marks.add("FK");
+            && r.columns().containsKey(column.name()))) marks.add("FK");
         if (table.timeColumn().filter(column.name()::equals).isPresent()) marks.add("TIME");
         if (showColumns || !marks.isEmpty()) {
           String type = column.stype() != null ? column.stype()
@@ -57,7 +57,10 @@ final class SchemaVisualization {
       lines.add("  " + identifiers.get(table.name()) + "[\"" + String.join("<br/>", labels) + "\"]");
     }
     for (Relationship link : schema.relationships()) {
-      String description = link.sourceColumn() + " → " + link.targetColumn() + " (many to one)";
+      String description = link.columns().size() == 1
+          ? link.sourceColumn() + " → " + link.targetColumn() + " (many to one)"
+          : Schema.columnsText(link.columns().keySet()) + " → "
+              + Schema.columnsText(link.columns().values()) + " (many to one)";
       lines.add("  " + identifiers.get(link.sourceTable()) + " -->|\"" + label(description)
           + "\"| " + identifiers.get(link.targetTable()));
     }

@@ -5,11 +5,10 @@
  "expected": {
   "code": "INVALID_REQUEST",
   "one_of": [],
-  "refusal": "required-links",
+  "refusal": "link-not-the-key",
   "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
+   "does not join to a primary key or a unique column",
+   "unique"
   ]
  },
  "indices": [
@@ -109,7 +108,7 @@
   ]
  ],
  "name": "d3_bridge_value_uuid_entity-link_time-yyyymmdd_star2-first-text-categorical-nulls-0..30-where-key-sqlite-s0",
- "query": "PREDICT FIRST(facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH facts_promos.promos_id",
+ "query": "PREDICT FIRST(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE facts.fid > 20, 0, 30, days) FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

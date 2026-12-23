@@ -433,6 +433,7 @@ fn an_unreadable_attachment_s_message_is_checked_before_the_run_changes() {
     // A start: an unreadable attachment its operation does not name is the
     // envelope's refusal, not the producer's.
     let validate = start_message(Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -539,6 +540,7 @@ fn canaries_reach_no_error() {
     let mut errors = Vec::new();
     let root = sdm_host::default_root();
     let validate = Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {

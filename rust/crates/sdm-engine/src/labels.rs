@@ -113,6 +113,48 @@ pub struct Bounds<'a> {
     pub ends: &'a [i64],
 }
 
+/// The rows of its window each example takes, by the filter choosing them
+/// (`execute_filter`).
+#[derive(Debug, Clone, Copy)]
+pub enum Kept<'a> {
+    /// Every row: no filter.
+    Every,
+    /// The rows one mask keeps, for every example.
+    Rows(&'a [bool]),
+    /// Example `e` takes the rows `masks[m]` keeps where `of[e]` is
+    /// `Some(m)`, and none where it is `None`: a filter whose answer
+    /// depends on the example's anchor, one mask for each anchor.
+    PerExample {
+        masks: &'a [Vec<bool>],
+        of: &'a [Option<usize>],
+    },
+}
+
+impl Kept<'_> {
+    /// Whether every mask holds `rows` rows and, where each example has
+    /// its own, `examples` examples name one each.
+    pub(crate) fn aligned(self, rows: usize, examples: usize) -> bool {
+        match self {
+            Kept::Every => true,
+            Kept::Rows(mask) => mask.len() == rows,
+            Kept::PerExample { masks, of } => {
+                of.len() == examples
+                    && masks.iter().all(|mask| mask.len() == rows)
+                    && of.iter().flatten().all(|&mask| mask < masks.len())
+            }
+        }
+    }
+
+    /// Whether `example` takes `row`, once [`Kept::aligned`].
+    pub(crate) fn keeps(self, example: usize, row: usize) -> bool {
+        match self {
+            Kept::Every => true,
+            Kept::Rows(mask) => mask[row],
+            Kept::PerExample { masks, of } => of[example].is_some_and(|mask| masks[mask][row]),
+        }
+    }
+}
+
 /// An aggregation's answer for each example: its value at float32, and
 /// whether it has one (`SUM` and `COUNT` always have).
 #[derive(Debug, Clone, PartialEq)]
@@ -556,21 +598,26 @@ impl Groups {
     }
 
     /// For each example, the row of its window in `bounds` that `pick`
-    /// picks among those `taken` keeps: the earliest (`FIRST`) or latest
-    /// (`LAST`) in time, of several at that time the one whose `rank` is
-    /// least for the earliest and greatest for the latest; or the least
-    /// (`MIN`) or greatest (`MAX`) `rank`, a value's place in the column's
-    /// order. So the choice is the data's, never the order rows were read
-    /// in. None where the window keeps no row.
+    /// picks among those `taken` holds and `kept` keeps for it: the
+    /// earliest (`FIRST`) or latest (`LAST`) in time, of several at that
+    /// time the one whose `rank` is least for the earliest and greatest for
+    /// the latest; or the least (`MIN`) or greatest (`MAX`) `rank`, a
+    /// value's place in the column's order. So the choice is the data's,
+    /// never the order rows were read in. None where the window keeps no
+    /// row.
     pub fn edges(
         &self,
         bounds: Bounds<'_>,
         taken: &[bool],
+        kept: Kept<'_>,
         rank: &[u32],
         pick: Pick,
     ) -> Result<Vec<Option<usize>>, CoreError> {
         self.aligned(bounds)?;
-        if taken.len() != self.rows || rank.len() != self.rows {
+        if taken.len() != self.rows
+            || rank.len() != self.rows
+            || !kept.aligned(self.rows, self.examples())
+        {
             return Err(misaligned());
         }
         let mut out = Vec::with_capacity(self.examples());
@@ -584,14 +631,14 @@ impl Groups {
             let start = bounds.starts.map(|starts| starts[example]);
             let low = start.map_or(0, |start| times.partition_point(|&t| t <= start));
             let high = times.partition_point(|&t| t <= bounds.ends[example]);
-            let kept = (low..high.max(low))
+            let held = (low..high.max(low))
                 .map(|at| (times[at], self.order[from + at] as usize))
-                .filter(|&(_, row)| taken[row]);
+                .filter(|&(_, row)| taken[row] && kept.keeps(example, row));
             let picked = match pick {
-                Pick::First => kept.min_by_key(|&(time, row)| (time, rank[row], row)),
-                Pick::Last => kept.max_by_key(|&(time, row)| (time, rank[row], row)),
-                Pick::Min => kept.min_by_key(|&(_, row)| rank[row]),
-                Pick::Max => kept.max_by_key(|&(_, row)| rank[row]),
+                Pick::First => held.min_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Last => held.max_by_key(|&(time, row)| (time, rank[row], row)),
+                Pick::Min => held.min_by_key(|&(_, row)| rank[row]),
+                Pick::Max => held.max_by_key(|&(_, row)| rank[row]),
             };
             out.push(picked.map(|(_, row)| row));
         }
@@ -681,19 +728,19 @@ impl Groups {
 
 /// `aggregation` of `values`, one for each row of `groups`, for each of its
 /// examples: the rows of its window ([`Bounds`]) whose value is present and
-/// that `kept` keeps (every row where it is `None`), as `execute_filter`
-/// hands `execute_aggregation` only the rows whose condition holds. No
-/// answer depends on the rows' order: sums and means are exact and rounded
-/// once ([`FloatSum`], [`decimal_sum`]).
+/// that `kept` keeps for it, as `execute_filter` hands
+/// `execute_aggregation` only the rows whose condition holds. No answer
+/// depends on the rows' order: sums and means are exact and rounded once
+/// ([`FloatSum`], [`decimal_sum`]).
 pub fn fold(
     aggregation: Aggregation,
     groups: &Groups,
     values: &Values,
     bounds: Bounds<'_>,
-    kept: Option<&[bool]>,
+    kept: Kept<'_>,
 ) -> Result<Aggregated, CoreError> {
     groups.aligned(bounds)?;
-    if values.len() != groups.rows || kept.is_some_and(|k| k.len() != groups.rows) {
+    if values.len() != groups.rows || !kept.aligned(groups.rows, groups.examples()) {
         return Err(misaligned());
     }
     let examples = groups.examples();
@@ -710,7 +757,7 @@ pub fn fold(
                 .window(example, start, bounds.ends[example])
                 .iter()
                 .map(|&row| row as usize)
-                .filter(|&row| values.present(row) && kept.is_none_or(|k| k[row])),
+                .filter(|&row| values.present(row) && kept.keeps(example, row)),
         );
         (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows)?;
     }
@@ -1871,8 +1918,14 @@ mod tests {
                                         bounds,
                                     )
                                     .unwrap();
-                                    let got =
-                                        fold(aggregation, &folded, values, bounds, filter).unwrap();
+                                    let got = fold(
+                                        aggregation,
+                                        &folded,
+                                        values,
+                                        bounds,
+                                        filter.map_or(Kept::Every, Kept::Rows),
+                                    )
+                                    .unwrap();
                                     assert_eq!(got.present, want.present);
                                     assert_eq!(bits(&got.values), bits(&want.values));
                                     continue;
@@ -1888,7 +1941,14 @@ mod tests {
                             bounds,
                         )
                         .unwrap();
-                        let got = fold(aggregation, &folded, values, bounds, filter).unwrap();
+                        let got = fold(
+                            aggregation,
+                            &folded,
+                            values,
+                            bounds,
+                            filter.map_or(Kept::Every, Kept::Rows),
+                        )
+                        .unwrap();
                         assert_eq!(got.present, want.present, "{aggregation:?} {values:?}");
                         assert_eq!(
                             bits(&got.values),
@@ -2701,7 +2761,7 @@ mod tests {
             &groups,
             &Values::Ones(4),
             bounds(&[10, 10]),
-            Some(&kept),
+            Kept::Rows(&kept),
         )
         .unwrap();
         assert_eq!(out.values, [2.0, 1.0]);
@@ -2772,14 +2832,22 @@ mod tests {
             starts: Some(&[10, 0, 0]),
             ends: &[20, 40, 40],
         };
-        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
-        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
+        let first = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::First)
+            .unwrap();
+        let last = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::Last)
+            .unwrap();
         assert_eq!(first, vec![Some(2), Some(0), None]);
         assert_eq!(last, vec![Some(1), Some(4), None]);
         // A row the filter drops is never an edge.
         let taken = [false, true, true, true, false];
-        let first = groups.edges(bounds, &taken, &rank, Pick::First).unwrap();
-        let last = groups.edges(bounds, &taken, &rank, Pick::Last).unwrap();
+        let first = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::First)
+            .unwrap();
+        let last = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::Last)
+            .unwrap();
         assert_eq!(first, vec![Some(2), Some(2), None]);
         assert_eq!(last, vec![Some(1), Some(3), None]);
     }
@@ -2798,9 +2866,104 @@ mod tests {
             starts: Some(&[10, 0, 0]),
             ends: &[20, 40, 40],
         };
-        let min = groups.edges(bounds, &taken, &rank, Pick::Min).unwrap();
-        let max = groups.edges(bounds, &taken, &rank, Pick::Max).unwrap();
+        let min = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::Min)
+            .unwrap();
+        let max = groups
+            .edges(bounds, &taken, Kept::Every, &rank, Pick::Max)
+            .unwrap();
         assert_eq!(min, vec![Some(2), Some(3), None]);
         assert_eq!(max, vec![Some(1), Some(0), None]);
+    }
+
+    /// Three examples of one group, each window holding rows 0..3 at times
+    /// 1, 2 and 3; example 0 keeps rows 0 and 1, example 1 rows 1 and 2,
+    /// example 2 has no mask.
+    fn per_example() -> (Groups, [Vec<bool>; 2], [Option<usize>; 3]) {
+        let groups = Groups::new(&[1, 2, 3], &[0; 3], &[vec![0]], &[Some(0); 3], 1).unwrap();
+        (
+            groups,
+            [vec![true, true, false], vec![false, true, true]],
+            [Some(0), Some(1), None],
+        )
+    }
+
+    /// Where a filter's answer depends on each example's anchor, each
+    /// example folds the rows its own mask keeps, and one with no mask
+    /// takes no row.
+    ///
+    /// Assumptions:
+    /// - The groups and masks of [`per_example`]; values 1, 2 and 4.
+    /// - Sums 1 + 2 and 2 + 4, and 0 for no row; maxima 2 and 4, and none.
+    #[test]
+    fn each_example_folds_the_rows_its_own_mask_keeps() {
+        let (groups, masks, of) = per_example();
+        let kept = Kept::PerExample {
+            masks: &masks,
+            of: &of,
+        };
+        let values = Values::Int(vec![Some(1), Some(2), Some(4)]);
+        let sum = fold(Aggregation::Sum, &groups, &values, bounds(&[5; 3]), kept).unwrap();
+        assert_eq!(sum.values, [3.0, 6.0, 0.0]);
+        assert_eq!(sum.present, [true, true, true]);
+        let max = fold(Aggregation::Max, &groups, &values, bounds(&[5; 3]), kept).unwrap();
+        assert_eq!(max.values[..2], [2.0, 4.0]);
+        assert_eq!(max.present, [true, true, false]);
+    }
+
+    /// `FIRST` and `LAST` pick among the rows each example's own mask
+    /// keeps.
+    ///
+    /// Assumptions:
+    /// - The groups and masks of [`per_example`]; every row holds a value.
+    #[test]
+    fn each_example_picks_among_the_rows_its_own_mask_keeps() {
+        let (groups, masks, of) = per_example();
+        let kept = Kept::PerExample {
+            masks: &masks,
+            of: &of,
+        };
+        let rank = [0, 1, 2];
+        let first = groups
+            .edges(bounds(&[5; 3]), &[true; 3], kept, &rank, Pick::First)
+            .unwrap();
+        let last = groups
+            .edges(bounds(&[5; 3]), &[true; 3], kept, &rank, Pick::Last)
+            .unwrap();
+        assert_eq!(first, [Some(0), Some(1), None]);
+        assert_eq!(last, [Some(1), Some(2), None]);
+    }
+
+    /// Masks that miss a row, an example naming no mask, or masks for
+    /// other examples are refused as rows that do not align.
+    ///
+    /// Assumptions:
+    /// - The three examples and rows of [`per_example`].
+    #[test]
+    fn masks_that_do_not_align_are_refused() {
+        let (groups, _, _) = per_example();
+        for (masks, of) in [
+            (vec![vec![true; 2]], vec![Some(0); 3]),
+            (vec![vec![true; 3]], vec![Some(0), Some(1), Some(0)]),
+            (vec![vec![true; 3]], vec![Some(0); 2]),
+        ] {
+            let kept = Kept::PerExample {
+                masks: &masks,
+                of: &of,
+            };
+            let error = fold(
+                Aggregation::Count,
+                &groups,
+                &Values::Ones(3),
+                bounds(&[5; 3]),
+                kept,
+            )
+            .unwrap_err();
+            assert_eq!(error.message, misaligned().message);
+            let error = groups
+                .edges(bounds(&[5; 3]), &[true; 3], kept, &[0, 1, 2], Pick::Last)
+                .unwrap_err();
+            assert_eq!(error.message, misaligned().message);
+        }
     }
 }

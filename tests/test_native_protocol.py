@@ -168,13 +168,21 @@ def test_the_core_speaks_the_locked_version_and_refuses_a_mismatched_host() -> (
 def test_relation_sources_are_explicit_parts_and_derived_fields_are_optional() -> (
     None
 ):
+    """A relation names its source by explicit parts; every other field,
+    the table of groups, the mask, the derived time and the membership rows
+    among them, is optional.
+
+    Assumptions:
+    - The schema is the current contract's.
+    """
     relation = _strip(_current_schema()['$defs']['Relation'])
     assert relation['type'] == 'object'
     assert relation['required'] == ['source']
     assert relation['additionalProperties'] is False
     # `group` and `mask` are the core's own relations of a column's values
-    # (`per-value-entities.md`), and `derived_time` its derived time,
-    # optional like the derived fields.
+    # (`per-value-entities.md`), `derived_time` its derived time, and
+    # `membership` the rows of a group across tables, optional like the
+    # derived fields.
     assert set(relation['properties']) == {
         'source',
         'columns',
@@ -183,11 +191,81 @@ def test_relation_sources_are_explicit_parts_and_derived_fields_are_optional() -
         'group',
         'mask',
         'derived_time',
+        'membership',
     }
     assert relation['properties']['source'] == {
         'type': 'array',
         'items': {'type': 'string'},
     }
+
+
+def test_the_client_writes_the_typed_relations_the_contract_takes() -> None:
+    """A scan of a group across tables' membership rows, and one of a
+    grouped relation with member counts, a cutoff, a stored time and a
+    masked side, as this client writes them, are what the contract's
+    schema takes, and read back as written.
+
+    Assumptions:
+    - The relations are built from the public provider types.
+    - Neither scan names a key set, so no attachment is written.
+    """
+    import pandas as pd
+    import pyarrow as pa
+    from sdm_client import provider as p
+    from sdm_client._rust import host_providers as host
+
+    schema = _current_schema()
+    membership = p.Relation(
+        ('__kumo_members',),
+        membership=p.Membership(
+            summed=p.Relation(('sales',)),
+            key_columns=('sale_id',),
+            parts=(
+                p.MembershipPart(
+                    (
+                        p.MembershipStep(
+                            'customer_id', p.Relation(('customers',)), 'id'
+                        ),
+                    ),
+                    'gender',
+                ),
+                p.MembershipPart((), 'promotion_id'),
+            ),
+            columns=('sale_id', 'gender', 'promotion_id', 'sold_at'),
+            time='sold_at',
+        ),
+    )
+    grouped = p.Relation(
+        ('__kumo_values',),
+        group=p.Grouped(
+            ('city', '__kumo_rows', '__kumo_first'),
+            (
+                p.GroupedSide(
+                    p.Relation(
+                        ('customers',),
+                        mask=p.Masked(
+                            'city', ('city', 'joined'), p.NotNull('segment')
+                        ),
+                    ),
+                    ('city', 'joined'),
+                    members=True,
+                ),
+            ),
+            cutoff=1_709_251_200_000_000_000,
+            stored=p.Value(pd.Timestamp('2024-03-01'), pa.timestamp('us')),
+        ),
+    )
+    for relation in (membership, grouped):
+        sent = p.Scan(relation, ('a',), (), None)
+        written, keys = host.write_request(sent)
+        assert keys == {}
+        errors = sorted(
+            _validator(schema, 'DataRequest').iter_errors(written), key=str
+        )
+        assert not errors, [error.message for error in errors]
+        assert host.read_request(written, {}) == sent
+    assert written['table']['group']['sides'][0]['members'] is True
+    assert 'mask' in written['table']['group']['sides'][0]['table']
 
 
 def test_every_table_source_is_a_relation() -> None:

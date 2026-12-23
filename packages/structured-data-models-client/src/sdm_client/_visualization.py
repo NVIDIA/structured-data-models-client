@@ -14,7 +14,7 @@ import warnings
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sdm_client.schema import Schema
@@ -37,9 +37,10 @@ def mermaid(schema: Schema, show_columns: bool) -> str:
         primary = table.primary_key
         keys = {primary} if isinstance(primary, str) else set(primary or ())
         foreign = {
-            r.source_column
+            column
             for r in schema.relationships
             if r.source_table == name
+            for column in _ends(r)[0]
         }
         labels = [_label(name)]
         for column_name, column in table.columns.items():
@@ -57,13 +58,24 @@ def mermaid(schema: Schema, show_columns: bool) -> str:
                 labels.append(_label(description))
         lines.append(f'  {identifiers[name]}["' + '<br/>'.join(labels) + '"]')
     for link in schema.relationships:
-        description = (
-            f'{link.source_column} → {link.target_column} (many to one)'
-        )
+        sources, targets = _ends(link)
+        description = f'{_columns(sources)} → {_columns(targets)} (many to one)'
         lines.append(
             f'  {identifiers[link.source_table]} -->|"{_label(description)}"| {identifiers[link.target_table]}'
         )
     return '\n'.join(lines)
+
+
+def _ends(link: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Each end's columns of `link`, pair by pair."""
+    ends = link._ends()
+    if ends is None:
+        return (str(link.source_column),), (str(link.target_column),)
+    return ends
+
+
+def _columns(columns: tuple[str, ...]) -> str:
+    return columns[0] if len(columns) == 1 else '(' + ', '.join(columns) + ')'
 
 
 @lru_cache(maxsize=2)

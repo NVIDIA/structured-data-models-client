@@ -12,16 +12,18 @@
 
 use std::cell::RefCell;
 
-use crate::ast::{self, BuildError, ConstValue, Location, NodeDtype, NodeRef};
+use crate::ast::{self, BuildError, ConstValue, HopKey, Location, NodeDtype, NodeRef};
 use crate::codes;
 use crate::dates::{DayFirst, Held, Reader};
 use crate::dor::DateOffsetRange;
 use crate::lexer::{self, Kind, Token};
 use crate::names;
-use crate::parser::{self, Aggr, AggrTarget, Cond, CondLhs, Const, Entity, Filtered, Span, Target};
+use crate::parser::{
+    self, Aggr, AggrTarget, Cond, CondLhs, Const, Entity, Filtered, Item, Span, Target,
+};
 use crate::profiles::Mode;
 use crate::pyint::PyInt;
-use crate::query::ParsedQuery;
+use crate::query::{Group, GroupPart, ParsedQuery};
 use crate::syntax::{is_plain, is_space};
 use crate::types::{AggregationType, BoolOp, Dtype, MemberOp, ProblemType, RelOp, StrOp, TimeUnit};
 
@@ -250,14 +252,25 @@ impl Visitor<'_> {
         if forecast.is_some() && problem_type.is_none() {
             problem_type = Some(ProblemType::Forecast);
         }
+        let mut entity_key = self.entity_key(&prog.entity);
+        let mut group = self.group(&prog.entity);
+        // A bare list on one table is the same entity as t.(a, b).
+        // Written paths and parenthesized groups still start at the target.
+        if let Entity::Group { span, .. } = &prog.entity
+            && self.tokens[span.start].kind != Kind::Open
+            && let Some(Group { parts, .. }) = &group
+            && parts
+                .iter()
+                .all(|part| part.path.is_empty() && part.column.table_name == entity_key.table)
+        {
+            entity_key.columns = parts
+                .iter()
+                .map(|part| part.column.col_name.clone())
+                .collect();
+            group = None;
+        }
         Ok(ParsedQuery {
-            composite_parts: match &prog.entity {
-                Entity::Tuple { parts, .. } => parts
-                    .iter()
-                    .map(|i| names::read_name(self.text(*i)).0)
-                    .collect(),
-                _ => vec![],
-            },
+            entity_key,
             entity_ast,
             target_ast,
             whatif_ast,
@@ -269,6 +282,27 @@ impl Visitor<'_> {
             num_forecasts: forecast.unwrap_or_else(|| PyInt::from_i64(1)),
             evaluate,
             explain,
+            group,
+        })
+    }
+
+    /// The group across tables `FOR EACH` writes, if it writes one: each
+    /// part's column and path as written, where the part is written.
+    fn group(&self, entity: &Entity) -> Option<Group> {
+        let Entity::Group { parts, .. } = entity else {
+            return None;
+        };
+        Some(Group {
+            summed: String::new(),
+            parts: parts
+                .iter()
+                .map(|(items, column, span)| GroupPart {
+                    column: names::split_column(self.text(*column)),
+                    path: self.path(items),
+                    location: self.interval(*span),
+                    hops: Vec::new(),
+                })
+                .collect(),
         })
     }
 
@@ -276,41 +310,116 @@ impl Visitor<'_> {
         match target {
             Target::Cond(c) => self.condition(c),
             Target::Aggr(a) => self.aggregation(a),
-            Target::Column(c) => self.column(*c),
+            Target::Column(path, c) => self.column(path, *c),
         }
     }
 
-    fn column(&self, index: usize) -> Visited<NodeRef> {
+    fn column(&self, path: &[Item], index: usize) -> Visited<NodeRef> {
         let name = names::split_column(self.text(index));
         let location = self.interval(Span {
             start: index,
             stop: index,
         });
-        Ok(ast::column(name, location)?)
+        Ok(ast::column(name, self.path(path), location)?)
+    }
+
+    /// The items of a written path, where each is.
+    fn path(&self, path: &[Item]) -> Vec<ast::PathItem> {
+        path.iter()
+            .map(|item| match item {
+                Item::Column(index) => self.item(*index),
+                Item::Key(key) => ast::PathItem {
+                    key: self.key(key),
+                    location: self.interval(Span {
+                        start: key.table,
+                        stop: key.close,
+                    }),
+                },
+            })
+            .collect()
+    }
+
+    /// The column at `index` as a path's item.
+    fn item(&self, index: usize) -> ast::PathItem {
+        ast::PathItem {
+            key: HopKey::column(&names::split_column(self.text(index))),
+            location: self.interval(Span {
+                start: index,
+                stop: index,
+            }),
+        }
+    }
+
+    /// `t.(a, b)`, its columns as written.
+    fn key(&self, key: &parser::Key) -> HopKey {
+        let table = self.text(key.table).strip_suffix(".(").unwrap_or("");
+        HopKey {
+            table: names::read_name(table).0,
+            columns: key
+                .parts
+                .iter()
+                .map(|&part| names::read_name(self.text(part)).0)
+                .collect(),
+        }
+    }
+
+    /// The key `FOR EACH` or `FOR` names, its columns as written.
+    fn entity_key(&self, entity: &Entity) -> HopKey {
+        let column = match entity {
+            Entity::Tuple { key, .. } => return self.key(key),
+            Entity::Group { parts, .. } => parts[0].1,
+            Entity::Column(column) => *column,
+            Entity::Filtered(filtered) => filtered.column,
+            Entity::List { column, .. } | Entity::FilteredList { column, .. } => *column,
+        };
+        HopKey::column(&names::split_column(self.text(column)))
     }
 
     /// The entity, and the entity IDs when the query names some.
     fn entity(&self, entity: &Entity) -> Visited<(NodeRef, Option<NodeRef>)> {
         match entity {
             Entity::Tuple {
-                table,
-                parts,
+                key,
                 condition,
                 span,
             } => {
-                let table = names::read_name(self.text(*table).strip_suffix(".(").unwrap_or("")).0;
-                let first = names::read_name(self.text(parts[0])).0;
-                let location = self.interval(*span);
-                let node = ast::column(crate::schema::ColumnKey::new(&table, &first), location)?;
+                let written = self.key(key);
+                let node = ast::column(
+                    crate::schema::ColumnKey::new(&written.table, &written.columns[0]),
+                    Vec::new(),
+                    self.interval(Span {
+                        start: key.table,
+                        stop: key.close,
+                    }),
+                )?;
                 Ok((
                     match condition {
-                        Some(test) => ast::filter(node, self.condition(test)?, location)?,
+                        Some(test) => {
+                            ast::filter(node, self.condition(test)?, self.interval(*span))?
+                        }
                         None => node,
                     },
                     None,
                 ))
             }
-            Entity::Column(c) => Ok((self.column(*c)?, None)),
+            Entity::Group {
+                parts,
+                condition,
+                span,
+            } => {
+                let (items, column, _) = &parts[0];
+                let node = self.column(items, *column)?;
+                Ok((
+                    match condition {
+                        Some(test) => {
+                            ast::filter(node, self.condition(test)?, self.interval(*span))?
+                        }
+                        None => node,
+                    },
+                    None,
+                ))
+            }
+            Entity::Column(c) => Ok((self.column(&[], *c)?, None)),
             Entity::Filtered(f) => Ok((self.filtered(f)?, None)),
             Entity::List {
                 column,
@@ -318,7 +427,7 @@ impl Visitor<'_> {
                 constant,
                 span,
             } => {
-                let entity_col = self.column(*column)?;
+                let entity_col = self.column(&[], *column)?;
                 let op = self.entity_op(*op)?;
                 let ids = self.constant(constant)?;
                 let location = self.interval(*span);
@@ -332,7 +441,7 @@ impl Visitor<'_> {
                 condition,
                 span,
             } => {
-                let entity_col = self.column(*column)?;
+                let entity_col = self.column(&[], *column)?;
                 let op = self.entity_op(*op)?;
                 let ids = self.constant(constant)?;
                 let condition = self.condition(condition)?;
@@ -360,7 +469,7 @@ impl Visitor<'_> {
     }
 
     fn filtered(&self, filtered: &Filtered) -> Visited<NodeRef> {
-        let column = self.column(filtered.column)?;
+        let column = self.column(&[], filtered.column)?;
         let condition = self.condition(&filtered.condition)?;
         let location = self.interval(filtered.span);
         Ok(ast::filter(column, condition, location)?)
@@ -405,7 +514,7 @@ impl Visitor<'_> {
                 let value = self.constant(constant)?;
                 let target = match lhs {
                     CondLhs::Aggr(a) => self.aggregation(a)?,
-                    CondLhs::Column(c) => self.column(*c)?,
+                    CondLhs::Column(path, c) => self.column(path, *c)?,
                 };
                 let op = match rel_op.as_str() {
                     "IS" => "=".to_string(),
@@ -421,12 +530,18 @@ impl Visitor<'_> {
         let kind = AggregationType::parse(&self.text(aggr.aggr).to_uppercase())
             .unwrap_or(AggregationType::Count);
         let target = match &aggr.target {
-            AggrTarget::Column(c) => self.column(*c)?,
+            AggrTarget::Column(c) => self.column(&[], *c)?,
             AggrTarget::Filtered(f) => self.filtered(f)?,
         };
+        let path = self.path(&aggr.path);
+        let on = aggr.on.as_ref().map_or_else(Vec::new, |(path, date)| {
+            let mut items = self.path(path);
+            items.push(self.item(*date));
+            items
+        });
         let location = self.interval(aggr.span);
         let Some((start, end, unit)) = aggr.window else {
-            return Ok(ast::aggregation(target, kind, None, location)?);
+            return Ok(ast::aggregation(target, kind, None, path, on, location)?);
         };
         let start = if self.tokens[start].kind == Kind::Int {
             Some(self.int(start)?)
@@ -438,7 +553,14 @@ impl Visitor<'_> {
             TimeUnit::parse(&self.text(u).to_lowercase()).unwrap_or(TimeUnit::Days)
         });
         let range = DateOffsetRange::new(start.as_ref(), &end, unit).map_err(ParseError::syntax)?;
-        Ok(ast::aggregation(target, kind, Some(range), location)?)
+        Ok(ast::aggregation(
+            target,
+            kind,
+            Some(range),
+            path,
+            on,
+            location,
+        )?)
     }
 
     fn constant(&self, constant: &Const) -> Visited<NodeRef> {

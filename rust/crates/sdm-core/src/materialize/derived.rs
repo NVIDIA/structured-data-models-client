@@ -28,32 +28,28 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Field, Schema, TimeUnit};
 use sdm_contract::data::{
     Bound, CompareOp, DataRequest, DerivedTimeColumn, DerivedTimeStep, Filter, FilterKind,
-    MATCHES_COLUMN, TableKey, TimeReading,
+    MATCHES_COLUMN, OptionalRequest, Relation, TableKey, TimeReading,
 };
 use sdm_contract::ops::SourceDescription;
 use sdm_contract::types::{ColumnType, Unit};
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_engine::graph::{Graph, Table};
 use sdm_engine::time::Instant;
-use sdm_schema::derive::Derived;
+use sdm_schema::derive::{Derived, Step};
 
 use super::{Times, named, one_batch};
-use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, Reply, internal};
+use crate::run::{ArrowData, Ask, Asker, Budget, FetchResult, PageMode, Reply, internal};
 
+/// The refusal of a time read through links whose parent key `parent.key`
+/// holds `repeats` repeated values, the path named as a query writes it
+/// ([`written_route`]).
 fn unique_parent(path: &Derived, parent: &str, key: &str, repeats: u64) -> Result<(), CoreError> {
     if repeats == 0 {
         return Ok(());
     }
-    let spelling = path
-        .steps
-        .iter()
-        .map(|s| s.link.as_str())
-        .chain(std::iter::once(path.read.as_str()))
-        .collect::<Vec<_>>()
-        .join(".");
+    let route = written_route(&path.table, &path.steps, &path.read);
     let reason = format!(
-        "Linked time '{}.{spelling}' requires unique parent key '{parent}.{key}': {repeats} repeated values",
-        path.table
+        "Linked time '{route}' requires unique parent key '{parent}.{key}': {repeats} repeated values"
     );
     Err(CoreError::new(Sentence::SchemaRefinement, &reason)
         .with_field("reason", Detail::text(&reason)))
@@ -268,8 +264,7 @@ pub(crate) struct DerivedTime {
     /// Each table up the path, and the columns its step reads: its key and
     /// the next link, or the time.
     up: Vec<(Table, Vec<String>)>,
-    /// Only the parent values demanded by the most recent page of each step.
-    /// Missing keys are cached too; unrelated parent rows are never retained.
+    /// Only demanded parent values, including missing keys.
     parents: Mutex<ParentCache>,
     /// The table's own column the time is read from: its first link, or
     /// the column itself.
@@ -283,14 +278,49 @@ type ParentValues = BTreeMap<Vec<u8>, Option<ArrayRef>>;
 #[derive(Default)]
 struct ParentCache {
     groups: BTreeMap<ParentGroup, ParentValues>,
+    spare: BTreeMap<ParentGroup, ParentValues>,
+    spare_bytes: u64,
 }
 
 impl ParentCache {
+    fn clear_spare(&mut self) -> bool {
+        self.spare.clear();
+        std::mem::take(&mut self.spare_bytes) != 0
+    }
+
+    // Reuse already requested keys across small pages without reading ahead.
+    fn select(
+        &mut self,
+        group: &ParentGroup,
+        needed: &BTreeMap<Vec<u8>, usize>,
+        allowance: u64,
+    ) -> Result<ParentValues, CoreError> {
+        if self.spare_bytes > allowance {
+            self.clear_spare();
+        }
+        let current = self.groups.entry(group.clone()).or_default();
+        let spare = self.spare.entry(group.clone()).or_default();
+        for key in needed.keys() {
+            if let Some(value) = spare.remove(key) {
+                self.spare_bytes -= parent_value_bytes(key, value.as_ref())?;
+                current.insert(key.clone(), value);
+            }
+        }
+        for (key, value) in current.extract_if(.., |key, _| !needed.contains_key(key)) {
+            let size = parent_value_bytes(&key, value.as_ref())?;
+            if size <= allowance.saturating_sub(self.spare_bytes) {
+                self.spare_bytes += size;
+                spare.insert(key, value);
+            }
+        }
+        Ok(current.clone())
+    }
+
     fn bytes(&self) -> Result<u64, CoreError> {
         self.groups
             .values()
             .flat_map(|values| values.iter())
-            .try_fold(0u64, |bytes, (key, value)| {
+            .try_fold(self.spare_bytes, |bytes, (key, value)| {
                 Ok(bytes.saturating_add(parent_value_bytes(key, value.as_ref())?))
             })
     }
@@ -326,6 +356,37 @@ impl DerivedTime {
     /// The table's own column the time is read from.
     pub(crate) fn raw(&self) -> &str {
         &self.raw
+    }
+
+    pub(crate) fn page_mode(&self, asker: &Asker) -> Result<PageMode, CoreError> {
+        // A narrow child ID can lead to an arbitrarily wide key or date.
+        // Keep source page boundaries when the lookup width is unknown.
+        let width =
+            |table: &Table, name: &str| table.column(name)?.received.to_arrow().primitive_width();
+        if self.up.is_empty() || width(&self.table, &self.raw).is_none() {
+            return Ok(PageMode::Single);
+        }
+        let mut widest = 0;
+        for (table, columns) in &self.up {
+            let mut bytes = 0;
+            for name in columns {
+                let Some(size) = width(table, name) else {
+                    return Ok(PageMode::Single);
+                };
+                bytes += size as u64 + 1;
+            }
+            widest = widest.max(bytes);
+        }
+        // A fallback lookup may scan every parent row, even with a key filter.
+        let caps = asker.capabilities()?;
+        let parent_scan_bytes = if caps.optional.contains(&OptionalRequest::Lookup) {
+            0
+        } else {
+            let rows = caps.fallback.as_ref().map_or(u64::MAX, |f| f.max_rows);
+            // Match the two copies and per-row workspace in the lookup budget.
+            rows.saturating_mul(2 * widest + 64)
+        };
+        Ok(PageMode::Lookup { parent_scan_bytes })
     }
 
     fn text_source(&self) -> bool {
@@ -454,9 +515,18 @@ impl DerivedTime {
                 .find(|(table, _)| table.name == step.parent)
                 .map(|(table, _)| table)
                 .ok_or_else(|| internal("a time path's table was not planned"))?;
-            values = self
-                .parent_values(asker, parent, &step.parent_column, next, &values)
-                .await?;
+            // Optional cached values must never make a page fail its byte limit.
+            let lookup = || self.parent_values(asker, parent, &step.parent_column, next, &values);
+            values = match lookup().await {
+                Err(error)
+                    if error.sentence == Sentence::FallbackLimit
+                        && error.fields.get("limit") == Some(&Detail::text("max_bytes"))
+                        && lock(&self.parents).clear_spare() =>
+                {
+                    lookup().await?
+                }
+                result => result?,
+            };
         }
         Ok(values)
     }
@@ -479,16 +549,30 @@ impl DerivedTime {
             past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
             past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
         };
-        let mut scan = asker.fetch_within(request.clone(), budget(0))?;
+        let raw = asker.fetch_within(request.clone(), budget(0))?;
+        let mut scan = self.page_mode(asker)?.pages(raw);
         let mut rows = 0u64;
         let mut context = sdm_engine::time::text::ColumnContext::default();
-        while let Some(reply) = scan.next_page(budget(rows)).await {
+        loop {
+            let mut allowance = budget(rows);
+            let Some(reply) = scan.read(&mut allowance).await else {
+                break;
+            };
+            let buffered = limits.max_bytes - allowance.bytes;
             let data = crate::describe::data(reply, request.name())?;
-            for batch in data.batches {
+            let batches = if data.batches.len() > 1 && !self.derived.steps.is_empty() {
+                vec![one_batch(&data)?]
+            } else {
+                data.batches
+            };
+            for batch in batches {
                 rows = rows.saturating_add(batch.num_rows() as u64);
                 let retained = crate::memory::batch_bytes(&batch)?.saturating_mul(2);
                 let values = self
-                    .raw_values(&asker.with_retained_memory(retained), &batch)
+                    .raw_values(
+                        &asker.with_retained_memory(retained.saturating_add(buffered)),
+                        &batch,
+                    )
                     .await?;
                 let text = values
                     .as_string_opt::<i32>()
@@ -506,7 +590,7 @@ impl DerivedTime {
                 Unread::Outside if context.listed() == 0 => Sentence::FrameTimeEmpty,
                 _ => Sentence::FrameTimeUnread,
             };
-            CoreError::new(sentence, "the frame time column cannot be read")
+            let error = CoreError::new(sentence, "the frame time column cannot be read")
                 .with_field(
                     "column",
                     Detail::text(
@@ -516,7 +600,16 @@ impl DerivedTime {
                             .unwrap_or(&self.derived.column),
                     ),
                 )
-                .with_field("rows", super::count(context.rows()))
+                .with_field("rows", super::count(context.rows()));
+            match sentence {
+                // Offsets mixed are refused in these words too, with no
+                // value outside the list to show.
+                Sentence::FrameTimeUnread => error.with_field(
+                    "example",
+                    Detail::text(context.outside().unwrap_or_default()),
+                ),
+                _ => error,
+            }
         })?;
         Ok(order)
     }
@@ -555,15 +648,12 @@ impl DerivedTime {
             }
         }
         let group = (parent.name.clone(), key.to_owned(), next.to_owned());
+        let max_bytes = asker.fallback_limits()?.max_bytes;
         let (mut found, cache_bytes) = {
             let mut cache = lock(&self.parents);
-            let cached = cache.groups.entry(group.clone()).or_default();
-            // Eviction follows the demanded keys, rather than an invented
-            // cache-size threshold. Repeated pages still reuse their parents.
-            cached.retain(|key, _| needed.contains_key(key));
-            (cached.clone(), cache.bytes()?)
+            let found = cache.select(&group, &needed, PageMode::lookup_allowance(max_bytes))?;
+            (found, cache.bytes()?)
         };
-        let max_bytes = asker.fallback_limits()?.max_bytes;
         let over = || {
             crate::fallback::over(
                 &DataRequest::Scan {
@@ -816,7 +906,11 @@ pub(crate) fn operational(
     }
     let mut computed = Vec::new();
     for one in derived {
-        match in_source(&run, &one) {
+        match in_source(&run, &one).filter(|(time, _)| {
+            time.steps
+                .iter()
+                .all(|step| asker.required_key(&step.table).is_none())
+        }) {
             Some((time, received)) => {
                 let table = run
                     .tables
@@ -915,59 +1009,160 @@ fn whole(received: &ColumnType) -> bool {
     )
 }
 
-/// Warns, as a read computing the time does ([`Times::read`]), where whole
-/// numbers a source reads as a time of `graph`'s ([`operational`]) name no
-/// date, and are no time: how many such rows the table holding them has,
-/// of how many, and up to three of the numbers.
+/// The check of a column of whole numbers a source reads as dates written
+/// `YYYYMMDD` itself: the first number that names no date, by the core's
+/// reading of one ([`sdm_engine::time::yyyymmdd`]). A time the core derives
+/// is not checked here: the core refuses such a number on each row it reads.
+struct NumberCheck<'a> {
+    asker: &'a Asker,
+    /// The numbers' table, read with its date.
+    numbers: &'a Relation,
+    /// The column of numbers, and the date the source reads from it.
+    read: &'a str,
+    column: &'a str,
+}
+
+/// What a read the source filters itself answers the check.
+enum Filtered {
+    /// No row holds a number and no date.
+    NoRow,
+    /// This number names no date.
+    NoDate(String),
+    /// The row returned holds a date: the source returned a row its filters
+    /// do not hold for, so the read says nothing of the others.
+    Unsure,
+}
+
+impl NumberCheck<'_> {
+    /// The first number that names no date, as shown; none where none does
+    /// among the rows read. A source that declares the null test is asked
+    /// for one row; any other is scanned within its fallback limits.
+    async fn first_no_date(&self) -> Result<Option<String>, CoreError> {
+        let capabilities = self.asker.capabilities()?;
+        if !capabilities.derived_times || self.asker.derives(self.numbers) {
+            return Ok(None);
+        }
+        if capabilities.filters.contains(&FilterKind::IsNull) {
+            match self.filtered().await? {
+                Filtered::NoRow => return Ok(None),
+                Filtered::NoDate(example) => return Ok(Some(example)),
+                Filtered::Unsure => {}
+            }
+        }
+        if capabilities.fallback.is_none() {
+            return Ok(None);
+        }
+        self.scanned().await
+    }
+
+    /// One row holding a number and no date, asked of the source with its
+    /// null test and a limit of one.
+    async fn filtered(&self) -> Result<Filtered, CoreError> {
+        let read = one_batch(
+            &crate::describe::ask(
+                self.asker,
+                DataRequest::Scan {
+                    table: self.numbers.clone(),
+                    columns: vec![self.read.to_owned()],
+                    filters: vec![
+                        Filter::NotNull {
+                            column: self.read.to_owned(),
+                        },
+                        Filter::IsNull {
+                            column: self.column.to_owned(),
+                        },
+                    ],
+                    limit: Some(1),
+                },
+            )
+            .await?,
+        )?;
+        if read.num_rows() == 0 {
+            return Ok(Filtered::NoRow);
+        }
+        let Some(numbers) = read.column_by_name(self.read) else {
+            return Ok(Filtered::Unsure);
+        };
+        Ok(no_date(numbers)?.map_or(Filtered::Unsure, Filtered::NoDate))
+    }
+
+    /// The first number naming no date among the rows one scan of the
+    /// column reads, a page at a time, within the provider's fallback
+    /// limits: the scan stops at that number, or at the limits.
+    async fn scanned(&self) -> Result<Option<String>, CoreError> {
+        let limits = self.asker.fallback_limits()?;
+        let mut table = self.numbers.clone();
+        table.derived_time = None;
+        let request = DataRequest::Scan {
+            table,
+            columns: vec![self.read.to_owned()],
+            filters: vec![Filter::NotNull {
+                column: self.read.to_owned(),
+            }],
+            limit: Some(limits.max_rows),
+        };
+        let budget = |rows: u64| Budget {
+            rows: limits.max_rows.saturating_sub(rows),
+            bytes: limits.max_bytes,
+            copies: 1,
+            per_row: 0,
+            past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+            past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+        };
+        let mut scan = self.asker.fetch_within(request.clone(), budget(0))?;
+        let mut rows = 0u64;
+        while let Some(reply) = scan.next_page(budget(rows)).await {
+            let data = match crate::describe::data(reply, "scan") {
+                Ok(data) => data,
+                // Rows past the limits are not read.
+                Err(error) if error.sentence == Sentence::FallbackLimit => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for batch in data.batches {
+                rows = rows.saturating_add(batch.num_rows() as u64);
+                if let Some(numbers) = batch.column_by_name(self.read)
+                    && let Some(example) = no_date(numbers)?
+                {
+                    return Ok(Some(example));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The first of `numbers` that names no date, as shown, each read as
+/// [`Times::read`] reads a whole number: one past what an int64 holds
+/// names none.
+fn no_date(numbers: &ArrayRef) -> Result<Option<String>, CoreError> {
+    let wide = arrow_cast::cast(numbers, &arrow_schema::DataType::Int64)
+        .map_err(|_| internal("whole numbers could not be read as int64"))?;
+    let wide = wide
+        .as_primitive_opt::<arrow_array::types::Int64Type>()
+        .ok_or_else(|| internal("whole numbers did not read as int64"))?;
+    let Some(row) = (0..numbers.len()).find(|&row| {
+        numbers.is_valid(row)
+            && (wide.is_null(row) || sdm_engine::time::yyyymmdd(wide.value(row)).is_none())
+    }) else {
+        return Ok(None);
+    };
+    arrow_cast::display::array_value_to_string(numbers, row)
+        .map(Some)
+        .map_err(|_| internal("a whole number could not be shown"))
+}
+
+/// Refuses, as a read computing the time does ([`Times::read`]), where
+/// whole numbers a source reads as a time of `graph`'s ([`operational`])
+/// name no date, naming the column and the first such number; then warns
+/// of the rows a time read through links is missing for, counted, less
+/// those whose date is too far to hold, which `times` says apart
+/// ([`Times::warn_far`]).
 pub(crate) async fn warn_unread(
     asker: &Asker,
     graph: &Graph,
+    times: &Times,
     source: bool,
 ) -> Result<(), CoreError> {
-    if source {
-        for table in &graph.tables {
-            let Some(column) = table.time_column.as_ref() else {
-                continue;
-            };
-            let Some(path) =
-                sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))
-            else {
-                continue;
-            };
-            // Count the fact relation, never its date dimension: many facts
-            // may refer to one missing date, including through several hops.
-            let unread = super::row_count(
-                &crate::describe::ask(
-                    asker,
-                    DataRequest::CountRows {
-                        table: table.source.clone(),
-                        filters: vec![Filter::IsNull {
-                            column: column.clone(),
-                        }],
-                    },
-                )
-                .await?,
-            )?;
-            if unread > 0 {
-                let rows = super::row_count(
-                    &crate::describe::ask(
-                        asker,
-                        DataRequest::CountRows {
-                            table: table.source.clone(),
-                            filters: vec![Filter::NotNull {
-                                column: column.clone(),
-                            }],
-                        },
-                    )
-                    .await?,
-                )?;
-                let rows = rows
-                    .checked_add(unread)
-                    .ok_or_else(|| internal("linked time row counts exceed their population"))?;
-                warn_missing(asker, &table.name, &path, unread, rows);
-            }
-        }
-    }
     for table in &graph.tables {
         let Some(time) = table.source.derived_time.as_deref() else {
             continue;
@@ -975,103 +1170,181 @@ pub(crate) async fn warn_unread(
         if time.reading != TimeReading::Yyyymmdd {
             continue;
         }
-        let mut holder = time
+        let mut numbers = time
             .steps
             .last()
             .map_or_else(|| table.source.clone(), |step| step.table.clone());
-        holder.derived_time = None;
-        let mut numbers = holder.clone();
         numbers.derived_time = Some(Box::new(DerivedTimeColumn {
             column: time.column.clone(),
             steps: Vec::new(),
             read: time.read.clone(),
             reading: TimeReading::Yyyymmdd,
         }));
-        let unread_only = vec![
-            Filter::NotNull {
-                column: time.read.clone(),
-            },
-            Filter::IsNull {
-                column: time.column.clone(),
-            },
-        ];
+        let check = NumberCheck {
+            asker,
+            numbers: &numbers,
+            read: &time.read,
+            column: &time.column,
+        };
+        let Some(example) = check.first_no_date().await? else {
+            continue;
+        };
+        let column = if time.steps.is_empty() {
+            format!("{}.{}", table.name, time.read)
+        } else {
+            let path = sdm_contract::names::derived_time_written(&time.column)
+                .ok_or_else(|| internal("a linked time's column names no path"))?;
+            let (steps, read) = steps_up(graph, &table.name, &path)
+                .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+            written_route(&table.name, &steps, &read)
+        };
+        return Err(CoreError::new(
+            Sentence::TimeNumberNoDate,
+            "a whole number read as a date names no date",
+        )
+        .with_field("column", Detail::text(column))
+        .with_field("format", Detail::text("YYYYMMDD"))
+        .with_field("example", Detail::text(example)));
+    }
+    if !source {
+        return Ok(());
+    }
+    // The warning counts missing dates on the source, including discarded keys.
+    let asker = &asker.with_incomplete_keys();
+    for table in &graph.tables {
+        let Some(column) = table.time_column.as_ref() else {
+            continue;
+        };
+        let Some(path) =
+            sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))
+        else {
+            continue;
+        };
+        // A group's membership rows copy the date of the rows they count.
+        // That date is read, and its missing values counted, on those
+        // rows' own table.
+        if sdm_contract::names::is_core_table(&table.name) {
+            continue;
+        }
+        let (steps, read) = steps_up(graph, &table.name, &path)
+            .ok_or_else(|| internal("a linked time's path is not the graph's"))?;
+        let route = written_route(&table.name, &steps, &read);
+        // A time the run derives reads a date too far to hold as none, and
+        // records each such row it reads: one count reads each row once.
+        let far_before = times.far_read(&table.name, &route);
+        // Count the fact relation, never its date dimension: many facts
+        // may refer to one missing date, including through several hops.
         let unread = super::row_count(
             &crate::describe::ask(
                 asker,
                 DataRequest::CountRows {
-                    table: numbers.clone(),
-                    filters: unread_only.clone(),
+                    table: table.source.clone(),
+                    filters: vec![Filter::IsNull {
+                        column: column.clone(),
+                    }],
                 },
             )
             .await?,
         )?;
-        if unread == 0 {
-            continue;
+        let far = times.far_read(&table.name, &route) - far_before;
+        if unread > far {
+            let rows = super::row_count(
+                &crate::describe::ask(
+                    asker,
+                    DataRequest::CountRows {
+                        table: table.source.clone(),
+                        filters: vec![Filter::NotNull {
+                            column: column.clone(),
+                        }],
+                    },
+                )
+                .await?,
+            )?;
+            let rows = rows
+                .checked_add(unread)
+                .ok_or_else(|| internal("linked time row counts exceed their population"))?;
+            warn_missing(asker, &table.name, &route, unread - far, rows);
         }
-        let rows = super::row_count(
-            &crate::describe::ask(
-                asker,
-                DataRequest::CountRows {
-                    table: holder,
-                    filters: Vec::new(),
-                },
-            )
-            .await?,
-        )?;
-        let read = one_batch(
-            &crate::describe::ask(
-                asker,
-                DataRequest::Scan {
-                    table: numbers,
-                    columns: vec![time.read.clone()],
-                    filters: unread_only,
-                    limit: Some(3),
-                },
-            )
-            .await?,
-        )?;
-        let mut examples: Vec<Scalar> = Vec::new();
-        if read.num_columns() > 0 {
-            for row in 0..read.num_rows() {
-                let example = Scalar::Utf8(
-                    arrow_cast::display::array_value_to_string(read.column(0), row)
-                        .map_err(|_| internal("a whole number could not be shown"))?,
-                );
-                if !examples.contains(&example) {
-                    examples.push(example);
-                }
-            }
-        }
-        let count = |n: u64| Detail::Scalar(Scalar::UInt64(n));
-        asker.warn(CoreWarning {
-            fields: [
-                ("table".to_owned(), Detail::text(&table.name)),
-                ("column".to_owned(), Detail::text(&time.column)),
-                ("unread".to_owned(), count(unread)),
-                ("rows".to_owned(), count(rows)),
-                ("examples".to_owned(), Detail::List(examples)),
-            ]
-            .into(),
-            ..CoreWarning::new(
-                Sentence::TimeValuesUnread,
-                "a time column's values were read as no time and dropped",
-            )
-        });
     }
     Ok(())
 }
 
-pub(super) fn warn_missing(asker: &Asker, table: &str, path: &str, unread: u64, rows: u64) {
+/// Each table of `graph` whose time is read through links, and that path
+/// as a query writes it ([`written_route`]).
+pub(super) fn routes(graph: &Graph) -> BTreeMap<String, String> {
+    graph
+        .tables
+        .iter()
+        .filter_map(|table| {
+            let column = table.time_column.as_ref()?;
+            let path =
+                sdm_contract::names::derived_time_written(column).filter(|p| p.contains('.'))?;
+            let (steps, read) = steps_up(graph, &table.name, &path)?;
+            Some((
+                table.name.clone(),
+                written_route(&table.name, &steps, &read),
+            ))
+        })
+        .collect()
+}
+
+/// The steps up `graph`'s links that `path` (`oid.placed`) names from
+/// `table`, and the column read at their end.
+fn steps_up(graph: &Graph, table: &str, path: &str) -> Option<(Vec<Step>, String)> {
+    let mut at = table;
+    let mut rest = path;
+    let mut steps = Vec::new();
+    while graph.table(at)?.column(rest).is_none() {
+        let (edge, after) = graph.edges.iter().find_map(|edge| {
+            let [link] = edge.child_columns.as_slice() else {
+                return None;
+            };
+            let after = rest.strip_prefix(link.as_str())?.strip_prefix('.')?;
+            (edge.child == at && edge.parent_columns.len() == 1).then_some((edge, after))
+        })?;
+        steps.push(Step {
+            link: edge.child_columns[0].clone(),
+            parent: edge.parent.clone(),
+            parent_column: edge.parent_columns[0].clone(),
+        });
+        at = &edge.parent;
+        rest = after;
+    }
+    Some((steps, rest.to_owned()))
+}
+
+/// A time `table` reads through links, as a query writes its path:
+/// `items.oid -> orders.oid -> orders.placed`.
+pub(super) fn written_route(table: &str, steps: &[Step], read: &str) -> String {
+    let mut at = table;
+    let mut parts = Vec::with_capacity(2 * steps.len() + 1);
+    for step in steps {
+        parts.push(format!("{at}.{}", step.link));
+        parts.push(format!("{}.{}", step.parent, step.parent_column));
+        at = &step.parent;
+    }
+    parts.push(format!("{at}.{read}"));
+    parts.join(" -> ")
+}
+
+/// Warns that `unread` of `rows` rows of `table` have no time through
+/// `route` ([`written_route`]).
+pub(super) fn warn_missing(asker: &Asker, table: &str, route: &str, unread: u64, rows: u64) {
     if unread == 0 {
         return;
     }
+    // The sentence writes `{table}.{column}`: the route after the table.
+    let after = route
+        .strip_prefix(table)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(route);
     asker.warn(
         CoreWarning::new(
             Sentence::LinkedTimeValuesMissing,
             "linked times missing from source facts",
         )
         .with_field("table", Detail::text(table))
-        .with_field("column", Detail::text(path))
+        .with_field("column", Detail::text(after))
         .with_field("unread", Detail::Scalar(Scalar::UInt64(unread)))
         .with_field("rows", Detail::Scalar(Scalar::UInt64(rows))),
     );
@@ -1121,14 +1394,10 @@ pub(crate) fn register(
             Arc::new(DerivedTime {
                 derived: one.clone(),
                 table: table.clone(),
-                times: times.reading((!one.steps.is_empty()).then(|| {
-                    format!(
-                        "{}.{}",
-                        one.table,
-                        sdm_contract::names::derived_time_written(&one.column)
-                            .unwrap_or_else(|| one.column.clone())
-                    )
-                })),
+                times: times.reading(
+                    (!one.steps.is_empty())
+                        .then(|| written_route(&one.table, &one.steps, &one.read)),
+                ),
                 up,
                 parents: Mutex::new(ParentCache::default()),
                 raw,
@@ -1236,31 +1505,39 @@ pub(crate) fn scan(
     let raw = asker.fetch_within(raw_request, budget.clone())?;
     let accepted = Arc::new(Mutex::new(0u64));
     let page_asker = asker.clone();
-    Ok(asker.map_pages(raw, budget, move |data, page_budget| {
-        let asker =
-            page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
-        let time = Arc::clone(&time);
-        let kept = kept.clone();
-        let columns = columns.clone();
-        let accepted = Arc::clone(&accepted);
-        let replay = Arc::clone(&replay);
-        Box::pin(async move {
-            match scan_page(
-                &asker,
-                &time,
-                data,
-                &kept,
-                &columns,
-                (limit, &accepted),
-                &replay,
-            )
-            .await
-            {
-                Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
-                Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
-            }
-        })
-    }))
+    // A selective scan can stop as soon as its requested rows are found.
+    let mode = if limit.is_some_and(|n| n <= budget.rows) {
+        PageMode::Single
+    } else {
+        time.page_mode(&asker)?
+    };
+    Ok(
+        asker.map_pages(raw, budget, mode, move |data, page_budget| {
+            let asker =
+                page_asker.with_retained_memory(limits.max_bytes.saturating_sub(page_budget.bytes));
+            let time = Arc::clone(&time);
+            let kept = kept.clone();
+            let columns = columns.clone();
+            let accepted = Arc::clone(&accepted);
+            let replay = Arc::clone(&replay);
+            Box::pin(async move {
+                match scan_page(
+                    &asker,
+                    &time,
+                    data,
+                    &kept,
+                    &columns,
+                    (limit, &accepted),
+                    &replay,
+                )
+                .await
+                {
+                    Ok((data, done)) => (Reply::Fetch(FetchResult::Data(data)), done),
+                    Err(error) => (Reply::Fetch(FetchResult::Refused(error)), true),
+                }
+            })
+        }),
+    )
 }
 
 struct TextScan {
@@ -1519,6 +1796,8 @@ mod parent_cache_tests {
                     columns: vec![column("day"), column("clock")],
                     primary_key: None,
                     time_column: Some("clock".into()),
+                    later_time_columns: Vec::new(),
+                    unique_columns: Vec::new(),
                     end_time_column: None,
                 };
                 let rows = RecordBatch::try_from_iter([(
@@ -1618,6 +1897,8 @@ mod parent_cache_tests {
                     .collect(),
                 primary_key: Some("id".into()),
                 time_column: None,
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
             };
             asker.hold(

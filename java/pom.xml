@@ -128,6 +128,10 @@
   </dependencyManagement>
 
   <dependencies>
+    <!-- Stream request inspection with the Jackson version already used by Arrow. -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-core</artifactId>
+    </dependency>
     <!-- Streaming file decompression and S3 input; no subprocess or whole-object heap copy. -->
     <dependency>
       <groupId>org.apache.commons</groupId><artifactId>commons-compress</artifactId><version>1.28.0</version>
@@ -451,6 +455,18 @@
                   <!-- Removed: the core always refused it, as client 1.0 and Python refuse a None key; a table
                        with no key is still described without one. -->
                   <exclude>com.nvidia.sdm.FromSourceOptions$Builder#noPrimaryKey(java.lang.String)</exclude>
+                  <!-- Removed: the core refuses via; a query writes the path its aggregation follows, joined by ->. -->
+                  <exclude>com.nvidia.sdm.PredictiveQuery#via(java.util.List)</exclude>
+                  <!-- Removed with via(List): its getter. -->
+                  <exclude>com.nvidia.sdm.PredictiveQuery#via()</exclude>
+                  <!-- Removed: the core refuses window_on; ON after a window names the date it counts by. -->
+                  <exclude>com.nvidia.sdm.PredictiveQuery#windowOn(java.lang.String)</exclude>
+                  <!-- Removed with windowOn(String): its getter. -->
+                  <exclude>com.nvidia.sdm.PredictiveQuery#windowOn()</exclude>
+                  <!-- Removed: the core has no unique-link edit; withUniqueColumns declares the column a link points at. -->
+                  <exclude>com.nvidia.sdm.Schema#withUniqueRelationship(com.nvidia.sdm.Relationship)</exclude>
+                  <!-- Removed with it: the mode that let unmatched source rows through. -->
+                  <exclude>com.nvidia.sdm.Schema#withUniqueRelationship(com.nvidia.sdm.Relationship,boolean)</exclude>
                 </excludes>
               </parameter>
             </configuration>

@@ -799,6 +799,7 @@ fn materialize(
         facts,
         zones,
     )?;
+    let validation = validation.for_engine(&schema);
     for warning in validation.warnings {
         asker.warn(warning);
     }

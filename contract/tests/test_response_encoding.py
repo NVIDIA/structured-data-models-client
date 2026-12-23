@@ -134,4 +134,8 @@ def test_response_encoding_preserves_values_or_refuses_malformed_bytes(
     assert got['values']['prediction'] == [prediction, prediction]
     assert all(type(v) is type(prediction) for v in got['values']['prediction'])
     assert got['request_id'] == ('x\ufffdy' if form in REPLACED else 'r1')
-    assert got['metadata'] == ({'note': 'a\ufffdb'} if form in REPLACED else {})
+    # The result states its query (ruling 4), beside the endpoint's own
+    # metadata, which is kept as it was read.
+    said = dict(got['metadata'])
+    assert said.pop('query')['entity'] == 'users.user_id'
+    assert said == ({'note': 'a\ufffdb'} if form in REPLACED else {})

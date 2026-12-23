@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 import pandas as pd
@@ -25,9 +24,9 @@ def extract(
     size: int,
     anchor_time: Any,
     random_seed: int | None,
-    max_iterations: int,
-    via: Sequence[str] = (),
-    window_on: str | None = None,
+    max_iterations: int = 10,
+    *,
+    accuracy_coverage: Any = None,
 ) -> pd.DataFrame:
     for name, value, minimum in (
         ('size', size, 0),
@@ -47,7 +46,7 @@ def extract(
             'random_seed must be an integer or None', code='INVALID_REQUEST'
         )
     call = {
-        'query': codec.question(query, via, window_on),
+        'query': codec.question(query),
         'size': size,
         'max_iterations': max_iterations,
         'anchor_time': _anchor(anchor_time),
@@ -56,6 +55,8 @@ def extract(
         'seed': codec.seed(random_seed),
         'unseeded': random_seed is None,
     }
+    if accuracy_coverage is not None:
+        call['accuracy_coverage'] = accuracy_coverage
     schema = materializer.schema
     if schema.source is None:
         with materializer._core_frame_lock:

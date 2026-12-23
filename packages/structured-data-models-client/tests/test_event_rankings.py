@@ -60,10 +60,11 @@ def test_ranking_does_not_treat_list_cells_as_scalar_candidates(
 
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize(
-    ('column', 'condition', 'candidates'),
+    ('path', 'column', 'condition', 'candidates'),
     [
-        ('Sales.Channel', '', ['store', 'web', 'missing', 'store']),
+        ('', 'Sales.Channel', '', ['store', 'web', 'missing', 'store']),
         (
+            'Sales.CustomerKey -> Sales.ProductKey -> Products.ProductKey -> ',
             'Products.CategoryKey',
             ' WHERE Sales.Channel="web"',
             [1, '01', 'missing', '01'],
@@ -71,8 +72,18 @@ def test_ranking_does_not_treat_list_cells_as_scalar_candidates(
     ],
 )
 def test_ranking_questions_use_the_matching_purchase(
-    source, column, condition, candidates, tmp_path
+    source, path, column, condition, candidates, tmp_path
 ):
+    """Each candidate's part counts the purchases along the written path
+    that match it, filtered on the purchase, inside its window.
+
+    Assumptions:
+    - A category is reached from a customer through Sales, written as the
+      path; a channel is a column of Sales itself.
+    - Products have no date: along the path, the window counts by the
+      purchase's (`ON Sales.PurchasedAt`).
+    """
+    dated = ' ON Sales.PurchasedAt' if path else ''
     data = shop()
     sales = data['Sales'].merge(data['Products'], on='ProductKey', how='left')
     in_window = sales[
@@ -83,8 +94,8 @@ def test_ranking_questions_use_the_matching_purchase(
         in_window = in_window[in_window.Channel == 'web']
     with described(source, data, tmp_path) as schema:
         query = PredictiveQuery(
-            f'PREDICT LIST_DISTINCT({column}{condition}, 0, 30, days) '
-            'RANK TOP 3 FOR EACH Customers.CustomerKey',
+            f'PREDICT LIST_DISTINCT({path}{column}{condition}, 0, 30, '
+            f'days{dated}) RANK TOP 3 FOR EACH Customers.CustomerKey',
             schema,
         )
         request = query.materialize(
@@ -97,7 +108,7 @@ def test_ranking_questions_use_the_matching_purchase(
     distinct = list(dict.fromkeys(candidates))
     assert len(request.parts) == len(distinct)
     for candidate, part in zip(distinct, request.parts, strict=True):
-        assert f'COUNT({column.split(".")[0]}.* WHERE' in part.query
+        assert f'COUNT({path}{column.split(".")[0]}.* WHERE' in part.query
         assert f'{column} = "{candidate}"' in part.query
         ctx = frame(part.payloads[0]['context']['instance_table'])
         positive = set(
@@ -168,23 +179,35 @@ def competing_events():
 
 
 def test_ranking_distinguishes_two_purchase_paths():
+    """Sales and Returns both join customers to products: with no path the
+    ranking is refused; each written path ranks along its own events.
+
+    Assumptions:
+    - Every return names product 303, outside the ranked category.
+    - Products have no date: each window counts by its event's date.
+    """
     data, definition = competing_events()
     schema = Schema.from_data(data, **definition)
-    text = 'PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days) RANK TOP 2 FOR EACH Customers.CustomerKey'
+    text = (
+        'PREDICT LIST_DISTINCT(Products.CategoryKey, 0, 30, days '
+        'ON Sales.PurchasedAt) RANK TOP 2 FOR EACH Customers.CustomerKey'
+    )
     options = dict(
         indices=[1, 2],
         candidates=['01'],
         context_anchor_time=ANCHOR,
         anchor_time=PREDICT_AT,
     )
-    with pytest.raises(StructuredDataError, match='via'):
-        PredictiveQuery(text, schema).materialize(**options)
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(text, schema).labels(10, anchor_time=ANCHOR)
+    assert caught.value.details['reason'] == 'PQL_JOIN_MISSING_FOREIGN_KEY'
     for table in ('Sales', 'Returns'):
-        (part,) = (
-            PredictiveQuery(text, schema, via=[f'{table}.ProductKey'])
-            .materialize(**options)
-            .parts
-        )
+        written = text.replace(
+            'Products.CategoryKey',
+            f'{table}.CustomerKey -> {table}.ProductKey -> '
+            'Products.ProductKey -> Products.CategoryKey',
+        ).replace('ON Sales.', f'ON {table}.')
+        (part,) = PredictiveQuery(written, schema).materialize(**options).parts
         assert frame(
             part.payloads[0]['context']['instance_table']
         ).TARGET.any() == (table == 'Sales')
@@ -194,12 +217,21 @@ def test_ranking_distinguishes_two_purchase_paths():
 def test_filtered_ranking_uses_both_links_of_the_selected_event(
     source, tmp_path
 ):
+    """A ranking written through Sales, filtered on Sales, labels each
+    customer by its web purchases in the ranked category.
+
+    Assumptions:
+    - Returns also join customers to products; the path writes Sales.
+    - Products have no date: the window counts by the purchase's.
+    """
     from test_linked_dates import described as event_schema
 
     data, definition = competing_events()
     query = (
-        'PREDICT LIST_DISTINCT(Products.CategoryKey WHERE Sales.Channel="web", 0, 30, days) '
-        'RANK TOP 1 FOR EACH Customers.CustomerKey'
+        'PREDICT LIST_DISTINCT(Sales.CustomerKey -> Sales.ProductKey -> '
+        'Products.ProductKey -> Products.CategoryKey WHERE Sales.Channel="web", '
+        '0, 30, days ON Sales.PurchasedAt) RANK TOP 1 FOR EACH '
+        'Customers.CustomerKey'
     )
     sales = data['Sales'].merge(data['Products'], on='ProductKey')
     positive = set(
@@ -219,24 +251,11 @@ def test_filtered_ranking_uses_both_links_of_the_selected_event(
         num_context_samples=24,
     )
     with event_schema(source, data, definition, tmp_path) as schema:
-        (part,) = (
-            PredictiveQuery(
-                query, schema, via=['Sales.ProductKey', 'Sales.CustomerKey']
-            )
-            .materialize(**options)
-            .parts
-        )
+        (part,) = PredictiveQuery(query, schema).materialize(**options).parts
         ctx = frame(part.payloads[0]['context']['instance_table'])
         assert dict(zip(ctx.__kumo_entity_ref_0, ctx.TARGET, strict=True)) == {
             i: i in positive for i in range(24)
         }
-        with pytest.raises(
-            StructuredDataError, match='no single route'
-        ) as error:
-            PredictiveQuery(
-                query, schema, via=['Sales.ProductKey', 'Returns.CustomerKey']
-            ).materialize(**options)
-        assert error.value.code == 'INVALID_REQUEST'
 
 
 def test_ranking_items_reads_their_orders_clock():
@@ -251,9 +270,11 @@ def test_ranking_items_reads_their_orders_clock():
     )
     (part,) = (
         PredictiveQuery(
-            'PREDICT LIST_DISTINCT(products.category, 0, 30, days) RANK TOP 1 FOR EACH customers.customer_id',
+            'PREDICT LIST_DISTINCT(orders.customer_id -> orders.order_id -> '
+            'order_items.order_id -> order_items.product_id -> '
+            'products.product_id -> products.category, 0, 30, days '
+            'ON orders.order_date) RANK TOP 1 FOR EACH customers.customer_id',
             schema,
-            window_on='orders',
         )
         .materialize(indices=[1], candidates=['c1'])
         .parts
@@ -399,3 +420,62 @@ def test_every_candidate_at_the_limit_is_scored_once_despite_small_samples(
     answer = predict_parts(request, [[0.5]] * 200)
     assert answer.items[0].prediction == candidates[:25]
     assert answer.unscored_candidates == ()
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_calendar_routes_keep_sales_and_returns_separate(source, tmp_path):
+    from linked_dates import described as opened
+
+    data, definition = competing_events()
+    dates = pd.date_range(ANCHOR - pd.Timedelta(days=120), periods=241)
+    data['Dates'] = pd.DataFrame(
+        {'DateKey': range(len(dates)), 'DateStamp': dates}
+    )
+    definition['primary_keys']['Dates'] = 'DateKey'
+    definition['time_columns']['Dates'] = 'DateStamp'
+    data['Returns'] = (
+        data['Returns'].loc[data['Returns'].CustomerKey < 12].copy()
+    )
+    sales = data['Sales']
+    expected = (
+        sales.loc[
+            (sales.CustomerKey < 12)
+            & (sales.PurchasedAt > ANCHOR)
+            & (sales.PurchasedAt <= ANCHOR + pd.Timedelta(days=30))
+        ]
+        .groupby('CustomerKey')
+        .ProductKey.nunique()
+        .to_dict()
+    )
+    for name in ('Sales', 'Returns'):
+        events = data[name]
+        events['DateKey'] = (events.pop('PurchasedAt') - dates[0]).dt.days
+        definition['time_columns'][name] = None
+        definition['relationships'].append(
+            Relationship(name, 'DateKey', 'Dates', 'DateKey')
+        )
+    sales['ShipDateKey'] = sales.DateKey + 1
+    definition['relationships'].append(
+        Relationship('Sales', 'ShipDateKey', 'Dates', 'DateKey')
+    )
+    text = (
+        'PREDICT COUNT(Sales.CustomerKey -> Sales.ProductKey -> Products.ProductKey -> '
+        'Products.*, 0, 30, days ON Sales.DateKey -> Dates.DateKey -> Dates.DateStamp) '
+        'FOR EACH Customers.CustomerKey WHERE COUNT(Returns.CustomerKey -> '
+        'Returns.ProductKey -> Products.ProductKey -> Products.*, -30, 0, days ON Dates.DateStamp) > 0'
+    )
+    with opened(source, data, definition, tmp_path) as schema:
+        query = PredictiveQuery(text, schema)
+        assert query.validate().valid
+        labels = query.labels(100, anchor_time=ANCHOR)
+        assert labels.set_index('ENTITY').TARGET.to_dict() == expected
+        request = query.materialize(
+            indices=[1], anchor_time=PREDICT_AT, context_anchor_time=ANCHOR
+        )
+        assert request.payloads
+        conflicting = text.replace('Returns.', 'Sales.').replace(
+            'days ON Dates.DateStamp',
+            'days ON Sales.ShipDateKey -> Dates.DateKey -> Dates.DateStamp',
+        )
+        refusal = PredictiveQuery(conflicting, schema).validate()
+        assert not refusal.valid and 'one date path' in refusal.errors[0]

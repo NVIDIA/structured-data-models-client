@@ -82,9 +82,11 @@
  "links": [
   [
    "facts",
-   "p1_id",
-   "p1",
-   "p1_id"
+   {
+    "p1_id": "p1_id",
+    "part": "part"
+   },
+   "p1"
   ]
  ],
  "name": "d1_up_composite_int_entity-composite_time-timestamp-count-float-numerical-nulls-0..30-where-entity-postgres-s0",

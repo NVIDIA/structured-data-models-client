@@ -8,8 +8,7 @@
 //! several columns and each link between such keys folded into one column
 //! (`composite-keys.md`).
 
-use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph, SchemaValueTable};
-use sdm_contract::names::{self, folded_key};
+use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, HeldSchema, SourceDescription, Stype};
 use sdm_contract::{CoreError, Detail, Sentence};
 
@@ -64,6 +63,8 @@ pub fn from_held(held: &HeldSchema) -> Result<SchemaGraph, CoreError> {
                 .collect(),
             key: table.primary_key.clone(),
             time_column: table.time_column.clone(),
+            later_time_columns: table.later_time_columns.clone(),
+            unique_columns: table.unique_columns.clone(),
             end_time_column: table.end_time_column.clone(),
         })
         .collect();
@@ -120,6 +121,8 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
                     .collect(),
                 key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             })
             .collect(),
@@ -137,11 +140,9 @@ pub fn from_description(description: &SourceDescription) -> Result<SchemaGraph, 
     }))
 }
 
-/// `graph` with its hidden columns and its tables of values made, as a
-/// graph is described: the folded column of each key and link of several
-/// columns ([`hidden_columns`]), and the tables of values its links to a
-/// column that is not its table's key make, over the graph folded
-/// ([`value_tables`]). Every graph is built through it.
+/// `graph` with its hidden columns made, as a graph is described: the
+/// folded column of each key and link of several columns
+/// ([`hidden_columns`]). Every graph is built through it.
 pub fn with_hidden(mut graph: SchemaGraph) -> SchemaGraph {
     let alone = |table: &str, key: &[String]| {
         let [one] = key else { return false };
@@ -167,118 +168,7 @@ pub fn with_hidden(mut graph: SchemaGraph) -> SchemaGraph {
             )
         }),
     );
-    graph.value_tables = value_tables(&folded(&graph));
     graph
-}
-
-/// The tables of values `graph`, folded, defines: for each link both of
-/// whose ends hold values rather than the key of their table (each a
-/// column of its table that is not its key), one table of the referenced
-/// column's values, linked to both ends; a later link to the same column
-/// adds its other end before the referenced column (`per-value-entities.md`,
-/// issue 5).
-fn value_tables(graph: &SchemaGraph) -> Vec<SchemaValueTable> {
-    let holds_values = |end: &ColumnRef| {
-        graph.table(&end.table).is_some_and(|t| {
-            t.single_key() != Some(end.column.as_str()) && t.column(&end.column).is_some()
-        })
-    };
-    let mut tables: Vec<SchemaValueTable> = Vec::new();
-    for link in &graph.links {
-        let Some((child, parent)) = link.single() else {
-            continue;
-        };
-        let ends = [
-            ColumnRef {
-                table: link.child.clone(),
-                column: child.to_owned(),
-            },
-            ColumnRef {
-                table: link.parent.clone(),
-                column: parent.to_owned(),
-            },
-        ];
-        if !ends.iter().all(holds_values) {
-            continue;
-        }
-        let name = names::value_table(&link.parent, parent);
-        match tables.iter_mut().find(|t| t.name == name) {
-            Some(table) => {
-                for end in ends {
-                    if !table.columns.contains(&end) {
-                        let at = table.columns.len() - 1;
-                        table.columns.insert(at, end);
-                    }
-                }
-            }
-            None => tables.push(SchemaValueTable {
-                name,
-                key: parent.to_owned(),
-                columns: ends.to_vec(),
-            }),
-        }
-    }
-    tables
-}
-
-/// `graph` as a query is resolved against it: each key of several columns
-/// keyed by the one column it is folded into ([`folded_key`]), and each
-/// link between such keys a link between the folded columns at its two
-/// ends, where it stands; each of the graph's hidden columns
-/// ([`SchemaGraph::folds`]) added last to its table. A graph with neither
-/// is as it is.
-pub fn folded(graph: &SchemaGraph) -> SchemaGraph {
-    // A key, or a link's end, is folded where the graph holds its fold:
-    // every key of several columns, and a key of one date or timestamp
-    // column (`date-keys.md`).
-    let folded_at = |table: &str, columns: &[String]| {
-        graph
-            .folds
-            .iter()
-            .any(|f| f.table == table && f.parts.as_slice() == columns)
-    };
-    if graph.folds.is_empty() {
-        return graph.clone();
-    }
-    let mut out = graph.clone();
-    for fold in &graph.folds {
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == fold.table)
-            && table.column(&fold.column).is_none()
-        {
-            table.columns.push(GraphColumn {
-                name: fold.column.clone(),
-                dtype: Dtype::String,
-                stype: Stype::Id,
-            });
-        }
-    }
-    for table in &mut out.tables {
-        if !table.key.is_empty() && folded_at(&table.name, &table.key) {
-            table.key = vec![folded_key(&table.key)];
-        }
-    }
-    for at in 0..graph.links.len() {
-        let link = &graph.links[at];
-        if !(folded_at(&link.child, &link.child_columns)
-            && folded_at(&link.parent, &link.parent_columns))
-        {
-            continue;
-        }
-        let source = folded_key(&link.child_columns);
-        let target = folded_key(&link.parent_columns);
-        if let Some(table) = out.tables.iter_mut().find(|t| t.name == link.parent)
-            && table.key.is_empty()
-        {
-            table.key = vec![target.clone()];
-        }
-        out.links[at] = GraphLink {
-            child: link.child.clone(),
-            child_columns: vec![source],
-            parent: link.parent.clone(),
-            parent_columns: vec![target],
-        };
-    }
-    out
 }
 
 /// A link of one column, `[foreign key, referenced key]`.
@@ -336,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_keeps_its_direction_and_a_composite_link_folds_in_place() {
+    fn a_link_keeps_its_direction_and_a_composite_link_its_pairs() {
         let graph = from_held(&held(serde_json::json!({
             "tables": [
                 {"name": "offers", "source": {"source": ["offers"]}, "columns": [
@@ -358,56 +248,6 @@ mod tests {
         assert_eq!(graph.links.len(), 2);
         assert_eq!(graph.links[1].child, "lines");
         assert_eq!(graph.links[1].parent_columns, graph.tables[0].key);
-        let folded = folded(&graph);
-        let name = folded_key(&["a".into(), "b".into()]);
-        assert_eq!(folded.tables[0].key, std::slice::from_ref(&name));
-        assert!(folded.tables[1].column(&name).is_some());
-        assert_eq!(
-            folded.links[1].single(),
-            Some((name.as_str(), name.as_str()))
-        );
-        assert_eq!(folded.links[0], graph.links[0]);
-    }
-
-    #[test]
-    fn a_link_to_a_column_that_is_not_a_key_makes_one_table_of_its_values() {
-        let graph = from_held(&held(serde_json::json!({
-            "tables": [
-                {"name": "cities", "source": {"source": ["cities"]}, "columns": [
-                    {"name": "id", "dtype": "int64", "stype": "ID", "stype_before_key": null},
-                    {"name": "name", "dtype": "string", "stype": "categorical", "stype_before_key": null}],
-                 "primary_key": ["id"], "time_column": null},
-                {"name": "people", "source": {"source": ["people"]}, "columns": [
-                    {"name": "id", "dtype": "int64", "stype": "ID", "stype_before_key": null},
-                    {"name": "home", "dtype": "string", "stype": "categorical", "stype_before_key": null},
-                    {"name": "work", "dtype": "string", "stype": "categorical", "stype_before_key": null},
-                    {"name": "city", "dtype": "int64", "stype": "ID", "stype_before_key": null}],
-                 "primary_key": ["id"], "time_column": null}],
-            "links": [
-                [{"table": "people", "column": "home"}, {"table": "cities", "column": "name"}],
-                [{"table": "people", "column": "city"}, {"table": "cities", "column": "id"}],
-                [{"table": "people", "column": "work"}, {"table": "cities", "column": "name"}]],
-        })))
-        .unwrap();
-        let at = |table: &str, column: &str| ColumnRef {
-            table: table.into(),
-            column: column.into(),
-        };
-        // The link to the key makes none; the two links to `name` make one,
-        // the later child before the referenced column.
-        assert_eq!(
-            graph.value_tables,
-            [SchemaValueTable {
-                name: names::value_table("cities", "name"),
-                key: "name".into(),
-                columns: vec![
-                    at("people", "home"),
-                    at("people", "work"),
-                    at("cities", "name")
-                ],
-            }]
-        );
-        assert!(graph.folds.is_empty());
     }
 
     #[test]
@@ -430,7 +270,7 @@ mod tests {
                     {"table": "offers", "column": "a"}, {"table": "offers", "column": "b"}]]},
         })))
         .unwrap();
-        let name = folded_key(&["a".into(), "b".into()]);
+        let name = sdm_contract::names::folded_key(&["a".into(), "b".into()]);
         let fold = |table: &str| sdm_contract::graph::FoldedKey {
             table: table.into(),
             column: name.clone(),

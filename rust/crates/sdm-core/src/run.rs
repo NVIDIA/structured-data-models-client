@@ -29,8 +29,8 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    AttachmentId, DataRequest, ExpectedSchema, FetchPlan, KeyData, ProviderCapabilities,
-    ProviderError, Relation, RelationColumn,
+    AttachmentId, DataRequest, ExpectedSchema, FetchPlan, Filter, FilterKind, KeyData,
+    NeighborLimit, ProviderCapabilities, ProviderError, Relation, RelationColumn,
 };
 use sdm_contract::ops::{OperationResult, SAMPLER_STATE_VERSION, SamplerMemo, SamplerState};
 use sdm_contract::run::{Endpoint, FetchStep, ModelCall, ReplyId};
@@ -199,6 +199,39 @@ struct Shared {
     repeated_keys: BTreeMap<(Relation, Vec<String>), ArrowData>,
     schema_keys: BTreeMap<Relation, Vec<String>>,
     counted_keys: BTreeMap<(Relation, Vec<String>), crate::fallback::KeySummary>,
+    /// The links whose unlinked rows the run has counted, by the names its
+    /// report gives them ([`Asker::first_count`]).
+    counted_links: BTreeSet<(String, String)>,
+    /// The tables whose key repeats and the row kept of each key read
+    /// ([`Asker::keep_first`]).
+    repeated: BTreeMap<Relation, crate::kept::Repeated>,
+    /// Primary keys with missing parts, or whose completeness is unknown.
+    required_keys: BTreeMap<Relation, crate::kept::RequiredKey>,
+    /// The tables whose time column may hold no date in some rows, by
+    /// their relation ([`Asker::drop_undated`]).
+    undated: BTreeMap<Relation, crate::kept::Undated>,
+}
+
+/// The relation the run's tables with no date are held by: `relation` as
+/// the description names it, not as the source's catalog located it.
+fn undated_key(relation: &Relation) -> Relation {
+    if !relation.found {
+        return relation.clone();
+    }
+    Relation {
+        columns: Vec::new(),
+        found: false,
+        ..relation.clone()
+    }
+}
+
+/// A derived date or a masked link does not change the table's primary key.
+fn key_relation(relation: &Relation) -> Relation {
+    Relation {
+        derived_time: None,
+        mask: None,
+        ..undated_key(relation)
+    }
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -218,6 +251,15 @@ pub struct Asker {
     /// Clone-local so a recursive read cannot spend its parent's allowance
     /// again, and dropping it restores the parent's unchanged allowance.
     retained_memory: u64,
+    /// Whether this scope reads every row of a table whose key repeats, as
+    /// the source holds them, not one a key ([`crate::kept`]): a count of
+    /// the table's rows ([`Asker::say_dropped`]). Clone-local.
+    whole: bool,
+    /// Whether this scope reads rows with no date as any row
+    /// ([`Asker::with_undated`]). Clone-local.
+    with_undated: bool,
+    /// Missing links and dates are reported on the original source rows.
+    with_incomplete_keys: bool,
 }
 
 impl crate::Zones for Asker {
@@ -319,13 +361,19 @@ impl Asker {
         let shared = lock(&self.shared);
         let catalog = matches!(request, DataRequest::Describe { .. });
         for relation in request.relations_mut() {
-            Self::guard_one(&shared, relation, catalog);
-            // A grouped relation's sides are tables of the source.
-            for side in relation.nested_mut() {
-                Self::guard_one(&shared, side, catalog);
-            }
+            Self::guard_all(&shared, relation, catalog);
         }
         request
+    }
+
+    /// [`Asker::guard_one`] for `relation` and every relation read inside
+    /// it, at any depth: a grouped relation's sides, and the tables a
+    /// membership relation or a derived time reads.
+    fn guard_all(shared: &Shared, relation: &mut Relation, catalog: bool) {
+        Self::guard_one(shared, relation, catalog);
+        for nested in relation.nested_mut() {
+            Self::guard_all(shared, nested, catalog);
+        }
     }
 
     /// `relation` read where the run pinned it, and as the columns the
@@ -399,6 +447,128 @@ impl Asker {
 
     fn fetch_budgeted(
         &self,
+        mut request: DataRequest,
+        budget: Option<Box<Budget>>,
+    ) -> Result<Ask, CoreError> {
+        if Self::bound_as_held(&mut request) {
+            return self.fallback(&request);
+        }
+        let count_all =
+            matches!(&request, DataRequest::CountRows { filters, .. } if filters.is_empty());
+        if !self.whole
+            && let DataRequest::CountRows { table, filters }
+            | DataRequest::SampleEntities { table, filters, .. } = &mut request
+            && let Some(key) = self.required_key(table)
+        {
+            for column in key.parts {
+                let present = Filter::NotNull { column };
+                if !filters.contains(&present) {
+                    filters.push(present);
+                }
+            }
+        }
+        // A table whose key repeats is read with every column, each key
+        // given the row kept of it; one whose time column is empty in some
+        // rows is read with that column, those rows left out
+        // ([`crate::kept`]).
+        if let Some((read, relation, asked)) = crate::kept::Read::of(&request)
+            && !self.whole
+            && !self.holds(relation)
+        {
+            let kept = self.kept_columns(relation);
+            let key = self.required_key(relation);
+            let undated = (!self.with_undated)
+                .then(|| self.undated_column(relation, &request))
+                .flatten();
+            if kept.is_some() || undated.is_some() || key.is_some() {
+                let mut columns = kept.unwrap_or_default();
+                if let Some(key) = &key {
+                    columns.extend(key.parts.iter().cloned());
+                }
+                columns.extend(undated.clone());
+                let (relation, asked) = (relation.clone(), asked.to_vec());
+                let request = crate::kept::widened(request, &columns);
+                // Each seed's first rows, held to a number: a seed left fewer
+                // by a row dropped is read again for more.
+                if (undated.is_none() || key.is_some())
+                    && budget.is_none()
+                    && let Some(seeds) =
+                        crate::kept::Limited::seeds_named(&request).and_then(|id| self.attached(id))
+                    && let Some(limited) = crate::kept::Limited::new(&request, seeds)
+                {
+                    return Ok(self.kept_limited(limited, request, relation, asked));
+                }
+                let inner = self.fetch_read(request, budget.clone())?;
+                return Ok(self.kept_pages(inner, budget, read, relation, asked, undated));
+            }
+        }
+        // A count of every row of a table whose key repeats, which the
+        // provider answers itself, is of its rows kept: the source's count
+        // less the rows the schema counted as repeating a key. The
+        // in-memory fallback counts the rows its scans keep, a table whose
+        // time the run derives among them.
+        if let DataRequest::CountRows { table, .. } = &request
+            && count_all
+            && budget.is_none()
+            && !self.whole
+            && !self.holds(table)
+            && !self.derives(table)
+            && let Some(repeats) = self.repeats(table)
+            && self
+                .capabilities()?
+                .optional
+                .contains(&sdm_contract::data::OptionalRequest::CountRows)
+        {
+            let inner = self.fetch_read(request, None)?;
+            return Ok(Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(async move {
+                    match inner.await {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            match crate::kept::rows_kept(data, repeats) {
+                                Ok(data) => Reply::Fetch(FetchResult::Data(data)),
+                                Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+                            }
+                        }
+                        other => other,
+                    }
+                })),
+                budget: None,
+                raw: false,
+            });
+        }
+        self.fetch_read(request, budget)
+    }
+
+    /// Reads a served membership relation's neighbors
+    /// (`Relation::membership`) by the bounds the in-memory fallback applies
+    /// to a held one: a negative bound keeps no row. True for a bound that is
+    /// the caller's expression: the fallback refuses it, so it is never
+    /// written into a statement.
+    fn bound_as_held(request: &mut DataRequest) -> bool {
+        let DataRequest::Neighbors {
+            table,
+            per_seed: Some(bound),
+            ..
+        } = request
+        else {
+            return false;
+        };
+        if table.membership.is_none() {
+            return false;
+        }
+        match bound {
+            NeighborLimit::Expression { .. } => true,
+            NeighborLimit::Negative { .. } => {
+                *bound = NeighborLimit::Unsigned(0);
+                false
+            }
+            NeighborLimit::Unsigned(_) => false,
+        }
+    }
+
+    fn fetch_read(
+        &self,
         request: DataRequest,
         budget: Option<Box<Budget>>,
     ) -> Result<Ask, CoreError> {
@@ -421,12 +591,15 @@ impl Asker {
             };
             return Ok(match unfold {
                 None => inner,
-                Some(unfold) if budget.is_some() => {
-                    self.map_pages(inner, *budget.expect("matched a budget"), move |data, _| {
+                Some(unfold) if budget.is_some() => self.map_pages(
+                    inner,
+                    *budget.expect("matched a budget"),
+                    PageMode::Single,
+                    move |data, _| {
                         let reply = unfold.apply(Reply::Fetch(FetchResult::Data(data)));
                         Box::pin(async move { (reply, false) })
-                    })
-                }
+                    },
+                ),
                 Some(unfold) => Ask {
                     shared: Arc::clone(&self.shared),
                     state: AskState::Fallback(Box::pin(async move { unfold.apply(inner.await) })),
@@ -439,6 +612,620 @@ impl Asker {
             budget,
             ..self.fetch_unfolded(request)?
         })
+    }
+
+    /// Reads the table `relation` names, whose key repeats, keeping the
+    /// first row given of each key for the rest of the run
+    /// ([`crate::kept`]); a table already kept stays as it is.
+    pub(crate) fn keep_first(&self, relation: Relation, repeated: crate::kept::Repeated) {
+        lock(&self.shared)
+            .repeated
+            .entry(relation)
+            .or_insert(repeated);
+    }
+
+    /// Reads the table `relation` names, whose time column may hold no
+    /// date in some rows, without those rows for the rest of the run
+    /// ([`crate::kept::Undated`]); a table already so read, a forecast's
+    /// later step's, stays as it is.
+    pub(crate) fn drop_undated(&self, relation: Relation, undated: crate::kept::Undated) {
+        lock(&self.shared)
+            .undated
+            .entry(undated_key(&relation))
+            .or_insert(undated);
+    }
+
+    /// Leaves out of the later reads of the table `relation` names, as its
+    /// rows with no date are, its rows whose date is too far to hold, told
+    /// apart by `far`; a table whose rows with no date the run never leaves
+    /// out stays as it is.
+    pub(crate) fn leave_out_far(&self, relation: &Relation, far: crate::kept::FarDates) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
+            undated.far.get_or_insert(far);
+        }
+    }
+
+    /// How the rows of the table `relation` names whose date is too far to
+    /// hold are told apart, where the run leaves them out.
+    fn far_dates(&self, relation: &Relation) -> Option<crate::kept::FarDates> {
+        lock(&self.shared)
+            .undated
+            .get(&undated_key(relation))
+            .and_then(|undated| undated.far.clone())
+    }
+
+    /// Whether the run may leave rows of the table `relation` names out for
+    /// their date ([`crate::kept::drop_undated`]).
+    pub(crate) fn dates_rows_of(&self, relation: &Relation) -> bool {
+        lock(&self.shared)
+            .undated
+            .contains_key(&undated_key(relation))
+    }
+
+    /// Whether the run keeps one row a key of the table `relation` names.
+    pub(crate) fn keeps_first(&self, relation: &Relation) -> bool {
+        lock(&self.shared).repeated.contains_key(relation)
+    }
+
+    pub(crate) fn require_key(
+        &self,
+        relation: &Relation,
+        table: &str,
+        parts: &[String],
+        reported: bool,
+    ) {
+        lock(&self.shared).required_keys.insert(
+            key_relation(relation),
+            crate::kept::RequiredKey {
+                table: table.to_owned(),
+                parts: parts.to_vec(),
+                reported,
+            },
+        );
+    }
+
+    /// Once per table, even when a partial source repeats rows across reads.
+    pub(crate) fn report_key(&self, relation: &Relation) -> bool {
+        lock(&self.shared)
+            .required_keys
+            .get_mut(&key_relation(relation))
+            .is_some_and(|key| !mem::replace(&mut key.reported, true))
+    }
+
+    pub(crate) fn required_key(&self, relation: &Relation) -> Option<crate::kept::RequiredKey> {
+        if self.with_incomplete_keys {
+            return None;
+        }
+        let shared = lock(&self.shared);
+        if shared.required_keys.is_empty() {
+            return None;
+        }
+        shared.required_keys.get(&key_relation(relation)).cloned()
+    }
+
+    /// Whether the run leaves rows of the table `relation` names out of
+    /// every read: incomplete or repeated keys, the rows with no date its
+    /// schema counted, or rows whose date is too far to hold.
+    pub(crate) fn drops_rows(&self, relation: &Relation) -> bool {
+        let shared = lock(&self.shared);
+        shared.repeated.contains_key(relation)
+            || (!shared.required_keys.is_empty()
+                && shared.required_keys.contains_key(&key_relation(relation)))
+            || shared
+                .undated
+                .get(&undated_key(relation))
+                .is_some_and(|undated| {
+                    undated.rows.is_some_and(|rows| rows > 0) || undated.far.is_some()
+                })
+    }
+
+    /// Whether the source counts a column's rows with no value itself, in
+    /// one count it declares (`count_rows` with `is_null`): the one way the
+    /// run counts rows with no date, so a source is sent no request or
+    /// filter it did not declare, and at most one count a table.
+    pub(crate) fn counts_nulls(&self) -> Result<bool, CoreError> {
+        let can = self.capabilities()?;
+        Ok(can
+            .optional
+            .contains(&sdm_contract::data::OptionalRequest::CountRows)
+            && can.filters.contains(&FilterKind::IsNull))
+    }
+
+    /// The rows with no date of the table `relation` names. Where its schema
+    /// did not count them, they are counted once a run: none, and the table
+    /// is read as any other; some, and it is read as one whose schema
+    /// counted them.
+    pub(crate) async fn count_undated(
+        &self,
+        relation: &Relation,
+    ) -> Result<Option<u64>, CoreError> {
+        let column = match lock(&self.shared).undated.get(&undated_key(relation)) {
+            None => return Ok(Some(0)),
+            Some(undated) => match undated.rows {
+                Some(rows) => return Ok(Some(rows)),
+                None => undated.column.clone(),
+            },
+        };
+        let whole = self.whole();
+        let count = |filters: Vec<Filter>| {
+            let counted = DataRequest::CountRows {
+                table: relation.clone(),
+                filters,
+            };
+            let whole = whole.clone();
+            async move { crate::materialize::row_count(&crate::describe::ask(&whole, counted).await?) }
+        };
+        // A source that does not count them itself leaves them uncounted.
+        if !self.counts_nulls()? {
+            return Ok(None);
+        }
+        let rows = count(vec![Filter::IsNull { column }]).await?;
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
+            undated.rows = Some(rows);
+        }
+        Ok(Some(rows))
+    }
+
+    /// The column `request` leaves out the rows holding no value of, where
+    /// its table may hold rows with no date: every read of a table whose
+    /// schema counted them, and every read but a window by its time column,
+    /// which no such row enters, of one whose schema did not, or that holds
+    /// a date too far to hold, on every source. The reads of the run's
+    /// entities' own rows and of the report of a link's unlinked rows keep
+    /// them ([`Asker::with_undated`]).
+    fn undated_column(&self, relation: &Relation, request: &DataRequest) -> Option<String> {
+        let shared = lock(&self.shared);
+        let undated = shared.undated.get(&undated_key(relation))?;
+        let windowed = matches!(
+            request,
+            DataRequest::Neighbors { window: Some(window), .. } if window.column == undated.time
+        );
+        match undated.rows {
+            Some(0) if undated.far.is_none() => None,
+            Some(rows) if rows > 0 => Some(undated.column.clone()),
+            _ => (!windowed).then(|| undated.column.clone()),
+        }
+    }
+
+    /// Says, once a run, the rows with no date the run leaves out of the
+    /// table `relation` names, as frames say them: where its schema counted
+    /// them, at its first read, with the rows a repeated key drops where it
+    /// keeps one row a key; where not, once a read `met` one, counted then.
+    async fn say_undated(&self, relation: &Relation, met: bool) {
+        let (table, rows) = {
+            let mut shared = lock(&self.shared);
+            let kept = shared.repeated.contains_key(relation);
+            let Some(undated) = shared.undated.get_mut(&undated_key(relation)) else {
+                return;
+            };
+            if undated.said || (undated.rows.is_none() && !met) {
+                return;
+            }
+            undated.said = true;
+            // Read only for its dates too far to hold, which are said apart.
+            if undated.rows == Some(0) {
+                return;
+            }
+            let (table, rows) = (undated.table.clone(), undated.rows);
+            if kept && let Some(rows) = rows {
+                if let Some(repeated) = shared.repeated.get_mut(relation) {
+                    repeated.undated = rows;
+                }
+                return;
+            }
+            (table, rows)
+        };
+        // Said with counts the source makes itself, as it declares them;
+        // else said uncounted, where a read met such a row, and nothing is
+        // sent.
+        let counts = self.capabilities().is_ok_and(|can| {
+            can.optional
+                .contains(&sdm_contract::data::OptionalRequest::CountRows)
+        });
+        if !counts || (rows.is_none() && !self.counts_nulls().unwrap_or(false)) {
+            if rows.is_none() && met {
+                self.say_uncounted(relation, table);
+            }
+            return;
+        }
+        let whole = self.whole();
+        let count = |filters: Vec<Filter>| {
+            let whole = whole.clone();
+            let relation = relation.clone();
+            async move {
+                let counted = DataRequest::CountRows {
+                    table: relation,
+                    filters,
+                };
+                match whole.fetch(counted) {
+                    Ok(ask) => match ask.await {
+                        Reply::Fetch(FetchResult::Data(data)) => {
+                            crate::materialize::row_count(&data).ok()
+                        }
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        };
+        let Some(total) = count(Vec::new()).await else {
+            return;
+        };
+        let undated = match rows {
+            Some(rows) => rows,
+            None => {
+                let column = lock(&self.shared)
+                    .undated
+                    .get(&undated_key(relation))
+                    .map(|undated| undated.column.clone());
+                let Some(column) = column else {
+                    return;
+                };
+                match count(vec![Filter::NotNull { column }]).await {
+                    Some(dated) => total.saturating_sub(dated),
+                    None => return,
+                }
+            }
+        };
+        self.say_dropped_rows(table, total, 0, undated);
+    }
+
+    /// This asker reading every row a source gives, the rows the run
+    /// leaves out too: for a count of them, or a read of one stored value.
+    pub(crate) fn whole(&self) -> Asker {
+        Asker {
+            whole: true,
+            ..self.clone()
+        }
+    }
+
+    /// Marks the table `relation` names as the run's entities': its rows
+    /// with no date are never said dropped, as an entity's own such row is
+    /// still scored ([`Asker::with_undated`]); other reads of it still
+    /// leave them out.
+    pub(crate) fn scores_entities_of(&self, relation: &Relation) {
+        if let Some(undated) = lock(&self.shared).undated.get_mut(&undated_key(relation)) {
+            undated.said = true;
+        }
+    }
+
+    /// This asker reading rows with no date as any row, as before such rows
+    /// were left out of other reads ([`crate::kept::Undated`]): the run's
+    /// entities' own rows, an entity whose own date is empty still scored,
+    /// drawn or looked up; and the reads of the report of a link's unlinked
+    /// rows, which counts them as frames do.
+    pub(crate) fn with_undated(&self) -> Asker {
+        Asker {
+            with_undated: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn with_incomplete_keys(&self) -> Asker {
+        Asker {
+            with_incomplete_keys: true,
+            ..self.clone()
+        }
+    }
+
+    fn kept_columns(&self, relation: &Relation) -> Option<Vec<String>> {
+        lock(&self.shared)
+            .repeated
+            .get(relation)
+            .map(|repeated| repeated.columns.clone())
+    }
+
+    /// The rows the schema counted as repeating a key of the table
+    /// `relation` names, where the run keeps one row a key of it.
+    fn repeats(&self, relation: &Relation) -> Option<u64> {
+        lock(&self.shared)
+            .repeated
+            .get(relation)
+            .map(|repeated| repeated.repeats)
+    }
+
+    /// The Arrow data the body attached as `id`, left attached.
+    fn attached(&self, id: AttachmentId) -> Option<ArrowData> {
+        match lock(&self.shared).attachments.get(&id) {
+            Some(Attachment::Arrow(data)) => Some(data.clone()),
+            _ => None,
+        }
+    }
+
+    /// `request`, a read of each seed's first rows of a table whose key
+    /// repeats held to a number ([`crate::kept::Limited`]): the rows kept
+    /// of each seed, a seed left short read again.
+    fn kept_limited(
+        &self,
+        limited: crate::kept::Limited,
+        request: DataRequest,
+        relation: Relation,
+        asked: Vec<String>,
+    ) -> Ask {
+        let asker = self.clone();
+        Ask {
+            shared: Arc::clone(&self.shared),
+            state: AskState::Fallback(Box::pin(async move {
+                asker
+                    .limited(limited, request, &relation, &asked)
+                    .await
+                    .unwrap_or_else(|reply| reply)
+            })),
+            budget: None,
+            raw: false,
+        }
+    }
+
+    /// The answer of [`Asker::kept_limited`]; any reply but data is the
+    /// error.
+    async fn limited(
+        &self,
+        mut limited: crate::kept::Limited,
+        request: DataRequest,
+        relation: &Relation,
+        asked: &[String],
+    ) -> Result<Reply, Reply> {
+        let refused = |error: CoreError| Reply::Fetch(FetchResult::Refused(error));
+        let undated = (!self.with_undated)
+            .then(|| self.undated_column(relation, &request))
+            .flatten();
+        let raw = self.read_data(request).await?;
+        let kept = self
+            .kept_data(relation, raw.clone(), asked, undated.as_ref())
+            .await?;
+        let received = Arc::clone(&kept.received);
+        limited.take(&raw, kept.clone()).map_err(refused)?;
+        let Some(mut retry) = limited.again().map_err(refused)? else {
+            return Ok(Reply::Fetch(FetchResult::Data(kept)));
+        };
+        loop {
+            let (seeds, original) = retry;
+            let id = self.attach(Attachment::Arrow(seeds)).map_err(refused)?;
+            let mut raw = self.read_data(limited.request(id)).await?;
+            crate::kept::Limited::restore(&mut raw, &original).map_err(refused)?;
+            let kept = self
+                .kept_data(relation, raw.clone(), asked, undated.as_ref())
+                .await?;
+            limited.take(&raw, kept).map_err(refused)?;
+            match limited.again().map_err(refused)? {
+                Some(next) => retry = next,
+                None => break,
+            }
+        }
+        limited
+            .data(received)
+            .map(|data| Reply::Fetch(FetchResult::Data(data)))
+            .map_err(refused)
+    }
+
+    /// The data `request` reads as the source answers it; any other reply
+    /// is the error.
+    async fn read_data(&self, request: DataRequest) -> Result<ArrowData, Reply> {
+        match self.fetch_read(request, None) {
+            Ok(ask) => match ask.await {
+                Reply::Fetch(FetchResult::Data(data)) => Ok(data),
+                other => Err(other),
+            },
+            Err(error) => Err(Reply::Fetch(FetchResult::Refused(error))),
+        }
+    }
+
+    /// `raw`, a `neighbors` read of the table `relation` names, kept to its
+    /// rows kept ([`Asker::kept_reply`]); any other reply is the error.
+    async fn kept_data(
+        &self,
+        relation: &Relation,
+        raw: ArrowData,
+        asked: &[String],
+        undated: Option<&String>,
+    ) -> Result<ArrowData, Reply> {
+        let seen = Mutex::new(BTreeSet::new());
+        match self
+            .kept_page(
+                crate::kept::Read::Neighbors,
+                relation,
+                raw,
+                asked,
+                &seen,
+                undated,
+            )
+            .await
+        {
+            Reply::Fetch(FetchResult::Data(data)) => Ok(data),
+            other => Err(other),
+        }
+    }
+
+    /// `inner`, a read of a table whose key repeats, each page kept to the
+    /// rows kept ([`crate::kept::Repeated::keep`]), or of one whose time
+    /// column `undated` holds no date in some rows, without those rows; with
+    /// only the columns `asked` of the table.
+    fn kept_pages(
+        &self,
+        inner: Ask,
+        budget: Option<Box<Budget>>,
+        read: crate::kept::Read,
+        relation: Relation,
+        asked: Vec<String>,
+        undated: Option<String>,
+    ) -> Ask {
+        let seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let asker = self.clone();
+        let keep = move |data: ArrowData| -> Pin<Box<dyn Future<Output = Reply> + Send>> {
+            let (asker, relation, asked, seen, undated) = (
+                asker.clone(),
+                relation.clone(),
+                asked.clone(),
+                Arc::clone(&seen),
+                undated.clone(),
+            );
+            Box::pin(async move {
+                asker
+                    .kept_page(read, &relation, data, &asked, &seen, undated.as_ref())
+                    .await
+            })
+        };
+        match budget {
+            Some(budget) => self.map_pages(inner, *budget, PageMode::Single, move |data, _| {
+                let kept = keep(data);
+                Box::pin(async move { (kept.await, false) })
+            }),
+            None => Ask {
+                shared: Arc::clone(&self.shared),
+                state: AskState::Fallback(Box::pin(async move {
+                    match inner.await {
+                        Reply::Fetch(FetchResult::Data(data)) => keep(data).await,
+                        other => other,
+                    }
+                })),
+                budget: None,
+                raw: false,
+            },
+        }
+    }
+
+    /// A repeated key keeps its first row even if the date check then drops it.
+    async fn kept_page(
+        &self,
+        read: crate::kept::Read,
+        relation: &Relation,
+        data: ArrowData,
+        asked: &[String],
+        seen: &Mutex<BTreeSet<(i64, Vec<u8>)>>,
+        undated: Option<&String>,
+    ) -> Reply {
+        let Some(column) = undated else {
+            return self.kept_reply(read, relation, data, asked, seen).await;
+        };
+        self.say_undated(relation, false).await;
+        let mut keep = asked.to_vec();
+        keep.extend((!asked.contains(column)).then(|| column.clone()));
+        let reply = self.kept_reply(read, relation, data, &keep, seen).await;
+        let Reply::Fetch(FetchResult::Data(data)) = reply else {
+            return reply;
+        };
+        match crate::kept::dated(data, column, asked, self.far_dates(relation).as_ref()) {
+            Ok((data, left)) => {
+                if left > 0 {
+                    self.say_undated(relation, true).await;
+                }
+                Reply::Fetch(FetchResult::Data(data))
+            }
+            Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+        }
+    }
+
+    /// `data` kept to the rows kept of the table `relation` names; the
+    /// first time the run reads that table, its dropped rows said.
+    async fn kept_reply(
+        &self,
+        read: crate::kept::Read,
+        relation: &Relation,
+        data: ArrowData,
+        asked: &[String],
+        seen: &Mutex<BTreeSet<(i64, Vec<u8>)>>,
+    ) -> Reply {
+        let data = if let Some(key) = self.required_key(relation) {
+            let columns = self.kept_columns(relation);
+            match key.complete(data, columns.as_deref().unwrap_or(asked)) {
+                Ok((data, dropped)) => {
+                    if dropped && self.report_key(relation) {
+                        self.warn(CoreWarning::new(Sentence::FrameRowsDropped, "incomplete primary key")
+                            .with_field("summary", Detail::text(format!(
+                                "{}: rows missing part of the primary key ({}) were dropped",
+                                key.table, key.parts.join(", ")
+                            ))));
+                    }
+                    data
+                }
+                Err(error) => return Reply::Fetch(FetchResult::Refused(error)),
+            }
+        } else {
+            data
+        };
+        let kept = {
+            let mut shared = lock(&self.shared);
+            let Some(repeated) = shared.repeated.get_mut(relation) else {
+                return Reply::Fetch(FetchResult::Data(data));
+            };
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            repeated.keep(read, data, asked, &mut seen).map(|data| {
+                let first = !mem::replace(&mut repeated.said, true);
+                (
+                    data,
+                    first.then(|| (repeated.table.clone(), repeated.repeats, repeated.undated)),
+                )
+            })
+        };
+        match kept {
+            Ok((data, first)) => {
+                if let Some((table, repeats, undated)) = first {
+                    self.say_dropped(relation, table, repeats, undated).await;
+                }
+                Reply::Fetch(FetchResult::Data(data))
+            }
+            Err(error) => Reply::Fetch(FetchResult::Refused(error)),
+        }
+    }
+
+    /// The warning frames give of a table's dropped rows, for the table
+    /// `relation` names: `repeats` rows of its rows, which one count of the
+    /// source gives, drop as repeating a key, and `undated` as holding no
+    /// date. Unsaid where the count fails. The count reads every row, the
+    /// in-memory fallback's scans too.
+    async fn say_dropped(&self, relation: &Relation, table: String, repeats: u64, undated: u64) {
+        let counted = DataRequest::CountRows {
+            table: relation.clone(),
+            filters: Vec::new(),
+        };
+        let rows = match self.whole().fetch(counted) {
+            Ok(ask) => match ask.await {
+                Reply::Fetch(FetchResult::Data(data)) => crate::materialize::row_count(&data).ok(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(rows) = rows {
+            self.say_dropped_rows(table, rows, repeats, undated);
+        }
+    }
+
+    /// The warning that the rows with no date of the table `relation` names,
+    /// `table`, were left out and not counted, the source counting no such
+    /// rows itself.
+    fn say_uncounted(&self, relation: &Relation, table: String) {
+        let column = lock(&self.shared)
+            .undated
+            .get(&undated_key(relation))
+            .map(|undated| undated.column.clone())
+            .unwrap_or_default();
+        self.warn(
+            CoreWarning::new(
+                Sentence::UndatedRowsUncounted,
+                "rows with no date left out, not counted",
+            )
+            .with_field("table", Detail::text(table))
+            .with_field("column", Detail::text(column)),
+        );
+    }
+
+    /// The warning frames give of a table's dropped rows: of its `rows`
+    /// rows, `repeats` repeat a key and `undated` hold no date.
+    fn say_dropped_rows(&self, table: String, rows: u64, repeats: u64, undated: u64) {
+        let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        let dropped = sdm_engine::frames::DroppedRows {
+            table,
+            input: size(rows),
+            null_keys: 0,
+            duplicate_keys: size(repeats),
+            null_times: size(undated),
+        };
+        if let Some(summary) = sdm_engine::frames::DroppedRows::summary(&[dropped]) {
+            self.warn(
+                CoreWarning::new(Sentence::FrameRowsDropped, "source rows dropped")
+                    .with_field("summary", Detail::text(summary)),
+            );
+        }
     }
 
     /// Reads the table `relation` names with the hidden time column `time`
@@ -488,6 +1275,18 @@ impl Asker {
                 .relations()
                 .iter()
                 .any(|(_, relation)| shared.derived.contains_key(*relation))
+        {
+            return Ok(None);
+        }
+        // A count of a link's empty rows, which keeps the rows with no date
+        // (the report's), is the source's: no filter names the time the run
+        // derives, and the in-memory fallback would read every row it counts.
+        if self.with_undated
+            && let DataRequest::CountRows { table, filters } = request
+            && let Some(time) = shared.derived.get(table)
+            && filters
+                .iter()
+                .all(|f| matches!(f, Filter::IsNull { column } if column != time.column()))
         {
             return Ok(None);
         }
@@ -636,8 +1435,21 @@ impl Asker {
         folds.is_some_and(|folds| relations.any(|relation| folds.folds(relation)))
     }
 
+    /// Whether `column` of `relation` is a hidden column of a folded key.
+    pub(crate) fn folds_column(&self, relation: &Relation, column: &str) -> bool {
+        let folds = lock(&self.shared).folds.clone();
+        folds.is_some_and(|folds| folds.folds_column(relation, column))
+    }
+
     pub(crate) fn holds(&self, relation: &Relation) -> bool {
-        lock(&self.shared).held.contains_key(relation)
+        self.held_rows(relation).is_some()
+    }
+
+    pub(crate) fn held_rows(&self, relation: &Relation) -> Option<usize> {
+        lock(&self.shared)
+            .held
+            .get(relation)
+            .map(RecordBatch::num_rows)
     }
 
     /// The answer to `request` from the relations the run holds, where it
@@ -753,7 +1565,13 @@ impl Asker {
             .flat_map(|data| &data.batches)
             .fold(0u64, |bytes, batch| {
                 bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
-            });
+            })
+            .saturating_add(
+                shared
+                    .repeated
+                    .values()
+                    .fold(0u64, |bytes, kept| bytes.saturating_add(kept.bytes())),
+            );
         drop(shared);
         limits.max_bytes = limits.max_bytes.saturating_sub(cached);
         if self.retained_memory != 0 {
@@ -781,6 +1599,7 @@ impl Asker {
         &self,
         inner: Ask,
         budget: Budget,
+        mode: PageMode,
         map: impl Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>>
         + Send
         + Sync
@@ -789,7 +1608,7 @@ impl Asker {
         Ask {
             shared: Arc::clone(&self.shared),
             state: AskState::Mapped(Box::new(Mapped {
-                input: Some(Box::new(inner)),
+                input: Some(Box::new(mode.pages(inner))),
                 map: Arc::new(map),
                 active: None,
                 pages: None,
@@ -1085,6 +1904,15 @@ impl Asker {
         }
     }
 
+    /// Whether the rows `source` leaves unlinked from `target` are yet to
+    /// be counted in this run, marking them counted: a call made of parts,
+    /// such as a forecast's steps, counts them once.
+    pub fn first_count(&self, source: &str, target: &str) -> bool {
+        lock(&self.shared)
+            .counted_links
+            .insert((source.to_owned(), target.to_owned()))
+    }
+
     /// Keeps `memo` as what the run leaves the host, in place of any kept
     /// before: what a `materialize` run has read of its source, which the
     /// host takes once the run ends, done or failed.
@@ -1173,30 +2001,38 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    /// The error of the limit `data`, the pages read so far, is past.
-    fn exceeded(&self, data: &ArrowData) -> Option<CoreError> {
-        let rows: usize = data.batches.iter().map(RecordBatch::num_rows).sum();
-        if rows as u64 > self.rows {
-            return Some(self.past_rows.clone());
+    fn usage(&self, data: &ArrowData) -> Result<(u64, u64, u64), CoreError> {
+        let rows = data
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>() as u64;
+        if rows > self.rows {
+            return Err(self.past_rows.clone());
         }
         let bytes = data.batches.iter().try_fold(0u64, |bytes, batch| {
             crate::memory::batch_bytes(batch).map(|size| bytes.saturating_add(size))
-        });
-        match bytes {
-            Ok(bytes) => {
-                let held = bytes
-                    .saturating_mul(self.copies)
-                    .saturating_add((rows as u64).saturating_mul(self.per_row));
-                (held > self.bytes).then(|| self.past_bytes.clone())
-            }
-            Err(error) => Some(error),
+        })?;
+        let held = bytes
+            .saturating_mul(self.copies)
+            .saturating_add(rows.saturating_mul(self.per_row));
+        if held > self.bytes {
+            return Err(self.past_bytes.clone());
         }
+        Ok((rows, held, bytes))
+    }
+
+    fn charge(&mut self, data: &ArrowData) -> Result<(), CoreError> {
+        let (rows, bytes, _) = self.usage(data)?;
+        self.rows -= rows;
+        self.bytes -= bytes;
+        Ok(())
     }
 }
 
 /// The error of the limit `data` is past, where `budget` is given.
 fn past(budget: &Option<Box<Budget>>, data: &ArrowData) -> Option<CoreError> {
-    budget.as_ref().and_then(|budget| budget.exceeded(data))
+    budget.as_ref().and_then(|budget| budget.usage(data).err())
 }
 
 /// One fetch of a request the data layer bound into several
@@ -1251,10 +2087,10 @@ enum AskState {
 type PageMap = Arc<
     dyn Fn(ArrowData, Budget) -> Pin<Box<dyn Future<Output = (Reply, bool)> + Send>> + Send + Sync,
 >;
-type Mapping = Pin<Box<dyn Future<Output = (Box<Ask>, Reply, bool, u64)> + Send>>;
+type Mapping = Pin<Box<dyn Future<Output = (Box<PageInput>, Reply, bool, u64)> + Send>>;
 
 struct Mapped {
-    input: Option<Box<Ask>>,
+    input: Option<Box<PageInput>>,
     map: PageMap,
     active: Option<Mapping>,
     pages: Option<ArrowData>,
@@ -1333,24 +2169,9 @@ fn poll_parts(
         }
         if let (Some(remaining), Part::Answered(Reply::Fetch(FetchResult::Data(data)))) =
             (&mut remaining, part)
+            && let Err(error) = remaining.charge(data)
         {
-            if let Some(error) = remaining.exceeded(data) {
-                return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
-            }
-            let rows: u64 = data
-                .batches
-                .iter()
-                .map(|batch| batch.num_rows() as u64)
-                .sum();
-            remaining.rows = remaining.rows.saturating_sub(rows);
-            let mut bytes = rows.saturating_mul(remaining.per_row);
-            for batch in &data.batches {
-                match crate::memory::batch_bytes(batch) {
-                    Ok(size) => bytes = bytes.saturating_add(size.saturating_mul(remaining.copies)),
-                    Err(error) => return Poll::Ready(Reply::Fetch(FetchResult::Refused(error))),
-                }
-            }
-            remaining.bytes = remaining.bytes.saturating_sub(bytes);
+            return Poll::Ready(Reply::Fetch(FetchResult::Refused(error)));
         }
     }
     if pending {
@@ -1667,6 +2488,90 @@ impl Chunked {
     }
 }
 
+pub(crate) enum PageMode {
+    Single,
+    Lookup { parent_scan_bytes: u64 },
+}
+
+impl PageMode {
+    pub(crate) fn lookup_allowance(bytes: u64) -> u64 {
+        (bytes / 32).min(16 * 1024 * 1024)
+    }
+
+    pub(crate) fn pages(self, ask: Ask) -> PageInput {
+        PageInput {
+            ask,
+            mode: self,
+            pending: None,
+        }
+    }
+}
+
+pub(crate) struct PageInput {
+    ask: Ask,
+    mode: PageMode,
+    pending: Option<ArrowData>,
+}
+
+impl PageInput {
+    pub(crate) async fn read(&mut self, budget: &mut Budget) -> Option<Reply> {
+        let PageMode::Lookup { parent_scan_bytes } = self.mode else {
+            return self.ask.next_page(budget.clone()).await;
+        };
+        let mut remaining = budget.clone();
+        // A pending page can hold half the allowance. Keep room for a
+        // parent scan even if the source returns every row.
+        let available = budget
+            .bytes
+            .saturating_sub(parent_scan_bytes.saturating_mul(2));
+        let mut bytes_left = PageMode::lookup_allowance(available);
+        // A fallback can reread the whole parent for each batch. Coalesce
+        // fixed-width pages only when there is room for the lookup workspace.
+        let target = if parent_scan_bytes == 0 {
+            bytes_left = bytes_left.min(256 * 1024);
+            1024
+        } else {
+            (available / 2048).clamp(1024, 65_536)
+        };
+        let row_floor = budget.rows.saturating_sub(target);
+        let mut pages = None;
+        loop {
+            let data = match self.pending.take() {
+                Some(data) => data,
+                None => match self.ask.next_page(remaining.clone()).await {
+                    Some(Reply::Fetch(FetchResult::Data(data))) => data,
+                    other => return other,
+                },
+            };
+            let (rows, held, raw) = match remaining.usage(&data) {
+                Ok(usage) => usage,
+                Err(error) => return Some(Reply::Fetch(FetchResult::Refused(error))),
+            };
+            // A large page gets its own turn. While mapping the earlier pages
+            // reserve only the buffered Arrow data, not a second working copy.
+            if pages.is_some() && held > bytes_left {
+                budget.bytes -= raw;
+                self.pending = Some(data);
+                break;
+            }
+            pages = match add_page(pages, data) {
+                Ok(data) => Some(data),
+                Err(error) => return Some(Reply::Fetch(FetchResult::Refused(error))),
+            };
+            remaining.rows -= rows;
+            if rows == 0
+                || remaining.rows <= row_floor
+                || held >= bytes_left
+                || matches!(self.ask.state, AskState::Answered)
+            {
+                break;
+            }
+            bytes_left -= held;
+        }
+        pages.map(|data| Reply::Fetch(FetchResult::Data(data)))
+    }
+}
+
 impl Mapped {
     fn poll(
         &mut self,
@@ -1701,10 +2606,11 @@ impl Mapped {
                 let map = Arc::clone(&self.map);
                 self.active = Some(Box::pin(async move {
                     let reply = input
-                        .next_page(budget.clone())
+                        .read(&mut budget)
                         .await
                         .expect("a mapped input has another page");
-                    let done = matches!(input.state, AskState::Answered);
+                    let done =
+                        input.pending.is_none() && matches!(input.ask.state, AskState::Answered);
                     match reply {
                         Reply::Fetch(FetchResult::Data(data)) => {
                             let rows = data
@@ -1804,6 +2710,9 @@ impl Run {
             shared: Arc::clone(&shared),
             data,
             retained_memory: 0,
+            whole: false,
+            with_undated: false,
+            with_incomplete_keys: false,
         });
         Self {
             state: State::Ready,
@@ -2390,6 +3299,83 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         ArrowData::new(schema, Vec::new())
+    }
+
+    /// A table the run pinned is read where it pinned it inside a grouping
+    /// of a membership relation: the summed table and the table of a step.
+    ///
+    /// Assumptions:
+    /// - `sales` and `customers` are pinned to their names in full, as a run
+    ///   pins a table of one part under the namespace its session gave or by
+    ///   the spelling its catalog resolved.
+    /// - The scan is the served route's grouping of a membership relation
+    ///   summing `sales`, its one part `customers.gender`.
+    #[test]
+    fn a_pinned_table_is_read_where_it_was_pinned_inside_a_grouped_membership() {
+        use sdm_contract::data::{
+            Grouped, GroupedSide, Membership, MembershipPart, MembershipStep, Relation,
+        };
+        let full = |name: &str| Relation::of(vec!["DB".into(), "SHOP".into(), name.into()]);
+        let mut run = Run::new(move |asker| async move {
+            asker.pin(&Relation::named("sales"), full("SALES"));
+            asker.pin(&Relation::named("customers"), full("CUSTOMERS"));
+            let members = Relation {
+                membership: Some(Box::new(Membership {
+                    summed: Relation::named("sales"),
+                    key: "sale_id".into(),
+                    time: None,
+                    parts: vec![MembershipPart {
+                        steps: vec![MembershipStep {
+                            from: "customer_id".into(),
+                            table: Relation::named("customers"),
+                            to: "customer_id".into(),
+                        }],
+                        column: "gender".into(),
+                    }],
+                    columns: vec!["__kumo_member_row".into(), "__kumo_member_group".into()],
+                })),
+                ..Relation::named("__kumo_members_x")
+            };
+            let grouping = Relation {
+                group: Some(Box::new(Grouped {
+                    columns: vec!["__kumo_member_group".into(), "__kumo_rows".into()],
+                    sides: vec![GroupedSide {
+                        table: members,
+                        columns: vec!["__kumo_member_group".into()],
+                        members: true,
+                    }],
+                    cutoff: None,
+                    stored: None,
+                    binary_order: true,
+                    floats: false,
+                    parts: Vec::new(),
+                })),
+                ..Relation::named("__kumo_groups_x")
+            };
+            let DataRequest::Scan { table, .. } = asker.guarded(DataRequest::Scan {
+                table: grouping,
+                columns: vec!["__kumo_member_group".into(), "__kumo_rows".into()],
+                filters: Vec::new(),
+                limit: None,
+            }) else {
+                unreachable!("a scan stays a scan")
+            };
+            let read = table.group.unwrap().sides[0]
+                .table
+                .membership
+                .clone()
+                .unwrap();
+            assert_eq!(read.summed, full("SALES"));
+            assert_eq!(read.parts[0].steps[0].table, full("CUSTOMERS"));
+            Ok(sdm_contract::ops::OperationResult::ValidateQuery(
+                sdm_contract::ops::QueryValidation {
+                    accepted: true,
+                    diagnostics: vec![],
+                    query: None,
+                },
+            ))
+        });
+        assert!(matches!(run.next().unwrap(), Step::Done { .. }));
     }
 
     #[test]

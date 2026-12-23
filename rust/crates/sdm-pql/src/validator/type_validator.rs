@@ -274,15 +274,22 @@ impl TypeValidator<'_> {
     }
 
     fn validate_dtype_condition(&self, node: &NodeRef) -> ValidationResponse {
+        self.validate_condition_as(node, dt(&target_of(node)))
+    }
+
+    /// The checks of a condition's types, its target read as `target_dtype`.
+    fn validate_condition_as(&self, node: &NodeRef, target_dtype: NodeDtype) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let (op, value) = match &node.borrow().kind {
             Kind::Condition { op, value, .. } => (*op, value.clone()),
             _ => return response,
         };
         response = match op {
-            Op::Member(_) => response.merge(self.validate_array_dtype(node, op, &value)),
-            Op::Str(_) => response.merge(self.validate_strop_dtype(node, op, &value)),
-            Op::Rel(_) => response.merge(self.validate_relop_dtype(node, op, &value)),
+            Op::Member(_) => {
+                response.merge(self.validate_array_dtype(node, op, &value, target_dtype))
+            }
+            Op::Str(_) => response.merge(self.validate_strop_dtype(node, op, &value, target_dtype)),
+            Op::Rel(_) => response.merge(self.validate_relop_dtype(node, op, &value, target_dtype)),
         };
         if let Some(d) = ast::dtype(&value)
             && d.is_int()
@@ -305,7 +312,13 @@ impl TypeValidator<'_> {
         }
     }
 
-    fn validate_relop_dtype(&self, node: &NodeRef, op: Op, value: &NodeRef) -> ValidationResponse {
+    fn validate_relop_dtype(
+        &self,
+        node: &NodeRef,
+        op: Op,
+        value: &NodeRef,
+        target_dtype: NodeDtype,
+    ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let typed_val = typed(value);
         if matches!(typed_val, Literal::List(_)) {
@@ -321,9 +334,7 @@ impl TypeValidator<'_> {
             ));
             return response;
         }
-        let target = target_of(node);
-        let target_dtype = dt(&target);
-        let target_text = ast::to_string(&target);
+        let target_text = ast::to_string(&target_of(node));
         let equality = matches!(op, Op::Rel(RelOp::Eq | RelOp::Neq));
         if Self::mismatch(target_dtype, &typed_val, true) {
             let quote_helper = if target_dtype.is_string() && equality {
@@ -396,12 +407,17 @@ impl TypeValidator<'_> {
         response
     }
 
-    fn validate_strop_dtype(&self, node: &NodeRef, op: Op, value: &NodeRef) -> ValidationResponse {
+    fn validate_strop_dtype(
+        &self,
+        node: &NodeRef,
+        op: Op,
+        value: &NodeRef,
+        target_dtype: NodeDtype,
+    ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let typed_val = typed(value);
         let value_str = ast::to_string(value);
         let target = target_of(node);
-        let target_dtype = dt(&target);
         if self.allow_array_targets
             && let NodeDtype::Array(nested) = target_dtype
             && matches!(
@@ -456,7 +472,13 @@ impl TypeValidator<'_> {
         response
     }
 
-    fn validate_array_dtype(&self, node: &NodeRef, op: Op, value: &NodeRef) -> ValidationResponse {
+    fn validate_array_dtype(
+        &self,
+        node: &NodeRef,
+        op: Op,
+        value: &NodeRef,
+        target_dtype: NodeDtype,
+    ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let typed_val = typed(value);
         let value_str = ast::to_string(value);
@@ -487,7 +509,6 @@ impl TypeValidator<'_> {
             return response;
         }
         let target = target_of(node);
-        let target_dtype = dt(&target);
         let items = match &value.borrow().kind {
             Kind::Constant {
                 value: ConstValue::List(items),
@@ -536,15 +557,26 @@ impl TypeValidator<'_> {
         let mut target_is_key = self
             .schema
             .table(&name.table_name)
-            .is_some_and(|t| t.pkey.as_ref() == Some(&name.col_name));
-        if self.schema.all_keys().contains(&&name) {
+            .is_some_and(|t| t.key_column() == Some(name.col_name.as_str()));
+        if self.schema.all_keys().contains(&name) {
             target_is_key = true;
         }
+        // A part of a key of several columns stored as numbers, where no
+        // link of one column ends at it, is an ordinary column of numbers.
+        let number_part = !target_is_key
+            && dt(&target)
+                .plain()
+                .is_some_and(|d| d.is_int() || d.is_float())
+            && self
+                .schema
+                .table(&name.table_name)
+                .is_some_and(|t| t.key.len() > 1 && t.key.contains(&name.col_name));
         use AggregationType as A;
         if !matches!(
             aggr,
             A::ListDistinct | A::Last | A::First | A::Count | A::CountDistinct | A::Min | A::Max
         ) && (target_stype == Stype::Id || target_is_key)
+            && !number_part
         {
             response.errors.push(ValidationError::new(
                 "Semantic Type Mismatch",
@@ -560,8 +592,9 @@ impl TypeValidator<'_> {
         if matches!(aggr, A::Min | A::Max)
             && !matches!(
                 target_stype,
-                Stype::Numerical | Stype::Text | Stype::Timestamp | Stype::Categorical | Stype::Id
+                Stype::Numerical | Stype::Text | Stype::Timestamp
             )
+            && !number_part
         {
             response.warnings.push(ValidationWarning::new(
                 "Semantic Type Mismatch",
@@ -574,7 +607,7 @@ impl TypeValidator<'_> {
                 None,
             ));
         }
-        if matches!(aggr, A::Avg | A::Sum) && target_stype != Stype::Numerical {
+        if matches!(aggr, A::Avg | A::Sum) && target_stype != Stype::Numerical && !number_part {
             response.warnings.push(ValidationWarning::new(
                 "Semantic Type Mismatch",
                 format!(
@@ -685,8 +718,18 @@ impl TypeValidator<'_> {
             response = response.merge(self.validate_dtypes_of(whatif));
         }
         if let Some(ids) = &query.rfm_entity_ids {
+            // IDs of a key that is a value are checked as text, as they were
+            // before the key came as its own column.
+            let mut checked = if self
+                .schema
+                .table(&query.entity_table())
+                .is_some_and(|t| t.key_is_value)
+            {
+                self.validate_condition_as(ids, NodeDtype::Plain(Dtype::String))
+            } else {
+                self.validate_dtypes_of(ids)
+            };
             // An operator the entity IDs cannot take says what to write.
-            let mut checked = self.validate_dtypes_of(ids);
             if let Some(instead) = super::model::entity_ids_written(ids) {
                 for error in &mut checked.errors {
                     if matches!(

@@ -34,6 +34,7 @@ from step_reads import withhold_join_paths
 from sdm_client import (
     KumoRelational,
     PredictiveQuery,
+    Relationship,
     Schema,
     SDMClient,
     SnowflakeSource,
@@ -255,6 +256,8 @@ class _Warehouse(SnowflakeConnection):
         found = self._recording.answers.get((text, json.dumps(parameters)))
         if found is None:
             found = self._counted_by_two_columns(text, parameters)
+        if found is None:
+            found = self._counted_unlinked(text, parameters)
         if found is None and self._view_base is not None:
             # Recorded base rows supply the reads after the old client's
             # view-count failure; only the source relation name differs.
@@ -401,6 +404,60 @@ class _Warehouse(SnowflakeConnection):
             result = _first_of_each_seed(result, _COUNTED in text)
         return result
 
+    def _counted_unlinked(
+        self, text: str, parameters: list[Any]
+    ) -> pa.Table | None:
+        r"""The counts of the unlinked-rows report, which the recordings
+        predate: a link's missing keys, its keys, and its keys that name a
+        row, each counted here from the recorded previews, each of which
+        holds every row of its table."""
+        sql = ' '.join(text.split())
+        table = r'"[^"]+"\."[^"]+"\."([^"]+)"'
+        null = re.fullmatch(
+            rf'SELECT COUNT\(\*\) AS "rows" FROM {table} '
+            r'WHERE "([^"]+)" IS (NOT )?NULL',
+            sql,
+        )
+        named = re.fullmatch(
+            rf'SELECT COUNT\(\*\) AS "rows" FROM {table} WHERE "([^"]+)" '
+            rf'IN \( SELECT "([^"]+)" FROM {table} WHERE "\3" IS NOT NULL\)',
+            sql,
+        )
+        if parameters or (null is None and named is None):
+            return None
+        if null is not None:
+            values = self._preview(null[1]).column(null[2]).to_pylist()
+            held = [value is not None for value in values]
+            count = sum(held) if null[3] else len(held) - sum(held)
+        else:
+            assert named is not None
+            values = self._preview(named[1]).column(named[2]).to_pylist()
+            parents = set(self._preview(named[4]).column(named[3]).to_pylist())
+            count = sum(
+                value in parents for value in values if value is not None
+            )
+        return pa.table({'rows': pa.array([count], pa.int64())})
+
+    def _preview(self, name: str) -> pa.Table:
+        r"""The recorded preview of table ``name``, every row of it; a view
+        standing for ``users`` reads the base recording's."""
+        recordings = [self._recording]
+        if name == 'users_v' and self._view_base is not None:
+            recordings.append(self._view_base)
+            name = 'users'
+        previews = [
+            answer
+            for recording in recordings
+            for (query, _), answer in recording.answers.items()
+            if query.startswith('SELECT ')
+            and query.endswith('LIMIT 1000')
+            and f'."{name}" ' in query
+            and isinstance(answer, pa.Table)
+        ]
+        assert len(previews) == 1, (name, len(previews))
+        assert previews[0].num_rows < 1000, 'the preview holds every row'
+        return previews[0]
+
     def asked(self, since: int = 0) -> list[str]:
         return [text for text, _ in self.calls[since:]]
 
@@ -519,7 +576,7 @@ def _assert_schema_facts(
         assert list(table.columns) == columns[name]
         # `users` of the composite case declares `PRIMARY KEY (user_id,
         # region)`, kept whole (`composite-keys.md`); `orders` refers to it
-        # by both columns, a link kept apart from the relationships.
+        # by both columns, a link listed as its column pairs.
         user_primary = ('user_id', 'region') if composite else user_key
         assert table.primary_key == (
             user_primary if name == 'users' else order_key
@@ -546,6 +603,7 @@ def _assert_schema_facts(
     links = sorted(
         (r.source_table, r.source_column, r.target_table, r.target_column)
         for r in schema.relationships
+        if isinstance(r.source_column, str)
     )
     assert links == (
         [('orders', foreign_key, 'users', user_key)]
@@ -553,6 +611,11 @@ def _assert_schema_facts(
         else []
     )
     if composite:
+        assert list(schema.relationships) == [
+            Relationship(
+                'orders', {'user_id': 'user_id', 'region': 'region'}, 'users'
+            )
+        ]
         assert schema.link_report().to_text() == (
             'orders (user_id, region) -> users (user_id, region)'
         )

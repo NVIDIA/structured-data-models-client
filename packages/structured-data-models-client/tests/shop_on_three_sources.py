@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from generated_sources import opened, own_clock
+from generated_sources import opened
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -116,6 +116,24 @@ class Asked:
         )
 
 
+def refused_with(query: str) -> str:
+    """The code the labels of `query` over the shop on frames are refused
+    with."""
+    schema = Schema.from_data(
+        tables(),
+        primary_keys=KEYS,
+        time_columns={'orders': 'at'},
+        relationships=LINKS,
+    )
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            PredictiveQuery(query, schema).labels(10, anchor_time=ANCHOR)
+    except StructuredDataError as error:
+        return str(error.details['reason'])
+    raise AssertionError(f'{query} was answered')
+
+
 def asked(
     query: str,
     source: str,
@@ -152,9 +170,7 @@ def asked(
                 )
                 for (table, column), stype in (stypes or {}).items():
                     schema[table][column].stype = stype
-                request = PredictiveQuery(
-                    query, schema, **own_clock(query, schema)
-                ).materialize(**options)
+                request = PredictiveQuery(query, schema).materialize(**options)
         except StructuredDataError as error:
             return Asked(None, error, [str(w.message) for w in caught])
     return Asked(request, None, [str(w.message) for w in caught])

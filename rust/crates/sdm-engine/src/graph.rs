@@ -28,6 +28,11 @@ pub struct Table {
     pub columns: Vec<DescribedColumn>,
     pub primary_key: Option<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns, each blanked on a sampled
+    /// row while after its example's anchor.
+    pub later_time_columns: Vec<String>,
+    /// The columns declared unique, which a link may point at.
+    pub unique_columns: Vec<String>,
     pub end_time_column: Option<String>,
 }
 
@@ -54,7 +59,8 @@ impl Table {
 
 /// The tables and edges, in the order the description gives them: each
 /// edge a link of the schema's graph ([`SchemaGraph`]) whose child column
-/// refers to the primary key of its parent.
+/// refers to the primary key of its parent or a column of it declared
+/// unique.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Graph {
     pub tables: Vec<Table>,
@@ -67,9 +73,9 @@ fn invalid(message: &str, field: &str) -> CoreError {
 
 impl Graph {
     /// The graph of `description`. A link names a foreign key and the
-    /// primary key it refers to, `[foreign, referenced]`; one repeated is
-    /// kept once, and one whose referenced column is not its table's key is
-    /// left to the table of that column's values a request adds. A name the
+    /// column it refers to, `[foreign, referenced]`; one repeated is kept
+    /// once, and one whose referenced column is neither its table's key nor
+    /// declared unique is no edge. A name the
     /// core reserves was refused before the description was folded
     /// (`sdm_schema::fold::operational`). A table keyed by several columns is keyed by the column
     /// its key is folded into ([`folded_key`]), as a run's description
@@ -88,7 +94,8 @@ impl Graph {
                 columns: table.columns.clone(),
                 primary_key,
                 time_column: table.time_column.clone(),
-
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }
@@ -111,12 +118,11 @@ impl Graph {
             if src.column(foreign).is_none() {
                 return Err(invalid("a link names a column its table lacks", "schema"));
             }
-            // A link to a column that is not its table's key goes through
-            // a table of that column's values, which a request whose query
-            // was resolved with it adds with its own links
-            // (`per-value-entities.md`, Decision 7); it is no edge of the
-            // schema's own graph.
-            if dst.primary_key.as_deref() != Some(referenced) {
+            // An edge points at its parent's key or at a column of it
+            // declared unique; every read joins on the edge's own columns.
+            if dst.primary_key.as_deref() != Some(referenced)
+                && !dst.unique_columns.iter().any(|c| c == referenced)
+            {
                 if dst.column(referenced).is_none() {
                     return Err(invalid("a link names a column its table lacks", "schema"));
                 }
@@ -155,19 +161,32 @@ impl Graph {
 
     /// `table`'s feature columns, in its order, with their semantic types:
     /// every column but its key and its foreign keys (the reference's
-    /// `table_stype_dict`).
+    /// `table_stype_dict`); a column a link points at is an ID.
     pub fn features(&self, table: &Table) -> Vec<(String, Stype)> {
         let foreign: BTreeSet<&str> = self
             .foreign_keys(&table.name)
             .into_iter()
             .map(|(fkey, _)| fkey)
             .collect();
+        let pointed: BTreeSet<&str> = self
+            .edges
+            .iter()
+            .filter(|e| e.parent == table.name)
+            .filter_map(|e| e.single().map(|(_, to)| to))
+            .collect();
         table
             .columns
             .iter()
             .filter(|c| table.primary_key.as_deref() != Some(c.name.as_str()))
             .filter(|c| !foreign.contains(c.name.as_str()))
-            .map(|c| (c.name.clone(), c.stype))
+            .map(|c| {
+                let stype = if pointed.contains(c.name.as_str()) {
+                    Stype::Id
+                } else {
+                    c.stype
+                };
+                (c.name.clone(), stype)
+            })
             .collect()
     }
 }
@@ -210,7 +229,8 @@ impl NativeGraph {
                 columns: table.columns.clone(),
                 primary_key,
                 time_column: table.time_column.clone(),
-
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
             });
         }
@@ -270,10 +290,11 @@ impl NativeGraph {
                 .topology
                 .table(&edge.parent)
                 .ok_or_else(invalid_product)?;
-            if !edges.insert(edge)
-                || source.column(edge.column()?).is_none()
-                || target.primary_key.is_none()
-            {
+            let pointed = edge.single().is_some_and(|(_, to)| {
+                target.primary_key.as_deref() == Some(to)
+                    || target.unique_columns.iter().any(|c| c == to)
+            });
+            if !edges.insert(edge) || source.column(edge.column()?).is_none() || !pointed {
                 return Err(invalid_product());
             }
         }

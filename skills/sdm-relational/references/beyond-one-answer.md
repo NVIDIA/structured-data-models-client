@@ -68,9 +68,11 @@ without an `outputs=` argument.
 `candidates` is the set to rank: every value an entity might reach, as a
 Series or a plain list. It is required, and the refusal names it if you forget.
 The client prepares one binary question per distinct supplied candidate.
-With the same schema, `LIST_DISTINCT(items.kind, 0, 30, days)` follows
-each user's orders to their items. Supply the category values from `items['kind']`
-as candidates. A channel recorded directly on orders can be ranked the same way.
+With the same schema, `LIST_DISTINCT(items.kind, 0, 30, days ON
+orders.ordered_at)` follows each user's orders to their items. Items have no
+date, so `ON` names the orders' date. Supply the category values from
+`items['kind']` as candidates. A channel recorded directly on orders can be
+ranked the same way.
 `RANK TOP k` can return more than 20 when enough candidates can be scored.
 
 A candidate whose gathered context holds only one answer cannot be scored, so
@@ -112,9 +114,13 @@ with SDMClient(url='http://localhost:8000', timeout=600) as client:
 `forecast_step` counts from one, and `row_index` repeats, so neither alone
 identifies a row: a forecast is keyed by the pair.
 
+A forecast moves every window of the target by one step at a time, an
+aggregation's inside a filter included.
+
 Neither can be fitted into a session. Each part needs the context its own
 labels come from, so a ranking and a forecast are asked with `predict()` and
-`fit()` refuses them.
+`fit()` refuses them. Nor does `accuracy_report` score either: it compares one
+known answer per held-back entity.
 
 An explanation is requested with `outputs=[..., 'explanation']` or `EXPLAIN PREDICT`, not an `explain=` argument.
 For `sdm_gradient_v1`, read each prediction through `result.explanations.gradients` and its numerical gradients through `to_pandas()`.

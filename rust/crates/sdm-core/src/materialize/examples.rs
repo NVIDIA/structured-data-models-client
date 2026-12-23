@@ -208,8 +208,8 @@ async fn run(
         }
     };
     super::date_keys::validate(&asker, &description, frames.as_ref()).await?;
-    super::composite::warn_unlinked(&asker, &description, frames.as_ref()).await?;
-    super::relationships::validate(&asker, &description, frames.as_ref()).await?;
+    let reader = crate::describe::text_reader(&facts)?;
+    super::composite::prepare(&asker, &description, frames.as_ref(), &reader).await?;
 
     // Each table whose time the run derives given its hidden time column,
     // held once times are read (below); a frame graph's has it already.
@@ -219,6 +219,12 @@ async fn run(
     } else {
         (description, Vec::new())
     };
+    // Each table of the source whose key repeats, kept to one row a key;
+    // each whose time column is empty in some rows, read without them.
+    if frames.is_none() {
+        crate::kept::keep_first_of(&asker, &description, &[], &derived_times);
+        crate::kept::drop_undated(&asker, &description, &derived_times);
+    }
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
@@ -226,6 +232,7 @@ async fn run(
     let entity = graph
         .table(&call.task.entity_table)
         .ok_or_else(|| refuse("entity_table is absent from the schema"))?;
+    asker.scores_entities_of(&entity.source);
     let key = entity
         .primary_key
         .as_ref()
@@ -253,7 +260,7 @@ async fn run(
         memo: SamplerMemo::default(),
     };
     if frames.is_none() {
-        table_rows(&mut memo, &graph).await?;
+        table_rows(&mut memo, &graph.tables).await?;
     }
     let mut times = Times::new(
         crate::describe::text_reader(&facts)?,
@@ -266,14 +273,19 @@ async fn run(
     );
     times.frames = frames.clone();
     times.text_utc |= frames.is_some();
+    times.name_routes(&graph);
     super::derived::register(&asker, &graph, &times, &derived_times)?;
-    super::derived::warn_unread(&asker, &graph, frames.is_none()).await?;
+    super::derived::warn_unread(&asker, &graph, &times, frames.is_none()).await?;
     let bounded = graph
         .tables
         .iter()
         .filter(|t| t.time_column.is_some())
         .collect::<Vec<_>>();
-    let default = time_bounds(&mut memo, &times, &bounded).await?.max;
+    // Where no table holds a time the engine can hold, the examples are
+    // refused as frames refuse such a table, as `materialize` refuses
+    // them, before an anchor is taken from the times.
+    let bounds = time_bounds(&mut memo, &times, &bounded).await?;
+    let default = dated(&asker, &times, &bounded, bounds).await?.max;
     let train_anchors = anchors(&context, temporal, default)?;
     let predict_anchors = anchors(&predict, temporal, default)?;
     if let Some((step, count)) = forecast {
@@ -334,6 +346,19 @@ async fn run(
             .collect()
     });
     let hops = options::neighbors(&asked, mode)?;
+    // Each column declared unique that a link the walk may follow points
+    // at holds each value once, as `materialize` checks it.
+    let walked = walkable(&graph, &entity.name, hops.len());
+    lookups::validate(
+        &asker,
+        frames.as_ref(),
+        &graph,
+        &description,
+        &[],
+        &walked,
+        &[],
+    )
+    .await?;
     let lookback = if frames.is_some() {
         vec![]
     } else {
@@ -376,7 +401,7 @@ async fn run(
                 entity,
                 one_batch(
                     &ask(
-                        &asker,
+                        &asker.with_undated(),
                         sample::by_pkey(
                             entity,
                             names.clone(),
@@ -485,6 +510,7 @@ async fn run(
         ));
     }
     warn_of_unread_columns(&asker, &sent, &unread);
+    times.warn_far_counted(&asker).await;
     let mut calls = calls.into_iter();
     let (first, _) = calls.next().ok_or_else(|| internal("no example payload"))?;
     let (payload, query) = attach_request(&asker, first, "")?;

@@ -9,7 +9,9 @@ and a direct DuckDB computation of their labels.
 - **hub:** `facts.country_id -> countries`, `FOR EACH countries.country_id`;
   a tenth of the facts name one country.
 - **shared parent:** `facts -> accounts -> branches <- cards`,
-  `FOR EACH cards.card_id`; every card of a branch shares its facts.
+  `FOR EACH cards.card_id`; every card of a branch shares its facts. A
+  card leaves by `branch_id`, not its key, so no path can be written and
+  its queries are refused; the tests leave it out.
 - **per value:** `facts -> customers`, `FOR EACH customers.country`; each
   country's facts are those of all its customers.
 
@@ -99,6 +101,8 @@ SHAPES: dict[str, dict[str, Any]] = {
         ),
     },
 }
+#: The shapes a query can be written for.
+ANSWERED = [shape for shape in SHAPES if shape != 'shared parent']
 
 #: Each target over a 30-day window, and the SQL aggregation of its
 #: oracle; whether the label is exact (all but the float sum).

@@ -589,17 +589,21 @@ fn in_namespace(request: &DataRequest, namespace: &[String]) -> DataRequest {
         return request;
     }
     for relation in request.relations_mut() {
-        if relation.source.len() == 1 {
-            relation.source.splice(0..0, namespace.iter().cloned());
-        }
-        // A grouped relation's sides are the source's tables.
-        for side in relation.nested_mut() {
-            if side.source.len() == 1 {
-                side.source.splice(0..0, namespace.iter().cloned());
-            }
-        }
+        qualify(relation, namespace);
     }
     request
+}
+
+/// `relation` and every relation read inside it, at any depth (a grouping
+/// of a membership relation reads the tables of its steps), each of one
+/// part read under `namespace`.
+fn qualify(relation: &mut Relation, namespace: &[String]) {
+    if relation.source.len() == 1 {
+        relation.source.splice(0..0, namespace.iter().cloned());
+    }
+    for nested in relation.nested_mut() {
+        qualify(nested, namespace);
+    }
 }
 
 /// Refuses, by name, a namespace of more parts than the dialect's sources

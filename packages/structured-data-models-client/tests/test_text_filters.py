@@ -45,7 +45,8 @@ def test_text_filters_preserve_case_nulls_and_query_scope(source, tmp_path):
             condition = f"Products.Name CONTAINS '{text}'"
             query = PredictiveQuery(
                 'PREDICT SUM(Sales.Amount, 0, 30, days) '
-                f'FOR EACH Customers.CustomerKey WHERE {condition}',
+                'FOR EACH Customers.CustomerKey WHERE '
+                f'COUNT(Sales.* WHERE {condition}, -INF, 0, days) > 0',
                 schema,
             )
             labels = query.labels(100, anchor_time=ANCHOR)

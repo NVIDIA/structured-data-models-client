@@ -6,8 +6,8 @@
 
 `SDMClient.predict_candidates` scores one candidate at a time. It keeps one
 request payload in memory and retains the scores. Each scorable candidate
-still requires a model call. Sampling, historical labels, `via` and `window_on`
-follow the same rules as ordinary rankings.
+still requires a model call. Sampling, historical labels, written paths and
+`ON` follow the same rules as ordinary rankings.
 
 ## Larger rankings
 
@@ -50,12 +50,14 @@ before committing to a larger budget.
 
 ## Multiple labels
 
-For an unranked temporal `LIST_DISTINCT`, supply a threshold:
+For an unranked temporal `LIST_DISTINCT`, supply a threshold.
+Products have no date of their own, so the window names the date of the sales
+with `ON`:
 
 ```python
 query = PredictiveQuery(
     'PREDICT LIST_DISTINCT(Products.Category WHERE Sales.Channel="web", '
-    '0, 30, days) FOR EACH Customers.CustomerKey',
+    '0, 30, days ON Sales.SaleDate) FOR EACH Customers.CustomerKey',
     schema,
 )
 result = client.predict_candidates(

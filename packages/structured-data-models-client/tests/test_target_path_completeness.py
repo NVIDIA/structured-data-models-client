@@ -2,98 +2,108 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A complete multi-hop target cannot silently discard in-window facts."""
+"""A multi-hop target counts a row that reaches no parent for nobody, and
+says so.
+
+A child row whose link is empty or names no parent counts toward no
+entity; the run reports it once per link, with the counts, and goes on.
+"""
+
+import re
+import warnings
 
 import pandas as pd
 import pytest
 from customer_journeys import ANCHOR
-from test_chain_aggregation_integrity import LINKS, QUERY, described, tables
+from test_chain_aggregation_integrity import (
+    BRIDGE_QUERY,
+    LINKS,
+    QUERY,
+    described,
+    tables,
+)
 
 from sdm_client import PredictiveQuery, Relationship, StructuredDataError
 
 SOURCES = ['frames', 'duckdb', 'postgres', 'partial']
+#: A parked feature, refused until it lands.
+NOT_A_KEY = (
+    'Waits for a link to a column that is not a primary key to be allowed '
+    'as a step of a written route.'
+)
 
 
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('broken', [False, True])
-@pytest.mark.parametrize('operation', ['labels', 'materialize'])
-def test_final_alternate_key_parent_remains_a_required_forward_link(
-    source, broken, operation, tmp_path
-):
-    from customer_journeys import frame
-    from test_linked_dates import described as described_with_options
+def query_for(broken: str) -> str:
+    """The category totals along the route `fixture(broken)` links."""
+    return BRIDGE_QUERY if broken.startswith('bridge') else QUERY
 
-    data = {
-        'Sales': pd.DataFrame(
-            {
-                'SaleKey': [0, 1, 2],
-                'ProductKey': [1, 1, 2],
-                'Amount': [0.0, 10.0, 20.0],
-                'At': ANCHOR + pd.to_timedelta([-1, 1, 1], unit='D'),
-            }
-        ),
-        'Products': pd.DataFrame(
-            {
-                'ProductKey': [1, 2],
-                'CategoryCode': ['a', 'missing' if broken else 'b'],
-            }
-        ),
-        # A plain alternate-key relationship may reach several entities.
-        'Categories': pd.DataFrame(
-            {'CategoryKey': [10, 20, 30], 'Code': ['a', 'a', 'b']}
-        ),
-    }
-    options = dict(
-        primary_keys={
-            'Sales': 'SaleKey',
-            'Products': 'ProductKey',
-            'Categories': 'CategoryKey',
-        },
-        time_columns={'Sales': 'At'},
-        relationships=[
-            Relationship('Sales', 'ProductKey', 'Products', 'ProductKey'),
-            Relationship('Products', 'CategoryCode', 'Categories', 'Code'),
+
+def unlinked(caught) -> list[str]:
+    """The reports of rows reaching no parent, among the warnings `caught`,
+    each up to its counts. A report that the rows were not counted is left
+    out."""
+    return [
+        re.sub(r'\. (These rows|This row) .*', '', str(w.message))
+        for w in caught
+        if str(w.message).startswith('[UNLINKED_ROWS]')
+        and 'not counted' not in str(w.message)
+    ]
+
+
+def labelled(schema, query: str = QUERY, n: int = 4) -> tuple[dict, list]:
+    """Each category's label at `ANCHOR`, and the reports of the run."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        labels = PredictiveQuery(query, schema).labels(n, anchor_time=ANCHOR)
+    return labels.set_index('ENTITY').TARGET.to_dict(), unlinked(caught)
+
+
+#: Each product's sales in the window, (ANCHOR, ANCHOR + 30 days]: days 1,
+#: 10, 10 and 30, spending 2, 3, 3 and 5 times its key, 13 times in all.
+#: Categories 10, 20 and 30 hold products 1 and 2, 3, and 4: 39, 39, 52.
+VALID = {10: 39.0, 20: 39.0, 30: 52.0, 40: 0.0}
+#: Through the bridge, category 20 also holds product 2: 26 + 39.
+BRIDGED = {10: 39.0, 20: 65.0, 30: 52.0, 40: 0.0}
+#: Each broken fixture's labels and report. The day-10 sales (2 of each
+#: product) name no product: each product keeps 2 + 5 times its key.
+#: Product 4 names no category, or the bridge holds no row of it: category
+#: 30 gets 0. An extra bridge row names no category and counts for nobody.
+BROKEN = {
+    'sale': (
+        {10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0},
+        [
+            '[UNLINKED_ROWS] Sales.ProductKey: 8 rows match no row of '
+            'Products.ProductKey'
         ],
-    )
-    with described_with_options(source, data, options, tmp_path) as schema:
-        query = PredictiveQuery(
-            'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey',
-            schema,
-        )
-
-        def read():
-            if operation == 'labels':
-                return (
-                    query.labels(10, anchor_time=ANCHOR)
-                    .set_index('ENTITY')
-                    .TARGET.to_dict()
-                )
-            request = query.materialize(
-                indices=[10],
-                anchor_time=ANCHOR + pd.Timedelta(days=60),
-                context_anchor_time=ANCHOR,
-                num_context_samples=10,
-            )
-            return (
-                frame(request.payloads[0]['context']['instance_table'])
-                .set_index('__kumo_entity_ref_0')
-                .TARGET.to_dict()
-            )
-
-        if broken:
-            with pytest.raises(StructuredDataError, match='reach'):
-                read()
-        else:
-            assert read() == {10: 10.0, 20: 10.0, 30: 20.0}
+    ),
+    'sale-null': (
+        {10: 21.0, 20: 21.0, 30: 28.0, 40: 0.0},
+        ['[UNLINKED_ROWS] Sales.ProductKey: 8 rows have no value'],
+    ),
+    'product': (
+        {**VALID, 30: 0.0},
+        [
+            '[UNLINKED_ROWS] Products.CategoryKey: 1 row matches no row of '
+            'Categories.CategoryKey'
+        ],
+    ),
+    'product-null': (
+        {**VALID, 30: 0.0},
+        ['[UNLINKED_ROWS] Products.CategoryKey: 1 row has no value'],
+    ),
+    'bridge': ({**BRIDGED, 30: 0.0}, []),
+    'bridge-extra': (
+        BRIDGED,
+        [
+            '[UNLINKED_ROWS] ProductCategories.CategoryKey: 1 row matches no '
+            'row of Categories.CategoryKey'
+        ],
+    ),
+}
 
 
-@pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('extension', [False, True])
-@pytest.mark.parametrize('alternate', [False, True])
-@pytest.mark.parametrize('operation', ['labels', 'materialize'])
-def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
-    source, extension, alternate, operation, tmp_path
-):
+def final_reverse(source, extension, alternate, operation, amount, scratch):
+    """The labels the Details entities get, and the ones they must get."""
     from customer_journeys import frame
     from test_linked_dates import described as described_with_options
 
@@ -144,9 +154,9 @@ def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
             Relationship('Details', parent_join, 'Products', parent_join),
         ],
     )
-    with described_with_options(source, data, options, tmp_path) as schema:
+    with described_with_options(source, data, options, scratch) as schema:
         query = PredictiveQuery(
-            f'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Details.{entity_key}',
+            f'PREDICT SUM({amount}, 0, 30, days) FOR EACH Details.{entity_key}',
             schema,
         )
         if operation == 'labels':
@@ -161,6 +171,40 @@ def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
             )
             labels = frame(request.payloads[0]['context']['instance_table'])
             actual = labels.set_index('__kumo_entity_ref_0').TARGET.to_dict()
+    return actual, expected
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('operation', ['labels', 'materialize'])
+def test_final_reverse_entity_link_does_not_require_a_child_for_every_parent(
+    source, operation, tmp_path
+):
+    actual, expected = final_reverse(
+        source,
+        extension=True,
+        alternate=False,
+        operation=operation,
+        amount='Products.ProductKey -> Sales.ProductKey -> Sales.Amount',
+        scratch=tmp_path,
+    )
+    assert actual == expected
+
+
+@pytest.mark.xfail(strict=True, reason=NOT_A_KEY)
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('extension', [False, True])
+@pytest.mark.parametrize('operation', ['labels', 'materialize'])
+def test_final_reverse_alternate_key_link_does_not_require_a_child(
+    source, extension, operation, tmp_path
+):
+    actual, expected = final_reverse(
+        source,
+        extension=extension,
+        alternate=True,
+        operation=operation,
+        amount='Sales.Amount',
+        scratch=tmp_path,
+    )
     assert actual == expected
 
 
@@ -212,29 +256,34 @@ def fixture(broken):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize(
-    'broken',
-    [
-        'sale',
-        'sale-null',
-        'product',
-        'product-null',
-        'bridge',
-        'bridge-extra',
-        'duplicate',
-    ],
-)
-def test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths(
+@pytest.mark.parametrize('broken', sorted(BROKEN))
+def test_multi_hop_labels_count_unlinked_rows_for_nobody(
     source, broken, tmp_path
 ):
+    """A row that reaches no parent on the route counts toward no category,
+    every other row keeps its label, and the run reports the row's link.
+
+    Assumptions:
+    - `BROKEN` holds the hand labels and reports of each fixture.
+    """
     data, links = fixture(broken)
+    with described(source, data, tmp_path, links=links) as schema:
+        labels, reports = labelled(schema, query_for(broken))
+    assert (labels, reports) == BROKEN[broken]
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_multi_hop_labels_refuse_an_ambiguous_path(source, tmp_path):
+    """A product key two rows hold leaves a sale two products: the labels
+    are refused.
+
+    Assumptions:
+    - Product 1's row is held twice.
+    """
+    data, links = fixture('duplicate')
     with pytest.raises(StructuredDataError) as raised:
         with described(
-            source,
-            data,
-            tmp_path,
-            links=links,
-            check_keys=broken != 'duplicate',
+            source, data, tmp_path, links=links, check_keys=False
         ) as schema:
             PredictiveQuery(QUERY, schema).labels(4, anchor_time=ANCHOR)
     assert raised.value.code == 'INVALID_REQUEST'
@@ -245,19 +294,32 @@ def test_multi_hop_labels_refuse_incomplete_or_ambiguous_paths(
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_materialization_checks_complete_targets_before_small_graph_samples(
+def test_materialization_counts_complete_targets_despite_small_graph_samples(
     source, tmp_path
 ):
+    """With one neighbour a hop, the context labels are still the totals of
+    every row: product 4, in no category through the bridge, counts for
+    nobody.
+
+    Assumptions:
+    - The bridge holds no row of product 4.
+    """
     data, links = fixture('bridge')
     with described(source, data, tmp_path, links=links) as schema:
-        with pytest.raises(StructuredDataError, match='reach'):
-            PredictiveQuery(QUERY, schema).materialize(
-                indices=[10],
-                anchor_time=ANCHOR + pd.Timedelta(days=60),
-                context_anchor_time=ANCHOR,
-                num_context_samples=4,
-                num_neighbors=[1, 1, 1],
-            )
+        request = PredictiveQuery(BRIDGE_QUERY, schema).materialize(
+            indices=[10],
+            anchor_time=ANCHOR + pd.Timedelta(days=60),
+            context_anchor_time=ANCHOR,
+            num_context_samples=4,
+            num_neighbors=[1, 1, 1],
+        )
+    from customer_journeys import frame
+
+    context = frame(request.payloads[0]['context']['instance_table'])
+    assert context.set_index('__kumo_entity_ref_0').TARGET.to_dict() == {
+        **BRIDGED,
+        30: 0.0,
+    }
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -284,6 +346,12 @@ def test_outside_window_unlinked_sales_do_not_invalidate_totals(
 def test_target_where_does_not_waive_required_link_integrity(
     source, matches_filter, tmp_path
 ):
+    """Whether the filter keeps the sales naming no product or not, they
+    count for nobody and are reported.
+
+    Assumptions:
+    - The 8 day-10 sales name product 999.
+    """
     data, links = fixture('sale')
     data['Sales']['Included'] = True
     data['Sales'].loc[data['Sales'].ProductKey == 999, 'Included'] = (
@@ -293,8 +361,7 @@ def test_target_where_does_not_waive_required_link_integrity(
         'Sales.Amount,', 'Sales.Amount WHERE Sales.Included = TRUE,'
     )
     with described(source, data, tmp_path, links=links) as schema:
-        with pytest.raises(StructuredDataError, match='reach'):
-            PredictiveQuery(text, schema).labels(4, anchor_time=ANCHOR)
+        assert labelled(schema, text) == BROKEN['sale']
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -325,9 +392,15 @@ def test_missing_grouping_values_do_not_create_a_required_relationship(
         else ['a', 'b', None, 'c'],
         dtype='string',
     )
+    amount = 'Sales.Amount'
+    if value_table == 'Categories':
+        amount = (
+            'Products.CategoryKey -> Products.ProductKey -> '
+            'Sales.ProductKey -> Sales.Amount'
+        )
     with described(source, data, tmp_path, links=links) as schema:
         labels = PredictiveQuery(
-            f'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH {value_table}.Group',
+            f'PREDICT SUM({amount}, 0, 30, days) FOR EACH {value_table}.Group',
             schema,
         ).labels(10, anchor_time=ANCHOR)
     expected = {'a': 39.0, 'b': 39.0}
@@ -348,7 +421,8 @@ def test_multi_hop_entity_filter_does_not_inherit_target_integrity(
     with described(source, data, tmp_path, links=links) as schema:
         labels = PredictiveQuery(
             'PREDICT Categories.Score FOR EACH Categories.CategoryKey '
-            'WHERE COUNT(Sales.*, -30, 0, days) > 0',
+            'WHERE COUNT(Products.CategoryKey -> Products.ProductKey -> '
+            'Sales.ProductKey -> Sales.*, -30, 0, days) > 0',
             schema,
         ).labels(4, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
@@ -359,6 +433,12 @@ def test_multi_hop_entity_filter_does_not_inherit_target_integrity(
 
 
 def test_target_path_validation_is_fresh_for_the_next_request():
+    """The next request reads the links again: once product 4 names no
+    category, the labels and the report say so.
+
+    Assumptions:
+    - The source's `Products` changes between the two requests.
+    """
     from customer_journeys import PartialPartnerSource
     from generated_sources import arrow
     from test_chain_aggregation_integrity import KEYS
@@ -375,16 +455,20 @@ def test_target_path_validation_is_fresh_for_the_next_request():
         time_columns={'Sales': 'PurchasedAt'},
         relationships=links,
     )
-    query = PredictiveQuery(QUERY, schema)
-    assert len(query.labels(4, anchor_time=ANCHOR)) == 4
+    assert labelled(schema) == (VALID, [])
     changed = data['Products'].copy()
     changed.loc[changed.ProductKey == 4, 'CategoryKey'] = 999
     source.tables['Products'] = arrow(changed)
-    with pytest.raises(StructuredDataError, match='reach'):
-        query.labels(4, anchor_time=ANCHOR)
+    assert labelled(schema) == BROKEN['product']
 
 
 def test_target_operators_sharing_a_window_reuse_integrity_reads():
+    """Two targets along the same route read the sales' links once, to
+    count the sales naming no product.
+
+    Assumptions:
+    - The source reads a column whole when the run counts its links.
+    """
     from customer_journeys import PartialPartnerSource
     from generated_sources import arrow
     from test_chain_aggregation_integrity import KEYS
@@ -399,8 +483,8 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
             if (
                 isinstance(request, Scan)
                 and request.table.table == 'Sales'
-                and set(request.columns) == {'ProductKey', 'PurchasedAt'}
-                and request.limit == self.capabilities().fallback.max_rows + 1
+                and tuple(request.columns) == ('ProductKey',)
+                and not request.filters
             ):
                 self.validation_reads += 1
             return super().answer(request, expected)
@@ -414,9 +498,11 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
         relationships=links,
     )
     source.validation_reads = 0
+    path = 'Products.CategoryKey -> Products.ProductKey -> Sales.ProductKey'
     labels = PredictiveQuery(
-        'PREDICT SUM(Sales.Amount, 0, 30, days) > 0 '
-        'AND COUNT(Sales.*, 0, 30, days) > 0 FOR EACH Categories.CategoryKey',
+        f'PREDICT SUM({path} -> Sales.Amount, 0, 30, days) > 0 '
+        f'AND COUNT({path} -> Sales.*, 0, 30, days) > 0 '
+        'FOR EACH Categories.CategoryKey',
         schema,
     ).labels(1000, anchor_time=ANCHOR)
     assert labels.set_index('ENTITY').TARGET.to_dict() == {
@@ -430,9 +516,20 @@ def test_target_operators_sharing_a_window_reuse_integrity_reads():
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
 @pytest.mark.parametrize('broken_downstream', [False, True])
-def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
+def test_a_gap_past_a_link_of_pairs_counts_for_nobody_and_is_reported(
     source, broken_downstream, tmp_path
 ):
+    """A budget whose category names no category counts its sales for
+    nobody, as the sales the link of pairs leaves unlinked do: the run
+    reports each link's gaps and goes on.
+
+    Assumptions:
+    - The query writes its route, through the link of pairs.
+    - In the window, budget (S1, 3) has sales of 10, (S1, 4) of 20 and
+      (S2, 3) of 30. Categories 10, 20 and 30 hold (S1, 3) and (S1, 4),
+      (S2, 3), and nothing; where `broken_downstream`, (S1, 3) names
+      category 999 instead of 10.
+    """
     from test_composite_unlinked import world
     from test_linked_dates import described as described_pairs
 
@@ -444,15 +541,30 @@ def test_permitted_composite_gaps_do_not_hide_required_downstream_gaps(
         Relationship('Budget', 'CategoryKey', 'Categories', 'CategoryKey')
     )
     with described_pairs(source, data, options, tmp_path) as schema:
-        query = PredictiveQuery(QUERY, schema)
-        if broken_downstream:
-            with pytest.raises(StructuredDataError, match='reach'):
-                query.labels(30, anchor_time=ANCHOR)
-        else:
-            with pytest.warns(UserWarning, match='unmatched'):
-                labels = query.labels(30, anchor_time=ANCHOR)
-            assert labels.set_index('ENTITY').TARGET.to_dict() == {
-                10: 30.0,
-                20: 30.0,
-                30: 0.0,
-            }
+        query = PredictiveQuery(
+            'PREDICT SUM(Budget.CategoryKey -> Budget.(StoreKey, Month) -> '
+            'Sales.(StoreKey, Month) -> Sales.Amount, 0, 30, days) '
+            'FOR EACH Categories.CategoryKey',
+            schema,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            labels = query.labels(30, anchor_time=ANCHOR)
+    said = unlinked(caught)
+    assert labels.set_index('ENTITY').TARGET.to_dict() == {
+        10: 20.0 if broken_downstream else 30.0,
+        20: 30.0,
+        30: 0.0,
+    }
+    downstream = (
+        '[UNLINKED_ROWS] Budget.CategoryKey: 1 row matches no row of '
+        'Categories.CategoryKey'
+    )
+    assert [s.startswith(downstream) for s in said].count(True) == int(
+        broken_downstream
+    ), said
+    pairs = (
+        '[UNLINKED_ROWS] Sales.(StoreKey, Month): 1 row has no value and 2 '
+        'rows match no row of Budget.(StoreKey, Month)'
+    )
+    assert said.count(pairs) == 1, said

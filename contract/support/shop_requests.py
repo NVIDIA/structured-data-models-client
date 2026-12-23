@@ -6,8 +6,9 @@
 """The relational requests a shop case should send, derived from its authored inputs.
 
 Each call's context is every user the entity filter and ASSUMING admit at
-each anchor, walking back one target window at a time from the anchor the
-case gives while there is data, labelled by the target the call asks; its
+each anchor, walking back one target window at a time while there is data,
+from the anchor the case gives less the target's window or, where it ends
+later, the ASSUMING window; each is labelled by the target the call asks; its
 related tables hold each instance's user and the facts up to its anchor.
 Nothing here reads a recorded request.
 """
@@ -27,7 +28,10 @@ _RANK = re.compile(
 _FORECAST = re.compile(r' FORECAST (\d+) TIMEFRAMES ')
 _COUNT_ORDERS = re.compile(r'^COUNT\(orders\.\*, (-?\d+), (-?\d+), days\) > 0$')
 _STATIC = re.compile(r"^users\.(\w+) (>|<|=) ('?[\w ]+'?)$")
-_SOME_ORDER = re.compile(r"^orders\.(\w+) (>|<|=) ('?[\w ]+'?)$")
+_SOME_ORDER = re.compile(
+    r'^COUNT\(orders\.\* WHERE orders\.(\w+) (>|<|=) (\'?[\w ]+\'?), '
+    r'-INF, 0, days\) > 0$'
+)
 #: The rows sent for a call, at most.
 _ROWS_PER_CALL = 10_000
 
@@ -94,8 +98,7 @@ class Shop:
     def admitted(self, condition: str | None, at: datetime) -> set[int]:
         r"""The users ``condition`` admits at ``at``: a column of the user
         compared with a literal, a count of orders in a window of it, or
-        a column of orders compared with a literal, read as some order up
-        to ``at`` meeting it (owner decision D5)."""
+        a count of the orders up to ``at`` whose column meets a literal."""
         if condition is None:
             return set(self.users)
         window = _COUNT_ORDERS.match(condition)
@@ -150,6 +153,13 @@ def _target(pql: str) -> tuple[str, int, int]:
             start, end = (int(n) for n in found.groups())
             return kind, start, end
     raise AssertionError(f'no rule derives the labels of {pql!r}')
+
+
+def _reach(assuming: str | None) -> int | None:
+    r"""How many days after an anchor the ASSUMING condition reads: its
+    window's end, or None where it has no window."""
+    window = _COUNT_ORDERS.match(assuming) if assuming else None
+    return int(window.group(2)) if window else None
 
 
 def _clauses(pql: str) -> tuple[str | None, str | None]:
@@ -218,7 +228,9 @@ def expected_calls(
         calls = []
         for candidate, window in parts:
             width = window[1] - window[0]
-            at = anchor - timedelta(days=window[1])
+            reach = _reach(assuming)
+            newest = window[1] if reach is None else max(window[1], reach)
+            at = anchor - timedelta(days=newest)
             context = {}
             while at >= shop.earliest:
                 users = shop.admitted(condition, at) & shop.admitted(

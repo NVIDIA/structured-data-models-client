@@ -107,11 +107,13 @@ Given no `tables`, it discovers what the namespace holds. Given a mapping, it
 takes those and renames them: `Schema.from_source(source, {'people': 'users'})`
 gives a schema of one table called `people`.
 
-`primary_keys`, `time_columns` and `relationships` work as they do for
-`from_data`. Left out, a source infers more than a frame can: it reads the
-catalog's own primary and foreign keys first, and falls back to column names
-only where there are no constraints. `check_keys=False` skips the uniqueness
-check, which is one statement that scans each eligible table.
+`primary_keys`, `time_columns`, `unique_columns` and `relationships` work as
+they do for `from_data`. Left out, a source infers more than a frame can: it
+reads the catalog's own primary and foreign keys first, and falls back to
+column names only where there are no constraints. A link of several columns
+comes only from the catalog, and the catalog's own unique constraints declare
+no unique column: name those in `unique_columns`. `check_keys=False` skips the
+uniqueness check, which is one statement that scans each eligible table.
 
 **`duckdb.connect('shop.db')` creates the file if it is not there**, so a
 mistyped path gives an empty database, and describing it is refused for being

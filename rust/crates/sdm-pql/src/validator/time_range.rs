@@ -5,14 +5,17 @@
 //! Time windows: where they are needed, where allowed, and which way they
 //! may look (`validator/time_range_validator.py`).
 
-use crate::ast::{self, Kind, NodeRef};
+use crate::ast::{self, JoinHop, Kind, NodeRef, PathItem};
 use crate::codes;
+use crate::dor::DateOffsetRange;
 use crate::profiles::Mode;
 use crate::query::ParsedQuery;
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
-use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::routes::Routes;
+use crate::schema::{ColumnKey, SchemaDefinition, TableDefinition};
 use crate::types::{AggregationType, ProblemType, Stype};
 
+use super::join::JoinValidator;
 use super::type_validator::validate_int64;
 
 pub const ENTITY: &str = "ENTITY";
@@ -40,6 +43,8 @@ impl Default for Allow {
 pub struct TimeRangeValidator<'a> {
     pub schema: &'a SchemaDefinition,
     pub mode: Mode,
+    /// The table the query predicts for: no window counts by its date.
+    pub(crate) entity_table: String,
 }
 
 fn loc_start(node: &NodeRef) -> String {
@@ -69,22 +74,33 @@ impl TimeRangeValidator<'_> {
         )
     }
 
-    /// What to do instead of a static aggregation, for this mode.
-    fn static_advice(&self) -> &'static str {
+    /// What to do instead of a static aggregation, for this mode, over a
+    /// table of `dates`.
+    fn static_advice(&self, dates: &[ColumnKey]) -> String {
         if self.mode == Mode::Inference {
-            return "A foundation model has no static aggregation at all: every aggregation it \
-                    answers is over a window, so give this one a time range such as (0, 30, \
-                    days). That needs a time column on the aggregated table; without one, ask \
-                    about a column of the entity instead of an aggregation.";
+            // A window over a table of several dates names one.
+            let on = match dates {
+                [first, _, ..] => format!(" ON {}", crate::names::fqn(first)),
+                _ => String::new(),
+            };
+            return format!(
+                "A foundation model has no static aggregation at all: every aggregation it \
+                 answers is over a window, so give this one a time range such as (0, 30, \
+                 days{on}). That needs a time column on the aggregated table; without one, ask \
+                 about a column of the entity instead of an aggregation."
+            );
         }
         "At the moment, static usage aggregations is only supported for LIST_DISTINCT combined \
          with RANK."
+            .to_string()
     }
 
-    /// `validate_tree`: the windows of a subtree.
+    /// `validate_tree`: the windows of a subtree, whose aggregations are
+    /// evaluated for `home`'s rows.
     pub fn validate_tree(
         &self,
         node: &NodeRef,
+        home: &str,
         query_name: &str,
         problem_type: Option<ProblemType>,
         allow: Allow,
@@ -92,15 +108,24 @@ impl TimeRangeValidator<'_> {
     ) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         if let Kind::Filter { target, condition } = &node.borrow().kind {
-            response =
-                response.merge(self.validate_tree(target, query_name, problem_type, allow, false));
+            response = response.merge(self.validate_tree(
+                target,
+                home,
+                query_name,
+                problem_type,
+                allow,
+                false,
+            ));
             let condition_allow = Allow {
                 past_looking: true,
                 static_: true,
                 ..allow
             };
+            // A filter's aggregations are evaluated for the rows it filters.
+            let filtered = ast::column_name(target).map(|c| c.table_name);
             return response.merge(self.validate_tree(
                 condition,
+                filtered.as_deref().unwrap_or(home),
                 query_name,
                 problem_type,
                 condition_allow,
@@ -114,6 +139,7 @@ impl TimeRangeValidator<'_> {
         for child in ast::children(node) {
             response = response.merge(self.validate_tree(
                 &child,
+                home,
                 query_name,
                 problem_type,
                 allow,
@@ -121,8 +147,14 @@ impl TimeRangeValidator<'_> {
             ));
         }
         if ast::is_aggregation(node) {
-            response =
-                response.merge(self.validate_aggr(node, query_name, problem_type, allow, is_label));
+            response = response.merge(self.validate_aggr(
+                node,
+                home,
+                query_name,
+                problem_type,
+                allow,
+                is_label,
+            ));
         }
         if ast::is_condition(node) {
             response = response.merge(self.validate_condition(node, query_name, allow));
@@ -133,6 +165,7 @@ impl TimeRangeValidator<'_> {
     fn validate_aggr(
         &self,
         node: &NodeRef,
+        home: &str,
         query_name: &str,
         problem_type: Option<ProblemType>,
         allow: Allow,
@@ -145,25 +178,19 @@ impl TimeRangeValidator<'_> {
         let window = ast::aggr_time_range(node);
         let node_text = ast::to_string(node);
         let table = self.schema.table_or_empty(&target_table_name);
-        // A target's window may count by another table's time on its path:
-        // the core's plan decides it, and refuses where none or several
-        // apply (`window-clock.md`).
-        if table.time_col.is_none() && window.is_some() && !(is_label && query_name == TARGET) {
-            response.errors.push(ValidationError::new(
-                "Table missing a time column",
-                format!(
-                    "{}: Missing a \"Create date\" column in the table '{target_table_name}'. A \
-                     \"Create date\" column is required to use a time range since it defines a \
-                     temporal prediction. To fix this, you can update your schema to include a \
-                     \"Create date\" column in {target_table_name}{}",
-                    loc_start(node),
-                    self.instead_of_aggregating(&target_col_key)
-                ),
-                codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
-                span(node),
-            ));
-            return response;
-        }
+        let own = dates(&target_table_name, &table);
+        let on = match &node.borrow().kind {
+            Kind::Aggregation { on, .. } => on.clone(),
+            _ => Vec::new(),
+        };
+        let date = match window
+            .is_some()
+            .then(|| self.date(node, home, &target_col_key, &own, &on))
+        {
+            Some(Ok(date)) => Some(date),
+            Some(Err(refused)) => return response.merge(refused),
+            None => None,
+        };
         let Some(window) = window else {
             let aggr = ast::aggr(node);
             let is_target_list_distinct =
@@ -173,8 +200,8 @@ impl TimeRangeValidator<'_> {
                 if target_col_key.is_wildcard() {
                     (false, false, false, None)
                 } else {
-                    let mut is_fkey = self.schema.all_keys().contains(&&target_col_key);
-                    if table.pkey.as_deref() == Some(column.as_str()) {
+                    let mut is_fkey = self.schema.all_keys().contains(&target_col_key);
+                    if table.key_column() == Some(column.as_str()) {
                         is_fkey = false;
                     }
                     let target_col = table.cols.iter().find(|c| c.name == column).cloned();
@@ -197,7 +224,7 @@ impl TimeRangeValidator<'_> {
                         format!(
                             "{}: {query_name} aggregation {node_text} is missing a time range. {}",
                             loc_start(node),
-                            self.static_advice()
+                            self.static_advice(&own)
                         ),
                         codes::TIME_AGGREGATION_NEEDS_RANGE,
                         span(node),
@@ -273,6 +300,17 @@ impl TimeRangeValidator<'_> {
             ));
         }
         if (is_open || start.is_some_and(|s| s < 0)) && !allow.past_looking {
+            // The count shown runs by the aggregated table's own date alone.
+            let example = match &date {
+                Some(date) if date.table_name == target_table_name => {
+                    let on = match on.as_slice() {
+                        [] => String::new(),
+                        _ => format!(" ON {}", crate::names::fqn(date)),
+                    };
+                    format!(", such as WHERE COUNT({target_table_name}.*, -30, 0, days{on}) > 0")
+                }
+                _ => String::new(),
+            };
             response.errors.push(ValidationError::new(
                 "Invalid time range",
                 // What the window means and what to write instead: a
@@ -282,20 +320,134 @@ impl TimeRangeValidator<'_> {
                     "{}: {node_text} looks back from the prediction time, so its answer is \
                      already in the data and there is nothing to predict. To forecast, give it \
                      a window that starts at 0 or later, such as 0, 30, days. To choose the \
-                     entities by their recent activity, put it in WHERE instead, such as WHERE \
-                     COUNT({target_table_name}.*, -30, 0, days) > 0.",
+                     entities by their recent activity, put it in WHERE instead{example}.",
                     loc_start(node)
                 ),
                 codes::TIME_PAST_NOT_ALLOWED,
                 span(node),
             ));
         }
-        if let Some(time_col) = &table.time_col
+        if let Some(date) = date
             && let Kind::Aggregation { time_col: slot, .. } = &mut node.borrow_mut().kind
         {
-            *slot = Some(ColumnKey::new(&target_table_name, time_col));
+            *slot = Some(date);
         }
         response
+    }
+
+    /// The date `node`'s window counts by: the date its `ON` names, else
+    /// the aggregated table's one date, of `own`.
+    fn date(
+        &self,
+        node: &NodeRef,
+        home: &str,
+        aggregated: &ColumnKey,
+        own: &[ColumnKey],
+        on: &[PathItem],
+    ) -> Result<ColumnKey, ValidationResponse> {
+        let table = &aggregated.table_name;
+        let Some(named) = on.last() else {
+            return match own {
+                [one] => Ok(one.clone()),
+                [] => Err(ValidationResponse::error(
+                    self.no_date(node, home, aggregated),
+                )),
+                several => Err(ValidationResponse::error(several_dates(
+                    node, table, several,
+                ))),
+            };
+        };
+        let at = named
+            .location
+            .map_or_else(|| loc_start(node), |l| l.message_start());
+        let not_a_candidate = |title: &str, message: String| {
+            ValidationResponse::error(ValidationError::new(
+                title,
+                format!("{at}: {message}"),
+                codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
+                named.location.and_then(Span::at),
+            ))
+        };
+        let holding = &named.key.table;
+        let theirs = self
+            .schema
+            .table(holding)
+            .map(|t| dates(holding, t))
+            .unwrap_or_default();
+        let Some(date) = named.key.single().filter(|date| theirs.contains(date)) else {
+            let held = match theirs.as_slice() {
+                [] => format!("Table {holding} has no date."),
+                some => format!("Its dates are {}.", listed(some)),
+            };
+            return Err(not_a_candidate(
+                "Not a date",
+                format!("ON {} names no date of table {holding}. {held}", named.key),
+            ));
+        };
+        if date.table_name == *table {
+            return Ok(date);
+        }
+        if !own.is_empty() {
+            return Err(not_a_candidate(
+                "Window date of another table",
+                format!(
+                    "Table {table} has a date of its own, so its windows count by one of its own \
+                     dates: {}.",
+                    listed(own)
+                ),
+            ));
+        }
+        if date.table_name == self.entity_table {
+            return Err(not_a_candidate(
+                "Window date of the entity",
+                format!(
+                    "ON {date} names a date of table {}, the entity's own table, which no window \
+                     counts by.",
+                    date.table_name
+                ),
+            ));
+        }
+        Ok(date)
+    }
+
+    /// The refusal of `node`'s window, over a table with no date and no
+    /// `ON`, with a date `ON` can name where one resolves and runs.
+    fn no_date(&self, node: &NodeRef, home: &str, aggregated: &ColumnKey) -> ValidationError {
+        let table = &aggregated.table_name;
+        let fix = match self.date_to_name(node, home, table) {
+            Some(date) => format!(
+                "To fix this, name it with ON, such as '{}', or update your schema to include a \
+                 \"Create date\" column in {table}",
+                with_on(node, &date)
+            ),
+            None => format!(
+                "To fix this, you can update your schema to include a \"Create date\" column in \
+                 {table}"
+            ),
+        };
+        ValidationError::new(
+            "Table missing a time column",
+            format!(
+                "{}: Missing a \"Create date\" column in the table '{table}'. A \"Create date\" \
+                 column is required to use a time range since it defines a temporal prediction; \
+                 without one, the window must name the date of another table with ON. {fix}{}",
+                loc_start(node),
+                self.instead_of_aggregating(aggregated)
+            ),
+            codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
+            span(node),
+        )
+    }
+
+    /// A date `ON` can name for `node`, over `table` for `home`'s rows, that
+    /// resolves as the joins read it and runs.
+    fn date_to_name(&self, node: &NodeRef, home: &str, table: &str) -> Option<ColumnKey> {
+        JoinValidator::new(self.schema, &Unrouted, None).date_to_name(
+            node,
+            home,
+            table,
+            &self.entity_table,
+        )
     }
 
     fn validate_condition(
@@ -401,6 +553,7 @@ impl TimeRangeValidator<'_> {
         }
         response = response.merge(self.validate_tree(
             &query.entity_ast,
+            &self.entity_table,
             ENTITY,
             query.problem_type,
             // A windowed aggregation in the entity filter of a static query
@@ -413,6 +566,7 @@ impl TimeRangeValidator<'_> {
         ));
         response = response.merge(self.validate_tree(
             &query.target_ast,
+            &self.entity_table,
             TARGET,
             query.problem_type,
             Allow {
@@ -422,9 +576,11 @@ impl TimeRangeValidator<'_> {
             },
             true,
         ));
+        response = response.merge(nested_windows(&query.target_ast));
         if let Some(whatif) = &query.whatif_ast {
             response = response.merge(self.validate_tree(
                 whatif,
+                &self.entity_table,
                 ASSUMPTION,
                 query.problem_type,
                 Allow {
@@ -435,6 +591,269 @@ impl TimeRangeValidator<'_> {
                 false,
             ));
         }
-        response
+        response.merge(one_date_each(query))
+    }
+}
+
+/// Routes listing none: a suggested date is read along the written route.
+struct Unrouted;
+
+impl Routes for Unrouted {
+    fn candidates(&self, _: &str, _: &str) -> Vec<Vec<JoinHop>> {
+        Vec::new()
+    }
+
+    fn most_links(&self) -> usize {
+        0
+    }
+}
+
+/// `table`'s dates, named `name`, the first first.
+pub(super) fn dates(name: &str, table: &TableDefinition) -> Vec<ColumnKey> {
+    table
+        .time_col
+        .iter()
+        .chain(&table.later_time_cols)
+        .map(|column| ColumnKey::new(name, column))
+        .collect()
+}
+
+/// `columns` as a message lists them.
+pub(super) fn listed(columns: &[ColumnKey]) -> String {
+    let names: Vec<String> = columns.iter().map(ToString::to_string).collect();
+    names.join(", ")
+}
+
+/// `node`, a windowed aggregation, written with `ON date`.
+fn with_on(node: &NodeRef, date: &ColumnKey) -> String {
+    let text = ast::to_string(node);
+    match text.strip_suffix(')') {
+        Some(head) => format!("{head} ON {})", crate::names::fqn(date)),
+        None => text,
+    }
+}
+
+/// The refusal of `node`'s window over `table`, which has `several` dates
+/// and no `ON`.
+fn several_dates(node: &NodeRef, table: &str, several: &[ColumnKey]) -> ValidationError {
+    ValidationError::new(
+        "Window date not named",
+        format!(
+            "{}: Table {table} has several dates: {}. Write the one the window of {} counts by, \
+             such as '{}'.",
+            loc_start(node),
+            listed(several),
+            ast::to_string(node),
+            with_on(node, &several[0])
+        ),
+        codes::TIME_WINDOW_SEVERAL_CLOCKS,
+        span(node),
+    )
+}
+
+/// Whether `node`, an aggregation, adds up its rows' values: each row must
+/// then count once.
+pub(super) fn adds(node: &NodeRef) -> bool {
+    match ast::aggr(node) {
+        Some(AggregationType::Sum | AggregationType::Avg) => true,
+        Some(AggregationType::Count) => {
+            ast::get_target_column_name(node).is_some_and(|column| !column.is_wildcard())
+        }
+        _ => false,
+    }
+}
+
+/// The windows in the filters of the target's aggregations, each against the
+/// window of the aggregation whose filter holds it: in the same unit, and
+/// covering it. A forecast's later steps are not checked here.
+fn nested_windows(target: &NodeRef) -> ValidationResponse {
+    let mut pairs = Vec::new();
+    nested_pairs(target, None, &mut pairs);
+    let mut response = ValidationResponse::default();
+    for (node, window, outer) in &pairs {
+        if window.unit != outer.unit {
+            response.errors.push(units_differ(node, window, outer));
+        }
+    }
+    // Covering compares bounds in one unit.
+    if response.ok() {
+        uncovered(target, None, &mut response);
+    }
+    response
+}
+
+/// Each aggregation under `node` with its window and the window of the
+/// aggregation whose filter holds it, `outer`, both as written.
+fn nested_pairs(
+    node: &NodeRef,
+    outer: Option<DateOffsetRange>,
+    out: &mut Vec<(NodeRef, DateOffsetRange, DateOffsetRange)>,
+) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = ast::written_range(node);
+        if let (Some(window), Some(outer)) = (holder, outer) {
+            out.push((node.clone(), window, outer));
+        }
+    }
+    for child in ast::children(node) {
+        nested_pairs(&child, holder, out);
+    }
+}
+
+/// Refuses each aggregation under `node` whose window does not cover
+/// `outer`, the window of the aggregation whose filter holds it. Nothing
+/// under a refused one is checked: the text it is given widens those too.
+fn uncovered(node: &NodeRef, outer: Option<DateOffsetRange>, response: &mut ValidationResponse) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = ast::written_range(node);
+        if let (Some(window), Some(outer)) = (holder, outer)
+            && !window.covers(&outer)
+        {
+            response.errors.push(not_covered(node, &window, &outer));
+            return;
+        }
+    }
+    for child in ast::children(node) {
+        uncovered(&child, holder, response);
+    }
+}
+
+/// The refusal of `node`, whose `window` does not cover `outer`, the window
+/// of the aggregation whose filter holds it, with the text to write instead.
+fn not_covered(
+    node: &NodeRef,
+    window: &DateOffsetRange,
+    outer: &DateOffsetRange,
+) -> ValidationError {
+    let bound = |start: Option<i64>| start.map_or_else(|| "-INF".to_owned(), |s| s.to_string());
+    let mut wrong = Vec::new();
+    if !window.starts_by(outer) {
+        wrong.push(format!(
+            "starts at {}, after {}",
+            bound(window.start),
+            bound(outer.start)
+        ));
+    }
+    if window.end < outer.end {
+        wrong.push(format!("ends at {}, before {}", window.end, outer.end));
+    }
+    ValidationError::new(
+        "Nested window does not cover",
+        format!(
+            "{}: '{}' is in the filter of an aggregation whose window is ({outer}), so its own \
+             window must cover that one: start at or before {} and end at or after {}. Its \
+             window {}. Write '{}' instead.",
+            loc_start(node),
+            written_text(node, None),
+            bound(outer.start),
+            outer.end,
+            wrong.join(" and "),
+            written_text(node, Some(*outer))
+        ),
+        codes::TIME_NESTED_WINDOW_NOT_COVERED,
+        span(node),
+    )
+}
+
+/// The refusal of `node`, whose `window` is in another unit than `outer`,
+/// the window of the aggregation whose filter holds it.
+fn units_differ(
+    node: &NodeRef,
+    window: &DateOffsetRange,
+    outer: &DateOffsetRange,
+) -> ValidationError {
+    let (unit, other) = (window.unit.value(), outer.unit.value());
+    ValidationError::new(
+        "Nested window in another unit",
+        format!(
+            "{}: The window of '{}' is in {unit}, and the window of the aggregation whose filter \
+             holds it is in {other}. In the target, an aggregation in another's filter takes the \
+             unit of that one's window. Write both windows in {other}, or both in {unit}.",
+            loc_start(node),
+            written_text(node, None)
+        ),
+        codes::TIME_NESTED_WINDOW_UNITS_DIFFER,
+        span(node),
+    )
+}
+
+/// `node` as the query writes it, each window widened, where `outer` is
+/// given, to cover the window of the aggregation whose filter holds it:
+/// `node`'s to cover `outer`.
+fn written_text(node: &NodeRef, outer: Option<DateOffsetRange>) -> String {
+    match ast::copy(node, &|_| None) {
+        Ok(copied) => {
+            rewindow(&copied, outer, outer.is_some());
+            ast::to_string(&copied)
+        }
+        Err(_) => ast::to_string(node),
+    }
+}
+
+/// Sets each window under `node`, a copy, to the one the query writes,
+/// widened where `widen` to cover `outer`, the window of the aggregation
+/// whose filter holds it.
+fn rewindow(node: &NodeRef, outer: Option<DateOffsetRange>, widen: bool) {
+    let mut holder = outer;
+    if ast::is_aggregation(node) {
+        holder = match (ast::written_range(node), outer) {
+            (Some(written), Some(outer)) if widen => Some(written.covering(&outer)),
+            (written, _) => written,
+        };
+        if let (Some(window), Some(range)) = (holder, ast::aggr_time_range(node)) {
+            *range.borrow_mut() = window;
+        }
+    }
+    for child in ast::children(node) {
+        rewindow(&child, holder, widen);
+    }
+}
+
+/// A table with no date of its own is counted by one date in a query: which
+/// date makes its rows known is not decided.
+fn one_date_each(query: &ParsedQuery) -> ValidationResponse {
+    let mut borrowed: Vec<(String, ColumnKey, NodeRef)> = Vec::new();
+    for part in [&query.entity_ast, &query.target_ast]
+        .into_iter()
+        .chain(query.whatif_ast.as_ref())
+    {
+        borrowed_dates(part, &mut borrowed);
+    }
+    for (at, (table, date, node)) in borrowed.iter().enumerate() {
+        if let Some((_, first, _)) = borrowed[..at]
+            .iter()
+            .find(|(other, dated, _)| other == table && dated != date)
+        {
+            return ValidationResponse::error(ValidationError::new(
+                "Several dates for one table",
+                format!(
+                    "{}: Table {table} has no date of its own, and this query counts its rows by \
+                     {first} and by {date}. A query counts such a table by one date.",
+                    loc_start(node)
+                ),
+                codes::TIME_WINDOW_SEVERAL_CLOCKS,
+                span(node),
+            ));
+        }
+    }
+    ValidationResponse::default()
+}
+
+/// Each aggregation under `node` whose window counts by another table's
+/// date, with the table it aggregates and that date.
+fn borrowed_dates(node: &NodeRef, out: &mut Vec<(String, ColumnKey, NodeRef)>) {
+    if let Kind::Aggregation {
+        time_col: Some(date),
+        ..
+    } = &node.borrow().kind
+        && let Some(column) = ast::get_target_column_name(node)
+        && column.table_name != date.table_name
+    {
+        out.push((column.table_name, date.clone(), node.clone()));
+    }
+    for child in ast::children(node) {
+        borrowed_dates(&child, out);
     }
 }

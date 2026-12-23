@@ -40,8 +40,11 @@ class RelationalMaterializer:
             'top_k',
             'prediction_statistic',
             'rows_per_call',
+            'max_groups',
             'context_time_limit',
             'data_coverage',
+            'context_step',
+            'context_sampling',
         }
     )
 
@@ -103,6 +106,7 @@ class RelationalMaterializer:
             },
         )
         request._core = retained
+        request._result_query = facts.result_query
         request._context_report = context_report
         request._sanitization_report = (
             self._sanitization_report

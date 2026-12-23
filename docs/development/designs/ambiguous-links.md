@@ -1,6 +1,9 @@
 # Ambiguous links
 
-Path choice among several routes is now `path-choice.md`: the most rows reached wins, and `via` picks a route. Where this page says otherwise, that page holds.
+Where several routes can be followed, a query now writes its path; `via` and the choice by rows reached are removed (`path-choice.md`).
+Two links between the same two tables are refused without a path, and the message lists one for each link.
+After `FOR EACH` a link, a condition on another column of the link's table is refused, as for a table of values; it has no member filter.
+Where this page says otherwise, those hold.
 
 Status: approved; implemented.
 The validated query carries the named link and its member filter (format 6); the warnings that a link was not used, not followed, or cannot choose among routes sharing their last link are `ROUTE_CHOSEN` sentences (contract 81).

@@ -72,11 +72,6 @@ pub enum Operation {
     CheckDirectShape(crate::direct::DirectInput),
     CheckDirectCell(crate::direct::DirectInput),
     CheckColumn(crate::direct::DirectInput),
-    /// The links between keys of several columns a schema's tables make
-    /// by their columns' names alone (`composite-keys.md`, point 6): a
-    /// [`HeldSchema`] in, the links as [`SchemaInference::composite_links`]
-    /// holds them out.
-    CompositeLinksByName(crate::direct::DirectInput),
     CheckDirectOption(crate::direct::DirectInput),
     CheckDirectResponseField(crate::direct::DirectInput),
     RestoreDirectResponse(crate::direct::DirectInput),
@@ -169,7 +164,6 @@ impl Operation {
             Operation::CheckDirectShape(_) => "check_direct_shape",
             Operation::CheckDirectCell(_) => "check_direct_cell",
             Operation::CheckColumn(_) => "check_column",
-            Operation::CompositeLinksByName(_) => "composite_links_by_name",
             Operation::CheckDirectOption(_) => "check_direct_option",
             Operation::CheckDirectResponseField(_) => "check_direct_response_field",
             Operation::RestoreDirectResponse(_) => "restore_direct_response",
@@ -353,7 +347,6 @@ impl Operation {
             | Operation::FeatureImportance(v)
             | Operation::PlanResultMerge(v)
             | Operation::CheckColumn(v)
-            | Operation::CompositeLinksByName(v)
             | Operation::CheckDirectOption(v)
             | Operation::CheckDirectResponseField(v)
             | Operation::RestoreDirectResponse(v)
@@ -487,8 +480,10 @@ pub struct CheckColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateQuery {
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `via`.
+    /// Include the public query description for an explicit validation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema the
     /// host holds, as it sends `materialize` and `edit_schema`, which the
@@ -657,6 +652,10 @@ pub struct PqlDiagnostic {
     /// say: a note ([`crate::Code::Note`]) each host words. Left out, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remedy: Option<PqlRemedy>,
+    /// Why the query is refused, where an error's code fits a
+    /// [`crate::RefusalReason`]. Left out for a warning and any other code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<crate::RefusalReason>,
 }
 
 /// A remedy of a query's refusal: its sentence, a note's, and the fields its
@@ -716,6 +715,26 @@ pub struct DescribeSource {
     pub check_keys: bool,
 }
 
+/// A table's time columns as the caller declares them: one name, or a list
+/// whose first says when a row is known and whose others are blanked
+/// while after an example's cut-off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TimeColumns {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl TimeColumns {
+    /// The names, the first one first.
+    pub fn names(&self) -> &[String] {
+        match self {
+            TimeColumns::One(name) => std::slice::from_ref(name),
+            TimeColumns::Several(names) => names,
+        }
+    }
+}
+
 /// The tables a source is described by, and what the caller declared of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -728,19 +747,28 @@ pub struct SourceSpec {
     /// source lists, each under its own name.
     pub tables: Vec<NamedTable>,
     /// Declared primary keys, by the schema's name of the table: each its
-    /// columns in order, `null` naming none (refused as an empty key), or
-    /// `unreadable` for a value the host could not write as an ordered
-    /// sequence of names (the conformance rule on [`Given`]), which the
-    /// core refuses.
+    /// columns in order (an empty list refused), `null` giving the table no
+    /// key, or `unreadable` for a value the host could not write as an
+    /// ordered sequence of names (the conformance rule on [`Given`]), which
+    /// the core refuses.
     pub primary_keys: BTreeMap<String, Given<Option<Vec<String>>>>,
-    /// Declared time columns, by the schema's name of the table: a name,
-    /// `null` saying the table has none, as the caller's `None` does
-    ///, or `unreadable` for a value that is not a name.
-    pub time_columns: BTreeMap<String, Given<Option<String>>>,
+    /// Declared time columns, by the schema's name of the table: a name or
+    /// a list of names ([`TimeColumns`]), `null` saying the table has none,
+    /// as the caller's `None` does, or `unreadable` for a value that is not
+    /// a name.
+    pub time_columns: BTreeMap<String, Given<Option<TimeColumns>>>,
+    /// Columns declared unique, by the schema's name of the table: a list
+    /// of names, or `null` saying the table has none; a relationship may
+    /// point at one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unique_columns: BTreeMap<String, Given<Option<Vec<String>>>>,
     /// The relationships given, each `[foreign key, referenced key]` by the
-    /// schema's names, in place of the declared and inferred ones; an empty
-    /// list says there are none. Left out, they are the source's declared
-    /// foreign keys and the links inferred by name.
+    /// schema's names, or for a link of several columns its `n` foreign
+    /// columns, then the `n` columns they point at, pair `i` aligned. They
+    /// replace the declared and inferred links of one column; an empty list
+    /// says there are none. A link of several columns the source declares
+    /// stays beside them. Left out, they are the source's declared foreign
+    /// keys and the links inferred by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relationships: Option<Vec<Vec<ColumnRef>>>,
 }
@@ -834,6 +862,14 @@ pub struct DescribedTable {
     pub columns: Vec<DescribedColumn>,
     pub primary_key: Vec<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns, in order, each blanked on a
+    /// row while after its example's cut-off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_time_columns: Vec<String>,
+    /// The columns declared unique, in order: a relationship may point at
+    /// one as at the key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -847,6 +883,10 @@ pub struct DescribedTable {
     pub time_column_inferred: Option<String>,
     /// Rows sharing a key value, when keys were checked: a `u64` scalar.
     pub duplicate_keys: Option<Scalar>,
+    /// Rows holding no value of the time column, when keys were checked: a
+    /// `u64` scalar. Absent where not counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_time_rows: Option<Scalar>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1000,27 +1040,35 @@ pub struct SchemaInference {
     pub key_declared: BTreeSet<String>,
     pub time_declared: BTreeSet<String>,
     pub times: BTreeMap<String, InferredTime>,
+    /// Each link's origin: the schema's links of one column, then its links
+    /// of pairs, each as [`Self::composite_links`] holds it. A link of pairs
+    /// is always declared; one saved with no record has an unknown origin.
     pub links: Vec<LinkOrigin>,
     /// The links between keys of several columns (`composite-keys.md`),
     /// each the foreign key's columns, then the referenced key's, both in
-    /// the referenced key's order. Kept here, never among the schema's
-    /// links of one column; absent on older saved schemas, which hold none.
+    /// the referenced key's order. Each is declared, by the caller as pairs
+    /// or by the source's catalog; none is found by names. Kept here, never
+    /// among the schema's links of one column; absent on older saved
+    /// schemas, which hold none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composite_links: Vec<Vec<ColumnRef>>,
     /// The columns describing the source left out, in table order; absent
     /// on older saved schemas and where none was left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOutColumn>,
-    /// Explicit data constraints, checked before sampling rather than inferred.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unique_links: Vec<UniqueLink>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UniqueLink {
-    pub link: Vec<ColumnRef>,
-    pub allow_unlinked: bool,
+    /// The tables whose key the client picked itself: the one column the
+    /// catalog declares unique, a column chosen by its name and values, or
+    /// the column declared links point at. A key the caller named, or the
+    /// source's own primary key, is not listed. Absent where none is, and
+    /// on older saved schemas.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub key_inferred: BTreeSet<String>,
+    /// The columns whose semantic type the caller gave: assigned, or named
+    /// a time column, which assigns `timestamp`. Every other column's type
+    /// was inferred. Absent where nothing is known of it: on older saved
+    /// schemas, and on a schema handed to the core with no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stype_declared: Option<BTreeSet<ColumnRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1038,6 +1086,8 @@ pub enum InferenceOrigin {
     Unknown,
 }
 
+/// Where a link came from: `link` as the schema holds it, two columns for a
+/// link of one column, `2n` for a link of pairs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkOrigin {
@@ -1059,6 +1109,12 @@ pub struct HeldTable {
     pub columns: Vec<HeldColumn>,
     pub primary_key: Vec<String>,
     pub time_column: Option<String>,
+    /// The table's other declared time columns ([`DescribedTable::later_time_columns`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_time_columns: Vec<String>,
+    /// The columns declared unique ([`DescribedTable::unique_columns`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_columns: Vec<String>,
     /// Optional exclusive end of sampled entity validity. Null cells mean no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time_column: Option<String>,
@@ -1068,6 +1124,11 @@ pub struct HeldTable {
     /// read it. Absent from the JSON when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_keys: Option<Scalar>,
+    /// Rows holding no value of the time column, as the host holds it
+    /// ([`DescribedTable::null_time_rows`]): a `u64` scalar, or none. A
+    /// time column edit clears it. Absent from the JSON when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_time_rows: Option<Scalar>,
 }
 
 /// One column as the host holds it.
@@ -1165,19 +1226,20 @@ pub struct SourceFacts {
 pub enum SchemaEdit {
     /// Merge fresh observations into missing metadata or infer missing links.
     Infer {
-        candidate: HeldSchema,
+        candidate: Box<HeldSchema>,
         links: bool,
     },
     RemoveTable {
         table: String,
     },
+    /// A link added: `[foreign key, referenced key]`, or for a link of
+    /// several columns its `n` foreign columns, then the `n` columns they
+    /// point at, pair `i` aligned.
     AddLink {
         link: Vec<ColumnRef>,
     },
-    AddUniqueLink {
-        link: Vec<ColumnRef>,
-        allow_unlinked: Given<bool>,
-    },
+    /// A link removed, written as [`SchemaEdit::AddLink`] writes it; a link
+    /// of several columns with its pairs in any order.
     RemoveLink {
         link: Vec<ColumnRef>,
     },
@@ -1189,15 +1251,20 @@ pub enum SchemaEdit {
         table: String,
         key: Given<Option<Vec<String>>>,
     },
-    /// A table's time column set (`schema[table].time_column = column`),
-    /// or cleared (`null`).
+    /// A table's time columns set (`schema[table].time_column = column`),
+    /// one name or a list ([`TimeColumns`]), or cleared (`null`).
     TimeColumn {
         table: String,
-        column: Given<Option<String>>,
+        column: Given<Option<TimeColumns>>,
     },
     EndTimeColumn {
         table: String,
         column: Given<Option<String>>,
+    },
+    /// A table's unique columns set, a list of names, or cleared (`null`).
+    UniqueColumns {
+        table: String,
+        columns: Given<Option<Vec<String>>>,
     },
     /// A column's meaning set (`schema[table][column].stype = stype`), as
     /// the text the caller gave.
@@ -1212,8 +1279,9 @@ pub enum SchemaEdit {
         column: Given<String>,
     },
     /// The relationships replaced (`schema.relationships = links`), or
-    /// edited as a list, as the list stands after the edit; each
-    /// `[foreign key, referenced key]`.
+    /// edited as a list, as the list stands after the edit; each written as
+    /// [`SchemaEdit::AddLink`] writes it. The links of several columns the
+    /// schema holds stay.
     Relationships {
         links: Vec<Given<Vec<ColumnRef>>>,
     },
@@ -1353,8 +1421,7 @@ pub struct Materialize {
     /// A bytes attachment of a [`HeldSchema`] as JSON: the schema to
     /// sample, as the host holds it (contract v28).
     pub schema: AttachmentId,
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `via`.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// The entities to predict for: an Arrow attachment of one column.
     pub indices: Option<AttachmentId>,
@@ -1395,7 +1462,10 @@ pub struct Materialize {
     /// `random_seed`, in place of `seed` and `unseeded` where it is given
     /// (`null`, an unseeded sample); from contract v26, `rows_per_call`,
     /// the most rows one model call scores, which only lowers the profile's
-    /// (`main`'s multi-call `predict`, read ); `top_k`, how
+    /// (`main`'s multi-call `predict`, read ); `max_groups`, the most
+    /// groups a request for each value of a column predicts for, a whole
+    /// number of at least one, 10,000 where absent, a request past it
+    /// refused before any model call; `top_k`, how
     /// many candidates a ranking keeps, in place of the query's `TOP k`,
     /// read; from contract v27, `lag_timesteps`, the past steps
     /// of a temporal target added as features, any value, which the
@@ -1674,6 +1744,9 @@ pub enum ContextStop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryFacts {
+    /// Only returned to callers requesting a preview before materialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Box<QueryPreview>>,
     /// True when the entity is an explicitly named complete composite primary key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub composite_entity: bool,
@@ -1695,6 +1768,74 @@ pub struct QueryFacts {
     /// each question's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What a result of this query says of it: the value of a result's
+    /// `metadata['query']`, key for key, in every host.
+    pub result_query: Box<ResultQuery>,
+}
+
+/// Columns in scoring ID order, and the expressions the user asked about.
+/// Operands precede their parents so even deeply nested PQL has shallow JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryPreview {
+    pub columns: Vec<ColumnRef>,
+    pub expressions: Vec<QueryExpression>,
+    pub entity_filter: Option<usize>,
+    pub entity_ids: Option<usize>,
+    pub target: usize,
+    pub assuming: Option<usize>,
+    pub top_k: Option<String>,
+}
+
+/// One operation with its source column, literal or operands. Numeric
+/// literals travel as text to preserve precision in both hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryExpression {
+    pub operation: String,
+    pub column: Option<ColumnRef>,
+    pub time_column: Option<ColumnRef>,
+    pub value: Option<String>,
+    pub window: Option<crate::pql::Window>,
+    pub condition: Option<usize>,
+    pub arguments: Vec<usize>,
+}
+
+/// What a result says of the query that produced it. A host gives it as
+/// the result's `metadata['query']`, as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultQuery {
+    /// The query as the engine read it: a path the query left out, where
+    /// one route was followed, is written out.
+    pub text: String,
+    /// What the query predicts for, as the query writes it:
+    /// `Customers.CustomerKey`, or `Budget.(StoreKey, Month)` for a key of
+    /// several columns.
+    pub entity: String,
+    /// The entity's filter, then each aggregation's, each as `text` writes
+    /// it; empty where nothing is filtered.
+    pub filters: Vec<String>,
+    /// The window of each aggregation of the target, in the order written;
+    /// empty for a query with no window.
+    pub window: Vec<ResultWindow>,
+    /// The date each of those aggregations counts by, in the same order,
+    /// as `Table.Column`: the one `ON` names, else its table's own.
+    pub on: Vec<String>,
+    /// When the predictions are made, as ISO text in UTC
+    /// (`2024-03-01T00:00:00`): `materialize`'s, a forecast's first step's.
+    /// Null for a query with no time, for an anchor at each entity's own
+    /// time, and before `materialize`.
+    pub anchor_time: Option<String>,
+}
+
+/// An aggregation's window: from `start` to `end` units after the anchor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResultWindow {
+    pub start: i32,
+    pub end: i32,
+    pub unit: crate::pql::TimeUnit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1725,8 +1866,7 @@ pub struct RequestState {
     /// A bytes attachment of the request's payload as JSON, as
     /// `materialize` wrote it or as the host holds it since.
     pub payload: AttachmentId,
-    /// The query: a bytes attachment of a JSON [`crate::question::Question`],
-    /// its text alone where it gives no `via`.
+    /// The query: a bytes attachment of a JSON [`crate::question::Question`].
     pub query: AttachmentId,
     /// A forecast (`FORECAST n TIMEFRAMES`), which the core asks as one
     /// regression per step, the window moved a span along at each (
@@ -2140,10 +2280,6 @@ pub struct Attachments {
     pub checkdirectcell_input: crate::direct::cell::DirectCellInput,
     #[schemars(rename = "CheckColumn.input")]
     pub checkcolumn_input: CheckColumn,
-    #[schemars(rename = "CompositeLinksByName.input")]
-    pub compositelinksbyname_input: HeldSchema,
-    #[schemars(rename = "DirectValue.composite_links")]
-    pub directvalue_composite_links: Vec<Vec<ColumnRef>>,
     #[schemars(rename = "CheckDirectOption.input")]
     pub checkdirectoption_input: crate::direct::DirectOptionObservation,
     #[schemars(rename = "ObserveDirectDtype.input")]

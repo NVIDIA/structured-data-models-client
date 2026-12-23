@@ -34,6 +34,8 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A key of several columns, as the database or source declares it.
@@ -41,11 +43,14 @@ import org.junit.jupiter.api.Test;
  * <p>{@code offers} is keyed by {@code (offer_id, product_id)}, and each line points at one offer
  * by both columns together. The client keeps the key the catalog declares, reads the foreign key
  * of two columns as a link, and folds both of its ends into one hidden column inside the core
- * only. A query through {@code offers} then has the answer a direct computation gives, over
- * DuckDB, a caller's own {@link Source} and in-memory tables. {@code relationships()} stays a list
- * of single-column {@link Relationship}s and never holds the link of two columns or a hidden
- * name: the schema keeps that link privately, prints it by its real columns and compares it in
- * {@code equals}. {@code FOR EACH offers.offer_id} is one prediction per distinct offer id. The
+ * only. A query of offers then has the answer a direct computation gives, over DuckDB, a
+ * caller's own {@link Source} and in-memory tables, which are given the link as its column
+ * pairs. {@code relationships()} lists the link of two columns as its pairs, beside the links of
+ * one column, and never a hidden name; the schema prints it by its real columns and compares it
+ * in {@code equals}. A count of lines for each seller crosses the link of two columns and one more,
+ * the one route between them, and follows that route with no path written as with it written.
+ * {@code FOR EACH offers.offer_id}, a column of the key and so read as an ID, is one prediction per
+ * distinct offer id. No link of two columns is inferred from names. The
  * same fixture as the Python test of the same name; the design is {@code
  * docs/development/designs/composite-keys.md}.
  */
@@ -65,9 +70,19 @@ class CompositeKeysTest {
       new Relationship("offers", "product_id", "products", "product_id");
   static final Relationship OFFERS_TO_SELLERS =
       new Relationship("offers", "seller_id", "sellers", "seller_id");
+  /** The link of two columns, as its column pairs. */
+  static final Relationship LINES_TO_OFFERS =
+      Relationship.of("lines", Map.of("offer_id", "offer_id", "product_id", "product_id"), "offers");
+  /** Every link of the fixture, as frames are given them. */
+  static final List<Relationship> LINKS = List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS, LINES_TO_OFFERS);
 
   /** Lines reach a seller only through the offer their two columns name. */
   static final String THROUGH_OFFERS = "PREDICT COUNT(lines.*, 0, 30, days) FOR EACH sellers.seller_id";
+  /** The route from a seller to its lines through offers, its hop of two columns written as tuples. */
+  static final String THROUGH_OFFERS_ROUTE =
+      "offers.seller_id -> offers.(offer_id, product_id) -> lines.(offer_id, product_id) -> lines.*";
+  /** {@link #THROUGH_OFFERS} with the path of its one route written. */
+  static final String THROUGH_OFFERS_WRITTEN = THROUGH_OFFERS.replace("lines.*", THROUGH_OFFERS_ROUTE);
   static final String OFFERS_PER_PRODUCT =
       "PREDICT SUM(offers.price, 0, 30, days) FOR EACH products.product_id";
   static final String FOR_EACH_OFFER = "PREDICT COUNT(lines.*, 0, 30, days) FOR EACH offers.offer_id";
@@ -337,6 +352,7 @@ class CompositeKeysTest {
 
   // --- in memory -------------------------------------------------------------------------------
 
+  /** The fixture in memory, given its keys, time columns and {@code links}. */
   static Schema frames(List<Relationship> links) {
     try (RootAllocator allocator = new RootAllocator()) {
       Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
@@ -369,7 +385,7 @@ class CompositeKeysTest {
           schema = schema.withPrimaryKey(name, KEYS.get(name).toArray(String[]::new));
           if (TIMES.containsKey(name)) schema = schema.withTimeColumn(name, TIMES.get(name));
         }
-        return links == null ? schema : schema.withRelationships(links);
+        return schema.withRelationships(links);
       } catch (Exception e) {
         throw new IllegalStateException(e);
       } finally {
@@ -383,7 +399,7 @@ class CompositeKeysTest {
   record Label(long entity, int anchor, double label) {}
 
   static List<Label> contextLabels(String query, Schema schema) throws Exception {
-    Request request = OwnClock.of(query, schema).materialize(schema,
+    Request request = PredictiveQuery.parse(query).materialize(schema,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(0L))
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
@@ -406,30 +422,28 @@ class CompositeKeysTest {
   static List<Double> expected(List<Label> labels, String query) {
     var offers = tables().get("offers").columns();
     var lines = tables().get("lines").columns();
-    List<long[]> rows = new ArrayList<>(); // entity, day, value * 1000, offer availability day
-    if (query.equals(THROUGH_OFFERS) || query.equals(FOR_EACH_OFFER)) {
-      // A line reaches the seller of the offer its two columns name; per offer id, it counts
-      // toward the offer id of that offer.
-      String entity = query.equals(THROUGH_OFFERS) ? "seller_id" : "offer_id";
+    List<long[]> rows = new ArrayList<>(); // entity, day, value * 1000
+    if (query.equals(FOR_EACH_OFFER) || query.equals(THROUGH_OFFERS)) {
+      // A line counts toward the offer id, or the seller, of the offer its two columns name.
+      String entity = query.equals(FOR_EACH_OFFER) ? "offer_id" : "seller_id";
       for (int i = 0; i < LINES; i++) {
         for (int j = 0; j < offers.get("offer_id").size(); j++) {
           if (offers.get("offer_id").get(j).equals(lines.get("offer_id").get(i))
               && offers.get("product_id").get(j).equals(lines.get("product_id").get(i)))
-            rows.add(new long[] {(Long) offers.get(entity).get(j), (Integer) lines.get("sold").get(i),
-                1000, (Integer) offers.get("listed").get(j)});
+            rows.add(new long[] {(Long) offers.get(entity).get(j), (Integer) lines.get("sold").get(i), 1000});
         }
       }
     } else {
       for (int j = 0; j < offers.get("offer_id").size(); j++)
         rows.add(new long[] {(Long) offers.get("product_id").get(j), (Integer) offers.get("listed").get(j),
-            Math.round((Double) offers.get("price").get(j) * 1000), (Integer) offers.get("listed").get(j)});
+            Math.round((Double) offers.get("price").get(j) * 1000)});
     }
     List<Double> out = new ArrayList<>();
     for (Label label : labels) {
       long total = 0;
       for (long[] row : rows)
-        if (row[0] == label.entity() && row[1] > label.anchor() && row[1] <= label.anchor() + WINDOW
-            && row[3] <= label.anchor() + WINDOW) total += row[2];
+        if (row[0] == label.entity() && row[1] > label.anchor() && row[1] <= label.anchor() + WINDOW)
+          total += row[2];
       out.add(total / 1000.0);
     }
     return out;
@@ -441,14 +455,26 @@ class CompositeKeysTest {
     var want = expected(labels, query);
     assertEquals(want, labels.stream().map(Label::label).toList(), labels::toString);
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
-    if (query.equals(THROUGH_OFFERS)) {
-      // Line 4 was sold March 16, but offer (4, 0) was listed April 10,
-      // after the March 31 cutoff. Line 6 reaches seller 1 through offer
-      // (0, 1), listed March 6, and remains one of its five counted lines.
-      Map<Long, Double> bySeller = new TreeMap<>();
-      labels.stream().filter(l -> l.anchor() == 0).forEach(l -> bySeller.put(l.entity(), l.label()));
-      assertEquals(Map.of(0L, 7.0, 1L, 5.0, 2L, 8.0, 3L, 0.0), bySeller);
-    }
+  }
+
+  /**
+   * The refusal of {@link #THROUGH_OFFERS} where no route reaches the lines: without the link of two
+   * columns, no link joins lines to offers.
+   */
+  static void assertThroughOffersIsRefused(Schema schema) {
+    var error = assertThrows(StructuredDataException.class, () -> contextLabels(THROUGH_OFFERS, schema));
+    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
+  }
+
+  /**
+   * {@link #THROUGH_OFFERS} writes no path: lines reach a seller across the link of two columns and
+   * the link of offers to sellers, the one route between them, and are counted as with that route
+   * written, and as computed directly.
+   */
+  static void assertThroughOffersFollowsItsOneRoute(Schema schema) throws Exception {
+    var labels = contextLabels(THROUGH_OFFERS, schema);
+    assertEquals(labels, contextLabels(THROUGH_OFFERS_WRITTEN, schema));
+    assertLabelsMatch(THROUGH_OFFERS, schema);
   }
 
   /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
@@ -464,15 +490,15 @@ class CompositeKeysTest {
     return written.toString(StandardCharsets.UTF_8).lines().filter(l -> !l.isBlank()).toList();
   }
 
-  /** The keys kept, the link of two columns kept apart from the relationships and printed. */
+  /** The keys kept, the link of two columns listed as its pairs and printed. */
   static void assertKeptAndLinked(Schema schema) {
     assertEquals(KEY, schema.table("offers").primaryKey());
     assertEquals(List.of("seller_id"), schema.table("sellers").primaryKey());
     assertEquals(List.of("line_id"), schema.table("lines").primaryKey());
     var links = schema.relationships();
-    // Only the declared links of one column: lines.product_id is part of the link of two columns,
-    // so no name guesses a link of its own to products.
-    assertEquals(Set.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), Set.copyOf(links), links::toString);
+    // Only the declared links: lines.product_id is part of the link of two columns, so no name
+    // guesses a link of its own to products.
+    assertEquals(Set.copyOf(LINKS), Set.copyOf(links), links::toString);
     assertTrue(links.stream().noneMatch(l -> l.toString().contains("__kumo")), links::toString);
     assertTrue(schema.linkReport().toText().lines().anyMatch(COMPOSITE_LINK::equals),
         schema.linkReport()::toText);
@@ -486,7 +512,10 @@ class CompositeKeysTest {
     assertFalse(said.get(0).contains("__kumo"), said::toString);
   }
 
-  /** {@code FOR EACH offers.offer_id}: one label per distinct offer id, as computed directly. */
+  /**
+   * {@code FOR EACH offers.offer_id}: one label per distinct offer id, as computed directly. The
+   * offer id is a column of the key, read as an ID, so its values name groups with no declaration.
+   */
   static void assertPerOfferId(Schema schema) throws Exception {
     var labels = contextLabels(FOR_EACH_OFFER, schema);
     assertFalse(labels.isEmpty(), "no context rows");
@@ -495,33 +524,33 @@ class CompositeKeysTest {
     var want = expected(labels, FOR_EACH_OFFER);
     assertEquals(want, labels.stream().map(Label::label).toList(), labels::toString);
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
-    // Offer id 4 keeps lines 16 and 40 through the available (4, 2)
-    // offer; lines 4, 28 and 52 need (4, 0), not listed until April 10.
+    // An offer's listing date plays no part: offer id 4 counts lines 4, 28 and 52 through (4, 0),
+    // listed April 10, as well as lines 16 and 40 through (4, 2).
     Map<Long, Double> byOffer = new TreeMap<>();
     labels.stream().filter(l -> l.anchor() == 0).forEach(l -> byOffer.put(l.entity(), l.label()));
-    assertEquals(Map.of(0L, 5.0, 1L, 2.0, 3L, 5.0, 4L, 2.0), byOffer);
+    assertEquals(Map.of(0L, 5.0, 1L, 5.0, 3L, 5.0, 4L, 5.0), byOffer);
   }
 
   /** Equal to itself rebuilt, and to nothing that lacks the link of two columns. */
-  @SuppressWarnings("unchecked")
   static void assertEqualityHoldsTheLink(Schema schema) {
     Schema rebuilt = schema.withRelationships(schema.relationships());
     assertEquals(schema, rebuilt);
     assertEquals(schema.hashCode(), rebuilt.hashCode());
-    Map<String, Object> held = new LinkedHashMap<>(schema.toHeld());
-    Map<String, Object> inference = new LinkedHashMap<>((Map<String, Object>) held.get("inference"));
-    inference.remove("composite_links");
-    held.put("inference", inference);
-    Schema without = Schema.held(held, schema.source());
+    Schema without = schema.withoutRelationship(LINES_TO_OFFERS);
     assertEquals(schema.tables(), without.tables());
-    assertEquals(schema.relationships(), without.relationships());
+    assertEquals(Set.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), Set.copyOf(without.relationships()));
     assertNotEquals(schema, without);
   }
 
   // --- DuckDB ----------------------------------------------------------------------------------
 
+  /**
+   * Each prediction of an offer carries both columns of its key, in the key's order.
+   *
+   * <p>Assumptions: the tables are in memory, given every link; the endpoint is a local stand-in.
+   */
   @Test void predictionsForCompleteOfferKeysReturnBothComponents() throws Exception {
-    Schema schema = frames(null);
+    Schema schema = frames(LINKS);
     List<Object> selected = List.of(List.of(4L, 2L), List.of(2L, 3L));
     Request request = PredictiveQuery.parse("PREDICT offers.price FOR EACH offers.(offer_id, product_id)")
         .materialize(schema, MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
@@ -544,12 +573,12 @@ class CompositeKeysTest {
   @Test void duckDbLabelsThroughATableKeyedByTwoColumns() throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection), timed());
-      assertLabelsMatch(THROUGH_OFFERS, schema);
+      assertThroughOffersFollowsItsOneRoute(schema);
       assertLabelsMatch(OFFERS_PER_PRODUCT, schema);
       // Rebuilt from its own relationships, it keeps the link of two columns.
       Schema rebuilt = schema.withRelationships(schema.relationships());
       assertKeptAndLinked(rebuilt);
-      assertLabelsMatch(THROUGH_OFFERS, rebuilt);
+      assertThroughOffersFollowsItsOneRoute(rebuilt);
       assertEqualityHoldsTheLink(schema);
     }
   }
@@ -557,6 +586,18 @@ class CompositeKeysTest {
   @Test void duckDbPredictsForEachOneColumnOfAKeyOfTwoPerValue() throws Exception {
     try (Connection connection = duckdb(DDL, true)) {
       assertPerOfferId(Schema.fromSource(DuckDbSource.of(connection), timed()));
+    }
+  }
+
+  /**
+   * Inferring links keeps the link of two columns the catalog declares, and no name links {@code
+   * lines.product_id}, a column of that link, to {@code products} alone.
+   *
+   * <p>Assumptions: the catalog declares every link, the link of two columns among them.
+   */
+  @Test void duckDbInferringLinksFindsNoLinkByNameForAColumnOfALinkOfPairs() throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      assertKeptAndLinked(Schema.fromSource(DuckDbSource.of(connection), timed()).inferLinks());
     }
   }
 
@@ -588,21 +629,28 @@ class CompositeKeysTest {
     var said = warnings(() -> got.add(Schema.fromSource(new CompositeSource(false), timed())));
     assertKeptAndLinked(got.get(0));
     assertSaidOnce(said);
-    assertLabelsMatch(THROUGH_OFFERS, got.get(0));
+    assertThroughOffersFollowsItsOneRoute(got.get(0));
   }
 
-  /** Relationships given name one column a side, so the source's link of two columns is kept. */
-  @Test void relationshipsGivenKeepTheDeclaredLinkOfTwoColumns() throws Exception {
+  /**
+   * Relationships given replace the catalog's: given the links of one column alone, the source's
+   * link of two columns is left out, and no route reaches the lines from a seller.
+   *
+   * <p>Assumptions: the source's catalog declares the link of two columns.
+   */
+  @Test void relationshipsGivenReplaceTheCatalogsLinkOfTwoColumns() throws Exception {
     var options = FromSourceOptions.builder().timeColumn("offers", "listed").timeColumn("lines", "sold")
         .relationships(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS)).build();
     Schema schema = Schema.fromSource(new CompositeSource(), options);
-    assertKeptAndLinked(schema);
-    assertLabelsMatch(THROUGH_OFFERS, schema);
+    assertEquals(KEY, schema.table("offers").primaryKey());
+    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), schema.relationships());
+    assertFalse(schema.linkReport().toText().contains(COMPOSITE_LINK), schema.linkReport()::toText);
+    assertThroughOffersIsRefused(schema);
   }
 
   @Test void aCustomSourceLabelsThroughATableKeyedByTwoColumns() throws Exception {
     Schema schema = Schema.fromSource(new CompositeSource(), timed());
-    assertLabelsMatch(THROUGH_OFFERS, schema);
+    assertThroughOffersFollowsItsOneRoute(schema);
     assertLabelsMatch(OFFERS_PER_PRODUCT, schema);
   }
 
@@ -612,29 +660,152 @@ class CompositeKeysTest {
 
   // --- in memory -------------------------------------------------------------------------------
 
-  @Test void inMemoryTheLinkOfTwoColumnsIsInferredFromTheNames() throws Exception {
-    Schema schema = frames(null);
+  /**
+   * In memory, the link of two columns given as its pairs is kept, listed and printed, and the
+   * schema's equality holds it; a count of lines per seller follows it and one more link, its one
+   * route, as written.
+   *
+   * <p>Assumptions: the tables are given every link, the link of two columns as its pairs.
+   */
+  @Test void inMemoryTheLinkOfTwoColumnsGivenAsPairsIsKept() throws Exception {
+    Schema schema = frames(LINKS);
     assertKeptAndLinked(schema);
-    assertLabelsMatch(THROUGH_OFFERS, schema);
+    assertThroughOffersFollowsItsOneRoute(schema);
     assertEqualityHoldsTheLink(schema);
   }
 
   /**
-   * {@code lines.offer_id -> offers.offer_id} names one column of a key of two. {@code lines}
-   * holds both, so the best answer is the link of both, said in a warning naming the key.
+   * Given the links of one column alone, no link of two columns is inferred from the names the
+   * tables share, so no route reaches the lines from a seller.
+   *
+   * <p>Assumptions: lines and offers share the names offer_id and product_id, the key of offers.
    */
-  @Test void inMemoryALinkToOneColumnOfTheKeyIsReadAsTheWholeKey() throws Exception {
-    List<Schema> got = new ArrayList<>();
-    var said = warnings(() -> got.add(frames(List.of(
-        new Relationship("lines", "offer_id", "offers", "offer_id"), OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS))));
-    assertTrue(said.stream().anyMatch(l -> l.contains("offers") && l.contains("offer_id") && l.contains("product_id")),
-        said::toString);
-    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), got.get(0).relationships());
-    assertKeptAndLinked(got.get(0));
-    assertLabelsMatch(THROUGH_OFFERS, got.get(0));
+  @Test void inMemoryNoLinkOfTwoColumnsIsInferredFromTheNames() throws Exception {
+    Schema schema = frames(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS));
+    assertEquals(KEY, schema.table("offers").primaryKey());
+    assertEquals(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS), schema.relationships());
+    assertThroughOffersIsRefused(schema);
   }
 
+  /**
+   * {@code lines.offer_id -> offers.offer_id} names one column of a key of two: it is refused,
+   * naming the key and saying to give the link as pairs.
+   *
+   * <p>Assumptions: the column is not declared unique.
+   */
+  @Test void inMemoryALinkToOneColumnOfTheKeyIsRefused() throws Exception {
+    Schema schema = frames(List.of(OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS));
+    var refused = assertThrows(StructuredDataException.class, () -> schema.withRelationships(List.of(
+        new Relationship("lines", "offer_id", "offers", "offer_id"), OFFERS_TO_PRODUCTS, OFFERS_TO_SELLERS)));
+    assertEquals("composite_key", refused.details().get("reason"), refused.getMessage());
+    assertTrue(refused.getMessage().contains("points at one column of the primary key of \"offers\""),
+        refused.getMessage());
+    assertTrue(refused.getMessage().contains("give the relationship as pairs"), refused.getMessage());
+  }
+
+  /**
+   * In memory, {@code FOR EACH offers.offer_id} is one label per distinct offer id, as computed
+   * directly.
+   *
+   * <p>Assumptions: the tables are given every link, the link of two columns as its pairs.
+   */
   @Test void inMemoryPredictsForEachOneColumnOfAKeyOfTwoPerValue() throws Exception {
-    assertPerOfferId(frames(null));
+    assertPerOfferId(frames(LINKS));
+  }
+
+  /**
+   * In memory, one column of the key reads as an ID and names groups as on a source: {@code FOR EACH
+   * offers.offer_id} answers with no declared semantic type and gives the labels the DuckDB source
+   * gives.
+   *
+   * <p>Assumptions: {@code offers.offer_id} is declared nothing; both routes hold the same rows and
+   * every link, the link of two columns as its pairs.
+   */
+  @Test void inMemoryOneColumnOfTheKeyNamesGroupsAsOnASource() throws Exception {
+    Comparator<Label> order = Comparator.comparingLong(Label::entity).thenComparingInt(Label::anchor);
+    Schema frames = frames(LINKS);
+    assertEquals("ID", frames.table("offers").column("offer_id").stype());
+    List<Label> inMemory = contextLabels(FOR_EACH_OFFER, frames).stream().sorted(order).toList();
+    assertFalse(inMemory.isEmpty(), "no context rows");
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema source = Schema.fromSource(DuckDbSource.of(connection), timed());
+      assertEquals("ID", source.table("offers").column("offer_id").stype());
+      assertEquals(contextLabels(FOR_EACH_OFFER, source).stream().sorted(order).toList(), inMemory);
+    }
+  }
+
+  // --- a part of the key as a number -----------------------------------------------------------
+
+  /** {@code frames} or DuckDB's catalog: the fixture with every link. */
+  static Schema routed(String route, Connection connection) throws Exception {
+    return route.equals("duckdb") ? Schema.fromSource(DuckDbSource.of(connection), timed()) : frames(LINKS);
+  }
+
+  /**
+   * The sum and the mean of {@code offers.offer_id}, a numeric part of the key of two columns that
+   * is no link of its own, are answered, in memory and on DuckDB.
+   *
+   * <p>Assumptions: by hand, the offers listed in the 30 days after March 1 (on days 5, 15 and 25)
+   * are, by product: 0, offer ids 2 and 5; 1, offer ids 0, 2, 3 and 5; 2, offer ids 0 and 3; 3,
+   * offer ids 0, 1, 3 and 4; product 4 has no offers.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aSumOrMeanOfANumericPartOfTheKeyIsAnswered(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = routed(route, connection);
+      LabelsOptions atAnchor = LabelsOptions.builder(10).anchorTime(ANCHOR).build();
+      assertEquals(Map.of(0L, 7.0, 1L, 10.0, 2L, 3.0, 3L, 8.0, 4L, 0.0), CompositePathsTest.labels(schema,
+          "PREDICT SUM(offers.offer_id, 0, 30, days) FOR EACH products.product_id", atAnchor));
+      Map<Object, Double> means = CompositePathsTest.labels(schema,
+          "PREDICT AVG(offers.offer_id, 0, 30, days) FOR EACH products.product_id", atAnchor);
+      assertEquals(Map.of(0L, 3.5, 1L, 2.5, 2L, 1.5, 3L, 2.0),
+          Map.of(0L, means.get(0L), 1L, means.get(1L), 2L, means.get(2L), 3L, means.get(3L)), means::toString);
+    }
+  }
+
+  /**
+   * A part of the key that is also a link of one column, and a key of one column, are still
+   * refused as a key's aggregation.
+   *
+   * <p>Assumptions: {@code offers.product_id} links offers to products; {@code lines.line_id} is the
+   * lines' key.
+   */
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void aSumOfALinkPartOrOfAKeyOfOneColumnIsRefused(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = routed(route, connection);
+      for (String query : List.of("PREDICT SUM(offers.product_id, 0, 30, days) FOR EACH sellers.seller_id",
+          "PREDICT SUM(lines.line_id, 0, 30, days) FOR EACH sellers.seller_id")) {
+        var refused = assertThrows(StructuredDataException.class, () -> CompositePathsTest.labels(schema, query,
+            LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
+        assertEquals("PQL_TYPE_AGGREGATION_ON_KEY_COLUMN", refused.details().get("reason"), query + ": "
+            + refused.getMessage());
+      }
+    }
+  }
+
+  // --- the one route ---------------------------------------------------------------------------
+
+  /**
+   * A count of lines per seller labels alike with no path written and with the path of its one route
+   * written. The window holds the 30 lines sold on days 5, 15 and 25 (lines 2-7, 14-19, 26-31, 38-43
+   * and 50-55). Line i names offer (i % 6, i / 6 % 4), sold by seller (i % 6 + i / 6 % 4) % 3:
+   * seller 0 has lines 3, 16, 18, 27, 40, 42 and 51, 7 in all; seller 1 has 12; seller 2 has 11;
+   * seller 3 has no offers.
+   *
+   * <p>Assumptions: lines reach offers only by the link of two columns; every line names an offer.
+   */
+  @ParameterizedTest @ValueSource(strings = {"duckdb", "custom", "frames"})
+  void aCountPerSellerFollowsItsOneRouteWrittenOrNot(String route) throws Exception {
+    try (Connection connection = duckdb(DDL, true)) {
+      Schema schema = switch (route) {
+        case "duckdb" -> Schema.fromSource(DuckDbSource.of(connection), timed());
+        case "custom" -> Schema.fromSource(new CompositeSource(), timed());
+        default -> frames(LINKS);
+      };
+      for (String query : List.of(THROUGH_OFFERS, THROUGH_OFFERS_WRITTEN))
+        assertEquals(Map.of(0L, 7.0, 1L, 12.0, 2L, 11.0, 3L, 0.0),
+            PartialSourceJourneyTest.Labelled.of(schema, query).numbers(), query);
+    }
   }
 }

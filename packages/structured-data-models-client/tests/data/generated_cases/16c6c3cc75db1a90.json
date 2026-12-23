@@ -352,7 +352,7 @@
   ]
  ],
  "name": "d1_up_plain_int_entity-key_time-linked_star1-snow_hub_self-link_orphan-rank-decimal-numerical-whole-10..40-where-entity-duckdb-s0",
- "query": "PREDICT LIST_DISTINCT(facts.d0_id, 10, 40, days) RANK TOP 2 FOR EACH p1.p1_id WHERE COUNT(facts.*, -INF, 0, days) > 0",
+ "query": "PREDICT LIST_DISTINCT(facts.d0_id, 10, 40, days ON facts.date_id -> dates.date_id -> dates.date) RANK TOP 2 FOR EACH p1.p1_id WHERE COUNT(facts.*, -INF, 0, days ON facts.date_id -> dates.date_id -> dates.date) > 0",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -422,6 +422,7 @@
   "p1"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

@@ -5,14 +5,14 @@
 //! Turns a parsed query into a validated one: every schema-dependent check
 //! and every inferred type and join (`validator/predictive_query_validator.py`).
 
-use crate::ast::{self, Kind, NodeRef};
+use crate::ast::{self, HopKey, Kind, Location, NodeRef};
 use crate::codes;
 use crate::profiles::{Mode, Permits};
-use crate::query::{ParsedQuery, ValidatedQuery};
+use crate::query::{Group, GroupPart, ParsedQuery, ValidatedQuery};
 use crate::response::{Span, ValidationError, ValidationResponse, ValidationWarning};
 use crate::routes::Routes;
-use crate::schema::{ColumnKey, Link, SchemaDefinition};
-use crate::types::{AggregationType, ProblemType, TaskType};
+use crate::schema::{ColumnKey, SchemaDefinition};
+use crate::types::{AggregationType, ProblemType, Stype, TaskType};
 
 use super::get_rhs_lp_table;
 use super::join::{JoinFailure, JoinValidator};
@@ -28,9 +28,9 @@ pub struct PredictiveQueryValidator<'a> {
     pub allow_array_targets: bool,
     pub mode: Mode,
     pub permits: Permits,
-    /// The link the entity names, if it names one: each aggregation
-    /// reaching the entity's table follows it last.
-    pub link: Option<Link>,
+    /// The columns `FOR EACH` names, where the entity is a table of their
+    /// values: an aggregation's route leaves their table by its key.
+    pub value_entity: Option<HopKey>,
 }
 
 /// Validation stopped where Python raises rather than reports.
@@ -64,7 +64,7 @@ impl<'a> PredictiveQueryValidator<'a> {
             allow_array_targets: false,
             mode,
             permits,
-            link: None,
+            value_entity: None,
         }
     }
 
@@ -78,11 +78,25 @@ impl<'a> PredictiveQueryValidator<'a> {
             schema: self.schema,
             mode: self.mode,
             permits: self.permits,
+            values: query
+                .group
+                .iter()
+                .flat_map(|g| g.parts.iter().map(|p| p.column.clone()))
+                .collect(),
         };
         model.update_location_interval(&query);
         let mut response = ValidationResponse::default()
             .merge(self.validate_columns(&query))
             .merge(self.validate_wildcard(&query));
+        if !response.ok() {
+            return Ok((None, response));
+        }
+        if query.group.is_some() {
+            response = response.merge(self.validate_parts(&mut query));
+        } else {
+            self.declared_entity(&mut query);
+            response = response.merge(self.validate_group(&query));
+        }
         if !response.ok() {
             return Ok((None, response));
         }
@@ -107,6 +121,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         let times = TimeRangeValidator {
             schema: self.schema,
             mode: self.mode,
+            entity_table: query.entity_table(),
         };
         response = response.merge(times.validate_time_ranges(&query));
         if !response.ok() {
@@ -116,7 +131,7 @@ impl<'a> PredictiveQueryValidator<'a> {
         if !response.ok() {
             return Ok((None, response));
         }
-        let mut joins = JoinValidator::new(self.schema, self.routes, self.link.clone());
+        let mut joins = JoinValidator::new(self.schema, self.routes, self.value_entity.clone());
         response = response.merge(joins.infer_and_validate_joins(&mut query)?);
         if !response.ok() {
             return Ok((None, response));
@@ -139,19 +154,39 @@ impl<'a> PredictiveQueryValidator<'a> {
                 validation_response: response.clone(),
                 values: Vec::new(),
                 asked: None,
-                link: None,
             }),
             response,
         ))
     }
 
     /// Every table and column the query names is in the schema, and the
-    /// entity is its table's primary key.
+    /// entity is its table's primary key, its columns in any order.
     pub fn validate_columns(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
         let mut unknown_tables = Vec::new();
         let mut unknown_columns = Vec::new();
-        for (name, location) in query.all_query_columns_with_locations() {
+        let mut columns = query.all_query_columns_with_locations();
+        // The entity's other key columns, where the entity is written.
+        let entity_at = ast::get_location(&query.entity_column_obj());
+        for column in query.entity_key.column_keys() {
+            let item = (column, entity_at);
+            if !columns.contains(&item) {
+                columns.push(item);
+            }
+        }
+        let parts = [&query.entity_ast, &query.target_ast];
+        for part in parts.into_iter().chain(query.whatif_ast.as_ref()) {
+            path_columns(part, &mut columns);
+        }
+        // A group's other parts, its first in the entity.
+        for part in query.group.iter().flat_map(|g| g.parts.iter().skip(1)) {
+            let at = part.location.unwrap_or(entity_at);
+            for written in part.path.iter().flat_map(|item| item.key.column_keys()) {
+                columns.push((written, at));
+            }
+            columns.push((part.column.clone(), at));
+        }
+        for (name, location) in columns {
             let Some(definition) = self.schema.table(&name.table_name) else {
                 unknown_tables.push((name.table_name, location));
                 continue;
@@ -184,25 +219,283 @@ impl<'a> PredictiveQueryValidator<'a> {
                 Span::at(location),
             ));
         }
-        let entity_column = query.entity_column();
-        if response.ok()
-            && self
-                .schema
-                .table(&entity_column.table_name)
-                .and_then(|t| t.pkey.as_ref())
-                != Some(&entity_column.col_name)
+        let entity = &query.entity_key;
+        if response.ok() && query.group.is_none() && !self.schema.key_of(&entity.table).same(entity)
         {
-            let location = ast::get_location(&query.entity_column_obj());
+            let should = if entity.columns.len() > 1 {
+                "The columns used in 'FOR EACH' have to be its table's primary key."
+            } else {
+                "The column used in 'FOR EACH' has to be a primary key."
+            };
             response.errors.push(ValidationError::new(
                 "Invalid entity",
                 format!(
-                    "{}: Entity '{entity_column}' is not a primary key. The column used in 'FOR \
-                     EACH' has to be a primary key.",
-                    location.message_start()
+                    "{}: Entity '{entity}' is not a primary key. {should}",
+                    entity_at.message_start()
                 ),
                 codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY,
-                Span::at(location),
+                Span::at(entity_at),
             ));
+        }
+        response
+    }
+
+    /// The entity's key in its declared order, whatever order the query
+    /// wrote, its column the key's first.
+    fn declared_entity(&self, query: &mut ParsedQuery) {
+        query.entity_key = self.schema.key_of(&query.entity_key.table);
+        if let (Kind::Column { name, .. }, Some(first)) = (
+            &mut query.entity_column_obj().borrow_mut().kind,
+            query.entity_key.columns.first(),
+        ) {
+            name.col_name.clone_from(first);
+        }
+    }
+
+    /// What a query for each value of a column, or each combination of
+    /// values of several (`value_entity`), needs: columns of semantic type
+    /// ID, categorical or timestamp, none declared unique, and a target that
+    /// aggregates.
+    pub fn validate_group(&self, query: &ParsedQuery) -> ValidationResponse {
+        let mut response = ValidationResponse::default();
+        let (Some(group), Some(table)) = (
+            &self.value_entity,
+            self.value_entity
+                .as_ref()
+                .and_then(|g| self.schema.table(&g.table)),
+        ) else {
+            return response;
+        };
+        let at = ast::get_location(&query.entity_column_obj());
+        let several = group.columns.len() > 1;
+        let (values, needs) = if several {
+            ("combinations of values", "columns")
+        } else {
+            ("values", "a column")
+        };
+        for column in group.column_keys() {
+            if table.unique_cols.contains(&column.col_name) {
+                let key = self.schema.key_of(&group.table);
+                let instead = if key.columns.is_empty() {
+                    String::new()
+                } else {
+                    format!(" FOR EACH {} predicts for each row.", key.written())
+                };
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: {column} is declared unique, so each of its values is one row of \
+                         {} and no group of rows.{instead}",
+                        at.message_start(),
+                        group.table
+                    ),
+                    codes::SCHEMA_GROUP_UNIQUE_COLUMN,
+                    Span::at(at),
+                ));
+            }
+            if let Some(stype) = table
+                .cols
+                .iter()
+                .find(|c| c.name == column.col_name)
+                .map(|c| c.stype)
+                && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
+            {
+                let each = if several {
+                    "combination of values"
+                } else {
+                    "value"
+                };
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: FOR EACH {group} predicts for each {each} of {group}, which needs \
+                         {needs} of semantic type ID, categorical or timestamp, but {column} is \
+                         {stype}. Declare its semantic type as one of these where its values \
+                         name groups.",
+                        at.message_start()
+                    ),
+                    codes::SCHEMA_GROUP_COLUMN_TYPE,
+                    Span::at(at),
+                ));
+            }
+        }
+        if let Some(read) = plain_column(&query.target_ast) {
+            response.errors.push(ValidationError::new(
+                "Target not aggregated",
+                format!(
+                    "{}: '{}' is a column, not an aggregation. FOR EACH {group} predicts for \
+                     each of the {values} of {group}, which many rows hold, so the target must \
+                     aggregate them, such as with COUNT, SUM or LAST over a window.",
+                    loc_start(&read),
+                    ast::to_string(&read)
+                ),
+                codes::TARGET_GROUP_NOT_AGGREGATED,
+                span(&read),
+            ));
+        }
+        response
+    }
+
+    /// What a group across tables needs: one summed table, where every
+    /// written path starts, else the one the target counts; every aggregation
+    /// the group asks counting it; a key on it; each part's hops from it;
+    /// parts of semantic type ID, categorical or timestamp, none on the summed
+    /// table unique; and a target that aggregates. Sets the summed table and
+    /// each part's hops.
+    pub fn validate_parts(&self, query: &mut ParsedQuery) -> ValidationResponse {
+        let mut response = ValidationResponse::default();
+        let Some(group) = query.group.clone() else {
+            return response;
+        };
+        let mut asked = Vec::new();
+        top_aggregations(&query.target_ast, &mut asked);
+        if let Kind::Filter { condition, .. } = &query.entity_ast.borrow().kind {
+            top_aggregations(condition, &mut asked);
+        }
+        if let Some(whatif) = &query.whatif_ast {
+            top_aggregations(whatif, &mut asked);
+        }
+        let first_path = group.parts.iter().find(|p| !p.path.is_empty());
+        let summed = match first_path {
+            Some(part) => part.path[0].key.table.clone(),
+            None => asked
+                .first()
+                .and_then(ast::get_target_column_name)
+                .map(|c| c.table_name)
+                .unwrap_or_default(),
+        };
+        if let Some(first) = first_path {
+            for part in &group.parts {
+                let Some(start) = part.path.first() else {
+                    continue;
+                };
+                if start.key.table != summed {
+                    let at = start.location.or(part.location);
+                    response.errors.push(ValidationError::new(
+                        "Group paths start apart",
+                        format!(
+                            "{}: The path of '{}' starts at table {}, and the path of '{}' at \
+                             table {summed}. Every path of a group starts at the table its \
+                             aggregations count: start this one at a column of table {summed}.",
+                            at.map(|l| l.message_start()).unwrap_or_default(),
+                            part.written(),
+                            start.key.table,
+                            first.written()
+                        ),
+                        codes::SCHEMA_GROUP_PATHS_START,
+                        at.and_then(Span::at),
+                    ));
+                }
+            }
+        }
+        for node in &asked {
+            let Some(counted) = ast::get_target_column_name(node) else {
+                continue;
+            };
+            if counted.table_name != summed {
+                response.errors.push(ValidationError::new(
+                    "Aggregation of another table",
+                    format!(
+                        "{}: '{}' counts table {}, and the group's paths start at table \
+                         {summed}. Every aggregation of a group counts the rows its paths start \
+                         from: aggregate table {summed}.",
+                        loc_start(node),
+                        ast::to_string(node),
+                        counted.table_name
+                    ),
+                    codes::TARGET_GROUP_OTHER_TABLE,
+                    span(node),
+                ));
+            }
+        }
+        if let Some(read) = plain_column(&query.target_ast) {
+            let rows = if summed.is_empty() {
+                "many rows".to_owned()
+            } else {
+                format!("many rows of table {summed}")
+            };
+            response.errors.push(ValidationError::new(
+                "Target not aggregated",
+                format!(
+                    "{}: '{}' is a column, not an aggregation. Each group holds {rows}, so the \
+                     target must aggregate them, such as with COUNT, SUM or LAST over a window.",
+                    loc_start(&read),
+                    ast::to_string(&read)
+                ),
+                codes::TARGET_GROUP_NOT_AGGREGATED,
+                span(&read),
+            ));
+        }
+        if !response.ok() {
+            return response;
+        }
+        let at = group.parts[0].location;
+        let key = self.schema.key_of(&summed);
+        if key.columns.is_empty() {
+            response.errors.push(ValidationError::new(
+                "Invalid entity",
+                format!(
+                    "{}: Table {summed}, which the group counts, has no primary key. Each of \
+                     its rows counts once for each group it reaches, which needs its key: \
+                     declare one.",
+                    at.map(|l| l.message_start()).unwrap_or_default()
+                ),
+                codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY,
+                at.and_then(Span::at),
+            ));
+            return response;
+        }
+        let joins = JoinValidator::new(self.schema, self.routes, None);
+        let mut parts = Vec::new();
+        for part in group.parts {
+            let at = part.location;
+            let column = &part.column;
+            let declared = self
+                .schema
+                .table(&column.table_name)
+                .and_then(|t| t.cols.iter().find(|c| c.name == column.col_name))
+                .map(|c| c.stype);
+            if let Some(stype) = declared
+                && !matches!(stype, Stype::Id | Stype::Categorical | Stype::Timestamp)
+            {
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: The group's part {column} is {stype}, and each part of a group \
+                         names groups by its values, which needs a column of semantic type ID, \
+                         categorical or timestamp. Declare its semantic type as one of these \
+                         where its values name groups.",
+                        at.map(|l| l.message_start()).unwrap_or_default()
+                    ),
+                    codes::SCHEMA_GROUP_COLUMN_TYPE,
+                    at.and_then(Span::at),
+                ));
+            }
+            let unique = self
+                .schema
+                .table(&summed)
+                .is_some_and(|t| t.unique_cols.contains(&column.col_name));
+            if column.table_name == summed && (unique || key.single().as_ref() == Some(column)) {
+                response.errors.push(ValidationError::new(
+                    "Invalid entity",
+                    format!(
+                        "{}: {column} is unique on table {summed}, which the group counts, so \
+                         each of its values is one row and no group of rows. Group by another \
+                         column, or predict for each row with FOR EACH {}.",
+                        at.map(|l| l.message_start()).unwrap_or_default(),
+                        key.written()
+                    ),
+                    codes::SCHEMA_GROUP_UNIQUE_COLUMN,
+                    at.and_then(Span::at),
+                ));
+            }
+            match joins.group_hops(&summed, &part) {
+                Ok(hops) => parts.push(GroupPart { hops, ..part }),
+                Err(refused) => response = response.merge(refused),
+            }
+        }
+        if response.ok() {
+            query.group = Some(Group { summed, parts });
         }
         response
     }
@@ -254,7 +547,7 @@ impl<'a> PredictiveQueryValidator<'a> {
                      definition may result in unnecessary slowdowns or even incorrect labels.",
                     location.message_start(),
                     listed.join(", "),
-                    query.entity_column(),
+                    query.entity_key,
                     distinct.join(" AND ")
                 ),
                 codes::TARGET_FILTER_ONLY_ENTITY_COLUMNS,
@@ -299,30 +592,43 @@ impl<'a> PredictiveQueryValidator<'a> {
             ));
         }
         let table = self.schema.table_or_empty(fqn_table);
-        if table.pkey.as_ref() == Some(fqn_col) && aggr == AggregationType::ListDistinct {
-            response.errors.push(ValidationError::new(
-                "Aggregation not supported on primary key columns",
+        let is_pkey = table.key_column() == Some(fqn_col.as_str());
+        // A unique column a link points at is its table's key for that link.
+        let pointed_at = self.schema.is_pointed_at(&target_key);
+        if (is_pkey || pointed_at) && aggr == AggregationType::ListDistinct {
+            let message = if is_pkey {
                 format!(
                     "{}: LIST_DISTINCT target aggregations are not supported onprimary key \
                      columns like {target_key}.",
                     loc_start(&target)
-                ),
+                )
+            } else {
+                format!(
+                    "{}: LIST_DISTINCT target aggregations are not supported on {target_key}: \
+                     a link points at it, so it is a key of table {fqn_table}.",
+                    loc_start(&target)
+                )
+            };
+            response.errors.push(ValidationError::new(
+                "Aggregation not supported on primary key columns",
+                message,
                 codes::TARGET_AGGREGATION_ON_PRIMARY_KEY,
                 span(&target),
             ));
             return response;
         }
-        if !self.schema.all_keys().contains(&&target_key) {
+        if !self.schema.all_keys().contains(&target_key) {
             return response;
         }
         if aggr != AggregationType::ListDistinct {
             return response;
         }
-        let rhs_key = match &query.target_ast.borrow().kind {
-            Kind::Join { rhs_key, .. } => Some(rhs_key.clone()),
+        // The first hop ends at the key that points at the entity.
+        let pointing = match &query.target_ast.borrow().kind {
+            Kind::Join { hops, .. } => hops.first().and_then(|hop| hop.end.single()),
             _ => None,
         };
-        if rhs_key.as_ref() == Some(&target_key) {
+        if pointing.as_ref() == Some(&target_key) {
             let mut valid_entities = Vec::new();
             for group in &self.schema.col_groups() {
                 if group.columns.contains(&target_key) {
@@ -335,8 +641,8 @@ impl<'a> PredictiveQueryValidator<'a> {
                     if self
                         .schema
                         .table(&col.table_name)
-                        .and_then(|t| t.pkey.as_ref())
-                        != Some(&col.col_name)
+                        .and_then(|t| t.key_column())
+                        != Some(col.col_name.as_str())
                     {
                         continue;
                     }
@@ -434,19 +740,40 @@ impl<'a> PredictiveQueryValidator<'a> {
         response
     }
 
-    /// The target does not predict the entity's own primary key.
+    /// The target does not predict the entity's key column
+    /// ([`crate::schema::TableDefinition::key_column`]), or a column of the
+    /// entity's table declared unique.
     pub fn target_not_entity_pkey(&self, query: &ParsedQuery) -> ValidationResponse {
         let mut response = ValidationResponse::default();
-        let entity = query.entity_column();
+        let table = &query.entity_key.table;
+        let definition = self.schema.table(table);
+        let entity = definition
+            .and_then(|t| t.key_column())
+            .map(|column| ColumnKey::new(table, column));
+        let mut keys: Vec<ColumnKey> = entity.iter().cloned().collect();
+        if let Some(definition) = definition {
+            keys.extend(
+                definition
+                    .unique_cols
+                    .iter()
+                    .map(|column| ColumnKey::new(table, column)),
+            );
+        }
         let mut columns = Vec::new();
-        entity_pkey_columns(&query.target_ast, &entity, &mut columns);
+        entity_pkey_columns(&query.target_ast, &keys, &mut columns);
         for column in columns {
+            let message = if ast::column_name(&column) == entity {
+                "Predicting the entity primary key column is not allowed.".to_string()
+            } else {
+                format!(
+                    "Predicting {}, a column of the entity's table declared unique, is not \
+                     allowed.",
+                    ast::fqn(&column)
+                )
+            };
             response.errors.push(ValidationError::new(
                 "Predicting entity primary key column",
-                format!(
-                    "{}: Predicting the entity primary key column is not allowed.",
-                    loc_start(&column)
-                ),
+                format!("{}: {message}", loc_start(&column)),
                 codes::TARGET_IS_ENTITY_KEY,
                 span(&column),
             ));
@@ -534,7 +861,9 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
     for child in ast::children(node) {
         response = response.merge(validate_wildcard_col(&child));
     }
-    if let Kind::Column { name, count_col } = &node.borrow().kind
+    if let Kind::Column {
+        name, count_col, ..
+    } = &node.borrow().kind
         && name.is_wildcard()
         && !count_col
     {
@@ -552,6 +881,48 @@ fn validate_wildcard_col(node: &NodeRef) -> ValidationResponse {
     response
 }
 
+/// The columns each aggregation or column under `node` writes in its path
+/// or its `ON`, with where: no children of the node, so collected apart.
+fn path_columns(node: &NodeRef, out: &mut Vec<(ColumnKey, Location)>) {
+    let written = match &node.borrow().kind {
+        Kind::Aggregation { path, on, .. } => path.iter().chain(on).cloned().collect(),
+        Kind::Column { path, .. } => path.clone(),
+        _ => Vec::new(),
+    };
+    for item in written {
+        if let Some(location) = item.location {
+            out.extend(item.key.column_keys().into_iter().map(|c| (c, location)));
+        }
+    }
+    for child in ast::children(node) {
+        path_columns(&child, out);
+    }
+}
+
+/// The first column `node`, a target, reads itself rather than through an
+/// aggregation: the target, or the left side of one of its conditions.
+fn plain_column(node: &NodeRef) -> Option<NodeRef> {
+    match &node.borrow().kind {
+        Kind::Column { .. } => Some(node.clone()),
+        Kind::Condition { target, .. } => plain_column(target),
+        Kind::Logical { left, right, .. } => {
+            plain_column(left).or_else(|| right.as_ref().and_then(plain_column))
+        }
+        _ => None,
+    }
+}
+
+/// The aggregations under `node` that no other aggregation holds.
+fn top_aggregations(node: &NodeRef, out: &mut Vec<NodeRef>) {
+    if ast::is_aggregation(node) {
+        out.push(node.clone());
+        return;
+    }
+    for child in ast::children(node) {
+        top_aggregations(&child, out);
+    }
+}
+
 fn find_filters(node: &NodeRef, out: &mut Vec<NodeRef>) {
     if ast::is_filter(node) {
         out.push(node.clone());
@@ -562,20 +933,20 @@ fn find_filters(node: &NodeRef, out: &mut Vec<NodeRef>) {
     }
 }
 
-/// `_target_not_entity_pkey`: the target's columns that are the entity's
-/// key, outside conditions' values, filters and aggregations.
-fn entity_pkey_columns(node: &NodeRef, entity: &ColumnKey, out: &mut Vec<NodeRef>) {
+/// `_target_not_entity_pkey`: the target's columns that are one of `keys`,
+/// outside conditions' values, filters and aggregations.
+fn entity_pkey_columns(node: &NodeRef, keys: &[ColumnKey], out: &mut Vec<NodeRef>) {
     match &node.borrow().kind {
         Kind::Column { name, .. } => {
-            if name == entity {
+            if keys.contains(name) {
                 out.push(node.clone());
             }
         }
-        Kind::Condition { target, .. } => entity_pkey_columns(target, entity, out),
+        Kind::Condition { target, .. } => entity_pkey_columns(target, keys, out),
         Kind::Filter { .. } | Kind::Aggregation { .. } => {}
         _ => {
             for child in ast::children(node) {
-                entity_pkey_columns(&child, entity, out);
+                entity_pkey_columns(&child, keys, out);
             }
         }
     }

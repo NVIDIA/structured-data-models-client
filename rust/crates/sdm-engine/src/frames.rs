@@ -6,6 +6,7 @@
 //! and DF-1 adjacency, with RS-3 draws owned by its caller's checkpoint.
 //! No provider, SQL renderer or host callback participates in this walk.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -103,12 +104,51 @@ struct Table {
     rows: RecordBatch,
     valid: Vec<usize>,
     index: BTreeMap<Key, usize>,
+    /// Each column declared unique that a link points at: the row each
+    /// value names, as `index` holds the key's.
+    unique: BTreeMap<String, BTreeMap<Key, usize>>,
     missing_time: BTreeSet<Key>,
-    /// Original instants in nanoseconds; cuts use their floor seconds.
+    /// Original instants in nanoseconds; windows compare their floor
+    /// seconds, a sampling cut the instants themselves.
     time: Option<Vec<Option<i64>>>,
+    /// Where the table has a time: each row's place in the order a sampling
+    /// cut keeps rows of one instant in ([`tie_ranks`]).
+    tie: Option<Vec<u32>>,
+    /// Each later date's instants, by its column, which a window may count by.
+    later: BTreeMap<String, Vec<Option<i64>>>,
     bounds: Option<(Option<i64>, Option<i64>)>,
     key_encoding: Option<StringEncoding>,
     strings: BTreeMap<String, StringEncoding>,
+}
+
+/// The row each value of a column names, and how those values are encoded.
+type ValueIndex<'a> = (&'a BTreeMap<Key, usize>, Option<StringEncoding>);
+
+impl Table {
+    /// The row each value of `column` names, the table's `key` or a column
+    /// a link points at, and how those values are encoded.
+    fn index_of(&self, key: Option<&str>, column: &str) -> Result<ValueIndex<'_>, CoreError> {
+        if key == Some(column) {
+            return Ok((&self.index, self.key_encoding));
+        }
+        self.unique
+            .get(column)
+            .map(|index| (index, self.strings.get(column).copied()))
+            .ok_or_else(|| invalid("a frame read joins on a column no link points at"))
+    }
+}
+
+/// The column `edge` points at: its parent's key or a column declared
+/// unique.
+fn pointed(edge: &GraphLink) -> Result<&str, CoreError> {
+    edge.single()
+        .map(|(_, to)| to)
+        .ok_or_else(|| invalid("a frame relationship is of several columns"))
+}
+
+/// `table`'s key in `graph`.
+fn key_of<'g>(graph: &'g Graph, table: &str) -> Option<&'g str> {
+    graph.table(table).and_then(|t| t.primary_key.as_deref())
 }
 
 struct Adjacency {
@@ -134,9 +174,50 @@ pub struct DroppedRows {
     pub null_times: usize,
 }
 
+impl DroppedRows {
+    /// The rows each table drops, as notices and errors say them: none
+    /// where no table drops a row.
+    pub fn summary(rows: &[DroppedRows]) -> Option<String> {
+        if rows.is_empty() {
+            return None;
+        }
+        let detail = rows
+            .iter()
+            .filter(|row| row.null_keys + row.duplicate_keys + row.null_times > 0)
+            .map(|row| {
+                let mut causes = Vec::new();
+                if row.null_keys > 0 {
+                    causes.push(format!("{} with no primary key", row.null_keys));
+                }
+                if row.duplicate_keys > 0 {
+                    causes.push(format!(
+                        "{} with a repeated primary key",
+                        row.duplicate_keys
+                    ));
+                }
+                if row.null_times > 0 {
+                    causes.push(format!("{} with no time", row.null_times));
+                }
+                format!(
+                    "{}: {} of {} rows dropped ({})",
+                    row.table,
+                    row.null_keys + row.duplicate_keys + row.null_times,
+                    row.input,
+                    causes.join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!detail.is_empty()).then(|| format!("[{detail}]"))
+    }
+}
+
 /// Normalize the already typed input, not a native-language date parser.
-/// Graph sanitization reads every timestamp before applying row masks.
-fn timestamps(rows: RecordBatch) -> Result<RecordBatch, CoreError> {
+/// Graph sanitization reads every timestamp before applying row masks. A
+/// column that is none of the table's `times` and holds a time past what
+/// nanoseconds hold is kept as given, as a source's is: the payload refuses
+/// such a time where it sends one.
+fn timestamps(rows: RecordBatch, times: &[&str]) -> Result<RecordBatch, CoreError> {
     let mut fields = Vec::with_capacity(rows.num_columns());
     let mut columns = Vec::with_capacity(rows.num_columns());
     for (field, array) in rows.schema().fields().iter().zip(rows.columns()) {
@@ -172,16 +253,23 @@ fn timestamps(rows: RecordBatch) -> Result<RecordBatch, CoreError> {
                     .map(|value| {
                         Instant::from_count(value, *unit)
                             .to_count(TimeUnit::Nanosecond, field.name())
-                            // The frozen frame route refuses these as
-                            // INVALID_REQUEST with native date wording,
-                            // rather than the shared provider range code.
-                            // Its lossless wide constructor stays admitted;
-                            // that materializer family remains unfinished.
-                            .map_err(|_| crate::not_yet("frame_wide_timestamps"))
                     })
                     .transpose()
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>();
+        let nanos = match nanos {
+            Ok(nanos) => nanos,
+            Err(_) if !times.contains(&field.name().as_str()) => {
+                fields.push(field.as_ref().clone());
+                columns.push(Arc::clone(array));
+                continue;
+            }
+            // The frozen frame route refuses these as INVALID_REQUEST with
+            // native date wording, rather than the shared provider range
+            // code. Its lossless wide constructor stays admitted; that
+            // materializer family remains unfinished.
+            Err(_) => return Err(crate::not_yet("frame_wide_timestamps")),
+        };
         fields.push(
             field
                 .as_ref()
@@ -220,6 +308,14 @@ pub struct Walked {
 pub struct TemporalWindow {
     pub lower: Option<i128>,
     pub upper: i128,
+}
+
+impl TemporalWindow {
+    /// Whether the window holds `at`, by its floor second.
+    fn holds(&self, at: i64) -> bool {
+        let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
+        self.lower.is_none_or(|lower| second > lower) && second <= self.upper
+    }
 }
 
 /// One directed relationship's selection rule at each hop.
@@ -366,7 +462,14 @@ impl Snapshot {
                     })?;
                 }
             }
-            let rows = timestamps(rows)?;
+            let times: Vec<&str> = table
+                .time_column
+                .iter()
+                .chain(&table.later_time_columns)
+                .chain(&table.end_time_column)
+                .map(String::as_str)
+                .collect();
+            let rows = timestamps(rows, &times)?;
             let time = table
                 .time_column
                 .as_ref()
@@ -384,6 +487,19 @@ impl Snapshot {
                         .collect::<Vec<_>>())
                 })
                 .transpose()?;
+            // A later time column is typed as the first one is.
+            let mut later = BTreeMap::new();
+            for column in &table.later_time_columns {
+                let array = named(&rows, column)?;
+                if !matches!(
+                    array.data_type(),
+                    DataType::Timestamp(TimeUnit::Nanosecond, None)
+                ) {
+                    return Err(crate::not_yet("frame_time_type"));
+                }
+                let instants = array.as_primitive::<TimestampNanosecondType>().iter();
+                later.insert(column.clone(), instants.collect());
+            }
             let identity = identities.remove(&table.name);
             if identity.as_ref().is_some_and(|identity| {
                 identity.values.len() != rows.num_rows() || identity.values.null_count() != 0
@@ -489,14 +605,35 @@ impl Snapshot {
                 let values = valid.iter().filter_map(|&row| time[row]);
                 (values.clone().min(), values.max())
             });
+            let tie = match &time {
+                Some(_) => {
+                    let keys = match (&table.primary_key, &identity) {
+                        (Some(_), Some(identity)) => Some(&identity.values),
+                        (Some(key), None) => Some(named(&rows, key)?),
+                        (None, _) => None,
+                    };
+                    Some(tie_ranks(
+                        table,
+                        &rows,
+                        &valid,
+                        keys,
+                        key_encoding,
+                        &encodings,
+                    ))
+                }
+                None => None,
+            };
             tables.insert(
                 table.name.clone(),
                 Table {
                     rows,
                     valid,
                     index,
+                    unique: BTreeMap::new(),
                     missing_time,
                     time,
+                    tie,
+                    later,
                     bounds,
                     key_encoding,
                     strings: encodings,
@@ -512,6 +649,26 @@ impl Snapshot {
         if !input.is_empty() {
             return Err(invalid("a snapshot binds an undescribed frame"));
         }
+        // Each column a link points at that is not its table's key, indexed
+        // by value; a repeated value keeps its first row, which a run
+        // refuses before it reads one.
+        for edge in &graph.edges {
+            let to = pointed(edge)?;
+            let parent = tables
+                .get_mut(&edge.parent)
+                .ok_or_else(|| invalid("frame link parent is absent"))?;
+            if key_of(graph, &edge.parent) == Some(to) || parent.unique.contains_key(to) {
+                continue;
+            }
+            let values = encoded_keys(named(&parent.rows, to)?, parent.strings.get(to).copied())?;
+            let mut index = BTreeMap::new();
+            for &row in &parent.valid {
+                if let Some(value) = &values[row] {
+                    index.entry(value.clone()).or_insert(row);
+                }
+            }
+            parent.unique.insert(to.to_owned(), index);
+        }
         let mut adjacency = Vec::new();
         for edge in &graph.edges {
             let src = &tables[&edge.child];
@@ -520,13 +677,14 @@ impl Snapshot {
                 named(&src.rows, edge.column()?)?,
                 src.strings.get(edge.column()?).copied(),
             )?;
+            let (index, _) = dst.index_of(key_of(graph, &edge.parent), pointed(edge)?)?;
             let mut forward = vec![Vec::new(); dst.rows.num_rows()];
             let mut reverse = vec![Vec::new(); src.rows.num_rows()];
             // DF-1: stable grouping by destination, preserving source row
             // order within each neighborhood, independently of Torch.
             for &row in &src.valid {
                 if let Some(key) = &keys[row]
-                    && let Some(&at) = dst.index.get(key)
+                    && let Some(&at) = index.get(key)
                 {
                     forward[at].push(row);
                     reverse[row].push(at);
@@ -562,38 +720,7 @@ impl Snapshot {
 
     /// The one native graph-sanitization summary used by notices and errors.
     pub fn dropped_summary(&self) -> Option<String> {
-        if self.dropped.is_empty() {
-            return None;
-        }
-        let detail = self
-            .dropped
-            .iter()
-            .filter(|row| row.null_keys + row.duplicate_keys + row.null_times > 0)
-            .map(|row| {
-                let mut causes = Vec::new();
-                if row.null_keys > 0 {
-                    causes.push(format!("{} with no primary key", row.null_keys));
-                }
-                if row.duplicate_keys > 0 {
-                    causes.push(format!(
-                        "{} with a repeated primary key",
-                        row.duplicate_keys
-                    ));
-                }
-                if row.null_times > 0 {
-                    causes.push(format!("{} with no time", row.null_times));
-                }
-                format!(
-                    "{}: {} of {} rows dropped ({})",
-                    row.table,
-                    row.null_keys + row.duplicate_keys + row.null_times,
-                    row.input,
-                    causes.join(", ")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        (!detail.is_empty()).then(|| format!("[{detail}]"))
+        DroppedRows::summary(&self.dropped)
     }
 
     /// The graph's valid nanosecond values, before second sampler cuts.
@@ -876,7 +1003,9 @@ impl Snapshot {
             missing.record(column, at, time);
             Ok(())
         })?;
-        match missing.error(table, "indices", || self.dropped_summary()) {
+        match missing.error(table, key_of(&self.graph, table), "indices", || {
+            self.dropped_summary()
+        }) {
             Some(error) => Err(error),
             None => Ok(rows),
         }
@@ -983,10 +1112,13 @@ impl Snapshot {
     /// A complete temporal neighborhood for label computation, without a
     /// provider, random draw, source scan or second adjacency index.
     /// The original LocalSampler query hop uses this same sanitized CSC
-    /// order and a native mapper keyed by (example, original source row).
+    /// order. Each key reaches the rows whose link names it, as a source's
+    /// join does: through a link of a table to itself, a key's own row is
+    /// none of them unless it names itself.
     pub fn temporal_rows(
         &self,
         edge: &GraphLink,
+        date: &str,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -1000,41 +1132,51 @@ impl Snapshot {
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame label read names an absent relationship"))?;
         let source = &self.tables[&edge.child];
-        let time = source
-            .time
-            .as_ref()
-            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+        let (time, sorted) = self.dates(&edge.child, date)?;
         let entity = self
             .tables
             .get(&edge.parent)
             .ok_or_else(|| invalid("frame label entity is absent"))?;
-        let entities = self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?;
+        let to = pointed(edge)?;
+        let entities = if key_of(&self.graph, &edge.parent) == Some(to) {
+            self.entity_rows_encoded(&edge.parent, &[(keys, entity.key_encoding)])?
+        } else {
+            // Read by a column declared unique: each value is a row's own.
+            let (_, (index, encoding)) = self.indexed(&edge.parent, to)?;
+            encoded_keys(keys, encoding)?
+                .iter()
+                .map(|key| {
+                    key.as_ref()
+                        .and_then(|key| index.get(key))
+                        .copied()
+                        .ok_or_else(|| invalid("frame label read names a value no row holds"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut selected = Vec::new();
-        let mut seen = BTreeSet::new();
-        if edge.child == edge.parent {
-            // The native mapper starts with all entity seeds, even for a
-            // self relationship, before appending reached temporal nodes.
-            for (batch, &row) in entities.iter().enumerate() {
-                selected.push((batch, row));
-                seen.insert((batch, row));
-            }
-        }
         for (batch, (&entity, window)) in entities.iter().zip(windows).enumerate() {
             let group = &adjacency.groups[entity];
-            let second = |row: usize| {
-                // Adjacency contains only rows that survived null-time
-                // sanitization, and groups sort by this exact coarse time.
-                i128::from(time[row].unwrap().div_euclid(NANOS_PER_SECOND))
+            let held: Vec<usize> = if sorted {
+                let second = |row: usize| {
+                    // Adjacency contains only rows that survived null-time
+                    // sanitization, and groups sort by this exact coarse time.
+                    i128::from(time[row].unwrap().div_euclid(NANOS_PER_SECOND))
+                };
+                let begin = window.lower.map_or(0, |lower| {
+                    group.partition_point(|&row| second(row) <= lower)
+                });
+                let end =
+                    begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
+                group[begin..end].to_vec()
+            } else {
+                // A later date sorts no group: each row is tested, a blank one never held.
+                group
+                    .iter()
+                    .copied()
+                    .filter(|&row| time[row].is_some_and(|at| window.holds(at)))
+                    .collect()
             };
-            let begin = window.lower.map_or(0, |lower| {
-                group.partition_point(|&row| second(row) <= lower)
-            });
-            let end = begin + group[begin..].partition_point(|&row| second(row) <= window.upper);
-            for &row in &group[begin..end] {
-                if edge.child != edge.parent || seen.insert((batch, row)) {
-                    selected.push((batch, row));
-                }
-            }
+            selected.extend(held.into_iter().map(|row| (batch, row)));
         }
         let source_rows = selected.iter().map(|&(_, row)| row).collect::<Vec<_>>();
         Ok(WalkedTable {
@@ -1045,27 +1187,36 @@ impl Snapshot {
         })
     }
 
-    /// The rows of `table` keyed by each of `keys`, `columns` of them, each
-    /// with the position of its key: one step down a route walked from the
-    /// entity's side, which reads the parent a child's foreign key names.
-    /// A key naming no row, and a null, reach nothing.
-    pub fn keyed_rows(
-        &self,
-        table: &str,
-        keys: &ArrayRef,
-        columns: &[String],
-    ) -> Result<WalkedTable, CoreError> {
+    /// The table `table`, the row each value of its `column` names (its key
+    /// or a column a link points at), and how those values are encoded.
+    fn indexed(&self, table: &str, column: &str) -> Result<(&Table, ValueIndex<'_>), CoreError> {
         let held = self
             .tables
             .get(table)
             .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
-        let wanted = encoded_keys(keys, held.key_encoding)?;
+        Ok((held, held.index_of(key_of(&self.graph, table), column)?))
+    }
+
+    /// The rows of `table` whose `column`, its key or a column a link points
+    /// at, holds each of `keys`, `columns` of them, each with the position of
+    /// its key: one step down a route walked from the entity's side, which
+    /// reads the parent a child's foreign key names. A key naming no row,
+    /// and a null, reach nothing.
+    pub fn keyed_rows(
+        &self,
+        table: &str,
+        column: &str,
+        keys: &ArrayRef,
+        columns: &[String],
+    ) -> Result<WalkedTable, CoreError> {
+        let (held, (index, encoding)) = self.indexed(table, column)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let selected: Vec<(usize, usize)> = wanted
             .iter()
             .enumerate()
             .filter_map(|(batch, key)| {
                 key.as_ref()
-                    .and_then(|key| held.index.get(key))
+                    .and_then(|key| index.get(key))
                     .map(|&row| (batch, row))
             })
             .collect();
@@ -1078,14 +1229,17 @@ impl Snapshot {
         })
     }
 
-    /// The rows of `table` keyed by each of `keys` whose time falls in
-    /// that key's window, `columns` of them, each with the position of its
-    /// key: the aggregated table read by its own key, where a route leaves
-    /// it down a link pointing at it (through a bridge table). A key
-    /// naming no row, a null, and a row with no time reach nothing.
+    /// The rows of `table` whose `column` holds each of `keys` and whose
+    /// time falls in that key's window, `columns` of them, each with the
+    /// position of its key: the aggregated table read by the column a link
+    /// pointing at it joins, where a route leaves it down that link
+    /// (through a bridge table). A key naming no row, a null, and a row with
+    /// no time reach nothing.
     pub fn temporal_keyed_rows(
         &self,
         table: &str,
+        column: &str,
+        date: &str,
         keys: &ArrayRef,
         windows: &[TemporalWindow],
         columns: &[String],
@@ -1093,25 +1247,18 @@ impl Snapshot {
         if windows.len() != keys.len() {
             return Err(invalid("frame label windows do not align with entity keys"));
         }
-        let held = self
-            .tables
-            .get(table)
-            .ok_or_else(|| invalid("frame keyed read names an absent table"))?;
-        let time = held
-            .time
-            .as_ref()
-            .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
-        let wanted = encoded_keys(keys, held.key_encoding)?;
+        let (held, (index, encoding)) = self.indexed(table, column)?;
+        let (time, _) = self.dates(table, date)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let mut selected = Vec::new();
         for (batch, (key, window)) in wanted.iter().zip(windows).enumerate() {
-            let Some(&row) = key.as_ref().and_then(|key| held.index.get(key)) else {
+            let Some(&row) = key.as_ref().and_then(|key| index.get(key)) else {
                 continue;
             };
             let Some(at) = time[row] else {
                 continue;
             };
-            let second = i128::from(at.div_euclid(NANOS_PER_SECOND));
-            if window.lower.is_none_or(|lower| second > lower) && second <= window.upper {
+            if window.holds(at) {
                 selected.push((batch, row));
             }
         }
@@ -1127,6 +1274,30 @@ impl Snapshot {
     /// How many of `table`'s admitted rows there are, and how many of them
     /// hold a value of `column`: a key column's coverage, as a source's
     /// key count gives it.
+    /// The instants of `table`'s date `date`, its first or a later one, and
+    /// whether it is the first, which its adjacency groups are sorted by.
+    fn dates(&self, table: &str, date: &str) -> Result<(&[Option<i64>], bool), CoreError> {
+        let held = self
+            .tables
+            .get(table)
+            .ok_or_else(|| invalid("frame label read names an absent table"))?;
+        let first = self
+            .graph
+            .table(table)
+            .and_then(|t| t.time_column.as_deref());
+        if first == Some(date) {
+            let time = held
+                .time
+                .as_deref()
+                .ok_or_else(|| invalid("frame label read requires a temporal source"))?;
+            return Ok((time, true));
+        }
+        held.later
+            .get(date)
+            .map(|later| (later.as_slice(), false))
+            .ok_or_else(|| invalid("frame label read names no date of its table"))
+    }
+
     pub fn non_null(&self, table: &str, column: &str) -> Result<(usize, usize), CoreError> {
         let held = self
             .tables
@@ -1157,14 +1328,11 @@ impl Snapshot {
             .find(|adjacency| !adjacency.reversed && adjacency.edge == *edge)
             .ok_or_else(|| invalid("frame link read names an absent relationship"))?;
         let source = &self.tables[&edge.child];
-        let parent = self
-            .tables
-            .get(&edge.parent)
-            .ok_or_else(|| invalid("frame link parent is absent"))?;
-        let wanted = encoded_keys(keys, parent.key_encoding)?;
+        let (_, (index, encoding)) = self.indexed(&edge.parent, pointed(edge)?)?;
+        let wanted = encoded_keys(keys, encoding)?;
         let mut selected = Vec::new();
         for (batch, key) in wanted.iter().enumerate() {
-            let Some(&row) = key.as_ref().and_then(|key| parent.index.get(key)) else {
+            let Some(&row) = key.as_ref().and_then(|key| index.get(key)) else {
                 continue;
             };
             selected.extend(adjacency.groups[row].iter().map(|&child| (batch, child)));
@@ -1377,15 +1545,29 @@ impl Snapshot {
                         FrameNeighbor::Count(count) => {
                             if let Some(times) = &self.tables[to].time {
                                 let anchor = anchors[batch];
+                                let tie = self.tables[to].tie.as_deref().unwrap_or_default();
+                                let rank = |row: usize| tie.get(row).copied().unwrap_or(u32::MAX);
                                 let end = group.partition_point(|&row| {
                                     times[row].is_some_and(|time| {
                                         time.div_euclid(NANOS_PER_SECOND)
                                             <= anchor.div_euclid(NANOS_PER_SECOND)
                                     })
                                 });
-                                latest_eligible(end, count, |position| {
-                                    times[group[position]].is_some_and(|time| time <= anchor)
-                                })
+                                let instant = |position: usize| times[group[position]];
+                                latest_eligible(
+                                    end,
+                                    count,
+                                    |position| instant(position).is_some_and(|time| time <= anchor),
+                                    |position| {
+                                        instant(position)
+                                            .map(|time| time.div_euclid(NANOS_PER_SECOND))
+                                    },
+                                    |a, b| {
+                                        instant(b)
+                                            .cmp(&instant(a))
+                                            .then(rank(group[a]).cmp(&rank(group[b])))
+                                    },
+                                )
                             } else if count < 0 {
                                 (0..group.len()).collect()
                             } else {
@@ -1450,19 +1632,130 @@ impl Snapshot {
     }
 }
 
-fn latest_eligible(end: usize, count: i64, mut eligible: impl FnMut(usize) -> bool) -> Vec<usize> {
+/// The positions below `end` of the newest `count` rows `eligible` keeps
+/// (every one for a negative count), in position order, as a source keeps
+/// them (`sample::tie_break`): the latest instant first, then by `newer`,
+/// which orders rows of one instant by key. Positions hold rows in the
+/// order of their whole `second`, so the scan ends at the first second
+/// before the one the last row kept is in.
+fn latest_eligible(
+    end: usize,
+    count: i64,
+    mut eligible: impl FnMut(usize) -> bool,
+    second: impl Fn(usize) -> Option<i64>,
+    newer: impl Fn(usize, usize) -> Ordering,
+) -> Vec<usize> {
     let limit = if count < 0 {
         usize::MAX
     } else {
         count as usize
     };
-    let mut selected: Vec<usize> = (0..end)
-        .rev()
-        .filter(|&position| eligible(position))
-        .take(limit)
-        .collect();
-    selected.reverse();
-    selected
+    let mut kept = Vec::new();
+    let mut cut = None;
+    for position in (0..end).rev() {
+        if cut.is_some_and(|cut| second(position) < cut) {
+            break;
+        }
+        if !eligible(position) {
+            continue;
+        }
+        kept.push(position);
+        if kept.len() == limit {
+            cut = Some(second(position));
+        }
+    }
+    kept.sort_by(|&a, &b| newer(a, b));
+    kept.truncate(limit);
+    kept.sort_unstable();
+    kept
+}
+
+/// Each row's place among the `valid` rows of `table` in the order a source
+/// keeps rows of one instant in at a sampling cut (`sample::tie_break`):
+/// by the key `keys`, the smaller first, a key of several columns part by
+/// part; a table with no key by each of its other columns in name order,
+/// but its time and lists, the smaller first. A missing value comes last;
+/// a column whose values are not read as keys is left out. Rows this
+/// cannot tell apart keep the table's order.
+fn tie_ranks(
+    table: &crate::graph::Table,
+    rows: &RecordBatch,
+    valid: &[usize],
+    keys: Option<&ArrayRef>,
+    key_encoding: Option<StringEncoding>,
+    strings: &BTreeMap<String, StringEncoding>,
+) -> Vec<u32> {
+    let columns: Vec<(Vec<Option<Key>>, bool)> = match (keys, &table.primary_key) {
+        (Some(keys), Some(key)) => encoded_keys(keys, key_encoding)
+            .map(|values| {
+                let folded = key.starts_with(sdm_contract::names::FOLDED_PREFIX);
+                vec![(values, folded)]
+            })
+            .unwrap_or_default(),
+        _ => {
+            let mut names: Vec<&str> = table
+                .columns
+                .iter()
+                .filter(|c| {
+                    Some(&c.name) != table.time_column.as_ref()
+                        && !matches!(
+                            c.dtype,
+                            sdm_contract::ops::Dtype::Floatlist
+                                | sdm_contract::ops::Dtype::Intlist
+                                | sdm_contract::ops::Dtype::Stringlist
+                        )
+                })
+                .map(|c| c.name.as_str())
+                .collect();
+            names.sort_unstable();
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    let array = rows.column_by_name(name)?;
+                    let values = encoded_keys(array, strings.get(name).copied()).ok()?;
+                    Some((values, false))
+                })
+                .collect()
+        }
+    };
+    let mut order = valid.to_vec();
+    order.sort_by(|&a, &b| {
+        columns
+            .iter()
+            .map(|(values, folded)| match (&values[a], &values[b]) {
+                (Some(a), Some(b)) => key_order(a, b, *folded),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
+    });
+    let mut ranks = vec![u32::MAX; rows.num_rows()];
+    for (place, row) in order.into_iter().enumerate() {
+        ranks[row] = u32::try_from(place).unwrap_or(u32::MAX);
+    }
+    ranks
+}
+
+/// Two keys of one column by value: numbers whatever their kind, text by
+/// its bytes, a folded key of several columns part by part
+/// ([`crate::fold::order`]).
+fn key_order(a: &Key, b: &Key, folded: bool) -> Ordering {
+    let number = |key: &Key| match key {
+        Key::Int(value) => *value as f64,
+        Key::Decimal { value, scale } => *value as f64 / 10f64.powi(i32::from(*scale)),
+        Key::Float(bits) => f64::from_bits(*bits),
+        Key::Text(_) => f64::NAN,
+    };
+    match (a, b) {
+        (Key::Text(a), Key::Text(b)) if folded => crate::fold::order(a, b),
+        (Key::Text(a), Key::Text(b)) => a.cmp(b),
+        (Key::Int(a), Key::Int(b)) => a.cmp(b),
+        (Key::Text(_), _) => Ordering::Greater,
+        (_, Key::Text(_)) => Ordering::Less,
+        _ => number(a).total_cmp(&number(b)),
+    }
 }
 
 #[cfg(test)]
@@ -1472,11 +1765,44 @@ mod performance_tests {
     #[test]
     fn bounded_neighbors_stop_after_the_requested_eligible_rows() {
         let mut inspected = 0;
-        let selected = latest_eligible(1_000_000, 2, |position| {
-            inspected += 1;
-            position % 2 == 0
-        });
+        let selected = latest_eligible(
+            1_000_000,
+            2,
+            |position| {
+                inspected += 1;
+                position % 2 == 0
+            },
+            |position| Some(position as i64),
+            |a, b| b.cmp(&a),
+        );
         assert_eq!(selected, [999_996, 999_998]);
         assert_eq!(inspected, 4);
+    }
+
+    /// Of rows of one second, the later instant is kept first, then of rows
+    /// of one instant the smaller key, whatever their positions.
+    ///
+    /// Assumptions:
+    /// - Positions 0 to 4 hold instants of 1.0 s, 2.25 s, 2.75 s, 2.5 s and
+    ///   2.5 s (written in milliseconds), keys 5, 4, 3, 2 and 1; all
+    ///   eligible.
+    /// - Counted by hand: kept two, 2.75 s (position 2) then the 2.5 s row
+    ///   of key 1 (position 4); kept three, also key 2's (position 3).
+    #[test]
+    fn a_tie_keeps_the_later_instant_then_the_smaller_key() {
+        let instants = [1_000, 2_250, 2_750, 2_500, 2_500];
+        let keys = [5, 4, 3, 2, 1];
+        let kept = |count| {
+            latest_eligible(
+                5,
+                count,
+                |_| true,
+                |at| Some(instants[at] / 1_000),
+                |a, b| instants[b].cmp(&instants[a]).then(keys[a].cmp(&keys[b])),
+            )
+        };
+
+        assert_eq!(kept(2), [2, 4]);
+        assert_eq!(kept(3), [2, 3, 4]);
     }
 }

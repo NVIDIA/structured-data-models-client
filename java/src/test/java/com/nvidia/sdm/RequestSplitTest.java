@@ -6,16 +6,44 @@ package com.nvidia.sdm;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.nvidia.sdm.internal.MaterializedRequest;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.table.Table;
 import org.junit.jupiter.api.Test;
 
 class RequestSplitTest {
+  @Test
+  void inspectForecastOneCallAtATimeWithoutChangingPayloads() {
+    String first = """
+        {"task":{"kind":"regression"},"context":{"instance_table":{"rows":[[1,[2,3]],[4,null]]}},\
+        "predict":{"instance_table":{"rows":[]}},"meta":{"client_nested":"é\\"}","n":1.234567890123456789}}""";
+    String second = """
+        {"context":{"instance_table":{"rows":[]}},"predict":{"instance_table":{"rows":[[5]]}}}""";
+    byte[] raw = first.replace("\"context\":", "\"client_hidden\":[{}],\"context\":")
+        .getBytes(StandardCharsets.UTF_8);
+    var state = MaterializedRequest.restored(
+        Map.of("payload", 1, "query", 2, "forecast", List.of(Map.of("payload", 3))),
+        Map.of(1, raw, 2, new byte[0], 3, second.getBytes(StandardCharsets.UTF_8)));
+    var request = new Request(RelationalTest.fixture(true, true), state, "query", null, List.of());
+    assertEquals("regression", request.taskKind());
+    assertEquals(2, request.contextRows());
+    assertEquals(1, request.predictRows());
+    assertFalse(request.nothingToScore());
+    var calls = request.payloads();
+    assertEquals(second, calls.remove(1));
+    assertEquals(first, calls.set(0, "edited"));
+    calls.add("extra");
+    assertEquals(List.of("edited", "extra"), calls);
+    assertEquals(List.of(first, second), request.payloads());
+  }
+
   private static long count(ArrowReader reader) throws Exception {
     try (reader) {
       long rows = 0;

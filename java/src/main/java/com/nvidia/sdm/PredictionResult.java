@@ -130,7 +130,12 @@ public final class PredictionResult {
     return requestId;
   }
 
-  /** What the endpoint reported beside the predictions, as JSON values. */
+  /**
+   * What the endpoint reported beside the predictions, as JSON values. A result of a query on the
+   * relational route also says what the query was under {@code query}: its {@code text}, {@code
+   * entity}, {@code filters}, the {@code window} and the date ({@code on}) of each aggregation, and
+   * the {@code anchor_time} the predictions are made at.
+   */
   @SuppressWarnings("unchecked")
   public Map<String, Object> metadata() {
     return metadata instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();

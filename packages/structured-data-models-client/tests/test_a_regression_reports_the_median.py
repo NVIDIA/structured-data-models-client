@@ -172,6 +172,20 @@ def test_the_mean_is_sent_when_it_is_asked_for(requests_mock):
     assert body['output']['prediction_statistic'] == 'mean'
 
 
+def test_the_mean_asked_for_is_the_output_type_too():
+    """The mean asked for, with no `output_type` set, is the output type
+    the request's inference config carries.
+
+    Assumptions:
+    - `COUNT` is a regression over the shop's frames; no inference config
+      is given.
+    """
+    request = asked(prediction_statistic='mean')
+
+    inference = request.payloads[0]['inference']
+    assert inference['inference_config']['output_type'] == 'mean'
+
+
 @pytest.mark.parametrize(
     'options, statistic',
     [({}, 'median'), ({'prediction_statistic': 'mean'}, 'mean')],

@@ -28,10 +28,11 @@ use crate::plan::{
 use arrow_array::RecordBatch;
 use sdm_contract::catalog::CatalogAnswer;
 use sdm_contract::data::{
-    BATCH_COLUMN, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema, FailureFacts,
-    Filter, Grouped, KeySet, Masked, OptionalRequest, ProviderCapabilities, ProviderError,
-    Relation, RelationColumn, SEED_BATCH, TableColumn, TableKey, TieBreak, TieTerm, TimeReading,
-    Window, refuse_derived, refuse_relation, refused, seed_key_columns,
+    BATCH_COLUMN, Columns, DataRequest, DerivedTimeColumn, DescribePart, ExpectedSchema,
+    FailureFacts, Filter, Grouped, KeySet, Masked, Membership, MembershipStep, OptionalRequest,
+    ProviderCapabilities, ProviderError, Relation, RelationColumn, SEED_BATCH, TableColumn,
+    TableKey, TieBreak, TieTerm, TimeReading, Window, refuse_derived, refuse_relation, refused,
+    seed_key_columns,
 };
 
 use sdm_contract::ops::Dtype;
@@ -678,6 +679,18 @@ pub(crate) fn from(
             &masked(dialect, request, relation, mask)?,
         );
     }
+    if let Some(membership) = &relation.membership {
+        if !dialect.capabilities().group_memberships {
+            return Err(CoreError::new(
+                Sentence::Internal,
+                "a membership relation reached a dialect that reads none",
+            )
+            .with_field("request", Detail::text(request.name()))
+            .with_field("field", Detail::text(field)));
+        }
+        let text = members(dialect, request, membership)?;
+        return Ok(dialect.subquery(request, text));
+    }
     if let Some(refusal) = refuse_relation(request, field, relation, dialect.most_parts()) {
         return Err(refusal);
     }
@@ -867,57 +880,87 @@ fn masked(
 /// The rows of a grouped relation as one `GROUP BY` subquery: each side's
 /// non-null values, `UNION ALL`, grouped by value; the size counting the
 /// member side's rows, up to the cutoff where given, and the earliest of
-/// their times where asked.
+/// their times where asked. A grouping of several columns
+/// ([`Grouped::parts`]) reads and groups each combination with no part
+/// missing.
 pub(crate) fn grouped(
     d: &dyn SqlDialect,
     request: &DataRequest,
     group: &Grouped,
 ) -> Result<String, CoreError> {
-    let [key, rows, rest @ ..] = group.columns.as_slice() else {
+    let parts = group.parts.len().max(1);
+    if !group.parts.is_empty() && !d.capabilities().grouped_parts {
+        return Err(unwritten(
+            request,
+            "a grouping of several columns reached a dialect that reads none",
+        ));
+    }
+    let (keys, rest) = group.columns.split_at(parts.min(group.columns.len()));
+    let [rows, rest @ ..] = rest else {
         return Err(unwritten(
             request,
             "a grouped relation names no key and size",
         ));
     };
     let first = rest.first();
-    let timed = group.sides.iter().any(|side| side.columns.len() > 1);
+    let timed = group.sides.iter().any(|side| side.columns.len() > parts);
     // Aliases local to this statement, never a column the core reads or a
-    // name a caller is shown.
-    let k = d.identifier("__kumo_k");
+    // name a caller is shown: one per part of a key of several columns.
+    let k: Vec<String> = if group.parts.is_empty() {
+        vec![d.identifier("__kumo_k")]
+    } else {
+        (0..parts)
+            .map(|at| d.identifier(&format!("__kumo_k{at}")))
+            .collect()
+    };
+    let floats: Vec<bool> = if group.parts.is_empty() {
+        vec![group.floats]
+    } else {
+        group.parts.iter().map(|p| p.floats).collect()
+    };
     let m = d.identifier("__kumo_m");
     let t = d.identifier("__kumo_t");
     let mut sides = Vec::with_capacity(group.sides.len());
     for (at, side) in group.sides.iter().enumerate() {
-        let Some(value) = side.columns.first() else {
+        if side.columns.len() < parts {
             return Err(unwritten(
                 request,
                 "a grouped relation's side names no column",
             ));
-        };
+        }
         // A side read as a subquery is aliased, as every dialect takes it.
         let mut table = from(d, request, "table", &side.table)?;
         if table.ends_with(')') {
             table = format!("{table} AS {}", d.identifier(&format!("__kumo_s{at}")));
         }
-        let column = d.identifier(value);
-        let read = if group.floats {
-            format!("({column} + 0.0)")
-        } else {
-            column.clone()
-        };
-        let mut read = vec![
-            format!("{read} AS {k}"),
-            format!("{} AS {m}", u8::from(side.members)),
-        ];
+        let columns: Vec<String> = side.columns[..parts]
+            .iter()
+            .map(|c| d.identifier(c))
+            .collect();
+        let mut read: Vec<String> = columns
+            .iter()
+            .zip(&k)
+            .zip(&floats)
+            .map(|((column, k), floats)| {
+                if *floats {
+                    format!("({column} + 0.0) AS {k}")
+                } else {
+                    format!("{column} AS {k}")
+                }
+            })
+            .collect();
+        read.push(format!("{} AS {m}", u8::from(side.members)));
         if timed {
-            read.push(match side.columns.get(1) {
+            read.push(match side.columns.get(parts) {
                 Some(time) => format!("{} AS {t}", d.identifier(time)),
                 None => format!("NULL AS {t}"),
             });
         }
+        let present: Vec<String> = columns.iter().map(|c| format!("{c} IS NOT NULL")).collect();
         sides.push(format!(
-            "SELECT {} FROM {table} WHERE {column} IS NOT NULL",
-            read.join(", ")
+            "SELECT {} FROM {table} WHERE {}",
+            read.join(", "),
+            present.join(" AND ")
         ));
     }
     let counted = match group.cutoff {
@@ -933,21 +976,105 @@ pub(crate) fn grouped(
         }
         _ => format!("{m} = 1"),
     };
-    let mut selects = vec![
-        format!("{k} AS {}", d.identifier(key)),
-        format!(
-            "CAST(SUM(CASE WHEN {counted} THEN 1 ELSE 0 END) AS BIGINT) AS {}",
-            d.identifier(rows)
-        ),
-    ];
+    let mut selects: Vec<String> = k
+        .iter()
+        .zip(keys)
+        .map(|(k, key)| format!("{k} AS {}", d.identifier(key)))
+        .collect();
+    selects.push(format!(
+        "CAST(SUM(CASE WHEN {counted} THEN 1 ELSE 0 END) AS BIGINT) AS {}",
+        d.identifier(rows)
+    ));
     if let (Some(first), true) = (first, timed) {
-        selects.push(format!("MIN({t}) AS {}", d.identifier(first)));
+        // A source comparing times as their stored text compares them as
+        // times, at UTC.
+        let earliest = match d.capabilities().compares_stored_times {
+            true => d.as_time(&t),
+            false => t.clone(),
+        };
+        selects.push(format!("MIN({earliest}) AS {}", d.identifier(first)));
     }
     Ok(format!(
-        "(SELECT {}\nFROM ({}) {}\nGROUP BY {k})",
+        "(SELECT {}\nFROM ({}) {}\nGROUP BY {})",
         selects.join(", "),
         sides.join("\nUNION ALL\n"),
-        d.identifier("__kumo_u")
+        d.identifier("__kumo_u"),
+        k.join(", ")
+    ))
+}
+
+/// The rows of a group's membership relation as one `SELECT DISTINCT`
+/// subquery: each row of the summed table joined along each part's steps,
+/// parts sharing first steps joined along them once, so read on the same
+/// rows; one row for each row and the part values it reaches; none where
+/// its key or a part's value is null or a step's link names no row.
+pub(crate) fn members(
+    d: &dyn SqlDialect,
+    request: &DataRequest,
+    membership: &Membership,
+) -> Result<String, CoreError> {
+    let timed = usize::from(membership.time.is_some());
+    if membership.columns.len() != 1 + membership.parts.len() + timed {
+        return Err(unwritten(
+            request,
+            "a membership relation names other than its columns",
+        ));
+    }
+    // Aliases local to this statement, never a column the core reads or a
+    // name a caller is shown.
+    let summed = d.identifier("__kumo_m");
+    let mut joined = format!(
+        "FROM {}",
+        aliased(&from(d, request, "summed", &membership.summed)?, &summed)
+    );
+    // A key or a link of several columns is asked only of a provider
+    // declaring it; no dialect here does.
+    let one = |columns: &Columns| -> Result<String, CoreError> {
+        columns
+            .single()
+            .map(str::to_owned)
+            .ok_or_else(|| unwritten(request, "a membership relation names several columns"))
+    };
+    let named = |at: usize| d.identifier(&membership.columns[at]);
+    let key = format!("{summed}.{}", d.identifier(&one(&membership.key)?));
+    let mut selects = vec![format!("{key} AS {}", named(0))];
+    let mut held = vec![format!("{key} IS NOT NULL")];
+    // The joins each part's first steps made: a part whose first steps are
+    // another's reads its value on the same rows of them.
+    let mut walked: Vec<(&[MembershipStep], String)> = Vec::new();
+    for (part, read) in membership.parts.iter().enumerate() {
+        let mut rows = summed.clone();
+        for (step, link) in read.steps.iter().enumerate() {
+            let prefix = &read.steps[..=step];
+            if let Some((_, alias)) = walked.iter().find(|(steps, _)| *steps == prefix) {
+                rows = alias.clone();
+                continue;
+            }
+            let alias = d.identifier(&format!("__kumo_m{part}_{step}"));
+            joined.push_str(&format!(
+                "\nJOIN {} ON {alias}.{} = {rows}.{}",
+                aliased(&from(d, request, "table", &link.table)?, &alias),
+                d.identifier(&one(&link.to)?),
+                d.identifier(&one(&link.from)?),
+            ));
+            walked.push((prefix, alias.clone()));
+            rows = alias;
+        }
+        let value = format!("{rows}.{}", d.identifier(&read.column));
+        selects.push(format!("{value} AS {}", named(part + 1)));
+        held.push(format!("{value} IS NOT NULL"));
+    }
+    // A summed row with no date makes no membership row, as frames leave
+    // an undated row of a dated table out.
+    if let Some(time) = &membership.time {
+        let date = format!("{summed}.{}", d.identifier(time));
+        selects.push(format!("{date} AS {}", named(membership.columns.len() - 1)));
+        held.push(format!("{date} IS NOT NULL"));
+    }
+    Ok(format!(
+        "(SELECT DISTINCT {}\n{joined}\nWHERE {})",
+        selects.join(", "),
+        held.join(" AND ")
     ))
 }
 
@@ -983,11 +1110,22 @@ fn drawn_values(
 ) -> Result<String, CoreError> {
     let rows = grouped(d, request, group)?;
     let rank = d.identifier("__kumo_rank");
-    let key = group
-        .columns
-        .first()
-        .ok_or_else(|| unwritten(request, "a grouped relation names no key"))?;
-    let order = d.binary_order(&d.identifier(key), group.binary_order);
+    // The values' order: a key of several columns' part by part.
+    let order = if group.parts.is_empty() {
+        let key = group
+            .columns
+            .first()
+            .ok_or_else(|| unwritten(request, "a grouped relation names no key"))?;
+        d.binary_order(&d.identifier(key), group.binary_order)
+    } else {
+        group
+            .parts
+            .iter()
+            .zip(&group.columns)
+            .map(|(part, key)| d.binary_order(&d.identifier(key), part.binary_order))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let seed = u128::try_from(seed).map_err(|_| unwritten(request, "a negative seed"))?;
     let hash = seeded_hash(seed, &rank);
     let (q, r, a) = (

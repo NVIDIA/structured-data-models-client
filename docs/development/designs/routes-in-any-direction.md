@@ -1,5 +1,10 @@
 # Routes in any direction
 
+Since then, point 3 no longer picks among routes: where more than one can be followed, the query writes its path, and `via` is removed (`path-choice.md`).
+A link points only at a primary key or a column declared unique, so a link to a repeated column is refused rather than read through a table of values.
+A route that leaves the entity's row by a link up, as through a shared parent of cards and transactions, cannot be written, so it is refused; a key from the aggregated table to the entity is followed.
+A table of values has no member filter any more: a condition on another column of its table after `FOR EACH` is refused.
+
 Status: reviewed, revised; implemented.
 
 Principle (owner, 1 Dec): when the graph allows several answers, pick the best by fixed rules and warn; refuse only when no answer exists.

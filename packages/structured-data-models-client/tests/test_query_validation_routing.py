@@ -88,7 +88,7 @@ def test_static_tuple_routing_validates_once_and_preserves_both_key_parts(
         else opened(source, {'Budget': data}, tmp_path)
     )
     with connection as db:
-        options = dict(primary_keys={'Budget': ['Store', 'Month']})
+        options = dict(primary_keys={'Budget': ('Store', 'Month')})
         schema = (
             Schema.from_data({'Budget': data}, **options)
             if db is None
@@ -119,7 +119,7 @@ def composite():
                 }
             )
         },
-        primary_keys={'t': ['a', 'b']},
+        primary_keys={'t': ('a', 'b')},
         time_columns={'t': 'At'},
     )
 

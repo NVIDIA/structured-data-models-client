@@ -210,6 +210,7 @@ pub fn not_yet(rule: &'static str) -> CoreError {
     )
     .with_field("operation", Detail::text("predict"))
     .with_field("rule", Detail::text(rule))
+    .with_refusal_reason(sdm_engine::rule_reason(rule))
 }
 
 /// The task kind of a candidate-free temporal link prediction.
@@ -716,8 +717,18 @@ pub fn body(
     outputs: &[String],
     asked: &[String],
 ) -> Result<Value, CoreError> {
-    let kind = called(payload)?;
-    let mut envelope = payload.clone();
+    into_body(payload.clone(), model, request_id, outputs, asked)
+}
+
+/// Build the same call when the gathered payload can be moved into it.
+pub fn into_body(
+    mut envelope: Value,
+    model: &str,
+    request_id: &str,
+    outputs: &[String],
+    asked: &[String],
+) -> Result<Value, CoreError> {
+    let regression = called(&envelope)? == "regression";
     envelope.remove("client_generated_keys");
     envelope.remove("client_entity_key");
     envelope.remove("client_analysis_delta");
@@ -726,13 +737,7 @@ pub fn body(
     // The outputs, and a regression's statistic: the one the payload
     // carries, the median unless one was chosen (`_output_for`).
     let fields = Value::Array(outputs.iter().map(|f| Value::text(f)).collect());
-    if kind != "regression" {
-        envelope.set(
-            "output",
-            Value::Object(vec![("fields".to_owned(), fields.clone())]),
-        );
-    }
-    let chosen = match payload.get("output") {
+    let chosen = match envelope.get("output") {
         None | Some(Value::Null) => None,
         // As the adapter's `_output_for` reads it, `chosen or 'median'`:
         // a statistic the payload holds is sent as it is, whatever its
@@ -744,7 +749,7 @@ pub fn body(
             .cloned(),
         Some(_) => return Err(bad_payload("output")),
     };
-    if kind == "regression" {
+    if regression {
         envelope.set(
             "output",
             Value::Object(vec![
@@ -755,10 +760,12 @@ pub fn body(
                 ),
             ]),
         );
+    } else {
+        envelope.set("output", Value::Object(vec![("fields".to_owned(), fields)]));
     }
 
     // The payload's own metadata, copied, with the call's id.
-    let mut metadata = match payload.get("metadata") {
+    let mut metadata = match envelope.get("metadata") {
         None | Some(Value::Null) => Value::Object(vec![]),
         Some(object @ Value::Object(_)) => object.clone(),
         Some(_) => return Err(bad_payload("metadata")),

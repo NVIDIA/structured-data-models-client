@@ -8,8 +8,8 @@ A sales line names the customer it was sold to and the one it ships to, and
 those are different facts. An aggregation across a pair of tables follows one
 column, so the pair is said when the graph is built, with an instruction a
 caller holding a `Schema` can run, rather than `graph.unlink`, which they do
-not have. A query crossing the pair requires an explicit choice and names the
-available links.
+not have. A query crossing the pair writes the link it follows; without one
+it is refused, and the refusal lists the paths it could write.
 """
 
 from __future__ import annotations
@@ -95,20 +95,26 @@ def test_nothing_is_dropped_on_the_caller_s_behalf():
 
 
 def test_a_query_crossing_the_pair_requires_and_uses_the_chosen_link():
+    """Without a path the query is refused, listing a path for each link;
+    each written link gives the counts along it.
+
+    Assumptions:
+    - SOLDTOPARTY and SHIPTOPARTY both point at `customer.CUSTOMER`.
+    """
     schema = schema_reaching_by(['SOLDTOPARTY', 'SHIPTOPARTY'])
-    with pytest.raises(StructuredDataError) as caught:
-        PredictiveQuery(QUERY, schema).materialize(
-            indices=[1, 2], model=KumoRelational()
-        )
     anchor = pd.Timestamp('2023-03-01')
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(QUERY, schema).labels(60, anchor_time=anchor)
+    assert caught.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
     rows = schema['salesdocumentitem'].data
     window = rows[
         (rows.ts > anchor) & (rows.ts <= anchor + pd.Timedelta(days=30))
     ]
     for column in ('SOLDTOPARTY', 'SHIPTOPARTY'):
-        assert f"via=['salesdocumentitem.{column}']" in str(caught.value)
+        path = f'salesdocumentitem.{column} -> salesdocumentitem.*'
+        assert f"'{path}'" in str(caught.value)
         query = PredictiveQuery(
-            QUERY, schema, via=[f'salesdocumentitem.{column}']
+            QUERY.replace('salesdocumentitem.*', path), schema
         )
         labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
         expected = (
@@ -209,8 +215,8 @@ def test_the_refusal_names_the_pair_the_query_crossed():
             two_ambiguous_pairs(),
         ).materialize(indices=[1, 2], model=KumoRelational())
     said = str(caught.value)
-    assert "via=['message.recipient_id']" in said
-    assert "via=['message.sender_id']" in said
+    assert "'message.recipient_id -> message.*'" in said
+    assert "'message.sender_id -> message.*'" in said
     assert 'line' not in said
 
 

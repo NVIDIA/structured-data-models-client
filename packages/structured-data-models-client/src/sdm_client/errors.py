@@ -67,8 +67,15 @@ class StructuredDataError(Exception):
         details: Whatever structured context the failure carried, such as the
             ``invalid_params`` entries from a NIM validation error. Empty when
             there is none.
+        reason: Why the request was refused, in one word a program acts on:
+            ``'unknown_value'``, ``'too_many_combinations'``,
+            ``'not_enough_history'`` or ``'unsupported_theme'``. ``None``
+            where none fits. Not ``details['reason']``, which is another
+            thing.
     """
 
+    #: Why the request was refused, where one of the four reasons fits.
+    reason: str | None = None
     #: Set on a transport's ``TRANSPORT_ERROR`` for an answer whose JSON is
     #: nested deeper than this interpreter's reader reads (Python before
     #: 3.12 raises ``RecursionError`` past about 1,000 levels): the core
@@ -94,11 +101,13 @@ class StructuredDataError(Exception):
         *,
         code: str | None = None,
         details: dict[str, Any] | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.details = details or {}
+        self.reason = reason
 
     def __str__(self) -> str:
         if self.code:
@@ -178,6 +187,11 @@ class NimRequestError(StructuredDataError):
     Attributes:
         status_code: The HTTP status the NIM returned.
     """
+
+    #: The size in bytes of the request body the NIM refused, where the
+    #: transport that sent it recorded it, so a refusal of its size can say
+    #: how large it was; none otherwise.
+    _request_bytes: int | None = None
 
     def __init__(
         self,

@@ -553,8 +553,8 @@ public final class ContractRunner {
       keys.forEach(
           (table, key) -> {
             if (key == null) {
-              // Java has no "no key" declaration, as Python's primary_keys has none; a table with
-              // no key is described without one. An empty key is refused as Python's None is.
+              // Java's source options have no "no key" declaration, so a null key is sent as an
+              // empty key, which is refused. No case gives a null key.
               options.primaryKey((String) table);
             } else if (key instanceof String one) {
               options.primaryKey((String) table, one);
@@ -586,12 +586,21 @@ public final class ContractRunner {
     List<Relationship> made = new ArrayList<>();
     for (Object item : links) {
       Map<?, ?> link = (Map<?, ?>) item;
-      made.add(
-          new Relationship(
-              (String) link.get("source_table"),
-              (String) link.get("source_column"),
-              (String) link.get("target_table"),
-              (String) link.get("target_column")));
+      String source = (String) link.get("source_table");
+      String target = (String) link.get("target_table");
+      if (link.get("columns") instanceof Map<?, ?> pairs) {
+        // A link of several columns: each source column to the target column it names, in order.
+        Map<String, String> columns = new LinkedHashMap<>();
+        pairs.forEach((from, to) -> columns.put((String) from, (String) to));
+        made.add(Relationship.of(source, columns, target));
+      } else {
+        made.add(
+            new Relationship(
+                source,
+                (String) link.get("source_column"),
+                target,
+                (String) link.get("target_column")));
+      }
     }
     return made;
   }

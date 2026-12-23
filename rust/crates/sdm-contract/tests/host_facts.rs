@@ -45,6 +45,7 @@ fn start(facts: HostFacts) -> ControlMessage {
         contract: CONTRACT_VERSION,
         facts,
         operation: Operation::ValidateQuery(ValidateQuery {
+            preview: false,
             query: AttachmentId(1),
             schema: AttachmentId(2),
             profile: ProfileSpec {

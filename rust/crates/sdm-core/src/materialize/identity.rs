@@ -72,6 +72,9 @@ fn original_type(
     )
 }
 
+/// The type of the IDs of `entity`'s key of `parts`: each part as the
+/// source holds it. A part read from a source's text as a time is the time
+/// it is folded as (`crate::folding::timed_keys`).
 pub(super) fn composite_type(
     entity: &Table,
     frames: Option<&FrameGraph>,
@@ -80,11 +83,17 @@ pub(super) fn composite_type(
     let fields = parts
         .iter()
         .map(|p| {
-            Ok(sdm_contract::data::field(
-                p,
-                original_type(entity, frames, p)?,
-                false,
-            ))
+            let read_as_time =
+                frames.is_none() && entity.column(p).is_some_and(crate::folding::read_as_time);
+            let part = if read_as_time {
+                ColumnType::Timestamp {
+                    unit: sdm_contract::types::Unit::Ns,
+                    zone: None,
+                }
+            } else {
+                original_type(entity, frames, p)?
+            };
+            Ok(sdm_contract::data::field(p, part, false))
         })
         .collect::<Result<_, CoreError>>()?;
     Ok(ColumnType::Struct { fields })

@@ -226,7 +226,7 @@ def test_item_lists_keep_positions_missing_entries_and_availability(
         primary_keys={
             'Orders': 'OrderKey',
             'ItemLists': 'OrderKey',
-            'Items': ['OrderKey', 'Position'],
+            'Items': ('OrderKey', 'Position'),
             'Products': 'ProductKey',
         },
         time_columns={
@@ -342,7 +342,7 @@ def test_list_expansion_does_not_round_large_product_ids(
     assert pd.isna(items.ProductKey.iloc[1])
     assert str(items.ProductKey.dtype) == dtype
     options = dict(
-        primary_keys={'Items': ['OrderKey', 'Position']},
+        primary_keys={'Items': ('OrderKey', 'Position')},
         time_columns={'Items': 'AvailableAt'},
         relationships=[],
     )
@@ -579,9 +579,10 @@ def test_separate_shipping_schema_preserves_order_dates_and_pending_orders(
     )
     with described(source, separate, options, tmp_path) as schema:
         request = PredictiveQuery(
-            'PREDICT COUNT(Shipments.*, 0, 30, days) FOR EACH Customers.CustomerKey',
+            'PREDICT COUNT(Orders.CustomerKey -> Orders.SaleKey -> '
+            'Shipments.SaleKey -> Shipments.*, 0, 30, days) '
+            'FOR EACH Customers.CustomerKey',
             schema,
-            window_on='Shipments',
         ).materialize(
             indices=[1],
             context_indices=[2],

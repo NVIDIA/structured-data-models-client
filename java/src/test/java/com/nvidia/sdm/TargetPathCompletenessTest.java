@@ -9,7 +9,10 @@ import static com.nvidia.sdm.InMemoryProviderExampleTest.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 
-/** Complete target paths on a representative Source whose scans return extra rows. */
+/**
+ * Target paths on a representative Source whose scans return extra rows. A row whose link names no
+ * parent counts for nobody; the run reports it once per link, with the counts, and goes on.
+ */
 class TargetPathCompletenessTest {
   private static OptimizedSourceTest.Memory source(boolean missingBridge) {
     var source = new OptimizedSourceTest.Memory(false, false);
@@ -42,15 +45,25 @@ class TargetPathCompletenessTest {
             new Relationship("Links", "CategoryKey", "Categories", "CategoryKey")));
   }
 
-  private static final String QUERY =
-      "PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey";
+  /** Each category's sales, through the product-category bridge and each product. */
+  private static final String QUERY = "PREDICT SUM(Links.CategoryKey -> Links.ProductKey -> Products.ProductKey -> "
+      + "Sales.ProductKey -> Sales.Amount, 0, 30, days) FOR EACH Categories.CategoryKey";
 
-  @Test void absentBridgeEntryCannotBecomeAZeroCategoryTotal() {
-    var schema = schema(source(true));
-    var error = assertThrows(StructuredDataException.class,
-        () -> PartialSourceJourneyTest.labels(schema, QUERY));
-    assertEquals("INVALID_REQUEST", error.code());
-    assertTrue(error.getMessage().contains("reach"));
+  /** The sale naming product 999, which no product holds, as the run reports it. */
+  private static final String UNMATCHED_SALE =
+      "Sales.ProductKey: 1 row matches no row of Products.ProductKey.";
+
+  /**
+   * A product the bridge holds no row of is in no category: its sales count for nobody, and its
+   * category's total is 0. Only the sale naming no product is reported.
+   *
+   * <p>Assumptions: the bridge holds product 10 in category 1 twice and no row of product 20;
+   * sale 0 (product 10) and sale 1 (product 20) are in the window, 10 each.
+   */
+  @Test void anAbsentBridgeEntryLeavesItsSalesToNoCategory() throws Exception {
+    var labelled = PartialSourceJourneyTest.Labelled.of(schema(source(true)), QUERY);
+    assertEquals(Map.of(1L, 10.0, 2L, 0.0, 3L, 0.0), labelled.numbers());
+    assertEquals(List.of(UNMATCHED_SALE), labelled.reports());
   }
 
   @Test void duplicatePathsAndOutOfWindowOrphansDoNotChangeCompleteTotals() throws Exception {
@@ -61,15 +74,22 @@ class TargetPathCompletenessTest {
     assertEquals(0.0, ((Number) labels.get(3L)).doubleValue());
   }
 
-  @Test void validBridgeEdgeCannotHideAnotherBrokenRequiredEdge() {
+  /**
+   * A bridge row naming no category, beside a valid row of the same product, counts for nobody and
+   * is reported; the valid row still counts.
+   *
+   * <p>Assumptions: the bridge holds product 20 in category 2 and in category 999, which does not
+   * exist; sale 1 (product 20) is in the window, 10.
+   */
+  @Test void aBrokenBridgeEdgeBesideAValidOneCountsForNobodyAndIsReported() throws Exception {
     var source = source(false);
     source.tables.put("Links", new InMemoryProviderExampleTest.Table(
         Map.of("ProductKey", INT, "CategoryKey", INT),
         Map.of("ProductKey", List.of(10L, 10L, 20L, 20L),
             "CategoryKey", List.of(1L, 1L, 2L, 999L))));
-    var error = assertThrows(StructuredDataException.class,
-        () -> PartialSourceJourneyTest.labels(schema(source), QUERY));
-    assertEquals("INVALID_REQUEST", error.code());
-    assertTrue(error.getMessage().contains("reach"));
+    var labelled = PartialSourceJourneyTest.Labelled.of(schema(source), QUERY);
+    assertEquals(Map.of(1L, 10.0, 2L, 10.0, 3L, 0.0), labelled.numbers());
+    assertEquals(List.of("Links.CategoryKey: 1 row matches no row of Categories.CategoryKey.", UNMATCHED_SALE),
+        labelled.reports());
   }
 }

@@ -27,7 +27,7 @@
   ],
   "input": {
     "base": "shop",
-    "pql": "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id WHERE orders.price > 5",
+    "pql": "PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id WHERE COUNT(orders.* WHERE orders.price > 5, -INF, 0, days) > 0",
     "materialize": {
       "indices": [
         0,
@@ -140,6 +140,6 @@
     "outcome": "success",
     "stage": "predict"
   },
-  "why": "An entity filter on a column of a fact table, read as some of the entity's orders up to the anchor meeting it, as COUNT(orders.* WHERE orders.price > 5, -INF, 0, days) > 0 is (owner decision D5, 3 Dec)",
+  "why": "An entity filter on a column of a fact table, written as a count of the entity's orders up to the anchor that meet it",
   "source": "Correctness case filter.event-column using the shop fixture."
 }

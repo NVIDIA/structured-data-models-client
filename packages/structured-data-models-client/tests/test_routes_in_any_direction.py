@@ -2,35 +2,24 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Routes that step down a link as well as up.
+"""Routes written in the query that step down a link as well as up.
 
-Three shapes the generated suite found refused, each with an answer:
-
+- many-to-many through a bridge table: `promotions <- sale_promotions ->
+  sales`, `FOR EACH promotions.promotion_id`, and the same bridge with no
+  key of its own;
+- two turns through a keyless child: `sales.product_id -> products <-
+  stock -> shops`, `FOR EACH shops.shop_id`, and the same with the
+  aggregated table, sales, keyless too;
 - a link to a column that is not a key, as one step of a longer route:
   `sales.city -> shops.city` (cities repeat among shops), then
-  `shops.region_id -> regions`, `FOR EACH regions.region_id`;
-- the values of a column of a table reached through a shared parent:
-  `sales.owner_id -> owners <- cards.owner_id`, `FOR EACH cards.city`;
-- many-to-many through a bridge table: `promotions <- sale_promotions ->
-  sales`, `FOR EACH promotions.promotion_id`.
+  `shops.region_id -> regions`. Refused until such a link can be a step.
 
-And routes through tables with no key, which a route joins by their links
-alone (each (entity, row) pair counts once whatever rows repeat):
-
-- the bridge above with no key of its own;
-- two turns through a keyless child: `sales.product_id -> products <-
-  stock -> shops`, `FOR EACH shops.shop_id`;
-- the same with the aggregated table, sales, keyless too;
-- keyless sales through a shared parent, by a card's city and by each
-  card, which climbs from the card to its owner.
-
-An entity's label aggregates the set of sales the route joins to it, each
-once (owner, 1 Dec): a sale linked to two promotions counts toward each,
-and a sale reaching an entity by two paths counts once. Each label is
-checked against a direct pandas computation, on frames, DuckDB, SQLite and
-a source of the caller's own. The same cases as
-`RoutesInAnyDirectionTest.java`; the design is
-`docs/development/designs/routes-in-any-direction.md`.
+A table with no key is joined by its links alone: each (entity, row) pair
+counts once whatever rows repeat. An entity's label aggregates the set of
+sales the route joins to it, each once: a sale linked to two promotions
+counts toward each. Each label is checked against a direct pandas
+computation, on frames, DuckDB, SQLite and a source of the caller's own.
+The same cases as `RoutesInAnyDirectionTest.java`.
 """
 
 from __future__ import annotations
@@ -102,55 +91,13 @@ def non_key_in_a_chain() -> dict[str, Any]:
             Relationship('shops', 'region_id', 'regions', 'region_id'),
         ],
         'entity': 'regions.region_id',
+        'path': 'shops.region_id -> shops.city -> sales.city -> ',
         'indices': [1, 2, 3],
         # A region's sales: those in a city one of its shops is in.
         'members': lambda t, region: set(
             t['sales'].index[
                 t['sales']['city']
                 .isin(t['shops'].loc[t['shops']['region_id'] == region, 'city'])
-                .fillna(False)
-            ]
-        ),
-    }
-
-
-def values_through_a_shared_parent(keyed: bool = True) -> dict[str, Any]:
-    owners = pd.DataFrame({'owner_id': [1, 2, 3, 4]})
-    cards = pd.DataFrame(
-        {
-            'card_id': [1, 2, 3, 4, 5],
-            'owner_id': pd.Series([1, 2, 2, 3, None], dtype='Int64'),
-            'city': pd.Series(
-                ['Paris', 'Lyon', 'Paris', 'Nice', 'Rome'], dtype='string'
-            ),
-        }
-    )
-    facts = sales(keyed, owner_id=[1, 2, 3, 4, None])
-    # Owner 4 has no card and null has no owner; neither reached any city/card.
-    facts = facts[facts.owner_id.isin([1, 2, 3])].copy()
-    return {
-        'tables': {
-            'owners': owners,
-            'cards': cards,
-            'sales': facts,
-        },
-        'keys': {'owners': 'owner_id', 'cards': 'card_id'}
-        | ({'sales': 'sale_id'} if keyed else {}),
-        'links': [
-            Relationship('cards', 'owner_id', 'owners', 'owner_id'),
-            Relationship('sales', 'owner_id', 'owners', 'owner_id'),
-        ],
-        'entity': 'cards.city',
-        'indices': ['Lyon', 'Nice', 'Paris'],
-        # A city's sales: those of an owner holding a card in it, once.
-        'members': lambda t, city: set(
-            t['sales'].index[
-                t['sales']['owner_id']
-                .isin(
-                    t['cards']
-                    .loc[t['cards']['city'] == city, 'owner_id']
-                    .dropna()
-                )
                 .fillna(False)
             ]
         ),
@@ -198,6 +145,10 @@ def many_to_many(keyed: bool = True) -> dict[str, Any]:
             ),
         ],
         'entity': 'promotions.promotion_id',
+        'path': (
+            'sale_promotions.promotion_id -> sale_promotions.sale_id '
+            '-> sales.sale_id -> '
+        ),
         'indices': [1, 2, 3],
         # A promotion's sales: those linked to it, each once.
         'members': lambda t, promotion: set(
@@ -241,6 +192,10 @@ def two_turns_through_a_keyless_child(keyed: bool = True) -> dict[str, Any]:
             Relationship('stock', 'shop_id', 'shops', 'shop_id'),
         ],
         'entity': 'shops.shop_id',
+        'path': (
+            'stock.shop_id -> stock.product_id -> products.product_id '
+            '-> sales.product_id -> '
+        ),
         'indices': [1, 2, 3, 4],
         # A shop's sales: those of a product it stocks, each once.
         'members': lambda t, shop: set(
@@ -257,37 +212,30 @@ def two_turns_through_a_keyless_child(keyed: bool = True) -> dict[str, Any]:
     }
 
 
-def keyless_sales_by_card() -> dict[str, Any]:
-    shape = values_through_a_shared_parent(keyed=False)
-    cards = shape['tables']['cards']
-    return shape | {
-        'entity': 'cards.card_id',
-        'indices': [1, 2, 3, 4, 5],
-        # A card's sales: those of its owner, each once.
-        'members': lambda t, card: set(
-            t['sales'].index[
-                t['sales']['owner_id']
-                .isin(cards.loc[cards['card_id'] == card, 'owner_id'].dropna())
-                .fillna(False)
-            ]
-        ),
-    }
-
-
 SHAPES: dict[str, Callable[[], dict[str, Any]]] = {
     'a link to a repeated column in a chain': non_key_in_a_chain,
-    'values through a shared parent': values_through_a_shared_parent,
     'many to many through a bridge': many_to_many,
     'many to many through a keyless bridge': lambda: many_to_many(False),
     'two turns through a keyless child': two_turns_through_a_keyless_child,
     'two turns from keyless sales through a keyless child': lambda: (
         two_turns_through_a_keyless_child(False)
     ),
-    'keyless sales through a shared parent': lambda: (
-        values_through_a_shared_parent(False)
-    ),
-    'keyless sales through a shared parent by card': keyless_sales_by_card,
 }
+#: Shapes refused until a feature lands, by the reason they wait.
+WAITING = {
+    'a link to a repeated column in a chain': (
+        'Waits for a link to a column that is not a primary key to be '
+        'allowed as a step of a written route.'
+    ),
+}
+SHAPE_PARAMS = [
+    pytest.param(
+        name, marks=pytest.mark.xfail(strict=True, reason=WAITING[name])
+    )
+    if name in WAITING
+    else name
+    for name in SHAPES
+]
 
 
 def schema(shape: dict[str, Any], source: Any) -> Schema:
@@ -314,10 +262,16 @@ def expected(shape: dict[str, Any], entity: Any, anchor: pd.Timestamp) -> float:
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'sqlite', 'custom'])
-@pytest.mark.parametrize('name', list(SHAPES))
+@pytest.mark.parametrize('name', SHAPE_PARAMS)
 def test_each_entity_gets_the_rows_the_route_joins_to_it_once(
     name, source, tmp_path
 ):
+    """Along the route the query writes, each entity's label sums the sales
+    the route joins to it, each once, and no message names a hidden column.
+
+    Assumptions:
+    - Each shape writes the one route from its entity to sales.
+    """
     shape = SHAPES[name]()
     with (
         opened(source, shape['tables'], tmp_path) as held,
@@ -325,7 +279,8 @@ def test_each_entity_gets_the_rows_the_route_joins_to_it_once(
     ):
         warnings.simplefilter('always')
         request = PredictiveQuery(
-            f'PREDICT SUM(sales.amount, 0, 30, days) FOR EACH {shape["entity"]}',
+            f'PREDICT SUM({shape["path"]}sales.amount, 0, 30, days) '
+            f'FOR EACH {shape["entity"]}',
             schema(shape, held),
         ).materialize(
             indices=shape['indices'],
@@ -335,7 +290,6 @@ def test_each_entity_gets_the_rows_the_route_joins_to_it_once(
         )
     said = [str(w.message) for w in caught]
     assert not [text for text in said if '__kumo_' in text], said
-    assert [text for text in said if 'ROUTE_CHOSEN' in text], said
     table = request.payloads[0]['context']['instance_table']
     rows = pd.DataFrame(table['rows'], columns=table['columns'])
     assert len(rows)

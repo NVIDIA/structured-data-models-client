@@ -12,6 +12,7 @@ use sdm_contract::data::{DataRequest, ProviderChoice, ProviderError};
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
     DescribeSource, Given, NamedTable, Operation, OperationResult, SourceDescription, SourceSpec,
+    TimeColumns,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{CONTRACT_VERSION, ColumnType, ErrorCode, HostFacts, Scalar, Step, Unit};
@@ -376,6 +377,7 @@ fn source_spec() -> SourceSpec {
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     }
 }
@@ -1059,8 +1061,11 @@ fn held(description: &SourceDescription) -> sdm_contract::ops::HeldSchema {
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: None,
+                null_time_rows: None,
             })
             .collect(),
         links: description.links.clone(),
@@ -1471,11 +1476,14 @@ fn a_views_caller_overrides_use_common_key_time_and_relationship_rules() {
             ..source_spec()
         },
         SourceSpec {
-            primary_keys: BTreeMap::from([("orders".into(), Given::Value(None))]),
+            primary_keys: BTreeMap::from([("orders".into(), Given::Value(Some(Vec::new())))]),
             ..source_spec()
         },
         SourceSpec {
-            time_columns: BTreeMap::from([("orders".into(), Given::Value(Some("absent".into())))]),
+            time_columns: BTreeMap::from([(
+                "orders".into(),
+                Given::Value(Some(TimeColumns::One("absent".into()))),
+            )]),
             ..source_spec()
         },
     ] {

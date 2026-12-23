@@ -98,7 +98,7 @@
   ]
  ],
  "name": "d1_up_role_int_entity-key_time-timestamp-sum-float-numerical-nulls-0..30-where-linked-role-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE p1.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
+ "query": "PREDICT SUM(facts.p1_id -> facts.value WHERE facts.p1_id -> p1.p1_id -> p1.city = 'Paris', 0, 30, days) FOR EACH p1.p1_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -144,8 +144,5 @@
  ],
  "times": {
   "facts": "at"
- },
- "via": [
-  "facts.p1_id"
- ]
+ }
 }

@@ -52,8 +52,8 @@ pub mod view;
 pub mod wording;
 
 pub use error::{
-    AnsweredParts, Code, CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HeldState, Sentence,
-    WarningCode,
+    AnsweredParts, Code, CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HeldState,
+    RefusalReason, Sentence, WarningCode,
 };
 pub use facts::HostFacts;
 pub use pql::{CheckedQuery, VALIDATED_QUERY_VERSION, validated_query_schema_json};
@@ -62,7 +62,7 @@ pub use scalar::Scalar;
 pub use types::{ColumnType, Field, Unit};
 
 /// The contract version this build speaks.
-pub const CONTRACT_VERSION: u32 = 100;
+pub const CONTRACT_VERSION: u32 = 106;
 
 /// The JSON Schema of [`ControlMessage`], as committed: pretty-printed, with
 /// a trailing newline. Its `$defs` hold [`ops::Attachments`] too, the JSON

@@ -4,7 +4,7 @@
 
 //! Bounded candidate inference, retaining scores instead of request payloads.
 
-use sdm_contract::ops::{CandidatePrediction, OperationResult, Predicted};
+use sdm_contract::ops::{CandidatePrediction, OperationResult, Predicted, QueryFacts, ResultQuery};
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_request::ranking;
 use sdm_wire::json::Value;
@@ -59,6 +59,30 @@ pub(crate) fn check_prediction(
     Ok(())
 }
 
+/// A candidate prediction's metadata: the candidates counted, the model
+/// calls made and whether every candidate was scored; and, as any result
+/// of a query says it, `query`.
+fn metadata(
+    count: usize,
+    calls: usize,
+    complete: bool,
+    query: Option<ResultQuery>,
+) -> Result<Vec<u8>, CoreError> {
+    let mut metadata = serde_json::json!({
+        "sdm_candidate_prediction": 1,
+        "candidate_count": count, "model_calls": calls, "complete": complete,
+    });
+    if let Some(query) = query {
+        metadata["query"] = serde_json::to_value(&query)
+            .map_err(|_| crate::run::internal("candidate metadata cannot serialize"))?;
+    }
+    serde_json::to_vec(&metadata)
+        .map_err(|_| crate::run::internal("candidate metadata cannot serialize"))
+}
+
+/// Scores each candidate's question in turn. The result's metadata gives
+/// what the query was, as a result of any query does (`facts`, with the
+/// first question's anchor).
 pub(super) async fn run(
     asker: Asker,
     mut inputs: Inputs,
@@ -66,6 +90,7 @@ pub(super) async fn run(
     values: Option<Value>,
     row_limit: Option<PartRowLimit>,
     top_k: Option<u32>,
+    facts: Option<QueryFacts>,
 ) -> Result<OperationResult, CoreError> {
     let settings = inputs.candidate_prediction.take().unwrap();
     inputs.candidates = None;
@@ -105,6 +130,8 @@ pub(super) async fn run(
     let mut header = None;
     let mut calls = 0;
     let mut cold = Vec::new();
+    // The first question's anchor, once it is gathered.
+    let mut first_anchor: Option<Option<i64>> = None;
     let handed = inputs
         .memo
         .take()
@@ -112,7 +139,7 @@ pub(super) async fn run(
             source: inputs.source.clone(),
             ..Default::default()
         });
-    for (position, named, question) in questions {
+    for (at, (position, named, question)) in questions.into_iter().enumerate() {
         let tag = |error: CoreError| {
             error
                 .with_field(
@@ -130,15 +157,20 @@ pub(super) async fn run(
         candidate.candidate_prediction = None;
         candidate.memo = None;
         candidate.values.clone_from(&values);
-        let gathered = crate::materialize::one(&asker, candidate, row_limit).await;
+        let parts = crate::materialize::Calls::Parts {
+            parts: u64::try_from(count).unwrap_or(u64::MAX),
+            first: at == 0,
+        };
+        let gathered = crate::materialize::one(&asker, candidate, row_limit, parts).await;
         asker.keep(handed.clone());
         let gathered = gathered.map_err(tag)?;
         deadline(calls)?;
-        let Gathered::Request(payloads, _, _) = gathered else {
+        let Gathered::Request(payloads, _, _, anchor) = gathered else {
             return Err(crate::run::internal(
                 "candidate prediction did not gather a request",
             ));
         };
+        first_anchor.get_or_insert(anchor);
         let [(payload, _)]: [Call; 1] = payloads
             .try_into()
             .map_err(|_| crate::run::internal("candidate prediction gathered multiple calls"))?;
@@ -267,11 +299,13 @@ pub(super) async fn run(
     let laid = ranking::selected_table(&rows, text_ids, selection)?;
     deadline(calls)?;
     let result = asker.attach(Attachment::Arrow(ArrowData::new(laid.schema(), vec![laid])))?;
-    let metadata = serde_json::to_vec(&serde_json::json!({
-        "sdm_candidate_prediction": 1,
-        "candidate_count": count, "model_calls": calls, "complete": cold.is_empty(),
-    }))
-    .map_err(|_| crate::run::internal("candidate metadata cannot serialize"))?;
+    let facts = crate::materialize::anchored(facts, first_anchor.flatten());
+    let metadata = metadata(
+        count,
+        calls,
+        cold.is_empty(),
+        facts.map(|f| *f.result_query),
+    )?;
     Ok(OperationResult::Predict(Predicted {
         result,
         model,
@@ -283,4 +317,54 @@ pub(super) async fn run(
             .collect(),
         unscored_candidates: cold,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdm_contract::ops::ResultWindow;
+    use sdm_contract::pql::TimeUnit;
+
+    /// A candidate prediction's metadata says what its query was, beside
+    /// its counts, as a result of any query does.
+    ///
+    /// Assumptions:
+    /// - Four candidates, three model calls, one candidate left unscored.
+    #[test]
+    fn candidate_metadata_says_the_query_beside_its_counts() {
+        let query = ResultQuery {
+            text: "PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2 FOR EACH \
+                   users.user_id"
+                .into(),
+            entity: "users.user_id".into(),
+            filters: vec![],
+            window: vec![ResultWindow {
+                start: 0,
+                end: 30,
+                unit: TimeUnit::Days,
+            }],
+            on: vec!["orders.ts".into()],
+            anchor_time: Some("2024-03-01T00:00:00".into()),
+        };
+        let written = metadata(4, 3, false, Some(query)).unwrap();
+        let read: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(
+            read,
+            serde_json::json!({
+                "sdm_candidate_prediction": 1,
+                "candidate_count": 4,
+                "model_calls": 3,
+                "complete": false,
+                "query": {
+                    "text": "PREDICT LIST_DISTINCT(orders.product_id, 0, 30, days) RANK TOP 2 \
+                             FOR EACH users.user_id",
+                    "entity": "users.user_id",
+                    "filters": [],
+                    "window": [{"start": 0, "end": 30, "unit": "days"}],
+                    "on": ["orders.ts"],
+                    "anchor_time": "2024-03-01T00:00:00",
+                },
+            })
+        );
+    }
 }

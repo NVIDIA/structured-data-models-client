@@ -321,10 +321,12 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         R::NonNumericAggregation,
         Pql("PQL_MODEL_UNSUPPORTED_AGGREGATION_COLUMN"),
         Validator,
-        "an aggregation of a column that is not a number",
-        Planned(8),
+        "MIN or MAX of a category or an ID held as text, or of a yes/no column, in \
+         either mode; or, as the predicted value, another aggregation of a column \
+         that is not a number, such as a date's MAX",
+        NoAnswer,
     )
-    .instead("Aggregate a numerical column, or count the rows with COUNT(t.*)."),
+    .instead("Use FIRST, LAST or COUNT, or compare a date's MAX with a date."),
     entry(
         R::ListDistinctOutsideTarget,
         Pql("PQL_MODEL_AGGREGATION_NEEDS_FOREIGN_KEY"),
@@ -337,10 +339,10 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         R::NestedAggregation,
         Pql("PQL_MODEL_NO_NESTED_AGGREGATION"),
         Validator,
-        "nested aggregations other than COUNT inside COUNT in an entity filter",
-        Planned(8),
+        "an aggregation inside another aggregation's filter, in ASSUMING",
+        ModelLimit,
     )
-    .instead("Ask the inner aggregation as its own query."),
+    .instead("Put the nested aggregation in the target or in the entity filter."),
     entry(
         R::KeyReference,
         Pql("PQL_MODEL_NO_KEY_COLUMN_REFERENCE"),

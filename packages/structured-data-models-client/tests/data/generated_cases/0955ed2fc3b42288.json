@@ -75,7 +75,7 @@
   ]
  ],
  "name": "d1_down_plain_int_entity-key_time-timestamp_star1-linked-static-text-categorical-nulls-0..30-frames-s0",
- "query": "PREDICT d0.city FOR EACH returns.returns_id",
+ "query": "PREDICT returns.fid -> facts.fid -> facts.d0_id -> d0.d0_id -> d0.city FOR EACH returns.returns_id",
  "settings": {
   "depth": "1",
   "diamond": "False",

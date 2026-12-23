@@ -22,30 +22,29 @@
 //! two filter capabilities resolution consults; and refused for each
 //! capability the resolved query needs and the model lacks.
 
+mod preview;
+
 use std::collections::BTreeSet;
 
 use sdm_contract::facts::LocalZone;
 use sdm_contract::graph::{GraphLink, SchemaGraph};
 use sdm_contract::names;
 use sdm_contract::ops::{
-    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, Severity, Span,
-    Stype,
+    ColumnRef, Dtype, PqlDiagnostic, QueryColumns, QueryFacts, QueryValidation, ResultQuery,
+    ResultWindow, Severity, Span, Stype,
 };
-use sdm_contract::plan::{EntityPlan, Followed, Plan, Use};
+use sdm_contract::plan::{GroupPlan, JoinPath, Plan, Reference};
 use sdm_contract::pql::{
-    Aggregation, CheckedQuery, ConditionOp, EntityClause, LogicalOp, NamedLink, NodeKind, NodeType,
-    PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
+    Aggregation, CheckedQuery, ConditionOp, Dated, EntityClause, HopKey, JoinHop, LogicalOp,
+    NodeKind, NodeType, PqlLiteral, PqlNode, ProblemType, QueryMode, TimeUnit, ValueEntity, Window,
 };
 use sdm_contract::question::Question;
 use sdm_contract::{
-    CoreError, CoreWarning, Detail, HostFacts, Scalar, Sentence, Unit, WarningCode,
+    CoreError, CoreWarning, Detail, HostFacts, RefusalReason, Scalar, Sentence, Unit, WarningCode,
 };
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
-/// How an entity filter's comparisons of rows many of which one entity
-/// reaches are met together, shared with the materializer.
-pub(crate) use sdm_pql::exists;
 use sdm_pql::literal::Literal;
 use sdm_pql::types as t;
 pub(crate) use sdm_pql::validator::problem_type::MAX_TIMEFRAMES;
@@ -60,7 +59,6 @@ pub const DATE_LITERAL_DAY_FIRST: &str = WarningCode::DateLiteralDayFirst.as_str
 /// A query's validation, with the validated query when it was accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validation {
-    pub composite_parts: Vec<String>,
     /// Errors first, then warnings, each in the order PQL gave them.
     pub diagnostics: Vec<PqlDiagnostic>,
     /// The query, when it has no errors.
@@ -84,16 +82,17 @@ pub struct Validation {
     /// refusal of a sample left empty quote.
     pub entity_filter: Option<String>,
     /// The query's plan, when it has no errors: the path each aggregation
-    /// follows, the tables of values it is answered with, and the choices
-    /// among paths a run that gathers labels makes and says.
+    /// follows and the tables of values it is answered with.
     pub plan: Option<Plan>,
+    /// What a result says of the query, when it has no errors; its anchor
+    /// is `materialize`'s to give.
+    pub result_query: Option<ResultQuery>,
 }
 
 impl Validation {
     fn refused(diagnostics: Vec<PqlDiagnostic>, warnings: Vec<CoreWarning>) -> Self {
         Validation {
             diagnostics: diagnostics.into_iter().map(with_instead).collect(),
-            composite_parts: Vec::new(),
             query: None,
             text: None,
             warnings,
@@ -101,6 +100,7 @@ impl Validation {
             ranking: None,
             entity_filter: None,
             plan: None,
+            result_query: None,
         }
     }
 
@@ -121,21 +121,30 @@ impl Validation {
     /// ); `None` when the query was refused.
     pub fn facts(&self, schema: &SchemaGraph) -> Option<QueryFacts> {
         let query = self.query.as_ref()?;
+        let result_query = Box::new(self.result_query.clone()?);
         let features = features(query, self.plan.as_ref(), schema);
         Some(QueryFacts {
-            composite_entity: !self.composite_parts.is_empty(),
-            columns: match (&query.entity.kind, &query.target.kind) {
-                (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) => {
-                    schema
-                        .table(&target.table)
-                        .and_then(|table| table.column(&target.column))
-                        .map(|column| {
-                            Box::new(QueryColumns {
-                                entity: entity.clone(),
-                                target: target.clone(),
-                                target_stype: column.stype,
-                            })
-                        })
+            preview: None,
+            composite_entity: self.entity_parts().len() > 1,
+            columns: match (&query.entity.kind, &through_join(&query.target).kind) {
+                // Given for an entity of one column.
+                (NodeKind::Key { key }, NodeKind::Column { column: target }) => {
+                    match key.columns.as_slice() {
+                        [entity] => schema
+                            .table(&target.table)
+                            .and_then(|table| table.column(&target.column))
+                            .map(|column| {
+                                Box::new(QueryColumns {
+                                    entity: ColumnRef {
+                                        table: key.table.clone(),
+                                        column: entity.clone(),
+                                    },
+                                    target: target.clone(),
+                                    target_stype: column.stype,
+                                })
+                            }),
+                        _ => None,
+                    }
                 }
                 _ => None,
             },
@@ -144,7 +153,38 @@ impl Validation {
             windowed: features.temporal_target,
             num_forecasts: query.num_forecasts,
             text: None,
+            result_query,
         })
+    }
+
+    /// The entity's key columns, in declared order, where the query
+    /// predicts for a key of several columns; none otherwise.
+    pub fn entity_parts(&self) -> Vec<String> {
+        let Some(query) = &self.query else {
+            return Vec::new();
+        };
+        let key = match &query.entity.kind {
+            NodeKind::Filter { target, .. } => &target.kind,
+            kind => kind,
+        };
+        match key {
+            NodeKind::Key { key } if key.columns.len() > 1 => key.columns.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The validation as the engine reads it: each key or link side
+    /// `schema` folds as the hidden column a run folds it into
+    /// ([`HiddenKeys`]), the entity's key as its column.
+    pub fn for_engine(mut self, schema: &SchemaGraph) -> Validation {
+        let hidden = HiddenKeys(&schema.folds);
+        if let Some(query) = &mut self.query {
+            hidden.query(query);
+        }
+        if let Some(plan) = &mut self.plan {
+            hidden.plan(plan);
+        }
+        self
     }
 }
 
@@ -161,7 +201,8 @@ pub fn validate(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<(QueryValidation, Vec<CoreWarning>), CoreError> {
-    let (validation, warnings) = validate_warned(query.into(), schema, profile, facts, zones);
+    let (validation, warnings) =
+        validate_warned(query.into(), schema, profile, facts, zones, false);
     validation.map(|validation| (validation, warnings))
 }
 
@@ -176,15 +217,26 @@ pub fn validate_warned(
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
+    preview: bool,
 ) -> (Result<QueryValidation, CoreError>, Vec<CoreWarning>) {
-    // Each key of several columns folded into its one column, as a run reads
-    // the schema (`composite-keys.md`).
-    let schema = &sdm_schema::graph::folded(schema);
+    let hidden = HiddenKeys(&schema.folds);
+    let schema = &validated_graph(schema);
     on_adapter_stack(|| {
         let query = query.into();
-        let resolved = resolve_here(&query, schema, profile, facts, zones);
+        let resolved = resolve_here(&query, schema, &hidden, profile, facts, zones);
         match resolved {
-            Ok(validation) => (Ok(validation.to_result(schema)), validation.warnings),
+            Ok(validation) => {
+                let mut result = validation.to_result(schema);
+                if preview
+                    && let (Some(query), Some(facts)) = (&validation.query, &mut result.query)
+                {
+                    match preview::describe(query, &WrittenDates(schema)) {
+                        Ok(description) => facts.preview = Some(Box::new(description)),
+                        Err(error) => return (Err(error), validation.warnings),
+                    }
+                }
+                (Ok(result), validation.warnings)
+            }
             Err(Halted { error, warnings }) => (Err(*error), warnings),
         }
     })
@@ -221,6 +273,46 @@ pub fn normalized(query: &str) -> Option<String> {
             .outcome
             .ok()
             .map(|parsed| parsed.query.to_string_with(false, false))
+    })
+}
+
+/// Mark refusals at the point where we know the query is at fault.
+fn unsupported_query(rule: &'static str) -> CoreError {
+    sdm_engine::not_yet(rule).with_field("field", Detail::text("query"))
+}
+
+/// The refusal of `FORECAST n TIMEFRAMES` asked with `ASSUMING`: each step
+/// is a query of one window, written without the assumption, so the
+/// clause would be dropped.
+fn forecast_assuming() -> CoreError {
+    CoreError::new(
+        Sentence::ForecastAssuming,
+        "a forecast's steps would be asked without its assumption",
+    )
+    .with_field("field", Detail::text("query"))
+}
+
+/// Refuses `text` where it asks a forecast with an assumption, before
+/// anything is read. A query that does not parse is left to be refused
+/// as itself.
+pub(crate) fn refuse_forecast_assuming(
+    text: &str,
+    facts: &HostFacts,
+    zones: &dyn Zones,
+) -> Result<(), CoreError> {
+    on_adapter_stack(|| {
+        let reader = parser::dates::Reader {
+            year: local_year(facts, zones).ok(),
+            pads_year: facts.platform.strftime_pads_year,
+        };
+        let Ok(parsed) = parser::parse(text, parser::Mode::Inference, reader).outcome else {
+            return Ok(());
+        };
+        let query = &parsed.query;
+        match query.problem_type == Some(t::ProblemType::Forecast) && query.whatif_ast.is_some() {
+            true => Err(forecast_assuming()),
+            false => Ok(()),
+        }
     })
 }
 
@@ -299,20 +391,22 @@ pub fn resolve(
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, CoreError> {
-    let schema = &sdm_schema::graph::folded(schema);
+    let hidden = HiddenKeys(&schema.folds);
+    let schema = &validated_graph(schema);
     let query = query.into();
-    on_adapter_stack(|| resolve_here(&query, schema, profile, facts, zones).map_err(|h| *h.error))
+    on_adapter_stack(|| {
+        resolve_here(&query, schema, &hidden, profile, facts, zones).map_err(|h| *h.error)
+    })
 }
 
 fn resolve_here(
     query: &Question,
     schema: &SchemaGraph,
+    hidden: &HiddenKeys<'_>,
     profile: &Profile,
     facts: &HostFacts,
     zones: &dyn Zones,
 ) -> Result<Validation, Halted> {
-    let via = &query.via;
-    let window_on = query.window_on.as_deref();
     let query = query.text.as_str();
     // Resolve the current year up front; propagate a zone or clock error
     // only if a literal needs a two-digit year placed.
@@ -358,10 +452,14 @@ fn resolve_here(
     if matches!(profile.mode, Mode::Inference)
         && !permits.key_references
         && let Some(column) = ast::column_name(&parsed.query.target_ast)
-        && schema.folds.iter().any(|fold| {
-            fold.table == column.table_name
-                && fold.parts.contains(&column.col_name)
-                && schema.table(&fold.table).and_then(|t| t.single_key()) == Some(&fold.column)
+        && schema.table(&column.table_name).is_some_and(|table| {
+            // A part of a key the run folds into one hidden column: a key of
+            // several columns, or of one date.
+            table.key.contains(&column.col_name)
+                && schema
+                    .folds
+                    .iter()
+                    .any(|fold| fold.table == table.name && fold.parts == table.key)
         })
     {
         return Ok(Validation::refused(
@@ -374,6 +472,7 @@ fn resolve_here(
                 severity: Severity::Error,
                 span: None,
                 remedy: None,
+                refusal_reason: refusal_reason(parser::codes::MODEL_NO_KEY_COLUMN_REFERENCE),
             }],
             warnings,
         ));
@@ -381,50 +480,23 @@ fn resolve_here(
     let definition = schema_definition(schema).map_err(halted)?;
     // What the entity names, and the tables of a column's values joined
     // into the schema, worked out once before the query is resolved.
-    let composite_parts = parsed.query.composite_parts.clone();
-    if composite_parts.is_empty() {
-        entity_on_folded_key(schema, &parsed.query.entity_column_obj());
+    let dates = WrittenDates(schema);
+    dates.read_copies(&parsed.query);
+    // A group across tables joins the graph once its parts' paths are
+    // resolved, over the schema alone.
+    let mut planner = if parsed.query.group.is_some() {
+        sdm_plan::Planner::for_group(schema)
     } else {
-        let entity = parsed.query.entity_column();
-        let folded = names::folded_key(&composite_parts);
-        if !schema.table(&entity.table_name).is_some_and(|t| {
-            t.single_key() == Some(&folded)
-                && composite_parts.iter().all(|part| t.column(part).is_some())
-        }) {
-            return Ok(Validation::refused(
-                vec![PqlDiagnostic {
-                    code: parser::codes::SCHEMA_ENTITY_NOT_PRIMARY_KEY.into(),
-                    message: format!(
-                        "The tuple for {} must contain its complete primary key in declared order.",
-                        entity.table_name
-                    ),
-                    severity: Severity::Error,
-                    span: None,
-                    remedy: None,
-                }],
-                warnings,
-            ));
-        }
-        let node = parsed.query.entity_column_obj();
-        if let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
-            name.col_name = folded;
-        }
-    }
-    let entity = parsed.query.entity_column();
-    let planner = sdm_plan::Planner::new(schema, &column_ref(&entity), via).map_err(halted)?;
+        sdm_plan::Planner::new(schema, &hop_key(&parsed.query.entity_key))
+    };
     let joined = joined_definition(&planner).map_err(halted)?;
     let routes = PlannedRoutes {
         planner: &planner,
-        window_on,
         failed: std::cell::RefCell::new(None),
     };
     let resolving = parser::Resolving {
         schema: &definition,
         joined: &joined,
-        link: match planner.entity() {
-            EntityPlan::Link(link) => Some(parser_link(link).map_err(halted)?),
-            _ => None,
-        },
         tables: planner
             .tables()
             .iter()
@@ -432,9 +504,10 @@ fn resolve_here(
                 name: t.name.clone(),
                 key: t.key.clone(),
                 columns: t.columns.iter().map(column_key).collect(),
-                entity: t.entity.as_ref().map(column_key),
-                member: None,
-                lifted: Vec::new(),
+                entity: t.entity.as_ref().map(|key| parser::ast::HopKey {
+                    table: key.table.clone(),
+                    columns: key.columns.clone(),
+                }),
             })
             .collect(),
         routes: &routes,
@@ -451,115 +524,77 @@ fn resolve_here(
             return Ok(Validation::refused(diagnostics(&response), warnings));
         }
     };
-    let query = checked_query(&validated).map_err(halted)?;
-    let mut found = diagnostics(&validated.validation_response);
-    // Each condition of the entity filter on a column many rows hold for
-    // one entity, read as a count of them (owner decision D5).
-    let mut counted_warnings = Vec::new();
-    for counted in &validated.validation_response.counted {
-        counted_warnings.push(
-            CoreWarning::new(
-                Sentence::FilterReadAsCount,
-                "an entity filter on a column many rows hold for each entity is read as a count",
-            )
-            .with_fields([
-                ("table", Detail::text(names::shown_table(&counted.table))),
-                ("home", Detail::text(names::shown_table(&counted.home))),
-                ("condition", Detail::text(&counted.condition)),
-                ("counted", Detail::text(&counted.counted)),
-            ]),
-        );
-    }
-    // The plan, made before the capabilities are checked, which read the
-    // tables its paths pass.
-    let mut references = references(&query, &routes);
-    let mut aggregated = aggregations(&query);
-    // A column of a table many of whose rows one entity reaches, in the
-    // entity filter, is read as a count of the rows meeting its condition
-    // up to the anchor (owner decision D5, 3 Dec): its rows follow the path
-    // that count's would. A table with no time column of its own is counted
-    // on the rows of the table its route turns at, where that one has one,
-    // the column read up their links ([`JoinPath::turn`]).
-    let timed = |name: &str| {
-        schema
-            .tables
-            .iter()
-            .any(|t| t.name == name && t.time_column.is_some())
+    let group = match &validated.query.group {
+        Some(group) => Some(GroupEntity::joined(&mut planner, group).map_err(halted)?),
+        None => None,
     };
-    for (home, table, column) in references.clone() {
-        let Some(reference) = planner
-            .reference(&home, &table)
-            .filter(|r| r.uses == Use::Exists)
+    let query = checked_query(&validated, group.as_ref()).map_err(halted)?;
+    // The checked query keeps the copies; every text written back shows the
+    // query as written.
+    for written in std::iter::once(&validated.query).chain(validated.asked.as_deref()) {
+        dates.give_back(written);
+    }
+    let mut found = diagnostics(&validated.validation_response);
+    // The plan, made before the capabilities are checked, which read the
+    // tables its paths pass: each aggregation's and each column of another
+    // table's from its join's hops.
+    let clocks = clocks(&query, &planner, schema, hidden).map_err(halted)?;
+    for (i, clock) in clocks.iter().enumerate() {
+        if clocks[..i]
+            .iter()
+            .any(|other| other.counted == clock.counted && other.written != clock.written)
+        {
+            let code = parser::codes::TIME_WINDOW_SEVERAL_CLOCKS;
+            return Ok(Validation::refused(
+                vec![PqlDiagnostic {
+                    code: code.to_owned(),
+                    message: format!(
+                        "Use one date path for all windows counting rows of {}.",
+                        clock.counted
+                    ),
+                    severity: Severity::Error,
+                    span: None,
+                    remedy: None,
+                    refusal_reason: refusal_reason(code),
+                }],
+                warnings,
+            ));
+        }
+    }
+    let mut references = references(&query, &planner).map_err(halted)?;
+    let mut paths = Vec::new();
+    for (hops, aggregation) in aggregations(&query) {
+        paths.push(planner.path(hops).map_err(halted)?);
+        let NodeKind::Aggregation {
+            target,
+            dated: Dated::Route(turn, _),
+            ..
+        } = &aggregation.kind
         else {
             continue;
         };
-        let counted = match reference.path.turn() {
-            Some(turn) if !timed(&table) && timed(turn) => {
-                let read = (turn.to_owned(), table.clone(), column.clone());
-                if !references.contains(&read) {
-                    references.push(read);
-                }
-                turn.to_owned()
-            }
-            _ => table.clone(),
-        };
-        let pair = (counted, home.clone());
-        if !aggregated.contains(&pair) {
-            aggregated.push(pair);
+        // Keep the exact links on both sides of this aggregation's turn.
+        // Several windows can reach the same table through different events.
+        let (events, up) = hops.split_at(*turn);
+        let path = planner.path(events).map_err(halted)?;
+        let clock = clocks
+            .iter()
+            .find(|c| c.counted == path.start && Some(c.table.as_str()) == aggregated_table(target))
+            .ok_or_else(|| halted(internal("a route has no clock")))?;
+        paths.push(path);
+        for (table, column, joined) in read_up(target, clock) {
+            let hops = [up, &joined].concat();
+            let path = planner.read_path(&hops).map_err(halted)?;
+            references.push(Reference {
+                home: clock.counted.clone(),
+                table,
+                hops,
+                path,
+                columns: vec![column],
+            });
         }
     }
-    let mut plan = planner.plan(&aggregated, &references);
-    // A `via` no path of the query can use is refused before any row is
-    // read (`path-choice.md`).
-    if let Some(message) = planner.via_refusal() {
-        found.insert(
-            0,
-            PqlDiagnostic {
-                code: if via.is_empty() {
-                    parser::codes::JOIN_AMBIGUOUS_FOREIGN_KEY
-                } else {
-                    parser::codes::VIA_NOT_USABLE
-                }
-                .to_owned(),
-                message,
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            },
-        );
-        return Ok(Validation::refused(found, warnings));
-    }
-    // Each target window's clock (`window-clock.md`): where it counts the
-    // rows of a table its path reaches going down, the aggregation is
-    // counted there, the aggregated table's columns read up.
-    let clocks = match target_clocks(&query, &plan, schema, window_on) {
-        Ok(clocks) => clocks,
-        Err(refused) => return Ok(Validation::refused(vec![refused], warnings)),
-    };
-    if clocks.iter().any(|c| c.counted != c.table) {
-        for clock in clocks.iter().filter(|c| c.counted != c.table) {
-            let Some(path) = plan.paths.iter().find(|p| p.start == clock.table) else {
-                continue;
-            };
-            if !sdm_plan::reach_needed(&plan)
-                .iter()
-                .any(|p| p.start == path.start && p.goal == path.goal)
-            {
-                planner.inherit_clock_path(path, &clock.counted);
-            }
-            let pair = (clock.counted.clone(), path.goal.clone());
-            if !aggregated.contains(&pair) {
-                aggregated.push(pair);
-            }
-            for (table, column) in read_up(&query, clock, schema) {
-                let read = (clock.counted.clone(), table, column);
-                if !references.contains(&read) {
-                    references.push(read);
-                }
-            }
-        }
-        plan = planner.plan(&aggregated, &references);
-    }
+    let mut plan = planner.plan(&paths, &references);
     plan.clocks = clocks;
     let refusals = check_capabilities(&features(&query, Some(&plan), schema), profile);
     if refusals.is_empty() {
@@ -574,11 +609,9 @@ fn resolve_here(
             ..validated.clone()
         };
         let steps = per_step(&written).map_err(halted)?;
-        let mut warnings = warnings;
-        warnings.extend(counted_warnings);
+        let result_query = result_query(&validated, &dates).map_err(halted)?;
         return Ok(Validation {
             diagnostics: found,
-            composite_parts,
             query: Some(query),
             text: Some(written.query.to_string_with(false, false)),
             warnings,
@@ -586,6 +619,7 @@ fn resolve_here(
             ranking: per_candidate(&written),
             entity_filter: entity_filter(&written),
             plan: Some(plan),
+            result_query: Some(result_query),
         });
     }
     let later = found.split_off(found.iter().take_while(|d| is_error(d)).count());
@@ -635,30 +669,169 @@ pub struct ForecastPlan {
     pub count: u64,
     pub(crate) has_entity_list: bool,
     aggr: &'static str,
-    target: String,
+    target: TargetText,
     start: i128,
     end: i128,
     unit: &'static str,
+    /// `ON` as written, its date last; none where none is written.
+    on: Option<String>,
     entity: String,
 }
 
 impl ForecastPlan {
     /// Step `step`'s regression (from 1): the same aggregation of what it
-    /// aggregates, filter and all, its window moved along by `step - 1`
-    /// times its span, and the same entity clause, filter and all.
+    /// aggregates, filter and all, its window and every window nested in
+    /// its filter moved along by `step - 1` times its span, and the same
+    /// entity clause, filter and all, its windows as written.
     pub fn step(&self, step: u64) -> String {
         let span = self.end - self.start;
         let moved = i128::from(step.saturating_sub(1)) * span;
         format!(
-            "{}PREDICT {}({}, {}, {}, {}) {}",
+            "{}PREDICT {}({}, {}, {}, {}{}) {}",
             if self.explain { "EXPLAIN " } else { "" },
             self.aggr,
-            self.target,
+            self.target.at(moved),
             self.start + moved,
             self.end + moved,
             self.unit,
+            self.on
+                .as_ref()
+                .map_or_else(String::new, |on| format!(" ON {on}")),
             self.entity,
         )
+    }
+}
+
+/// A forecast target's text as the query writes it, each window bound of
+/// an aggregation nested in its filter held apart, so that each step moves
+/// it with the outer window and asks the same question one window later.
+/// An open start (`-INF`) stays open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetText(Vec<Piece>);
+
+/// A piece of a [`TargetText`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Text(String),
+    /// A nested window's start or end, as written.
+    Bound(i64),
+}
+
+impl TargetText {
+    /// The outer aggregation's `target`, after its `path`; every nested
+    /// window in `unit`, the outer window's, which validation holds them to.
+    fn of(path: &[parser::ast::PathItem], target: &NodeRef, unit: &str) -> Result<Self, CoreError> {
+        let mut text = TargetText(Vec::new());
+        let prefix = written_path(path);
+        if let Some(prefix) = &prefix {
+            text.0.push(Piece::Text(prefix.clone()));
+        }
+        text.write(target, unit)?;
+        let written = format!("{}{}", prefix.unwrap_or_default(), ast::to_string(target));
+        if text.at(0) != written {
+            return Err(internal(
+                "a forecast's target is not written as the query writes it",
+            ));
+        }
+        Ok(text)
+    }
+
+    /// `node` as [`ast::to_string`] writes it, the bounds of the windows
+    /// in it held apart.
+    fn write(&mut self, node: &NodeRef, unit: &str) -> Result<(), CoreError> {
+        if !Self::nests(node) {
+            self.0.push(Piece::Text(ast::to_string(node)));
+            return Ok(());
+        }
+        let text = |text: &str| Piece::Text(text.to_owned());
+        match &node.borrow().kind {
+            Kind::Filter { target, condition } => {
+                self.write(target, unit)?;
+                self.0.push(text(" WHERE "));
+                self.write(condition, unit)?;
+            }
+            Kind::Logical {
+                left, right: None, ..
+            } => {
+                self.0.push(text("NOT ("));
+                self.write(left, unit)?;
+                self.0.push(text(")"));
+            }
+            Kind::Logical {
+                left,
+                op,
+                right: Some(right),
+            } => {
+                self.0.push(text("("));
+                self.write(left, unit)?;
+                self.0.push(Piece::Text(format!(") {} (", op.value())));
+                self.write(right, unit)?;
+                self.0.push(text(")"));
+            }
+            Kind::Condition { target, .. } => {
+                self.write(target, unit)?;
+                // The test and its value, as the query writes them.
+                let whole = ast::to_string(node);
+                let test = whole
+                    .strip_prefix(&ast::to_string(target))
+                    .ok_or_else(|| internal("a condition is not written after its operand"))?;
+                self.0.push(text(test));
+            }
+            Kind::Aggregation {
+                target,
+                aggr,
+                aggr_time_range,
+                path,
+                on,
+                ..
+            } => {
+                self.0.push(Piece::Text(format!(
+                    "{}({}",
+                    aggr.value(),
+                    written_path(path).unwrap_or_default()
+                )));
+                self.write(target, unit)?;
+                let Some(window) = aggr_time_range else {
+                    self.0.push(text(")"));
+                    return Ok(());
+                };
+                let window = window.borrow();
+                if window.unit.value() != unit {
+                    return Err(internal("a nested window's unit is not its forecast's"));
+                }
+                self.0.push(text(", "));
+                self.0
+                    .push(window.start.map_or_else(|| text("-INF"), Piece::Bound));
+                self.0.push(text(", "));
+                self.0.push(Piece::Bound(window.end));
+                self.0.push(Piece::Text(format!(
+                    ", {}{})",
+                    window.unit.value(),
+                    written_on(on).map_or_else(String::new, |on| format!(" ON {on}"))
+                )));
+            }
+            Kind::Join { rhs_target, .. } => self.write(rhs_target, unit)?,
+            Kind::Column { .. } | Kind::Constant { .. } => {
+                self.0.push(Piece::Text(ast::to_string(node)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `node` holds an aggregation.
+    fn nests(node: &NodeRef) -> bool {
+        ast::is_aggregation(node) || ast::children(node).iter().any(Self::nests)
+    }
+
+    /// The text, each nested window's bounds moved by `moved`.
+    fn at(&self, moved: i128) -> String {
+        self.0
+            .iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Bound(bound) => (i128::from(*bound) + moved).to_string(),
+            })
+            .collect()
     }
 }
 
@@ -675,14 +848,14 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
     if query.problem_type != Some(t::ProblemType::Forecast) {
         return Ok(None);
     }
+    if query.whatif_ast.is_some() {
+        return Err(forecast_assuming());
+    }
     let aggregation = validated
         .get_final_target_aggregation()
-        .ok_or_else(|| sdm_engine::not_yet("problem_type"))?;
-    let (aggr, target) = match &aggregation.borrow().kind {
-        Kind::Aggregation { aggr, target, .. } => (aggr.value(), ast::to_string(target)),
-        _ => return Err(internal("a final aggregation is not an aggregation")),
-    };
-    let window = ast::date_offset_range(&aggregation)
+        .ok_or_else(|| unsupported_query("problem_type"))?;
+    // The aggregation's own window, not its merge with the nested ones.
+    let window = ast::aggr_time_range(&aggregation)
         .ok_or_else(|| internal("a forecast's aggregation has no window"))?;
     let window = window.borrow();
     let start = i128::from(
@@ -690,6 +863,21 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
             .start
             .ok_or_else(|| internal("a forecast's window has no start"))?,
     );
+    let unit = window.unit.value();
+    let (aggr, target, on) = match &aggregation.borrow().kind {
+        Kind::Aggregation {
+            aggr,
+            target,
+            path,
+            on,
+            ..
+        } => (
+            aggr.value(),
+            TargetText::of(path, target, unit)?,
+            written_on(on),
+        ),
+        _ => return Err(internal("a final aggregation is not an aggregation")),
+    };
     let count = query
         .num_forecasts
         .to_i64()
@@ -702,9 +890,30 @@ fn per_step(validated: &parser::ValidatedQuery) -> Result<Option<ForecastPlan>, 
         target,
         start,
         end: i128::from(window.end),
-        unit: window.unit.value(),
+        unit,
+        on,
         entity: query.render_entity(false),
     }))
+}
+
+/// The items written before an aggregated column, each followed by `->`;
+/// none where none is written.
+fn written_path(path: &[parser::ast::PathItem]) -> Option<String> {
+    (!path.is_empty()).then(|| {
+        path.iter()
+            .map(|item| format!("{} -> ", item.key.written()))
+            .collect()
+    })
+}
+
+/// `ON` as the query writes it, its date last; none where none is written.
+fn written_on(on: &[parser::ast::PathItem]) -> Option<String> {
+    (!on.is_empty()).then(|| {
+        on.iter()
+            .map(|item| item.key.written())
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    })
 }
 
 /// A ranking as the client's `_per_candidate` asks it: what every
@@ -733,9 +942,19 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
     let ranked = validated
         .get_final_target_aggregation()
         .and_then(|aggregation| {
-            let Kind::Aggregation { target, .. } = &aggregation.borrow().kind else {
+            let Kind::Aggregation {
+                target, path, on, ..
+            } = &aggregation.borrow().kind
+            else {
                 return None;
             };
+            let on = written_on(on);
+            let path = (!path.is_empty()).then(|| {
+                path.iter()
+                    .map(|item| item.key.written())
+                    .collect::<Vec<_>>()
+                    .join(" -> ")
+            });
             // The rows ranked may be chosen by a filter, whose condition
             // each candidate's question keeps.
             let (target, condition) = match &target.borrow().kind {
@@ -755,7 +974,8 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                     None => (text.clone(), String::new()),
                 },
             };
-            let window = ast::date_offset_range(&aggregation).map(|window| {
+            // The aggregation's own window, not its merge with the nested ones.
+            let window = ast::aggr_time_range(&aggregation).map(|window| {
                 let window = window.borrow();
                 sdm_request::ranking::Window {
                     start: window.start,
@@ -767,8 +987,10 @@ fn per_candidate(validated: &parser::ValidatedQuery) -> Option<RankingPlan> {
                 target: text,
                 table,
                 column,
+                path,
                 condition,
                 window,
+                on,
                 entity: query.render_entity(false),
             })
         });
@@ -786,6 +1008,75 @@ fn entity_filter(validated: &parser::ValidatedQuery) -> Option<String> {
         Kind::Filter { condition, .. } => Some(ast::to_string(condition)),
         _ => None,
     }
+}
+
+/// What a result says of `validated` ([`ResultQuery`]), each date by its
+/// written name (`dates`); the anchor is `materialize`'s. A query rewritten
+/// onto a table of values keeps its entity clause as written.
+fn result_query(
+    validated: &parser::ValidatedQuery,
+    dates: &WrittenDates<'_>,
+) -> Result<ResultQuery, CoreError> {
+    let resolved = &validated.query;
+    let read = match validated.asked.as_deref() {
+        Some(asked) => parser::ParsedQuery {
+            target_ast: resolved.target_ast.clone(),
+            whatif_ast: resolved.whatif_ast.clone(),
+            ..asked.clone()
+        },
+        None => resolved.clone(),
+    };
+    let writer = ast::Writer {
+        rich: false,
+        followed: true,
+    };
+    let mut filters: Vec<String> = match &read.entity_ast.borrow().kind {
+        Kind::Filter { condition, .. } => vec![writer.node(condition)],
+        _ => Vec::new(),
+    };
+    let mut windows = Vec::new();
+    let mut on = Vec::new();
+    for aggregation in validated.get_all_target_aggregations() {
+        let node = aggregation.borrow();
+        let Kind::Aggregation {
+            target,
+            aggr_time_range,
+            time_col,
+            ..
+        } = &node.kind
+        else {
+            continue;
+        };
+        if let Kind::Filter { condition, .. } = &target.borrow().kind {
+            filters.push(writer.node(condition));
+        }
+        let (Some(range), Some(date)) = (aggr_time_range, time_col) else {
+            continue;
+        };
+        let Window { start, end, unit } = window(&range.borrow())?;
+        windows.push(ResultWindow {
+            // Validation refuses a target window reaching back.
+            start: start.ok_or_else(|| internal("a target's window has no start"))?,
+            end,
+            unit,
+        });
+        on.push(ast::HopKey::column(&dates.written(date)).written());
+    }
+    // A group across tables as written: one part alone, several in
+    // parentheses.
+    let entity = match &read.group {
+        Some(group) if group.parts.len() > 1 => format!("({})", group.written()),
+        Some(group) => group.written(),
+        None => read.entity_key.written(),
+    };
+    Ok(ResultQuery {
+        text: read.read_as(),
+        entity,
+        filters,
+        window: windows,
+        on,
+        anchor_time: None,
+    })
 }
 
 fn is_error(diagnostic: &PqlDiagnostic) -> bool {
@@ -928,24 +1219,113 @@ fn name(value: &Option<String>) -> Option<String> {
     value.clone().filter(|v| !v.is_empty())
 }
 
-/// The validator's schema of `schema`, folded: every link is of one
-/// column, and one that is not is the core's own fault.
-/// `FOR EACH t.c` where `c` is the one column of a key folded into a hidden
-/// column, as a key of one date or timestamp column is (`date-keys.md`):
-/// the entity is that key, so the query is read on the folded key, as
-/// every lookup by the key already is; results give the column's own
-/// values back.
-fn entity_on_folded_key(schema: &SchemaGraph, node: &NodeRef) {
-    let Some(named) = ast::column_name(node) else {
-        return;
+/// The graph a query is validated against: `schema` with each key and link
+/// the run folds into a hidden column (`composite-keys.md`, `date-keys.md`)
+/// on its own columns, as declared, whether `schema` is a host's or a
+/// run's, whose description is folded; its folds kept.
+fn validated_graph(schema: &SchemaGraph) -> SchemaGraph {
+    let parts = |table: &str, columns: &[String]| {
+        schema
+            .folds
+            .iter()
+            .find(|f| f.table == table && columns == std::slice::from_ref(&f.column))
+            .map(|f| f.parts.clone())
     };
-    let folded = names::folded_key(std::slice::from_ref(&named.col_name));
-    let keyed = schema
-        .table(&named.table_name)
-        .and_then(|t| t.single_key())
-        .is_some_and(|key| key == folded);
-    if keyed && let Kind::Column { name, .. } = &mut node.borrow_mut().kind {
-        name.col_name = folded;
+    let mut graph = schema.clone();
+    for table in &mut graph.tables {
+        if let Some(key) = parts(&table.name, &table.key) {
+            table.key = key;
+        }
+        let name = table.name.clone();
+        table.columns.retain(|c| {
+            !schema
+                .folds
+                .iter()
+                .any(|f| f.table == name && f.column == c.name)
+        });
+    }
+    for link in &mut graph.links {
+        if let (Some(child), Some(parent)) = (
+            parts(&link.child, &link.child_columns),
+            parts(&link.parent, &link.parent_columns),
+        ) {
+            link.child_columns = child;
+            link.parent_columns = parent;
+        }
+    }
+    graph
+}
+
+/// The dates a query's `ON` names, over a schema whose times of text are
+/// read on hidden copies: each read on its copy, and given back as written.
+struct WrittenDates<'a>(&'a SchemaGraph);
+
+impl WrittenDates<'_> {
+    /// Reads a date `ON` names on the hidden copy the run reads that time by.
+    fn read_copies(&self, query: &parser::ParsedQuery) {
+        Self::each_date(query, |date| {
+            let [column] = date.columns.as_mut_slice() else {
+                return;
+            };
+            let copy = names::derived_time(column);
+            if self
+                .0
+                .table(&date.table)
+                .is_some_and(|t| t.time_column.as_deref() == Some(copy.as_str()))
+            {
+                *column = copy;
+            }
+        });
+    }
+
+    /// Gives each date read on its copy its written name back.
+    fn give_back(&self, query: &parser::ParsedQuery) {
+        Self::each_date(query, |date| {
+            if let [column] = date.columns.as_mut_slice()
+                && let Some(written) = self.written_name(&date.table, column)
+            {
+                *column = written;
+            }
+        });
+    }
+
+    /// `date`, by its written name where the run reads it on a copy.
+    fn written(&self, date: &parser::schema::ColumnKey) -> parser::schema::ColumnKey {
+        match self.written_name(&date.table_name, &date.col_name) {
+            Some(written) => parser::schema::ColumnKey::new(&date.table_name, &written),
+            None => date.clone(),
+        }
+    }
+
+    /// The written name of `column` of `table`, where it is a copy the run
+    /// reads a date on and the table holds the column copied.
+    fn written_name(&self, table: &str, column: &str) -> Option<String> {
+        names::derived_time_written(column).filter(|written| {
+            self.0
+                .table(table)
+                .is_some_and(|t| t.column(written).is_some())
+        })
+    }
+
+    /// Calls `visit` on the date each aggregation of `query` names with `ON`.
+    fn each_date(query: &parser::ParsedQuery, mut visit: impl FnMut(&mut ast::HopKey)) {
+        let mut nodes: Vec<NodeRef> = [
+            Some(&query.entity_ast),
+            Some(&query.target_ast),
+            query.whatif_ast.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        while let Some(node) = nodes.pop() {
+            if let Kind::Aggregation { on, .. } = &mut node.borrow_mut().kind
+                && let Some(date) = on.last_mut()
+            {
+                visit(&mut date.key);
+            }
+            nodes.extend(ast::children(&node));
+        }
     }
 }
 
@@ -967,19 +1347,23 @@ fn schema_definition(schema: &SchemaGraph) -> Result<parser::SchemaDefinition, C
                     .collect();
                 let definition = TableDefinition {
                     cols,
-                    pkey: table.single_key().map(str::to_owned),
-                    time_col: name(&table.time_column),
+                    key: table.key.clone(),
+                    // A key of one date, which the run folds alone.
+                    key_is_value: table.key.len() == 1
+                        && schema
+                            .folds
+                            .iter()
+                            .any(|fold| fold.table == table.name && fold.parts == table.key),
+                    time_col: name(&table.time_column).filter(|time| !linked(table, time)),
+                    later_time_cols: table.later_time_columns.clone(),
+                    unique_cols: table.unique_columns.clone(),
                     end_time_col: name(&table.end_time_column),
                     values_of: None,
                 };
                 (table.name.clone(), definition)
             })
             .collect(),
-        links: schema
-            .links
-            .iter()
-            .map(parser_link)
-            .collect::<Result<_, CoreError>>()?,
+        links: schema.links.iter().map(parser_link).collect(),
         left_out: schema
             .left_out
             .iter()
@@ -1004,16 +1388,19 @@ fn validated_dtype(dtype: Dtype, stype: Stype) -> t::Dtype {
     }
 }
 
-/// A link of one column, as the validator holds it; one of several is the
-/// core's own fault.
-fn parser_link(link: &GraphLink) -> Result<parser::schema::Link, CoreError> {
-    let (child, parent) = link
-        .single()
-        .ok_or_else(|| internal("a link of several columns reached the validator unfolded"))?;
-    Ok(parser::schema::Link {
-        from: parser::schema::ColumnKey::new(&link.child, child),
-        to: parser::schema::ColumnKey::new(&link.parent, parent),
-    })
+/// A link, as the validator holds it: its child's columns paired with its
+/// parent's, in the order of the parent's key.
+fn parser_link(link: &GraphLink) -> parser::schema::Link {
+    parser::schema::Link {
+        from: parser::ast::HopKey {
+            table: link.child.clone(),
+            columns: link.child_columns.clone(),
+        },
+        to: parser::ast::HopKey {
+            table: link.parent.clone(),
+            columns: link.parent_columns.clone(),
+        },
+    }
 }
 
 /// The validator's schema of the graph `planner` joined the tables of
@@ -1111,333 +1498,234 @@ fn span(span: Option<parser::Span>) -> Option<Span> {
     })
 }
 
-/// The clock of each windowed aggregation of `query`'s target, in order
-/// (`window-clock.md`), or the refusal of the first that has none.
-fn target_clocks(
+/// The clock of each windowed aggregation of `query` dated by another
+/// table's date, in the order the query names them: the rows of its
+/// route's turn or its own, each dated by its own date or by the one row
+/// its date's hops reach.
+fn clocks(
     query: &CheckedQuery,
-    plan: &Plan,
+    planner: &sdm_plan::Planner,
     schema: &SchemaGraph,
-    window_on: Option<&str>,
-) -> Result<Vec<sdm_contract::plan::Clock>, PqlDiagnostic> {
-    let find = |part: &PqlNode| {
-        let mut found: Vec<(String, String, bool, bool)> = Vec::new();
+    hidden: &HiddenKeys<'_>,
+) -> Result<Vec<sdm_contract::plan::Clock>, CoreError> {
+    let mut found = Vec::new();
+    let mut failed = None;
+    for part in [
+        Some(&query.target),
+        Some(&query.entity),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         walk(part, &mut |node| {
-            let NodeKind::Join {
-                target, lhs_key, ..
-            } = &node.kind
-            else {
+            let NodeKind::Join { target, hops, .. } = &node.kind else {
                 return;
             };
             let NodeKind::Aggregation {
-                aggregation,
                 target,
                 window: Some(_),
+                time_column: Some(date),
+                dated,
                 ..
             } = &target.kind
             else {
                 return;
             };
-            if let Some(aggregated) = aggregated_table(target) {
-                // Whether the rows' values add up: each row must then count
-                // once, which counting another table's rows does not keep.
-                let adds = matches!(aggregation, Aggregation::Sum | Aggregation::Avg)
-                    || (matches!(aggregation, Aggregation::Count)
-                        && counted_column(target).is_some_and(|c| c != "*"));
-                let wildcard = counted_column(target) == Some("*");
-                let pair = (aggregated.to_owned(), lhs_key.table.clone(), adds, wildcard);
-                if !found.contains(&pair) {
-                    found.push(pair);
-                }
-            }
-        });
-        found
-    };
-    let mut found = find(&query.target);
-    // A static target can still use a clock in a windowed condition. Keep
-    // that choice meaningful and validate it against that condition's path.
-    if found.is_empty() && window_on.is_some() {
-        found.extend(find(&query.entity));
-        if let Some(assuming) = &query.assuming {
-            found.extend(find(assuming));
-        }
-    }
-    let mut clocks = Vec::new();
-    if found.is_empty()
-        && let Some(asked) = window_on
-    {
-        return Err(PqlDiagnostic {
-            code: parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE.to_owned(),
-            message: format!(
-                "window_on='{asked}' cannot be used: this query has no windowed aggregation. Remove window_on or use a windowed target or condition."
-            ),
-            severity: Severity::Error,
-            span: None,
-            remedy: None,
-        });
-    }
-    for (table, home, adds, wildcard) in found {
-        let Some(path) = plan.path(&table, &home) else {
-            continue;
-        };
-        let clock = sdm_plan::clock(schema, path, window_on)
-            .map_err(|refused| no_clock(&table, refused, wildcard))?;
-        if query.problem_type == Some(ProblemType::Rank)
-            && clock.counted != clock.table
-            && sdm_plan::reach_needed(plan)
-                .iter()
-                .any(|p| p.start == table && p.goal == home)
-        {
-            return Err(PqlDiagnostic {
-                code: parser::codes::VIA_NOT_USABLE.to_owned(),
-                message: format!(
-                    "Multiple relationship paths can supply the events for this ranking of '{table}' for '{home}'. Select the purchase or other event relationship with via."
-                ),
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            });
-        }
-        if adds && clock.counted != clock.table {
-            return Err(PqlDiagnostic {
-                code: parser::codes::TIME_AGGREGATION_UNSUPPORTED.to_owned(),
-                message: format!(
-                    "The window over '{table}' counts the rows of '{}' by the time of '{}', and a \
-                     sum, an average or a count of a column over '{table}' read that way is not \
-                     supported. Aggregate '{}' instead, or count '{table}' with COUNT({table}.*) or \
-                     COUNT_DISTINCT.",
-                    clock.counted, clock.timed, clock.counted
-                ),
-                severity: Severity::Error,
-                span: None,
-                remedy: None,
-            });
-        }
-        clocks.push(clock);
-    }
-    Ok(clocks)
-}
-
-/// The column an aggregation counts, its filter set aside.
-fn counted_column(target: &PqlNode) -> Option<&str> {
-    match &target.kind {
-        NodeKind::Column { column } => Some(column.column.as_str()),
-        NodeKind::Filter { target, .. } => counted_column(target),
-        _ => None,
-    }
-}
-
-/// The refusal of a window over `table` with no clock.
-fn no_clock(table: &str, refused: sdm_contract::plan::NoClock, wildcard: bool) -> PqlDiagnostic {
-    use sdm_contract::plan::NoClock;
-    let listed = |candidates: &[String]| candidates.join(", ");
-    let (code, message) = match refused {
-        NoClock::None => (
-            parser::codes::TIME_TABLE_HAS_NO_TIME_COLUMN,
-            format!(
-                "No table on the path from the entity to '{table}' has a time, so the window has \
-                 nothing to count by. Set one, e.g. time_columns={{'{table}': '<column>'}}, or \
-                 time_columns={{'{table}': '<link column>.<column>'}} for a time of a table it \
-                 points at{}.",
-                if wildcard {
-                    ". There is no static form of this query to fall back on: a wildcard is only \
-                     legal inside COUNT, so ask about a column of the entity table instead"
-                } else {
-                    ", or ask about a column of the entity table instead of an aggregation"
-                }
-            ),
-        ),
-        NoClock::Several { candidates } => (
-            parser::codes::TIME_WINDOW_SEVERAL_CLOCKS,
-            format!(
-                "Several tables on the path from the entity to '{table}' have a time ({}), so \
-                 the window's clock is not clear. Name one with window_on, e.g. \
-                 window_on='{}'.",
-                listed(&candidates),
-                candidates.first().cloned().unwrap_or_default()
-            ),
-        ),
-        NoClock::NotACandidate { asked, candidates } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            if candidates.is_empty() {
-                format!(
-                    "window_on='{asked}' names no table with a time on the path from the \
-                     entity to '{table}', and none has one. Set one with time_columns."
-                )
-            } else {
-                format!(
-                    "window_on='{asked}' names no table with a time on the path from the \
-                     entity to '{table}' (the entity's own table never counts). Name one of: {}.",
-                    listed(&candidates)
-                )
-            },
-        ),
-        NoClock::NotUpward { timed, candidates } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            format!(
-                "window_on='{timed}' is not one time for each row the window over '{table}' \
-                 counts. Name one of: {}.",
-                listed(&candidates)
-            ),
-        ),
-        NoClock::OwnTimeElsewhere { counted, timed } => (
-            parser::codes::TIME_WINDOW_ON_NOT_A_CANDIDATE,
-            format!(
-                "window_on='{timed}' would count the rows of '{counted}' by another time than \
-                 their own, which is not supported yet. Use window_on='{counted}'."
-            ),
-        ),
-    };
-    PqlDiagnostic {
-        code: code.to_owned(),
-        message,
-        severity: Severity::Error,
-        span: None,
-        remedy: None,
-    }
-}
-
-/// The columns a query's windows over `clock.table` read, each read up
-/// from the rows it counts (`clock.counted`), as (their table, the
-/// column): the aggregated column, its filter's columns, and the
-/// aggregated table's key, by which each of its rows counts once.
-fn read_up(
-    query: &CheckedQuery,
-    clock: &sdm_contract::plan::Clock,
-    schema: &SchemaGraph,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for part in [
-        Some(&query.target),
-        Some(&query.entity),
-        query.assuming.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        walk(part, &mut |node| {
-            let NodeKind::Aggregation { target, .. } = &node.kind else {
+            let Some(table) = aggregated_table(target) else {
                 return;
             };
-            if aggregated_table(target) != Some(clock.table.as_str()) {
-                return;
-            }
-            // A static target's history filter can choose a different
-            // counted table too. Its predicate's parent columns must be
-            // read from those rows, just as a target predicate's are.
-            walk(target, &mut |node| {
-                if let NodeKind::Column { column } = &node.kind
-                    && column.table != clock.counted
-                    && column.column != "*"
-                {
-                    let read = (column.table.clone(), column.column.clone());
-                    if !out.contains(&read) {
-                        out.push(read);
+            // The key the run counts each row once by.
+            let key = schema
+                .table(table)
+                .map(|t| hidden.columns(table, &t.key))
+                .unwrap_or_default();
+            let (counted, row) = match dated {
+                Dated::Own => return,
+                Dated::Route(hop, row) => match hop.checked_sub(1).and_then(|at| hops.get(at)) {
+                    Some(hop) => (hop.end.table.clone(), row),
+                    None => {
+                        failed.get_or_insert_with(|| internal("a window counts off its route"));
+                        return;
+                    }
+                },
+                Dated::Row(row) => (table.to_owned(), row),
+            };
+            // The counted rows' own date, or the one row the hops reach from
+            // each of them.
+            let written = if row.is_empty() {
+                None
+            } else {
+                match linked_date(planner, hidden, row, &date.column) {
+                    Ok(Some(written)) => Some(written),
+                    Ok(None) => {
+                        failed.get_or_insert_with(|| unsupported_query("on_date_through_link"));
+                        return;
+                    }
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        return;
                     }
                 }
-            });
+            };
+            let clock = sdm_contract::plan::Clock {
+                table: table.to_owned(),
+                counted,
+                timed: date.table.clone(),
+                written,
+                key,
+            };
+            if !found.contains(&clock) {
+                found.push(clock);
+            }
         });
     }
-    if let Some(found) = schema.table(&clock.table) {
-        for key in &found.key {
-            let read = (clock.table.clone(), key.clone());
-            if !out.contains(&read) {
-                out.push(read);
-            }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(found),
+    }
+}
+
+/// The date `column` of the one row `hops` reach from the aggregated row,
+/// each a step up a link, written as a time read through links is
+/// (`order_id.ordered_at`), a link of several columns by the hidden column
+/// the run folds it into; none for a step down.
+fn linked_date(
+    planner: &sdm_plan::Planner,
+    hidden: &HiddenKeys<'_>,
+    hops: &[JoinHop],
+    column: &str,
+) -> Result<Option<String>, CoreError> {
+    let path = planner.read_path(hops)?;
+    let mut written = Vec::new();
+    for step in &path.steps {
+        match hidden.link(&step.link).child_columns.as_slice() {
+            [link] if step.up => written.push(link.clone()),
+            _ => return Ok(None),
         }
     }
-    out
+    written.push(names::derived_time_written(column).unwrap_or_else(|| column.to_owned()));
+    Ok(Some(written.join(".")))
 }
 
-/// Each aggregation of `query` joined to another table, as (the
-/// aggregated table, the table it is joined to), in the order the query
-/// names them, outer first: what the plan finds a path for.
-fn aggregations(query: &CheckedQuery) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for part in [
-        Some(&query.entity),
-        Some(&query.target),
-        query.assuming.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        walk(part, &mut |node| {
-            let NodeKind::Join {
-                target, lhs_key, ..
-            } = &node.kind
-            else {
-                return;
-            };
-            let NodeKind::Aggregation { target, .. } = &target.kind else {
-                return;
-            };
-            if let Some(aggregated) = aggregated_table(target) {
-                pairs.push((aggregated.to_owned(), lhs_key.table.clone()));
-            }
-        });
-    }
-    pairs
+/// Whether `time`, `table`'s time column, is a date the run reads through
+/// links for one query ([`linked_date`]): none of the table's own.
+fn linked(table: &sdm_contract::graph::GraphTable, time: &str) -> bool {
+    names::derived_time_written(time).is_some_and(|written| table.column(&written).is_none())
 }
 
-/// Each column of another table `query` reads, as (the table it is read
-/// on, the table holding it, the column), in the order the query names
-/// them, outer first: inside an aggregation's filter, read on the rows it
-/// aggregates; elsewhere, on the entity's row (`data-model-design.md`,
-/// 2.5).
-fn references(query: &CheckedQuery, routes: &dyn parser::Routes) -> Vec<(String, String, String)> {
-    fn read(
+/// The columns a window over `clock.table` reads, each read up from the
+/// rows it counts (`clock.counted`), as (their table, the column, the hops
+/// of its join from the aggregated rows; none for one of their own): the
+/// aggregated column, its filter's columns read on the aggregated rows,
+/// and the aggregated table's key, by which each of its rows counts once.
+fn read_up(
+    target: &PqlNode,
+    clock: &sdm_contract::plan::Clock,
+) -> Vec<(String, String, Vec<JoinHop>)> {
+    fn own(
         node: &PqlNode,
-        home: Option<&str>,
-        routes: Option<&dyn parser::Routes>,
-        out: &mut Vec<(String, String, String)>,
+        clock: &sdm_contract::plan::Clock,
+        out: &mut Vec<(String, String, Vec<JoinHop>)>,
     ) {
-        match &node.kind {
-            NodeKind::Aggregation { target, window, .. } => {
-                if let NodeKind::Filter { target, condition } = &target.kind
-                    && let Some(aggregated) = aggregated_table(target)
+        let read = match &node.kind {
+            NodeKind::Join { target, hops, .. } => match &target.kind {
+                // A column joined from the counted rows is read on them.
+                NodeKind::Column { column }
+                    if hops.first().is_some_and(|h| h.start.table == clock.table) =>
                 {
-                    let counted = routes
-                        .zip(home)
-                        .filter(|_| window.is_some())
-                        .and_then(|(routes, home)| routes.window_rows(aggregated, home));
-                    read(
-                        condition,
-                        Some(counted.as_deref().unwrap_or(aggregated)),
-                        None,
-                        out,
-                    );
+                    (column.table.clone(), column.column.clone(), hops.clone())
                 }
-            }
-            NodeKind::Column { column } => {
-                if let Some(home) = home
-                    && column.table != home
-                    && column.column != "*"
-                {
-                    out.push((home.to_owned(), column.table.clone(), column.column.clone()));
-                }
+                _ => return,
+            },
+            NodeKind::Column { column }
+                if column.table != clock.counted && column.column != "*" =>
+            {
+                (column.table.clone(), column.column.clone(), Vec::new())
             }
             _ => {
                 for child in children(node) {
-                    read(child, home, routes, out);
+                    own(child, clock, out);
                 }
+                return;
             }
+        };
+        if !out.contains(&read) {
+            out.push(read);
         }
     }
-    let entity = match &query.entity.kind {
-        NodeKind::Filter { target, .. } => target,
-        _ => &query.entity,
-    };
-    let entity_table = match &entity.kind {
-        NodeKind::Column { column } => Some(column.table.as_str()),
-        _ => None,
-    };
     let mut out = Vec::new();
-    read(&query.entity, entity_table, None, &mut out);
-    read(&query.target, entity_table, Some(routes), &mut out);
-    if let Some(assuming) = &query.assuming {
-        read(assuming, entity_table, None, &mut out);
+    own(target, clock, &mut out);
+    for key in &clock.key {
+        let read = (clock.table.clone(), key.clone(), Vec::new());
+        if !out.contains(&read) {
+            out.push(read);
+        }
     }
     out
+}
+
+/// The hops of each aggregation of `query` joined to another table, in the
+/// order the query names them, outer first: what the plan's paths are.
+fn aggregations(query: &CheckedQuery) -> Vec<(&[JoinHop], &PqlNode)> {
+    let mut joins = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            if let NodeKind::Join { target, hops, .. } = &node.kind
+                && matches!(target.kind, NodeKind::Aggregation { .. })
+            {
+                joins.push((hops.as_slice(), target.as_ref()));
+            }
+        });
+    }
+    joins
+}
+
+/// Each column of another table `query` reads, in the order the query
+/// names them, outer first, along its join's hops from the table it is
+/// read on: the entity's; inside an aggregation's filter, the rows it
+/// aggregates or counts (`data-model-design.md`, 2.5).
+fn references(
+    query: &CheckedQuery,
+    planner: &sdm_plan::Planner,
+) -> Result<Vec<Reference>, CoreError> {
+    let mut joins = Vec::new();
+    for part in [
+        Some(&query.entity),
+        Some(&query.target),
+        query.assuming.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk(part, &mut |node| {
+            if let NodeKind::Join { target, hops, .. } = &node.kind
+                && let NodeKind::Column { column } = &target.kind
+            {
+                joins.push((column, hops));
+            }
+        });
+    }
+    joins
+        .into_iter()
+        .map(|(column, hops)| {
+            let path = planner.read_path(hops)?;
+            Ok(Reference {
+                home: path.start.clone(),
+                table: column.table.clone(),
+                hops: hops.clone(),
+                path,
+                columns: vec![column.column.clone()],
+            })
+        })
+        .collect()
 }
 
 /// The table an aggregation's rows are of: its column's, or the column a
@@ -1448,6 +1736,14 @@ fn aggregated_table(target: &PqlNode) -> Option<&str> {
         NodeKind::Filter { target, .. } => aggregated_table(target),
         _ => None,
     }
+}
+
+/// Why a query refused with PQL's error `code` is refused
+/// ([`parser::codes::UNSUPPORTED_THEME`]).
+pub(crate) fn refusal_reason(code: &str) -> Option<RefusalReason> {
+    parser::codes::UNSUPPORTED_THEME
+        .contains(&code)
+        .then_some(RefusalReason::UnsupportedTheme)
 }
 
 /// A response's errors, then its warnings.
@@ -1463,6 +1759,7 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
             sentence: Sentence::QueryCorrection,
             fields: [("correction".to_owned(), Detail::text(names::shown(text)))].into(),
         }),
+        refusal_reason: refusal_reason(e.code),
     });
     let warnings = response.warnings.iter().map(|w| PqlDiagnostic {
         code: w.code.to_owned(),
@@ -1470,19 +1767,154 @@ fn diagnostics(response: &parser::ValidationResponse) -> Vec<PqlDiagnostic> {
         severity: Severity::Warning,
         span: span(w.span),
         remedy: None,
+        refusal_reason: None,
     });
     errors.chain(warnings).collect()
 }
 
 // --- The checked query -------------------------------------------------------
 
-fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, CoreError> {
+/// A group across tables as the checked query reads it: its table, the
+/// entity, keyed by its parts; and the hops each aggregation of the summed
+/// table follows from it, through the membership table.
+struct GroupEntity {
+    table: String,
+    /// The table's columns holding each part, in the order of the parts.
+    key: Vec<String>,
+    /// Each part's column.
+    parts: Vec<ColumnRef>,
+    summed: String,
+    hops: Vec<JoinHop>,
+}
+
+impl GroupEntity {
+    /// `group`, joined into `planner`'s graph.
+    fn joined(
+        planner: &mut sdm_plan::Planner,
+        group: &parser::query::Group,
+    ) -> Result<GroupEntity, CoreError> {
+        let parts: Vec<(ColumnRef, Vec<JoinHop>)> = group
+            .parts
+            .iter()
+            .map(|p| (column_ref(&p.column), p.hops.iter().map(join_hop).collect()))
+            .collect();
+        let hops = planner.join_group(&group.summed, &parts)?;
+        let table = planner
+            .tables()
+            .last()
+            .ok_or_else(|| internal("a group was joined with no table"))?;
+        Ok(GroupEntity {
+            table: table.name.clone(),
+            key: table.key.clone(),
+            parts: table.columns.clone(),
+            summed: group.summed.clone(),
+            hops,
+        })
+    }
+
+    /// `node` read on the group's table: each part's column as the
+    /// table's column holding it, and each aggregation, of the summed
+    /// table, joined to the group along [`GroupEntity::hops`].
+    fn read(&self, node: &mut PqlNode) {
+        match &mut node.kind {
+            NodeKind::Column { column } => {
+                if let Some(at) = self.parts.iter().position(|part| part == column) {
+                    *column = ColumnRef {
+                        table: self.table.clone(),
+                        column: self.key[at].clone(),
+                    };
+                }
+            }
+            NodeKind::Aggregation { .. } => {
+                let aggregation = node.clone();
+                let (Some(first), Some(last)) = (self.hops.first(), self.hops.last()) else {
+                    return;
+                };
+                node.kind = NodeKind::Join {
+                    target: Box::new(aggregation),
+                    lhs_key: first.start.clone(),
+                    rhs_key: last.end.clone(),
+                    hops: self.hops.clone(),
+                };
+            }
+            NodeKind::Condition { target, value, .. } => {
+                self.read(target);
+                self.read(value);
+            }
+            NodeKind::Logical { left, right, .. } => {
+                self.read(left);
+                if let Some(right) = right {
+                    self.read(right);
+                }
+            }
+            NodeKind::Filter { target, condition } => {
+                self.read(target);
+                self.read(condition);
+            }
+            NodeKind::Join { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => {}
+        }
+    }
+
+    /// The entity, the group's table keyed by its parts, under `entity`'s
+    /// filter read on it.
+    fn entity(&self, mut entity: PqlNode) -> PqlNode {
+        let key = NodeKind::Key {
+            key: HopKey {
+                table: self.table.clone(),
+                columns: self.key.clone(),
+            },
+        };
+        match &mut entity.kind {
+            NodeKind::Filter { target, condition } => {
+                target.kind = key;
+                self.read(condition);
+            }
+            kind => *kind = key,
+        }
+        entity
+    }
+
+    fn value_entity(&self) -> ValueEntity {
+        ValueEntity {
+            table: self.table.clone(),
+            entity: HopKey {
+                table: self.summed.clone(),
+                columns: Vec::new(),
+            },
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+fn checked_query(
+    validated: &parser::ValidatedQuery,
+    group: Option<&GroupEntity>,
+) -> Result<CheckedQuery, CoreError> {
     let q = &validated.query;
     let optional = |n: &Option<NodeRef>| n.as_ref().map(node).transpose();
+    let (mut entity, mut target, mut assuming) = (
+        entity_node(q)?,
+        node(&q.target_ast)?,
+        optional(&q.whatif_ast)?,
+    );
+    let mut value_entity = validated
+        .values
+        .iter()
+        .find(|t| t.entity.is_some())
+        .map(value_entity)
+        .transpose()?;
+    if let Some(group) = group {
+        entity = group.entity(entity);
+        group.read(&mut target);
+        if let Some(assuming) = &mut assuming {
+            group.read(assuming);
+        }
+        value_entity = Some(group.value_entity());
+    }
     Ok(CheckedQuery {
-        entity: node(&q.entity_ast)?,
-        target: node(&q.target_ast)?,
-        assuming: optional(&q.whatif_ast)?,
+        entity,
+        target,
+        assuming,
         entity_ids: optional(&q.rfm_entity_ids)?,
         problem_type: q.problem_type.map(|p| match p {
             t::ProblemType::Rank => ProblemType::Rank,
@@ -1507,118 +1939,220 @@ fn checked_query(validated: &parser::ValidatedQuery) -> Result<CheckedQuery, Cor
         },
         evaluate: q.evaluate,
         explain: q.explain,
-        value_entity: validated
-            .values
-            .iter()
-            .find(|t| t.entity.is_some())
-            .map(value_entity)
-            .transpose()?,
-        link: validated.link.as_deref().map(named_link).transpose()?,
+        value_entity,
     })
 }
 
-/// The table of a column's values the query predicts for, in the
-/// checked-query format: what the query reads of it, its definition being
-/// the plan's.
+/// Each key or link side a run folds into a hidden column, a key of
+/// several columns or of one date (`composite-keys.md`, `date-keys.md`),
+/// as that column: what the engine reads of a query resolved on the key's
+/// own columns. A side matches a fold of its table by the same columns in
+/// the same order.
+pub(crate) struct HiddenKeys<'a>(pub(crate) &'a [sdm_contract::graph::FoldedKey]);
+
+impl HiddenKeys<'_> {
+    /// `columns` of `table` as the engine reads them: the hidden column of
+    /// the fold of exactly these columns, where the run folds them.
+    fn columns(&self, table: &str, columns: &[String]) -> Vec<String> {
+        match self
+            .0
+            .iter()
+            .find(|f| f.table == table && f.parts == columns)
+        {
+            Some(fold) => vec![fold.column.clone()],
+            None => columns.to_vec(),
+        }
+    }
+
+    fn side(&self, side: &mut HopKey) {
+        side.columns = self.columns(&side.table, &side.columns);
+    }
+
+    fn hops(&self, hops: &mut [JoinHop]) {
+        for hop in hops {
+            self.side(&mut hop.start);
+            self.side(&mut hop.end);
+        }
+    }
+
+    fn link(&self, link: &GraphLink) -> GraphLink {
+        GraphLink {
+            child: link.child.clone(),
+            child_columns: self.columns(&link.child, &link.child_columns),
+            parent: link.parent.clone(),
+            parent_columns: self.columns(&link.parent, &link.parent_columns),
+        }
+    }
+
+    fn path(&self, path: &mut JoinPath) {
+        for step in &mut path.steps {
+            step.link = self.link(&step.link);
+        }
+    }
+
+    /// `node` and its children; the entity's key as its column.
+    fn node(&self, node: &mut PqlNode) {
+        if let NodeKind::Key { key } = &node.kind {
+            let table = key.table.clone();
+            if let [column] = self.columns(&table, &key.columns).as_slice() {
+                let column = column.clone();
+                node.kind = NodeKind::Column {
+                    column: ColumnRef { table, column },
+                };
+            }
+            return;
+        }
+        match &mut node.kind {
+            NodeKind::Join {
+                target,
+                lhs_key,
+                rhs_key,
+                hops,
+            } => {
+                self.side(lhs_key);
+                self.side(rhs_key);
+                self.hops(hops);
+                self.node(target);
+            }
+            NodeKind::Aggregation { target, dated, .. } => {
+                if let Dated::Row(hops) | Dated::Route(_, hops) = dated {
+                    self.hops(hops);
+                }
+                self.node(target);
+            }
+            NodeKind::Condition { target, value, .. } => {
+                self.node(target);
+                self.node(value);
+            }
+            NodeKind::Logical { left, right, .. } => {
+                self.node(left);
+                if let Some(right) = right {
+                    self.node(right);
+                }
+            }
+            NodeKind::Filter { target, condition } => {
+                self.node(target);
+                self.node(condition);
+            }
+            NodeKind::Column { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => {}
+        }
+    }
+
+    fn query(&self, query: &mut CheckedQuery) {
+        for part in [
+            Some(&mut query.entity),
+            Some(&mut query.target),
+            query.assuming.as_mut(),
+            query.entity_ids.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.node(part);
+        }
+    }
+
+    /// `plan`'s paths and references; its clocks hold the engine's keys
+    /// already ([`clocks`]).
+    fn plan(&self, plan: &mut Plan) {
+        for path in &mut plan.paths {
+            self.path(path);
+        }
+        for reference in &mut plan.references {
+            self.hops(&mut reference.hops);
+            self.path(&mut reference.path);
+        }
+        for group in plan.tables.iter_mut().filter_map(|t| t.group.as_mut()) {
+            self.group(group);
+        }
+    }
+
+    /// `group`'s paths as the engine reads them: each link of a key of
+    /// several columns by its hidden column.
+    pub(crate) fn group(&self, group: &mut GroupPlan) {
+        for path in &mut group.paths {
+            self.path(path);
+        }
+    }
+}
+
+/// The table of a column's values, or of several columns' combinations,
+/// the query predicts for, in the checked-query format, its definition
+/// being the plan's.
 fn value_entity(table: &parser::validator::values::ValueTable) -> Result<ValueEntity, CoreError> {
     Ok(ValueEntity {
         table: table.name.clone(),
         entity: table
             .entity
             .as_ref()
-            .map(column_ref)
+            .map(hop_key)
             .ok_or_else(|| internal("a table of values predicted for names no column"))?,
-        member: table.member.as_ref().map(node).transpose()?,
-        lifted: table.lifted.iter().map(column_ref).collect(),
-    })
-}
-
-/// A link named as the entity, in the validated-query format.
-fn named_link(named: &parser::validator::links::NamedLink) -> Result<NamedLink, CoreError> {
-    Ok(NamedLink {
-        from: column_ref(&named.link.from),
-        to: column_ref(&named.link.to),
-        member: named.member.as_ref().map(node).transpose()?,
-        lifted: named.lifted.iter().map(column_ref).collect(),
+        parts: Vec::new(),
     })
 }
 
 /// The routes the validator asks for, as the planner finds them; the
-/// first path whose link the validator could not be given, an internal
-/// error the run ends with.
+/// first route the planner could not read, an internal error the run ends
+/// with.
 struct PlannedRoutes<'p> {
     planner: &'p sdm_plan::Planner,
-    window_on: Option<&'p str>,
     failed: std::cell::RefCell<Option<CoreError>>,
 }
 
 impl parser::Routes for PlannedRoutes<'_> {
-    fn first(&self, start: &str, goal: &str) -> (Option<parser::schema::Link>, parser::Followed) {
-        let (path, followed) = self.planner.first(start, goal);
-        // The planner's links are of one column, as the graph it searched;
-        // one that is not is kept as the core's fault, never read as no
-        // route.
-        let last = path
-            .and_then(|p| p.links().last().cloned())
-            .and_then(|link| match parser_link(&link) {
-                Ok(link) => Some(link),
-                Err(error) => {
-                    self.failed.borrow_mut().get_or_insert(error);
-                    None
-                }
-            });
-        let followed = match followed {
-            Followed::Unnamed => parser::Followed::Unnamed,
-            Followed::Named => parser::Followed::Named,
-            Followed::NotUsed => parser::Followed::NotUsed,
-            Followed::NotFollowed => parser::Followed::NotFollowed,
-        };
-        (last, followed)
-    }
-
-    fn window_rows(&self, table: &str, entity: &str) -> Option<String> {
-        let (paths, _) = self.planner.routes(table, entity);
-        let path = paths.first()?;
-        path.turn()?;
-        // A tied path still needs reach data; the ranking check reports
-        // it, and no provisional path may pin a filter to the wrong event.
-        if paths
-            .get(1)
-            .is_some_and(|other| other.steps_len() == path.steps_len())
-        {
-            return None;
-        }
-        let clock = sdm_plan::clock(self.planner.graph(), path, self.window_on).ok()?;
-        if clock.counted == table {
-            return None;
-        }
-        self.planner.inherit_clock_path(path, &clock.counted);
-        Some(clock.counted)
-    }
-
-    fn up_path(&self, start: &str, goal: &str) -> Vec<String> {
-        self.planner.up_path(start, goal)
+    fn candidates(&self, home: &str, table: &str) -> Vec<Vec<parser::ast::JoinHop>> {
+        self.planner
+            .candidates(home, table)
+            .iter()
+            .map(|hops| hops.iter().map(parser_hop).collect())
+            .collect()
     }
 
     fn most_links(&self) -> usize {
         sdm_plan::MOST_LINKS
     }
+}
 
-    fn reference(&self, home: &str, table: &str) -> parser::Reached {
-        match self.planner.reference(home, table) {
-            None => parser::Reached::Missing,
-            Some(reference) => match reference.uses {
-                Use::Read => parser::Reached::Read,
-                Use::Exists => parser::Reached::Exists,
-            },
-        }
+/// A key as the validator writes it, in the validated-query format.
+fn hop_key(key: &parser::ast::HopKey) -> HopKey {
+    HopKey {
+        table: key.table.clone(),
+        columns: key.columns.clone(),
     }
+}
 
-    fn turn(&self, home: &str, table: &str) -> Option<String> {
-        self.planner
-            .reference(home, table)
-            .and_then(|r| r.path.turn().map(str::to_owned))
+/// A hop as the validator writes it, in the validated-query format.
+fn join_hop(hop: &parser::ast::JoinHop) -> JoinHop {
+    JoinHop {
+        start: hop_key(&hop.start),
+        end: hop_key(&hop.end),
     }
+}
+
+/// A hop of the validated-query format, as the validator holds it.
+fn parser_hop(hop: &JoinHop) -> parser::ast::JoinHop {
+    let side = |key: &HopKey| parser::ast::HopKey {
+        table: key.table.clone(),
+        columns: key.columns.clone(),
+    };
+    parser::ast::JoinHop {
+        start: side(&hop.start),
+        end: side(&hop.end),
+    }
+}
+
+/// The entity's node: its key, in declared order, under its filter where
+/// the query filters it.
+fn entity_node(query: &parser::ParsedQuery) -> Result<PqlNode, CoreError> {
+    let mut entity = node(&query.entity_ast)?;
+    let key = NodeKind::Key {
+        key: hop_key(&query.entity_key),
+    };
+    match &mut entity.kind {
+        NodeKind::Filter { target, .. } => target.kind = key,
+        kind => *kind = key,
+    }
+    Ok(entity)
 }
 
 fn column_ref(name: &parser::schema::ColumnKey) -> ColumnRef {
@@ -1642,6 +2176,55 @@ fn window(range: &parser::dor::DateOffsetRange) -> Result<Window, CoreError> {
             t::TimeUnit::Months => TimeUnit::Months,
         },
     })
+}
+
+/// The window `target`'s own aggregations span together, merged as
+/// validation merges a node's windows ([`parser::dor::DateOffsetRange::merge_ranges`]),
+/// leaving out the windows nested in their filters; none where it
+/// aggregates nothing. Validation's merged `range` on the target holds the
+/// nested windows too.
+pub(crate) fn own_window(target: &PqlNode) -> Result<Option<Window>, CoreError> {
+    fn own<'a>(node: &'a PqlNode, into: &mut Vec<&'a Window>) {
+        match &node.kind {
+            NodeKind::Aggregation { window, .. } => into.extend(window),
+            _ => {
+                for child in children(node) {
+                    own(child, into);
+                }
+            }
+        }
+    }
+    let mut windows = Vec::new();
+    own(target, &mut windows);
+    let mut merged: Option<parser::dor::DorRef> = None;
+    for window in windows {
+        let range = parser::dor::DateOffsetRange::from_i64(
+            window.start.map(i64::from),
+            i64::from(window.end),
+            language_unit(window.unit),
+        )
+        .map_err(|_| internal("an aggregation's window does not read back"))?;
+        merged = Some(match merged {
+            None => range,
+            Some(before) => parser::dor::DateOffsetRange::merge_ranges(&before, &range)
+                .map_err(|_| internal("a target's windows do not merge"))?,
+        });
+    }
+    merged
+        .map(|range| self::window(&range.borrow()))
+        .transpose()
+}
+
+/// `unit` as the language holds it.
+fn language_unit(unit: TimeUnit) -> t::TimeUnit {
+    match unit {
+        TimeUnit::Seconds => t::TimeUnit::Seconds,
+        TimeUnit::Minutes => t::TimeUnit::Minutes,
+        TimeUnit::Hours => t::TimeUnit::Hours,
+        TimeUnit::Days => t::TimeUnit::Days,
+        TimeUnit::Weeks => t::TimeUnit::Weeks,
+        TimeUnit::Months => t::TimeUnit::Months,
+    }
 }
 
 fn condition_op(op: t::Op) -> ConditionOp {
@@ -1749,6 +2332,8 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
             aggr,
             aggr_time_range,
             time_col,
+            dated,
+            ..
         } => NodeKind::Aggregation {
             aggregation: aggregation(*aggr),
             target: boxed(target)?,
@@ -1757,15 +2342,24 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
                 .map(|r| window(&r.borrow()))
                 .transpose()?,
             time_column: time_col.as_ref().map(column_ref),
+            dated: match dated {
+                ast::Dated::Own => Dated::Own,
+                ast::Dated::Row(hops) => Dated::Row(hops.iter().map(join_hop).collect()),
+                ast::Dated::Route(hop, hops) => {
+                    Dated::Route(*hop, hops.iter().map(join_hop).collect())
+                }
+            },
         },
         Kind::Join {
             rhs_target,
             lhs_key,
             rhs_key,
+            hops,
         } => NodeKind::Join {
             target: boxed(rhs_target)?,
-            lhs_key: column_ref(lhs_key),
-            rhs_key: column_ref(rhs_key),
+            lhs_key: hop_key(lhs_key),
+            rhs_key: hop_key(rhs_key),
+            hops: hops.iter().map(join_hop).collect(),
         },
     };
     Ok(PqlNode {
@@ -1790,7 +2384,7 @@ fn node(n: &NodeRef) -> Result<PqlNode, CoreError> {
 /// array's elements are not children.
 fn children(node: &PqlNode) -> Vec<&PqlNode> {
     match &node.kind {
-        NodeKind::Column { .. } | NodeKind::Constant { .. } => Vec::new(),
+        NodeKind::Column { .. } | NodeKind::Key { .. } | NodeKind::Constant { .. } => Vec::new(),
         NodeKind::Condition { target, value, .. } => vec![target, value],
         NodeKind::Logical { left, right, .. } => {
             std::iter::once(&**left).chain(right.as_deref()).collect()
@@ -1853,6 +2447,9 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
             NodeKind::Column { column } => {
                 tables.insert(column.table.clone());
             }
+            NodeKind::Key { key } => {
+                tables.insert(key.table.clone());
+            }
             NodeKind::Join { .. } => follows_foreign_key = true,
             _ => {}
         });
@@ -1860,9 +2457,18 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
     let references = plan.map_or(&[][..], |p| &p.references[..]);
     // A column of another table is read through its links.
     follows_foreign_key |= !references.is_empty();
-    // The tables a path passes through are read too.
+    // The tables a path passes through are read too, a group's parts' too.
     let paths = plan.map_or(&[][..], |p| &p.paths[..]);
-    for path in paths.iter().chain(references.iter().map(|r| &r.path)) {
+    let parts = plan
+        .into_iter()
+        .flat_map(|p| &p.tables)
+        .filter_map(|t| t.group.as_ref())
+        .flat_map(|g| &g.paths);
+    for path in paths
+        .iter()
+        .chain(references.iter().map(|r| &r.path))
+        .chain(parts)
+    {
         for link in path.links() {
             tables.insert(link.child.clone());
             tables.insert(link.parent.clone());
@@ -1874,11 +2480,16 @@ pub fn features(query: &CheckedQuery, plan: Option<&Plan>, schema: &SchemaGraph)
     };
     // A table of a column's values stands for the table holding the column.
     let entity_table = match &entity_column.kind {
-        NodeKind::Column { column } => query
+        NodeKind::Key {
+            key: HopKey { table, .. },
+        }
+        | NodeKind::Column {
+            column: ColumnRef { table, .. },
+        } => query
             .value_entity
             .as_ref()
-            .filter(|v| v.table == column.table)
-            .map_or_else(|| column.table.clone(), |v| v.entity.table.clone()),
+            .filter(|v| &v.table == table)
+            .map_or_else(|| table.clone(), |v| v.entity.table.clone()),
         _ => String::new(),
     };
     let target = through_join(&query.target);
@@ -2309,7 +2920,8 @@ mod tests {
                 1,
             ),
         ] {
-            let (outcome, warnings) = validate_warned(query, &schema, &profile, facts, &NewYork);
+            let (outcome, warnings) =
+                validate_warned(query, &schema, &profile, facts, &NewYork, false);
             let err = outcome.expect_err(query);
             assert_eq!(err.code, ErrorCode::InvalidRequest, "{query}");
             match rule {

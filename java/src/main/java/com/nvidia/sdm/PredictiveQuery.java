@@ -37,19 +37,14 @@ import java.util.function.Function;
  */
 public final class PredictiveQuery {
   private final String text;
-  private final List<String> via;
 
-  private final String windowOn;
-
-  private PredictiveQuery(String text, List<String> via, String windowOn) {
+  private PredictiveQuery(String text) {
     this.text = text;
-    this.via = via;
-    this.windowOn = windowOn;
   }
 
   /**
-   * The query {@code text}, kept as given; nothing is resolved until it is materialized, as
-   * Python's constructor keeps it.
+   * The query {@code text}, kept as given; resolution happens in {@link #validate} or
+   * {@link #materialize}.
    *
    * @throws StructuredDataException {@code INVALID_REQUEST} when the text is null or blank
    */
@@ -58,7 +53,7 @@ public final class PredictiveQuery {
       throw new StructuredDataException(
           "query must be a non-empty string", "INVALID_REQUEST", Map.of(), null);
     }
-    return new PredictiveQuery(text, List.of(), null);
+    return new PredictiveQuery(text);
   }
 
   /**
@@ -71,68 +66,35 @@ public final class PredictiveQuery {
         .allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85);
   }
 
+  /**
+   * Check relational PQL against the schema without reading rows or contacting an endpoint.
+   * Only the relational profile is checked. Query refusals return an invalid result.
+   * Technical failures throw. Materialization checks data, IDs and model options.
+   */
+  public QueryValidationResult validate(Schema schema) {
+    return com.nvidia.sdm.internal.QueryValidation.preview(text, schema.toHeld());
+  }
+
   /** The query's text, as given. */
   public String text() {
     return text;
   }
 
-  /**
-   * This query with {@code links}, the link columns its paths must use, each {@code
-   * "table.column"}, where two tables are joined by more than one path, as Python's {@code via}
-   * is. Parallel relationships require a choice here or a link named in {@code FOR EACH}.
-   * Rankings also require a choice between competing event paths. Other equally preferred
-   * routes use the path most rows follow and warn with the {@code via} for each alternative
-   * ({@code docs/development/designs/path-choice.md}).
-   *
-   * @throws StructuredDataException {@code INVALID_REQUEST} when a link column is null or blank
-   */
-  public PredictiveQuery via(List<String> links) {
-    if (links == null || links.stream().anyMatch(l -> l == null || blank(l))) {
-      throw new StructuredDataException(
-          "via must be a list of link columns, such as [\"orders.store_id\"]",
-          "INVALID_REQUEST", Map.of(), null);
-    }
-    return new PredictiveQuery(text, List.copyOf(links), windowOn);
-  }
-
-  /** The link columns this query's paths must use; empty where none are given. */
-  public List<String> via() {
-    return via;
-  }
-
-  /** The query as the shared contract reads it: text alone, or text with route and window-clock choices. */
+  /** The query as the shared contract reads it: its text; {@code ON} in it names a window's date. */
   Object question() {
-    if (via.isEmpty() && windowOn == null) return text;
-    Map<String, Object> asked = new LinkedHashMap<>();
-    asked.put("text", text);
-    if (!via.isEmpty()) asked.put("via", via);
-    if (windowOn != null) asked.put("window_on", windowOn);
-    return asked;
+    return text;
   }
 
   /**
-   * This query with its target's windows counting by the time of {@code table}, where several
-   * tables on the query's path have a time, as Python's {@code window_on} does. Where exactly one
-   * does, it is used and this need not be given ({@code docs/development/designs/window-clock.md}).
+   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call: at most the
+   * options' {@code size} rows, drawn from at most {@code size * maxIterations} candidate
+   * examples. Each label covers the query's window after its anchor. An entity with no label there
+   * is absent, as for an average over a window that holds no row.
    *
-   * @throws StructuredDataException {@code INVALID_REQUEST} when the name is null or blank
-   */
-  public PredictiveQuery windowOn(String table) {
-    if (table == null || blank(table)) {
-      throw new StructuredDataException(
-          "window_on must be a table name", "INVALID_REQUEST", Map.of(), null);
-    }
-    return new PredictiveQuery(text, via, table);
-  }
-
-  /** The table named by {@link #windowOn(String)}, or null. */
-  public String windowOn() {
-    return windowOn;
-  }
-
-  /**
-   * Compute historical ENTITY, ANCHOR_TIMESTAMP and TARGET without a model call.
-   * The caller closes the returned owned Arrow table. Link targets are identifier lists;
+   * <p>For past totals, call it once per past period, with {@code anchorTime} at the period's start
+   * and {@code size} at least the number of entities.
+   *
+   * <p>The caller closes the returned owned Arrow table. Link targets are identifier lists;
    * forecasts produce successive scalar-target rows for one selected entity.
    * Decimal categories use strings when observed values would collide numerically;
    * an empty output cannot observe such collisions.
@@ -152,6 +114,29 @@ public final class PredictiveQuery {
         new Host.Call(chosen.provider(), null, chosen.held()))) {
       return labelTable(finished);
     }
+  }
+
+  /**
+   * Score a model on rows of this query's past whose answer is known, as Python's {@code
+   * accuracy_report}: hold back the options' {@code heldBack} such rows, a random sample drawn with
+   * their seed, hide their answers from the model as any prediction does, predict them with {@code
+   * client}, and compare. A yes/no or class prediction scores the share predicted right; a number,
+   * the mean absolute error.
+   *
+   * <p>Pass {@code data_coverage} in the materialize options to score the latest fully recorded
+   * period. An explicit anchor time must have a complete window. Where coverage is unknown, the
+   * report warns that answers may be incomplete and uses observed dates for the default.
+   * The report calls the model once per 10,000 held-back rows.
+   *
+   * @throws StructuredDataException {@code UNSUPPORTED_REQUEST} for a forecast or a ranking; {@code
+   *     INVALID_REQUEST} where no complete scoring window fits, no row has a known answer, or
+   *     holding back the rows leaves none for the model to learn from
+   */
+  public AccuracyReport accuracyReport(SdmClient client, Schema schema, AccuracyOptions options) {
+    Objects.requireNonNull(client, "client");
+    Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(options, "options");
+    return new HeldBack(this, client, schema, options).report();
   }
 
   static org.apache.arrow.vector.table.Table labelTable(Host.Finished finished) {
@@ -276,7 +261,6 @@ public final class PredictiveQuery {
           new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
-          .withQueryOptions(this)
           .withContextReport(ContextReport.reported(finished.result().get("context")));
     }
   }
@@ -437,7 +421,6 @@ public final class PredictiveQuery {
 
   @Override
   public String toString() {
-    return "PredictiveQuery(" + text + (via.isEmpty() ? "" : ", via=" + via)
-        + (windowOn == null ? "" : ", windowOn=" + windowOn) + ")";
+    return "PredictiveQuery(" + text + ")";
   }
 }

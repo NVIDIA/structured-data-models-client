@@ -99,6 +99,10 @@ public final class Capabilities {
   private final boolean rereadTablesEveryRun;
   private final Optional<SemanticModel> semanticModel;
   private final boolean groupedRelations;
+  private final boolean groupMemberships;
+  private final boolean groupMemberReads;
+  private final boolean groupMemberPaths;
+  private final boolean groupedParts;
   private final boolean derivedTimes;
   private final boolean joinPaths;
   private final boolean derivedRelations;
@@ -130,6 +134,10 @@ public final class Capabilities {
     rereadTablesEveryRun = b.rereadTablesEveryRun;
     semanticModel = b.semanticModel;
     groupedRelations = b.groupedRelations;
+    groupMemberships = b.groupMemberships;
+    groupMemberReads = b.groupMemberReads;
+    groupMemberPaths = b.groupMemberPaths;
+    groupedParts = b.groupedParts;
     derivedTimes = b.derivedTimes;
     joinPaths = b.joinPaths;
     derivedRelations = b.derivedRelations;
@@ -169,6 +177,10 @@ public final class Capabilities {
     b.rereadTablesEveryRun = rereadTablesEveryRun;
     b.semanticModel = semanticModel;
     b.groupedRelations = groupedRelations;
+    b.groupMemberships = groupMemberships;
+    b.groupMemberReads = groupMemberReads;
+    b.groupMemberPaths = groupMemberPaths;
+    b.groupedParts = groupedParts;
     b.derivedTimes = derivedTimes;
     b.joinPaths = joinPaths;
     b.derivedRelations = derivedRelations;
@@ -253,6 +265,14 @@ public final class Capabilities {
   }
 
   public boolean groupedRelations() { return groupedRelations; }
+
+  public boolean groupMemberships() { return groupMemberships; }
+
+  public boolean groupMemberReads() { return groupMemberReads; }
+
+  public boolean groupMemberPaths() { return groupMemberPaths; }
+
+  public boolean groupedParts() { return groupedParts; }
 
   public boolean derivedTimes() { return derivedTimes; }
 
@@ -343,6 +363,10 @@ public final class Capabilities {
     private boolean rereadTablesEveryRun;
     private Optional<SemanticModel> semanticModel = Optional.empty();
     private boolean groupedRelations;
+    private boolean groupMemberships;
+    private boolean groupMemberReads;
+    private boolean groupMemberPaths;
+    private boolean groupedParts;
     private boolean derivedTimes;
     private boolean joinPaths;
     private boolean derivedRelations;
@@ -500,6 +524,29 @@ public final class Capabilities {
     /** Whether the source reads a derived {@link DataRequest.Relation}. */
     /** Whether the source reads grouped and masked relations with exact filters and cutoffs. Aggregate answers cannot be repaired locally. */
     public Builder groupedRelations(boolean value) { groupedRelations = value; return this; }
+
+    /** Whether the source reads the core's membership relations of a group across tables exactly. Aggregate answers cannot be repaired locally. */
+    public Builder groupMemberships(boolean value) { groupMemberships = value; return this; }
+
+    /**
+     * Whether the source answers every read of a membership relation as of a table: a grouping of it,
+     * and its rows by seeds, windows and limits. With {@link #groupMemberships}, {@link
+     * #groupedRelations} and, for a group of several parts, {@link #groupedParts}, the core never
+     * holds the group's rows; without it, the source is sent only the one {@code scan} {@link
+     * #groupMemberships} declares. Aggregate answers cannot be repaired locally.
+     */
+    public Builder groupMemberReads(boolean value) { groupMemberReads = value; return this; }
+
+    /**
+     * Whether the source reads membership relations whose key or link steps name several columns,
+     * matched in order ({@link DataRequest.Membership#keyColumns}, {@link DataRequest.MembershipStep}):
+     * one answer column per key column, no row where any key column is empty. Without it, the core
+     * builds such tables from its own reads. Aggregate answers cannot be repaired locally.
+     */
+    public Builder groupMemberPaths(boolean value) { groupMemberPaths = value; return this; }
+
+    /** Whether the source reads grouped relations of several columns ({@link DataRequest.Grouped#parts}) exactly. Aggregate answers cannot be repaired locally. */
+    public Builder groupedParts(boolean value) { groupedParts = value; return this; }
 
     /** Whether the source computes derived clocks through every link, preserving missing values. Aggregate answers cannot be repaired locally. */
     public Builder derivedTimes(boolean value) { derivedTimes = value; return this; }

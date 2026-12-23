@@ -5,14 +5,15 @@
 """A table that links to another table more than once.
 
 Each order names the address it is billed to and the one it ships to, both
-pointing at `addresses`. `FOR EACH orders.ship_to_address_id` names one of
-those links as the entity: the entity table is `addresses`, and the labels
-count only the orders that reach an address through ship-to. Both links stay
-in the graph the model sees. A self-link reads the same way:
-`FOR EACH employees.manager_id` is the managers, reached through that link.
+pointing at `addresses`. `COUNT(orders.ship_to_address_id -> orders.*, ...)
+FOR EACH addresses.address_id` writes one of those links: the labels count
+only the orders that reach an address through ship-to. Both links stay in the
+graph the model sees. A self-link reads the same way: a path through
+`employees.manager_id` counts the events of each employee's reports.
 
-`FOR EACH addresses.address_id`, which leaves the link open, requires an
-explicit choice with `via` or `FOR EACH orders.<link column>`.
+With no path written, two links into the entity's key are refused. So is a
+static target on a table two links reach, which a path written before its
+column reads along one of them.
 
 Each label is checked against a direct computation in pandas, at every anchor
 the context holds. The same fixture as `AmbiguousLinksTest.java`.
@@ -24,7 +25,6 @@ import warnings
 
 import pandas as pd
 import pytest
-from generated_sources import own_clock
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
@@ -105,23 +105,16 @@ def schema(relationships: list[Relationship], **tables: pd.DataFrame) -> Schema:
         )
 
 
-def route_warnings(caught: list[str]) -> list[str]:
-    return [text for text in caught if text.startswith('[ROUTE_CHOSEN]')]
-
-
 def materialize(query: str, described: Schema, indices: list[int]):
-    """The request, and the route warnings materializing it gave."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        request = PredictiveQuery(
-            query, described, **own_clock(query, described)
-        ).materialize(
+    """The request for `indices`, its context anchored at `ANCHOR`."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        return PredictiveQuery(query, described).materialize(
             indices=indices,
             model=KumoRelational(),
             anchor_time=_days(90),
             context_anchor_time=ANCHOR,
         )
-    return request, route_warnings([str(w.message) for w in caught])
 
 
 def labels_of(request) -> pd.DataFrame:
@@ -139,13 +132,12 @@ def labels_of(request) -> pd.DataFrame:
     )
 
 
-def labels_and_warnings(
+def labels_for(
     query: str, relationships: list[Relationship], **tables: pd.DataFrame
-) -> tuple[pd.DataFrame, list[str]]:
-    request, caught = materialize(
-        query, schema(relationships, **tables), [ADDRESS_IDS[0]]
+) -> pd.DataFrame:
+    return labels_of(
+        materialize(query, schema(relationships, **tables), [ADDRESS_IDS[0]])
     )
-    return labels_of(request), caught
 
 
 def expected(
@@ -179,28 +171,37 @@ def count_for_each(entity: str) -> str:
     return f'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH {entity}'
 
 
-# --- naming the link as the entity -----------------------------------------
+def count_through(column: str) -> str:
+    """Each address's orders, along the link `orders.<column>` alone."""
+    return (
+        f'PREDICT COUNT(orders.{column} -> orders.*, 0, 30, days) '
+        'FOR EACH addresses.address_id'
+    )
+
+
+# --- writing the link the query follows --------------------------------------
 
 
 @pytest.mark.parametrize('column', [SHIP_TO, BILL_TO])
-def test_naming_a_link_counts_the_rows_that_reach_through_it(column):
-    labels, caught = labels_and_warnings(
-        count_for_each(f'orders.{column}'), TWO_LINKS
-    )
+def test_a_written_link_counts_the_rows_that_reach_through_it(column):
+    """The written link counts the orders that reach each address through
+    it alone.
+
+    Assumptions:
+    - Two links join orders to addresses; address 105 is named by none.
+    """
+    labels = labels_for(count_through(column), TWO_LINKS)
     assert_every_address_at_the_anchor(labels)
     want = expected(labels, column)
     assert labels.label.tolist() == want
     assert any(want), 'nothing was reached'
     # The address no order names is there, and reaches nothing.
     assert set(labels[labels.entity == ADDRESS_IDS[-1]].label) == {0.0}
-    # The link was named, so there was no choice to warn about.
-    assert caught == []
 
 
 def test_the_two_links_give_different_labels_where_the_data_differ():
-    query = count_for_each('orders.{}')
-    ship, _ = labels_and_warnings(query.format(SHIP_TO), TWO_LINKS)
-    bill, _ = labels_and_warnings(query.format(BILL_TO), TWO_LINKS)
+    ship = labels_for(count_through(SHIP_TO), TWO_LINKS)
+    bill = labels_for(count_through(BILL_TO), TWO_LINKS)
     assert expected(ship, SHIP_TO) != expected(ship, BILL_TO), (
         'the fixture no longer tells the two links apart'
     )
@@ -211,11 +212,15 @@ def test_the_two_links_give_different_labels_where_the_data_differ():
 
 
 @pytest.mark.parametrize('column', [SHIP_TO, BILL_TO])
-def test_naming_a_link_predicts_for_the_table_it_points_at(column):
+def test_a_written_link_predicts_for_the_table_it_points_at(column):
     """The entity table is addresses: the task names it, the predicted rows
-    are the address keys asked for, and both links stay in the graph."""
-    request, _ = materialize(
-        count_for_each(f'orders.{column}'),
+    are the address keys asked for, and both links stay in the graph.
+
+    Assumptions:
+    - The query writes one of the two links from orders to addresses.
+    """
+    request = materialize(
+        count_through(column),
         schema(TWO_LINKS),
         [ADDRESS_IDS[3], ADDRESS_IDS[1]],
     )
@@ -235,17 +240,30 @@ def test_naming_a_link_predicts_for_the_table_it_points_at(column):
     assert ('orders', (SHIP_TO,)) in kept, kept
 
 
-# --- leaving the link open requires a choice -------------------------------
+# --- leaving the link open is refused ----------------------------------------
+
+
+def refused(relationships: list[Relationship]) -> StructuredDataError:
+    """The refusal of the count with no path written."""
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(
+            count_for_each('addresses.address_id'), schema(relationships)
+        ).labels(10, anchor_time=ANCHOR)
+    return caught.value
 
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
 def test_leaving_the_link_open_requires_a_choice_despite_different_reach(order):
+    """With no path written, two links into the address key are refused,
+    and the refusal names both, in either order of declaration.
+
+    Assumptions:
+    - The links reach different addresses from the same orders.
+    """
     relationships = TWO_LINKS if order == 'as written' else TWO_LINKS[::-1]
-    with pytest.raises(StructuredDataError, match='via') as caught:
-        labels_and_warnings(
-            count_for_each('addresses.address_id'), relationships
-        )
-    assert BILL_TO in str(caught.value) and SHIP_TO in str(caught.value)
+    error = refused(relationships)
+    assert error.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
+    assert BILL_TO in str(error) and SHIP_TO in str(error)
 
 
 # --- four links to one table -------------------------------------------------
@@ -253,31 +271,35 @@ def test_leaving_the_link_open_requires_a_choice_despite_different_reach(order):
 
 @pytest.mark.parametrize('order', ['as written', 'reversed'])
 def test_four_links_require_a_choice_and_list_all_four(order):
+    """With no path written, four links into the address key are refused,
+    and the refusal lists all four.
+
+    Assumptions:
+    - All four columns of orders point at `addresses.address_id`.
+    """
     relationships = links(*FOUR)
     if order == 'reversed':
         relationships = relationships[::-1]
-    with pytest.raises(StructuredDataError, match='via') as caught:
-        labels_and_warnings(
-            count_for_each('addresses.address_id'), relationships
-        )
-    assert all(column in str(caught.value) for column in FOUR)
+    error = refused(relationships)
+    assert error.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
+    assert all(column in str(error) for column in FOUR)
 
 
 @pytest.mark.parametrize('column', FOUR)
-def test_each_of_four_links_can_be_named(column):
-    labels, caught = labels_and_warnings(
-        count_for_each(f'orders.{column}'), links(*FOUR)
-    )
+def test_each_of_four_links_can_be_written(column):
+    """Each of four links, written in the path, counts along itself.
+
+    Assumptions:
+    - All four columns of orders point at `addresses.address_id`.
+    """
+    labels = labels_for(count_through(column), links(*FOUR))
     assert_every_address_at_the_anchor(labels)
     assert labels.label.tolist() == expected(labels, column)
-    assert caught == []
 
 
 def test_the_four_links_give_four_different_answers():
     """Or the test above could not tell one link from another."""
-    labels, _ = labels_and_warnings(
-        count_for_each(f'orders.{BILL_TO}'), links(*FOUR)
-    )
+    labels = labels_for(count_through(BILL_TO), links(*FOUR))
     answers = [tuple(expected(labels, column)) for column in FOUR]
     assert len(set(answers)) == len(FOUR)
 
@@ -300,17 +322,23 @@ def agreeing_orders() -> pd.DataFrame:
 
 
 @pytest.mark.parametrize(
-    ('entity', 'want'),
+    ('column', 'want'),
     [
-        (f'orders.{BILL_TO}', {100: 2.0, 101: 0.0}),
-        (f'orders.{SHIP_TO}', {100: 1.0, 101: 1.0}),
+        (BILL_TO, {100: 2.0, 101: 0.0}),
+        (SHIP_TO, {100: 1.0, 101: 1.0}),
     ],
     ids=['bill-to', 'ship-to'],
 )
-def test_an_order_whose_links_agree_counts_once(entity, want):
+def test_an_order_whose_links_agree_counts_once(column, want):
+    """An order billed and shipped to one address counts once along the
+    written link.
+
+    Assumptions:
+    - Order 0 names address 100 by both links.
+    """
     frame = addresses().iloc[:2]
-    labels, _ = labels_and_warnings(
-        count_for_each(entity),
+    labels = labels_for(
+        count_through(column),
         TWO_LINKS,
         addresses=frame,
         orders=agreeing_orders(),
@@ -350,7 +378,9 @@ SELF_LINKS = [
 ]
 
 
-def employee_labels(entity: str) -> tuple[pd.DataFrame, list[str]]:
+def employee_labels(path: str) -> pd.DataFrame:
+    """Each employee's count of events, along `path` (written before
+    `events.*`; empty for the employee's own events)."""
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         described = Schema.from_data(
@@ -359,18 +389,27 @@ def employee_labels(entity: str) -> tuple[pd.DataFrame, list[str]]:
             primary_keys={'employees': 'employee_id', 'events': 'event_id'},
             time_columns={'events': 'at'},
         )
-    request, caught = materialize(
-        f'PREDICT COUNT(events.*, 0, 30, days) FOR EACH {entity}',
-        described,
-        [0],
+    return labels_of(
+        materialize(
+            f'PREDICT COUNT({path}events.*, 0, 30, days) '
+            'FOR EACH employees.employee_id',
+            described,
+            [0],
+        )
     )
-    return labels_of(request), caught
 
 
-def test_a_self_link_named_as_the_entity_counts_per_manager():
-    """`FOR EACH employees.manager_id` is the managers: each counts the
-    events of the employees who report to them."""
-    labels, _ = employee_labels('employees.manager_id')
+def test_a_path_through_a_self_link_counts_per_manager():
+    """A path through `employees.manager_id` counts, for each employee, the
+    events of the employees who report to them.
+
+    Assumptions:
+    - Employee 0 has no manager; 1-3 report to 0, 4-7 to 1, 8-11 to 2.
+    """
+    labels = employee_labels(
+        'employees.manager_id -> employees.employee_id -> '
+        'events.employee_id -> '
+    )
     at_anchor = labels[labels.anchor == ANCHOR]
     assert sorted(at_anchor.entity) == list(range(EMPLOYEES)), labels
     manager = employees().set_index('employee_id')['manager_id']
@@ -379,30 +418,14 @@ def test_a_self_link_named_as_the_entity_counts_per_manager():
     assert labels.label.tolist() == want
     assert any(want), 'nothing was reached'
     # Not the employee's own events, which is a different answer.
-    own, _ = employee_labels('employees.employee_id')
+    own = employee_labels('')
     assert own.label.tolist() == expected(
         own, 'employee_id', events(), time='at'
     )
     assert want != expected(labels, 'employee_id', events(), time='at')
 
 
-# --- a condition on the linking table, and a route up to it ---------------
-
-
-def test_a_condition_on_the_linking_table_chooses_the_rows_that_count():
-    """`WHERE orders.region = 1` chooses which orders reach an address
-    through ship-to, not which addresses are predicted."""
-    statuses = orders().assign(region=[i % 3 // 2 for i in range(ORDERS)])
-    labels, caught = labels_and_warnings(
-        count_for_each(f'orders.{SHIP_TO} WHERE orders.region = 1'),
-        TWO_LINKS,
-        orders=statuses,
-    )
-    assert_every_address_at_the_anchor(labels)
-    want = expected(labels, SHIP_TO, statuses[statuses.region == 1])
-    assert labels.label.tolist() == want
-    assert want != expected(labels, SHIP_TO), 'the condition chose nothing'
-    assert caught == []
+# --- a table further along the written link --------------------------------
 
 
 def details() -> pd.DataFrame:
@@ -417,9 +440,14 @@ def details() -> pd.DataFrame:
     )
 
 
-def test_a_table_further_away_follows_a_route_up_to_the_named_link():
+def test_a_table_further_away_is_counted_through_the_written_link():
     """Details reach orders, then ship-to: each address counts the lines
-    of the orders shipped to it."""
+    of the orders shipped to it.
+
+    Assumptions:
+    - Details are timed by their order; lines of the unshipped order are
+      left out of the fixture.
+    """
     # Keep this route-selection fixture's required target links complete.
     # The original oracle below already excludes the unshipped order's lines.
     shipped = orders().loc[orders()[SHIP_TO].notna(), 'order_id']
@@ -443,133 +471,30 @@ def test_a_table_further_away_follows_a_route_up_to_the_named_link():
             },
             time_columns={'orders': 'placed', 'details': 'at'},
         )
-    request, caught = materialize(
-        f'PREDICT COUNT(details.*, 0, 30, days) FOR EACH orders.{SHIP_TO}',
-        described,
-        [ADDRESS_IDS[0]],
+    labels = labels_of(
+        materialize(
+            f'PREDICT COUNT(orders.{SHIP_TO} -> orders.order_id -> '
+            'details.order_id -> details.*, 0, 30, days) '
+            'FOR EACH addresses.address_id',
+            described,
+            [ADDRESS_IDS[0]],
+        )
     )
-    labels = labels_of(request)
     assert_every_address_at_the_anchor(labels)
     ship_to = orders().set_index('order_id')[SHIP_TO]
     rows = details().assign(address=lambda f: f.order_id.map(ship_to))
     assert labels.label.tolist() == expected(labels, 'address', rows, time='at')
-    assert caught == []
-
-
-def regional_orders() -> pd.DataFrame:
-    """The orders, a third of them in region 1."""
-    return orders().assign(region=[i % 3 // 2 for i in range(ORDERS)])
-
-
-IN_REGION = count_for_each(f'orders.{SHIP_TO} WHERE orders.region = 1')
-
-
-def test_a_database_applies_the_condition_on_the_linking_table_itself(
-    monkeypatch,
-):
-    """DuckDB reads the link column through the condition in SQL, as a
-    masked column, and gives the labels the frames give."""
-    duckdb = pytest.importorskip('duckdb')
-    import pyarrow as pa
-
-    from sdm_client import DuckDBSource
-    from sdm_client._rust import sql_kit
-
-    asked: list[str] = []
-    answer = sql_kit.KitRun._answer_wire
-
-    def recorded(self, wire, keys):
-        asked.append(repr(wire))
-        return answer(self, wire, keys)
-
-    monkeypatch.setattr(sql_kit.KitRun, '_answer_wire', recorded)
-    connection = duckdb.connect()
-    for name, frame in (
-        ('addresses', addresses()),
-        ('orders', regional_orders()),
-    ):
-        # Registered as Arrow: DuckDB cannot read pandas 3's strings in place.
-        connection.register(
-            'frame', pa.Table.from_pandas(frame, preserve_index=False)
-        )
-        connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
-        connection.unregister('frame')
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        database = Schema.from_source(
-            DuckDBSource(connection),
-            primary_keys={'addresses': 'address_id', 'orders': 'order_id'},
-            time_columns={'orders': 'placed'},
-            relationships=TWO_LINKS,
-            check_keys=False,
-        )
-    pushed, _ = materialize(IN_REGION, database, [ADDRESS_IDS[0]])
-    assert any("'mask'" in wire for wire in asked), asked
-    framed, _ = materialize(
-        IN_REGION, schema(TWO_LINKS, orders=regional_orders()), [ADDRESS_IDS[0]]
-    )
-    key = ['entity', 'anchor']
-    pushed_labels = labels_of(pushed).sort_values(key).reset_index(drop=True)
-    framed_labels = labels_of(framed).sort_values(key).reset_index(drop=True)
-    pd.testing.assert_frame_equal(pushed_labels, framed_labels)
-    rows = regional_orders()
-    want = expected(pushed_labels, SHIP_TO, rows[rows.region == 1])
-    assert pushed_labels.label.tolist() == want
-
-
-def zoned_addresses() -> pd.DataFrame:
-    """The addresses, the first in zone 1."""
-    return addresses().assign(zone=[1, 0, 0, 0, 0, 0])
-
-
-def test_a_condition_mixing_the_linking_table_and_the_entity_is_lifted():
-    """`orders.region = 1 OR addresses.zone = 1` is read at the address's
-    level: an address is predicted where it is in zone 1 or some order in
-    region 1 was shipped to it by the anchor, and every order shipped to a
-    kept address counts."""
-    rows = regional_orders()
-    query = count_for_each(
-        f'orders.{SHIP_TO} WHERE orders.region = 1 OR addresses.zone = 1'
-    )
-    described = schema(TWO_LINKS, orders=rows, addresses=zoned_addresses())
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        request = PredictiveQuery(
-            query, described, **own_clock(query, described)
-        ).materialize(
-            indices=[ADDRESS_IDS[0]],
-            model=KumoRelational(),
-            anchor_time=_days(90),
-            context_anchor_time=ANCHOR,
-        )
-    said = [str(w.message) for w in caught]
-    lifted = [text for text in said if text.startswith('[VALUE_ENTITY]')]
-    assert len(lifted) == 1, said
-    assert f'orders.{SHIP_TO}' in lifted[0], lifted
-    assert 'orders.region' in lifted[0], lifted
-    labels = labels_of(request)
-    zone = zoned_addresses().set_index('address_id')['zone']
-
-    def kept(entity: int, anchor: pd.Timestamp) -> bool:
-        reached = rows[
-            (rows.region == 1)
-            & (rows[SHIP_TO] == entity)
-            & (rows.placed <= anchor)
-        ]
-        return zone[entity] == 1 or len(reached) > 0
-
-    assert all(
-        kept(e, a) for e, a in zip(labels.entity, labels.anchor, strict=True)
-    ), labels
-    at_anchor = labels[labels.anchor == ANCHOR]
-    assert sorted(at_anchor.entity) == [
-        e for e in ADDRESS_IDS if kept(e, ANCHOR)
-    ]
-    assert len(at_anchor) < len(ADDRESS_IDS), 'the condition kept every address'
-    assert labels.label.tolist() == expected(labels, SHIP_TO)
 
 
 def test_a_static_target_reached_by_two_links_requires_and_uses_the_choice():
+    """A column of `users` read for each order, across two links from
+    orders to users, is refused with no path written; each written path
+    reads the age of the user its link names.
+
+    Assumptions:
+    - `orders.buyer` and `orders.seller` both point at `users.user_id`.
+    - Order 1 is asked about; orders 2 and 3 are the context.
+    """
     users = pd.DataFrame({'user_id': [1, 2, 3], 'age': [5.0, 6.0, 7.0]})
     orders = pd.DataFrame(
         {'oid': [1, 2, 3], 'buyer': [1, 2, 3], 'seller': [2, 3, 1]}
@@ -585,18 +510,20 @@ def test_a_static_target_reached_by_two_links_requires_and_uses_the_choice():
             ],
         )
     query = 'PREDICT users.age FOR EACH orders.oid'
-    with pytest.raises(StructuredDataError, match='via') as caught:
-        PredictiveQuery(query, schema).materialize(
-            indices=[1], model=KumoRelational()
-        )
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(query, schema).labels(10)
+    assert caught.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
     assert 'buyer' in str(caught.value) and 'seller' in str(caught.value)
     for column, expected_ages in [
         ('buyer', {2: 6.0, 3: 7.0}),
         ('seller', {2: 7.0, 3: 5.0}),
     ]:
-        request = PredictiveQuery(
-            query, schema, via=[f'orders.{column}']
-        ).materialize(indices=[1], model=KumoRelational())
+        written = query.replace(
+            'users.age', f'orders.{column} -> users.user_id -> users.age'
+        )
+        request = PredictiveQuery(written, schema).materialize(
+            indices=[1], model=KumoRelational()
+        )
         table = request.payloads[0]['context']['instance_table']
         rows = pd.DataFrame(table['rows'], columns=table['columns'])
         assert (

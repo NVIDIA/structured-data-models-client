@@ -4,6 +4,7 @@
 
 """Lookup failures and whole-table preparation facts on public requests."""
 
+import warnings
 from datetime import date
 from decimal import Decimal
 
@@ -93,7 +94,7 @@ def test_missing_scoring_ids_keep_the_original_identity(source, kind, tmp_path):
         parts = ['2030-03-02']
     elif kind == 'tuple':
         data['Store'] = [f'S-{i}' for i in range(20)]
-        field = ['Store', 'CustomerKey']
+        field = ('Store', 'CustomerKey')
         missing = ('other-store', 9007199254740993)
         parts = list(map(str, missing))
     elif kind == 'decimal':
@@ -212,6 +213,60 @@ def test_frame_counts_when_most_or_all_dates_are_unusable(missing_count):
         ) == (20, 8, 12)
 
 
+@pytest.mark.parametrize(
+    'day, unread', [(None, 0), ('9999-01-01', 1)], ids=['none', 'far']
+)
+@pytest.mark.parametrize('source', ['duckdb', 'sqlite', 'custom', 'partial'])
+def test_a_source_refuses_customers_with_no_usable_date_as_frames_do(
+    source, day, unread, tmp_path
+):
+    """Customers none of whom has a usable date are refused on a source as
+    on frames: no valid row in their table, in the same words and with the
+    same counts. Dates too far to hold are said once to be left out.
+
+    Assumptions:
+    - `CreatedAt` is the customers' time column. Each of the 20 rows holds
+      no date, or 9999-01-01, past the years 1677 to 2262 the engine holds.
+    - Counted by hand: 20 rows read, none kept, 20 with no usable time.
+    """
+    data = customers()
+    data['CreatedAt'] = pd.Series([day] * 20, dtype='datetime64[us]')
+    options = dict(
+        primary_keys={'Customers': 'CustomerKey'},
+        time_columns={'Customers': 'CreatedAt'},
+        relationships=[],
+    )
+    refused = {}
+    for route in ('frames', source):
+        with described(route, {'Customers': data}, options, tmp_path) as schema:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                with pytest.raises(StructuredDataError) as raised:
+                    score(PredictiveQuery(QUERY, schema), [20])
+        details = raised.value.details
+        refused[route] = (
+            str(raised.value),
+            [
+                details[k]
+                for k in ('input_rows', 'output_rows', 'null_time_rows')
+            ],
+            [
+                str(w.message)
+                for w in caught
+                if str(w.message).startswith('[TIME_VALUES_UNREAD]')
+            ],
+        )
+
+    words, counts, said = refused[source]
+    assert refused[source] == refused['frames']
+    assert words.startswith(
+        "[INVALID_REQUEST] Found no valid rows in table 'Customers'"
+    ), words
+    assert counts == [20, 0, 20]
+    assert len(said) == unread, said
+    assert all('Customers.CreatedAt' in t and '20 row(s)' in t for t in said)
+
+
 @pytest.mark.parametrize('source', ['duckdb', 'partial'])
 def test_static_source_lookup_can_retain_rows_with_null_dates(source, tmp_path):
     data = customers()
@@ -227,30 +282,6 @@ def test_static_source_lookup_can_retain_rows_with_null_dates(source, tmp_path):
             request.payloads[0]['predict']['instance_table']['rows'][0][1] == 3
         )
         assert request.sanitization_report.unavailable_tables == ('Customers',)
-
-
-def test_unmatched_linked_date_is_one_excluded_frame_row(tmp_path):
-    from test_linked_dates import linked_data
-
-    data, options = linked_data()
-    sales = data['Sales']
-    sales.iloc[0, sales.columns.get_loc('OrderDateKey')] = -99
-    bad_id = int(sales.iloc[0].SaleKey)
-    good_id = int(sales.iloc[1].SaleKey)
-    with described('frames', data, options, tmp_path) as schema:
-        query = PredictiveQuery(
-            'PREDICT Sales.Amount FOR EACH Sales.SaleKey', schema
-        )
-        with pytest.raises(StructuredDataError) as caught:
-            score(query, [good_id, bad_id])
-        assert caught.value.details['missing_time_keys'] == [bad_id]
-        request = score(query, [good_id])
-        report = next(
-            t for t in request.sanitization_report.tables if t.table == 'Sales'
-        )
-        assert report.input_rows == len(sales)
-        assert report.output_rows == len(sales) - 1
-        assert report.null_time_rows == 1
 
 
 def test_many_missing_ids_keep_complete_details_and_a_bounded_message(tmp_path):

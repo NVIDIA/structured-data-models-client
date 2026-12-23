@@ -13,6 +13,13 @@
   "cells": [],
   "input": {
     "base": "shop",
+    "from_source": {
+      "unique_columns": {
+        "users": [
+          "age"
+        ]
+      }
+    },
     "edits": [
       {
         "op": "set_relationships",
@@ -45,7 +52,14 @@
       "source": {
         "tables": [],
         "primary_keys": {},
-        "time_columns": {}
+        "time_columns": {},
+        "unique_columns": {
+          "users": {
+            "value": [
+              "age"
+            ]
+          }
+        }
       },
       "check_keys": true
     },
@@ -77,6 +91,6 @@
     "outcome": "success",
     "stage": "materialize"
   },
-  "why": "A relationship to a column that is not its table's key goes through a table of the values the two columns hold, which the request adds (per-value-entities.md, issue 5)",
+  "why": "A relationship may point at a column that is not its table's key once that column is declared unique; the join then follows that column's own values",
   "source": "Correctness case edit.link-not-the-key using the shop fixture."
 }

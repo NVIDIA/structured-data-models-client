@@ -10,7 +10,7 @@ it stands (the structure design's fix A).
 holds it under, its source's name of the table, its columns' data types,
 meanings and what each meant before the schema joined on it, with what the
 source said of each column it was asked of (``Column._source``), its key,
-time column and repeated keys, and the links. Nothing the core answered
+time columns and repeated keys, and the links. Nothing the core answered
 earlier is merged in: a schema built by hand, unpickled, copied or
 described on the old route is written as it stands, and the core reads
 from the source the facts of a column that carries none.
@@ -64,9 +64,20 @@ def held_schema(schema: Schema) -> dict[str, Any]:
                 dict(c) for c in getattr(table, '_calculated_columns', ())
             ],
         }
+        later = getattr(table, 'later_time_columns', ())
+        if later:
+            # Sent back every time, or the core drops them.
+            held['later_time_columns'] = list(later)
+        unique = getattr(table, 'unique_columns', ())
+        if unique:
+            # Sent back every time, as the later time columns are.
+            held['unique_columns'] = list(unique)
         repeated = getattr(table, 'duplicate_keys', None)
         if repeated is not None:
             held['duplicate_keys'] = codec.integer('u64', int(repeated))
+        undated = getattr(table, '_null_time_rows', None)
+        if undated is not None:
+            held['null_time_rows'] = codec.integer('u64', int(undated))
         tables.append(held)
     return {
         'tables': tables,

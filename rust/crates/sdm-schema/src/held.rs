@@ -318,6 +318,18 @@ fn read_with_frame_widths(
             )
             .with_field("table", Detail::text(&table.name)));
         }
+        // A time read through links is no longer held: `ON` names it.
+        if let Some(time) = &table.time_column
+            && !table.columns.iter().any(|c| &c.name == time)
+        {
+            let columns: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            return Err(crate::assemble::no_column(
+                &table.name,
+                time,
+                "time_column",
+                &columns,
+            ));
+        }
         let mut seen = BTreeSet::new();
         let mut columns = Vec::with_capacity(table.columns.len());
         for column in &table.columns {
@@ -383,9 +395,12 @@ fn read_with_frame_widths(
             columns,
             primary_key: table.primary_key,
             time_column: table.time_column,
+            later_time_columns: table.later_time_columns,
+            unique_columns: table.unique_columns,
             end_time_column: table.end_time_column,
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys,
+            null_time_rows: table.null_time_rows,
         });
     }
     let description = SourceDescription {
@@ -482,8 +497,11 @@ pub fn held(
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
+                null_time_rows: table.null_time_rows.clone(),
             })
             .collect(),
         links: description.links.clone(),

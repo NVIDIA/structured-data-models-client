@@ -168,7 +168,7 @@ def composite_schema() -> Schema:
         warnings.simplefilter('ignore')
         return Schema.from_data(
             {'users': users, 'events': events},
-            primary_keys={'users': 'user_id', 'events': ['user_id', 'eid']},
+            primary_keys={'users': 'user_id', 'events': ('user_id', 'eid')},
         )
 
 

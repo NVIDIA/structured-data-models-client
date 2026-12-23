@@ -16,7 +16,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class RelatedValueLookupsTest {
-  static final String TARGET = "PREDICT Regions.RegionName FOR EACH Customers.CustomerKey";
+  /** A region two links up from its customer, read along the path written. */
+  static final String TARGET = "PREDICT Customers.ReferenceKey -> RegionRefs.ReferenceKey -> RegionRefs.RegionKey "
+      + "-> Regions.RegionKey -> Regions.RegionName FOR EACH Customers.CustomerKey";
+  /** Each customer's sales where its region, three links up from the sale, is north. */
+  static final String FILTER = "PREDICT SUM(Sales.Amount WHERE Sales.CustomerKey -> Customers.CustomerKey "
+      + "-> Customers.ReferenceKey -> RegionRefs.ReferenceKey -> RegionRefs.RegionKey -> Regions.RegionKey "
+      + "-> Regions.RegionName = 'north', 0, 30, days) FOR EACH Customers.CustomerKey";
   static final List<String> NAMES = List.of("Customers", "RegionRefs", "Regions", "Sales");
 
   static void fixture(Connection db) throws Exception {
@@ -58,8 +64,7 @@ class RelatedValueLookupsTest {
               assertEquals(id % 2 == 0 ? "north" : "south", targets.getObject(row).toString());
             }
           }
-          String filter = "PREDICT SUM(Sales.Amount WHERE Regions.RegionName = 'north', 0, 30, days) FOR EACH Customers.CustomerKey";
-          try (Table labels = PredictiveQuery.parse(filter).labels(schema,
+          try (Table labels = PredictiveQuery.parse(FILTER).labels(schema,
               LabelsOptions.builder(100).anchorTime(LocalDate.of(2024, 3, 1)).build());
               var ids = labels.getVectorCopy(0); var targets = labels.getVectorCopy(2)) {
             assertEquals(24, labels.getRowCount());

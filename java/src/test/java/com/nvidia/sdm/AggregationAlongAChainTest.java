@@ -6,12 +6,9 @@ package com.nvidia.sdm;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.nvidia.sdm.internal.Json;
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.*;
-import java.util.concurrent.Callable;
 import java.util.function.Function;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.*;
@@ -21,14 +18,11 @@ import org.junit.jupiter.api.Test;
 /**
  * An aggregation over a table more than one link away from the entity.
  *
- * <p>When exactly one shortest route of child-to-parent links joins the aggregated table to the
- * entity table, each label is the aggregate over the rows reached along that route, with the
- * window read off the aggregated table's own time column. Parallel relationships require via.
- * Where other routes join them,
- * the one with the fewest links is followed; among those, the one whose links hold a key on clearly
- * more rows; then the one whose link columns are named as their keys; then the first by its link
- * columns. A warning names the route, the rule that chose it and every route found. The same
- * fixture as the Python test of the same name.
+ * <p>The query writes the route in the aggregation, such as {@code SUM(orders.tid -> orders.oid ->
+ * details.oid -> details.amount, 0, 30, days)}. Each label is the aggregate over the rows reached
+ * along that route, with the window read off the aggregated table's own time column. With no path,
+ * a table with no foreign key into the entity's key is refused. The same fixture as the Python test
+ * of the same name.
  */
 @SuppressWarnings("unchecked")
 class AggregationAlongAChainTest {
@@ -42,13 +36,14 @@ class AggregationAlongAChainTest {
   static final Relationship ORDERS_TO_TERRITORIES = new Relationship("orders", "tid", "territories", "tid");
   static final Relationship ORDERS_TO_STORES = new Relationship("orders", "sid", "stores", "sid");
   static final Relationship STORES_TO_TERRITORIES = new Relationship("stores", "tid", "territories", "tid");
-  static final Relationship DETAILS_TO_SHIPMENTS = new Relationship("details", "shid", "shipments", "shid");
-  static final Relationship SHIPMENTS_TO_TERRITORIES = new Relationship("shipments", "tid", "territories", "tid");
   static final List<Relationship> TWO_HOPS = List.of(DETAILS_TO_ORDERS, ORDERS_TO_TERRITORIES);
   static final List<Relationship> THREE_HOPS = List.of(DETAILS_TO_ORDERS, ORDERS_TO_STORES, STORES_TO_TERRITORIES);
+  /** The paths each route is written as, before the aggregated column. */
+  static final String TWO_PATH = "orders.tid -> orders.oid -> details.oid -> ";
+  static final String THREE_PATH = "stores.tid -> stores.sid -> orders.sid -> orders.oid -> details.oid -> ";
 
   static final Map<String, String> KEYS = Map.of("territories", "tid", "orders", "oid", "details", "did",
-      "stores", "sid", "shipments", "shid");
+      "stores", "sid");
   static final Map<String, String> TIMES = Map.of("orders", "placed", "details", "at");
 
   /** A table as column name to values; a time column holds days from ANCHOR. */
@@ -78,10 +73,6 @@ class AggregationAlongAChainTest {
       case "stores" -> {
         t.put("sid", range(3, i -> (long) i));
         t.put("tid", Arrays.asList(0L, 2L, null));
-      }
-      case "shipments" -> {
-        t.put("shid", range(4, i -> (long) i));
-        t.put("tid", range(4, i -> (long) (3 - i)));
       }
       default -> throw new IllegalArgumentException(name);
     }
@@ -126,10 +117,14 @@ class AggregationAlongAChainTest {
   }
 
   static Schema schema(List<Relationship> links) {
-    return schema(links, List.of(), false);
+    return schema(links, null, false);
   }
 
-  static Schema schema(List<Relationship> links, List<String> via, boolean keepUnlinked) {
+  /**
+   * A schema over the tables {@code links} join. {@code written}, such as {@code details.a_oid},
+   * names the one of several links from details the query writes; null where there is one.
+   */
+  static Schema schema(List<Relationship> links, String written, boolean keepUnlinked) {
     Set<String> names = new LinkedHashSet<>();
     for (Relationship link : links) {
       names.add(link.sourceTable());
@@ -142,8 +137,8 @@ class AggregationAlongAChainTest {
         // retain the original table() oracle and competing shipment fixtures.
         List<Integer> kept = null;
         var first = links.stream().filter(link -> link.sourceTable().equals("details")
-            && (via.isEmpty() || via.contains("details." + link.sourceColumn()))).toList();
-        if (!keepUnlinked && !links.contains(DETAILS_TO_SHIPMENTS) && first.size() == 1
+            && (written == null || written.equals("details." + link.sourceColumn()))).toList();
+        if (!keepUnlinked && first.size() == 1
             && first.get(0).targetTable().equals("orders")
             && (links.contains(ORDERS_TO_TERRITORIES)
                 || links.contains(ORDERS_TO_STORES) && links.contains(STORES_TO_TERRITORIES))) {
@@ -176,9 +171,14 @@ class AggregationAlongAChainTest {
   /** One context label: an entity, its anchor as days from ANCHOR, and the label. */
   record Label(long entity, int anchor, double label) {}
 
-  static List<Label> contextLabels(String query, List<Relationship> links, String... via) throws Exception {
-    Schema built = schema(links, List.of(via), false);
-    Request request = OwnClock.of(query, built).via(List.of(via)).materialize(built,
+  static List<Label> contextLabels(String query, List<Relationship> links) throws Exception {
+    return contextLabels(query, links, null);
+  }
+
+  /** The context's labels, one for each entity at each anchor; {@code written} as {@link #schema}. */
+  static List<Label> contextLabels(String query, List<Relationship> links, String written) throws Exception {
+    Schema built = schema(links, written, false);
+    Request request = PredictiveQuery.parse(query).materialize(built,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(List.of(0L))
             .anchorTime(ANCHOR.plusDays(90)).contextAnchorTime(ANCHOR).build());
     var payload = (Map<String, Object>) Json.read(request.payloads().get(0).getBytes(StandardCharsets.UTF_8));
@@ -249,7 +249,8 @@ class AggregationAlongAChainTest {
   }
 
   @Test void twoLinksSumWhatEachEntityReaches() throws Exception {
-    var labels = contextLabels("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
+    var labels = contextLabels("PREDICT SUM(" + TWO_PATH + "details.amount, 0, 30, days) FOR EACH territories.tid",
+        TWO_HOPS);
     assertEveryEntityAtTheAnchor(labels);
     var want = expected(labels, TWO_HOPS, true, "details");
     assertEquals(want, values(labels));
@@ -259,14 +260,22 @@ class AggregationAlongAChainTest {
   }
 
   @Test void twoLinksCountWhatEachEntityReaches() throws Exception {
-    var labels = contextLabels("PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
+    var labels = contextLabels("PREDICT COUNT(" + TWO_PATH + "details.*, 0, 30, days) FOR EACH territories.tid",
+        TWO_HOPS);
     assertEveryEntityAtTheAnchor(labels);
     assertEquals(expected(labels, TWO_HOPS, false, "details"), values(labels));
     assertTrue(labels.stream().filter(l -> l.entity() == TERRITORIES - 1).allMatch(l -> l.label() == 0.0));
   }
 
-  /** The last detail has no order and the last order no territory: their amounts belong to nobody. */
-  @Test void aNullKeyOnTheRequiredTargetPathIsRejected() throws Exception {
+  /**
+   * The last detail has no order and the last order no territory. Their amounts are in the window
+   * and count for nobody: each territory gets what it reaches, and the run reports the two links
+   * once each.
+   *
+   * <p>Assumptions: the tables keep their unlinked rows; {@link #expected} drops a row whose key is
+   * empty on the way.
+   */
+  @Test void aNullKeyOnTheRequiredTargetPathCountsForNobody() throws Exception {
     var d = table("details");
     double unowned = 0;
     for (int row = 0; row < DETAILS; row++) {
@@ -276,16 +285,18 @@ class AggregationAlongAChainTest {
       if (order == null || (Long) order == ORDERS - 1) unowned += (Double) d.get("amount").get(row);
     }
     assertTrue(unowned > 0, "the fixture lost its unowned rows in the window");
-    var query = PredictiveQuery.parse(
-        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid").windowOn("details");
-    var built = schema(TWO_HOPS, List.of(), true);
-    var error = assertThrows(StructuredDataException.class,
-        () -> query.labels(built, LabelsOptions.builder(10).anchorTime(ANCHOR).build()));
-    assertTrue(error.getMessage().contains("required links"), error.getMessage());
+    var labelled = PartialSourceJourneyTest.Labelled.of(schema(TWO_HOPS, null, true),
+        "PREDICT SUM(" + TWO_PATH + "details.amount, 0, 30, days) FOR EACH territories.tid");
+    List<Label> labels = new ArrayList<>();
+    labelled.numbers().forEach((entity, label) -> labels.add(new Label(entity, 0, label)));
+    assertEveryEntityAtTheAnchor(labels);
+    assertEquals(expected(labels, TWO_HOPS, true, "details"), values(labels));
+    assertEquals(List.of("details.oid: 1 row has no value.", "orders.tid: 1 row has no value."), labelled.reports());
   }
 
   @Test void threeLinksCountWhatEachEntityReaches() throws Exception {
-    var labels = contextLabels("PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid", THREE_HOPS);
+    var labels = contextLabels("PREDICT COUNT(" + THREE_PATH + "details.*, 0, 30, days) FOR EACH territories.tid",
+        THREE_HOPS);
     assertEveryEntityAtTheAnchor(labels);
     var want = expected(labels, THREE_HOPS, false, "details");
     assertEquals(want, values(labels));
@@ -294,87 +305,25 @@ class AggregationAlongAChainTest {
 
   /** Reading the window off orders, the middle table, would be a different and wrong answer. */
   @Test void theWindowIsReadOffTheAggregatedTable() throws Exception {
-    var labels = contextLabels("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
+    var labels = contextLabels("PREDICT SUM(" + TWO_PATH + "details.amount, 0, 30, days) FOR EACH territories.tid",
+        TWO_HOPS);
     var right = expected(labels, TWO_HOPS, true, "details");
     assertNotEquals(right, expected(labels, TWO_HOPS, true, "orders"), "the fixture no longer tells the two apart");
     assertEquals(right, values(labels));
   }
 
-  static final String ORDERS_ROUTE = "details -> orders -> territories (details.oid, orders.tid)";
-
-  /** What {@code action} wrote to the warnings' log, which the tests' SLF4J binding writes to stderr. */
-  static List<String> routeWarnings(Callable<?> action) throws Exception {
-    PrintStream original = System.err;
-    ByteArrayOutputStream written = new ByteArrayOutputStream();
-    System.setErr(new PrintStream(written, true, StandardCharsets.UTF_8));
-    try {
-      action.call();
-    } finally {
-      System.setErr(original);
-    }
-    return written.toString(StandardCharsets.UTF_8).lines().filter(l -> l.contains("[ROUTE_CHOSEN]")).toList();
-  }
-
-  static final String SHIPMENTS_ROUTE = "details -> shipments -> territories (details.shid, shipments.tid)";
-  static final String FEWEST_LINKS = "since it has the fewest links";
-  static final String REACH = "since more of the counted table's rows reach a row of the other";
-
-  /**
-   * How many details reach a territory through their order by {@code column} ({@code
-   * path-choice.md}): the order exists and names a territory.
-   */
+  /** How many details reach a territory through their order by {@code column}: the order exists and names a territory. */
   static long reach(String column) {
     List<Object> keys = table("details").get(column), territories = table("orders").get("tid");
     return keys.stream().filter(k -> k != null && territories.get(((Long) k).intValue()) != null).count();
   }
 
-  static void assertOneRouteWarning(List<String> said, String chosen, String rule, List<String> found) {
-    assertEquals(1, said.size(), said::toString);
-    String text = said.get(0);
-    assertTrue(text.contains("the expression follows " + chosen + ", " + rule), text);
-    // Every other route is offered as the via that picks it; routes that differ at their last link
-    // may also be chosen by naming it as the entity, and routes sharing it say so.
-    assertTrue(text.contains("give the query via: via=["), text);
-    long lastLinks = found.stream().map(r -> r.substring(r.lastIndexOf(' ') + 1)).distinct().count();
-    if (lastLinks > 1) {
-      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". To follow another"), text);
-      assertTrue(text.contains("FOR EACH"), text);
-    } else {
-      assertTrue(text.contains("Routes found: " + String.join("; ", found) + ". The routes differ only before"),
-          text);
-      assertFalse(text.contains("FOR EACH"), text);
-    }
-  }
-
-  /** The labels and the route warnings of a query over {@code links}. */
-  record Said(List<Label> labels, List<String> warnings) {}
-
-  static Said said(String query, List<Relationship> links) throws Exception {
-    List<List<Label>> got = new ArrayList<>();
-    var warnings = routeWarnings(() -> got.add(contextLabels(query, links)));
-    return new Said(got.get(0), warnings);
-  }
-
   /**
-   * details.oid misses a row and orders.tid one in twelve, so the route through orders reaches
-   * about 89% of details and the one through shipments every detail: more rows, in either order.
+   * Two links from details to orders, one to the next order: with no path the query is refused;
+   * each written link sums along itself.
+   *
+   * <p>Assumptions: {@code details.b_oid} names the order after {@code details.oid}.
    */
-  @Test void reachChoosesAmongRoutesAsShort() throws Exception {
-    List<Relationship> links = new ArrayList<>(TWO_HOPS);
-    links.addAll(List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES));
-    List<Relationship> reversed = new ArrayList<>(links);
-    Collections.reverse(reversed);
-    var throughShipments = List.of(DETAILS_TO_SHIPMENTS, SHIPMENTS_TO_TERRITORIES);
-    for (List<Relationship> order : List.of(links, reversed)) {
-      var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", order);
-      assertEveryEntityAtTheAnchor(got.labels());
-      var want = expected(got.labels(), throughShipments, true, "details");
-      assertEquals(want, values(got.labels()));
-      assertNotEquals(expected(got.labels(), TWO_HOPS, true, "details"), want);
-      assertOneRouteWarning(got.warnings(), SHIPMENTS_ROUTE, REACH, List.of(ORDERS_ROUTE, SHIPMENTS_ROUTE));
-    }
-  }
-
   @Test void eachParallelLinkSelectsItsOwnChain() throws Exception {
     var byRole = new Relationship("details", "b_oid", "orders", "oid");
     List<Relationship> links = new ArrayList<>();
@@ -382,9 +331,11 @@ class AggregationAlongAChainTest {
     links.addAll(TWO_HOPS);
     String query = "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid";
     var error = assertThrows(StructuredDataException.class, () -> contextLabels(query, links));
-    assertTrue(error.getMessage().contains("via"));
+    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
     for (var selected : List.of(DETAILS_TO_ORDERS, byRole)) {
-      var labels = contextLabels(query, links, "details." + selected.sourceColumn());
+      String column = "details." + selected.sourceColumn();
+      var labels = contextLabels(query.replace("details.amount",
+          "orders.tid -> orders.oid -> " + column + " -> details.amount"), links, column);
       var followed = List.of(selected, ORDERS_TO_TERRITORIES);
       assertEquals(expected(labels, followed, true, "details"), values(labels));
       var other = selected.equals(byRole) ? TWO_HOPS : List.of(byRole, ORDERS_TO_TERRITORIES);
@@ -392,39 +343,25 @@ class AggregationAlongAChainTest {
     }
   }
 
-  @Test void identicalParallelLinksStillRequireVia() throws Exception {
+  /**
+   * Two links from details to orders with equal values: with no path the query is refused; each
+   * written link gives the same counts.
+   *
+   * <p>Assumptions: {@code details.a_oid} copies {@code details.oid}.
+   */
+  @Test void identicalParallelLinksStillRequireAPath() throws Exception {
     String query = "PREDICT COUNT(details.*, 0, 30, days) FOR EACH territories.tid";
     var links = List.of(
         new Relationship("details", "oid", "orders", "oid"),
         new Relationship("details", "a_oid", "orders", "oid"), ORDERS_TO_TERRITORIES);
     assertEquals(reach("oid"), reach("a_oid"));
     var error = assertThrows(StructuredDataException.class, () -> contextLabels(query, links));
-    assertTrue(error.getMessage().contains("via"));
+    assertEquals("PQL_JOIN_MISSING_FOREIGN_KEY", error.details().get("reason"), error.getMessage());
     for (String column : List.of("a_oid", "oid")) {
-      var labels = contextLabels(query, links, "details." + column);
+      var labels = contextLabels(query.replace("details.*",
+          "orders.tid -> orders.oid -> details." + column + " -> details.*"), links, "details." + column);
       assertEquals(expected(labels, TWO_HOPS, false, "details"), values(labels));
     }
-  }
-
-  @Test void oneRouteGivesNoRouteWarning() throws Exception {
-    var got = said("PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
-    assertEquals(List.of(), got.warnings());
-  }
-
-  /** A route a link longer is there as well: the shortest is the one followed. */
-  @Test void aLongerRouteBesideTheShortestLeavesTheShortestFollowed() throws Exception {
-    List<Relationship> links = new ArrayList<>(THREE_HOPS);
-    links.add(ORDERS_TO_TERRITORIES);
-    List<List<Label>> got = new ArrayList<>();
-    var said = routeWarnings(() -> got.add(contextLabels(
-        "PREDICT SUM(details.amount, 0, 30, days) FOR EACH territories.tid", links)));
-    var labels = got.get(0);
-    assertEveryEntityAtTheAnchor(labels);
-    var want = expected(labels, TWO_HOPS, true, "details");
-    assertEquals(want, values(labels));
-    assertNotEquals(expected(labels, THREE_HOPS, true, "details"), want);
-    assertOneRouteWarning(said, ORDERS_ROUTE, FEWEST_LINKS, List.of(ORDERS_ROUTE,
-        "details -> orders -> stores -> territories (details.oid, orders.sid, stores.tid)"));
   }
 
   /** An average, minimum or maximum gives no label to an entity that reaches no rows. */
@@ -432,8 +369,8 @@ class AggregationAlongAChainTest {
     var d = table("details");
     var o = table("orders");
     for (String aggregate : List.of("AVG", "MIN", "MAX")) {
-      var labels = contextLabels("PREDICT " + aggregate + "(details.amount, 0, 30, days) FOR EACH territories.tid",
-          TWO_HOPS);
+      var labels = contextLabels("PREDICT " + aggregate + "(" + TWO_PATH
+          + "details.amount, 0, 30, days) FOR EACH territories.tid", TWO_HOPS);
       assertFalse(labels.isEmpty(), aggregate);
       for (Label label : labels) {
         assertNotEquals(TERRITORIES - 1, label.entity(), aggregate);

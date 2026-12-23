@@ -28,7 +28,9 @@ implicit comparisons on an event table and its descendant require either a
 nested count for the same-row meaning or separate counts for independent
 matches. Single-table conditions and independent explicit counts keep their rules.
 
-This support is limited to COUNT inside COUNT in entity filters. Other nested
-aggregations, nested prediction targets and nested ASSUMING expressions remain
-refused. It uses the shared label reader on SQL and custom Sources, independently
-of model neighborhood limits. Recursive reads account for retained outer rows.
+Any aggregation but `LIST_DISTINCT` can sit in another's filter, in the entity
+filter and in the target. In the target, the inner window must
+cover the outer one in the same unit, and a forecast moves both windows at
+each step. `ASSUMING` still refuses it. The reading uses the shared label
+reader on SQL and custom Sources, independently of model neighborhood limits.
+Recursive reads account for retained outer rows.

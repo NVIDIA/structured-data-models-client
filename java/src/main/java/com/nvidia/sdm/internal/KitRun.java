@@ -63,7 +63,8 @@ public final class KitRun implements Source {
     try {
       Map<String, Object> declared = (Map<String, Object>) Json.read(kit.capabilities());
       Map<String, Object> cores = new LinkedHashMap<>();
-      for (String name : List.of("grouped_relations", "derived_times", "join_paths")) {
+      for (String name : List.of("grouped_relations", "group_memberships", "group_member_reads",
+          "group_member_paths", "grouped_parts", "derived_times", "join_paths")) {
         if (Boolean.TRUE.equals(declared.get(name))) {
           cores.put(name, true);
         }

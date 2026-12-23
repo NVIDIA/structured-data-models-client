@@ -4,7 +4,7 @@
 
 //! List-valued link labels from materialized in-memory or warehouse rows.
 
-use crate::labels::{Bounds, Column, Groups};
+use crate::labels::{Bounds, Column, Groups, Kept};
 use sdm_contract::{CoreError, Sentence};
 use std::collections::BTreeSet;
 
@@ -139,18 +139,18 @@ fn group_values(
 /// Link targets identify entities rather than numerical model labels.
 /// Preserve the source identifier width, especially Float64 precision.
 /// Each example's distinct values among the rows of `groups` its window
-/// holds and `kept` keeps, in row order.
+/// holds and `kept` keeps for it, in row order.
 pub fn distinct_identifiers(
     groups: &Groups,
     array: &arrow_array::ArrayRef,
     bounds: Bounds<'_>,
-    kept: Option<&[bool]>,
+    kept: Kept<'_>,
 ) -> Result<LinkLabels, CoreError> {
     let examples = groups.examples();
     if array.len() != groups.rows()
         || bounds.ends.len() != examples
         || bounds.starts.is_some_and(|values| values.len() != examples)
-        || kept.is_some_and(|values| values.len() != groups.rows())
+        || !kept.aligned(groups.rows(), examples)
     {
         return Err(invalid());
     }
@@ -164,7 +164,7 @@ pub fn distinct_identifiers(
         let mut group = Vec::new();
         for &row in &rows {
             if let Some(value) = &values[row]
-                && kept.is_none_or(|kept| kept[row])
+                && kept.keeps(example, row)
                 && seen.insert(value.key())
             {
                 group.push(value.clone());
@@ -263,7 +263,7 @@ mod identity_tests {
                 starts: Some(&[0]),
                 ends: &[3],
             },
-            None,
+            Kept::Every,
         )
         .unwrap();
         assert_eq!(
@@ -272,6 +272,39 @@ mod identity_tests {
                 LinkValue::Float(16777216.0),
                 LinkValue::Float(16777217.0)
             ]]
+        );
+    }
+
+    /// Where a filter's answer depends on each example's anchor, each
+    /// example lists the values of the rows its own mask keeps, and one
+    /// with no mask lists none.
+    ///
+    /// Assumptions:
+    /// - Three examples of one group, every window holding rows 0..3 with
+    ///   values 7, 8 and 7; example 0 keeps rows 0 and 2, example 1 row 1,
+    ///   example 2 has no mask.
+    #[test]
+    fn each_example_lists_the_rows_its_own_mask_keeps() {
+        let array: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![7, 8, 7]));
+        let groups = Groups::new(&[1, 2, 3], &[0; 3], &[vec![0]], &[Some(0); 3], 1).unwrap();
+        let masks = [vec![true, false, true], vec![false, true, false]];
+        let labels = distinct_identifiers(
+            &groups,
+            &array,
+            Bounds {
+                starts: None,
+                ends: &[5; 3],
+            },
+            Kept::PerExample {
+                masks: &masks,
+                of: &[Some(0), Some(1), None],
+            },
+        )
+        .unwrap();
+        assert_eq!(labels.mask, [true, true, false]);
+        assert_eq!(
+            labels.labels,
+            vec![vec![LinkValue::Int(7)], vec![LinkValue::Int(8)]]
         );
     }
 }

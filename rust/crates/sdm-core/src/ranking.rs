@@ -35,7 +35,7 @@ use sdm_request::ranking::{self, Candidate};
 use sdm_wire::json::Value;
 
 use crate::materialize::{
-    Call, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
+    Call, Calls, Gathered, Inputs, PartKind, REQUEST_STATE_VERSION, attach_request, one,
 };
 use crate::pql::RankingPlan;
 use crate::run::Asker;
@@ -189,12 +189,23 @@ pub(crate) async fn materialize(
         ..SamplerMemo::default()
     });
     if inputs.candidate_prediction.is_some() {
-        return prediction::run(asker, inputs, questions, values, after_intersection, top_k).await;
+        return prediction::run(
+            asker,
+            inputs,
+            questions,
+            values,
+            after_intersection,
+            top_k,
+            facts,
+        )
+        .await;
     }
     let mut gathered = Vec::with_capacity(questions.len());
-    for (position, named, question) in questions {
+    // A ranking's anchor is its first question's.
+    let mut first_anchor = None;
+    for (at, (position, named, question)) in questions.into_iter().enumerate() {
         let mut asked = inputs.clone();
-        // Each candidate is asked with the query's `via` (`path-choice.md`).
+        // Each candidate's text writes the path and the `ON`.
         asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
             format!("EXPLAIN {question}")
         } else {
@@ -211,20 +222,29 @@ pub(crate) async fn materialize(
             .with_field("ranking_parts", Detail::Scalar(Scalar::UInt64(parts)))
             .in_part(Sentence::PartRankingCandidate)
         };
-        let done = one(&asker, asked, after_intersection).await;
+        let calls = Calls::Parts {
+            parts,
+            first: at == 0,
+        };
+        let done = one(&asker, asked, after_intersection, calls).await;
         asker.keep(handed.clone());
         match done.map_err(tagged)? {
             Gathered::Done(result) => return Ok(result),
             // A question scores no more rows than one call (refused above),
             // so it is gathered as one call.
-            Gathered::Request(calls, query, report) => match <[Call; 1]>::try_from(calls) {
-                Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
-                Err(_) => {
-                    return Err(crate::run::internal(
-                        "a ranking's question gathered as several calls",
-                    ));
+            Gathered::Request(calls, query, report, anchor) => {
+                if gathered.is_empty() {
+                    first_anchor = anchor;
                 }
-            },
+                match <[Call; 1]>::try_from(calls) {
+                    Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
+                    Err(_) => {
+                        return Err(crate::run::internal(
+                            "a ranking's question gathered as several calls",
+                        ));
+                    }
+                }
+            }
         }
     }
     // The candidates no entity of their context reaches in the window:
@@ -278,7 +298,7 @@ pub(crate) async fn materialize(
                 parts: attached,
             }),
         },
-        query: facts,
+        query: crate::materialize::anchored(facts, first_anchor),
         context,
     }))
 }

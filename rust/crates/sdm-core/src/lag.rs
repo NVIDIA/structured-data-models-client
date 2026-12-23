@@ -115,6 +115,13 @@ pub(crate) fn reach(
     Ok((starts, ends))
 }
 
+/// The anchors of step `step` from the moved anchors in `shifted`: each
+/// plus `step` windows' ends, the target's (`end`).
+pub(crate) fn stepped(step: u64, end: Offset, shifted: &[i64]) -> Result<Vec<i64>, CoreError> {
+    let step = times(end, step)?;
+    shifted.iter().map(|a| step.add_to(*a, FIELD)).collect()
+}
+
 /// The target over examples anchored at the times it is given, from the
 /// rows the lags read (the materialization's, over every table the target
 /// aggregates).
@@ -149,12 +156,7 @@ impl Lag {
             .map(|k| {
                 // Column k is step steps - 1 - k, anchored that many windows'
                 // ends after the moved anchor.
-                let step = times(self.end, self.steps - 1 - k)?;
-                let anchors = self
-                    .shifted
-                    .iter()
-                    .map(|a| step.add_to(*a, FIELD))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let anchors = stepped(self.steps - 1 - k, self.end, &self.shifted)?;
                 let target = (self.target)(&anchors)?;
                 // Each value on its own example: the labels are those of the
                 // examples `mask` marks, in order (see the module).

@@ -3,14 +3,29 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 15.5}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 15.5}]
+    ],
+    "2024-01-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": -1.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": -1.5}]
+    ],
+    "2024-01-31": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": -3.0}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 9.0}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": -3.0}]
+    ],
+    "2024-03-01": [
+     [{"type": "int", "value": 1}, {"type": "float", "value": 8.5}],
+     [{"type": "int", "value": 2}, {"type": "float", "value": 8.5}],
+     [{"type": "int", "value": 4}, {"type": "float", "value": 14.0}]
+    ]
+   }
+  ],
+  "task": "regression"
  },
  "indices": [
   {
@@ -87,7 +102,7 @@
   ]
  ],
  "name": "d2_two-turn_plain_int_entity-link_time-timestamp_star1-min-float-numerical-nulls-0..30-custom-s0",
- "query": "PREDICT MIN(facts.value, 0, 30, days) FOR EACH listings.brands_id",
+ "query": "PREDICT MIN(listings.brands_id -> listings.p2_id -> p2.p2_id -> p1.p2_id -> p1.p1_id -> facts.p1_id -> facts.value, 0, 30, days) FOR EACH brands.brands_id",
  "settings": {
   "depth": "2",
   "diamond": "False",

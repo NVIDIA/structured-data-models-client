@@ -89,7 +89,7 @@
   ]
  ],
  "name": "d1_two-turn_plain_int_entity-key_time-linked_star1-sum-text-text-nulls-0..30-where-linked-text-custom-s0",
- "query": "PREDICT SUM(facts.value WHERE d0.city = 'Paris', 0, 30, days) FOR EACH brands.brands_id",
+ "query": "PREDICT SUM(listings.brands_id -> listings.p1_id -> p1.p1_id -> facts.p1_id -> facts.value WHERE d0.city = 'Paris', 0, 30, days ON facts.date_id -> dates.date_id -> dates.date) FOR EACH brands.brands_id",
  "settings": {
   "depth": "1",
   "diamond": "False",
@@ -154,6 +154,7 @@
   "p1"
  ],
  "times": {
-  "facts": "date_id.date"
+  "dates": "date",
+  "facts": null
  }
 }

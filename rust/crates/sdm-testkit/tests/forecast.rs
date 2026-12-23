@@ -13,13 +13,25 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampNanosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use sdm_contract::{ErrorCode, Sentence};
 use sdm_testkit::bases;
-use sdm_testkit::case::Case;
+use sdm_testkit::case::{Case, Until};
 use sdm_testkit::host::{self, Answer};
 use serde_json::{Value, json};
 
+#[path = "support/frames.rs"]
+mod frames;
 #[path = "support/shop_assertions.rs"]
 mod shop_assertions;
+#[path = "support/shop_case.rs"]
+mod shop_case;
 use shop_assertions::assert_shop_history;
 
 fn root() -> PathBuf {
@@ -347,17 +359,141 @@ fn count_forecasts_preserve_filtered_labels_and_empty_windows() {
 }
 
 #[test]
-fn forecasts_filter_entities_and_accept_assumption_input() {
+fn forecasts_filter_entities() {
     assert_daily_forecast(3, 0, 7, false, false, false, " WHERE users.age > 21");
-    assert_daily_forecast(
-        3,
-        0,
-        7,
-        false,
-        false,
-        false,
-        " ASSUMING COUNT(orders.*, 0, 7, days) > 0",
+}
+
+/// The shop as frames, as `contract/bases.yaml` writes it: users 0 to 7,
+/// aged 20 to 27, from the US, DE and IN; order `i` of 0 to 79 by user
+/// `i % 8`, priced `10 + 1.5 i`, on 2023-01-01 plus `7 i` days.
+fn shop_frames(query: &str) -> Result<sdm_contract::ops::OperationResult, sdm_contract::CoreError> {
+    let batch = |fields: Vec<Field>, columns: Vec<ArrayRef>| {
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    };
+    let users = batch(
+        vec![
+            Field::new("user_id", DataType::Int64, true),
+            Field::new("age", DataType::Int32, true),
+            Field::new("country", DataType::Utf8, true),
+        ],
+        vec![
+            Arc::new(Int64Array::from((0..8).collect::<Vec<i64>>())),
+            Arc::new(Int32Array::from((20..28).collect::<Vec<i32>>())),
+            Arc::new(StringArray::from(
+                (0..8)
+                    .map(|i| ["US", "DE", "IN"][i % 3])
+                    .collect::<Vec<_>>(),
+            )),
+        ],
     );
+    // 2023-01-01, in days since 1970-01-01.
+    const DAY: i64 = 86_400_000_000_000;
+    let orders = batch(
+        vec![
+            Field::new("order_id", DataType::Int64, true),
+            Field::new("user_id", DataType::Int64, true),
+            Field::new("price", DataType::Float64, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        ],
+        vec![
+            Arc::new(Int64Array::from((0..80).collect::<Vec<i64>>())),
+            Arc::new(Int64Array::from(
+                (0..80).map(|i| i % 8).collect::<Vec<i64>>(),
+            )),
+            Arc::new(Float64Array::from(
+                (0..80)
+                    .map(|i| 10.0 + 1.5 * f64::from(i))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(TimestampNanosecondArray::from(
+                (0..80)
+                    .map(|i| (19_358 + 7 * i) * DAY)
+                    .collect::<Vec<i64>>(),
+            )),
+        ],
+    );
+    let tables = [
+        frames::Frame {
+            name: "users",
+            rows: users,
+            key: "user_id",
+            time: None,
+        },
+        frames::Frame {
+            name: "orders",
+            rows: orders,
+            key: "order_id",
+            time: Some("ts"),
+        },
+    ];
+    let links = json!([[
+        {"table": "orders", "column": "user_id"},
+        {"table": "users", "column": "user_id"}
+    ]]);
+    let indices = batch(
+        vec![Field::new("user_id", DataType::Int64, true)],
+        vec![Arc::new(Int64Array::from(vec![0, 1]))],
+    );
+    let anchor = json!({"t": "ts", "v": "1709251200000000000", "unit": "ns", "zone": null});
+    frames::materialize(&tables, links, query, &indices, anchor).1
+}
+
+/// `ASSUMING` beside `FORECAST n TIMEFRAMES` is refused by name before
+/// anything is read: on frames, and on DuckDB and SQLite, each read no
+/// further than describing it. Each of the two alone is still asked.
+///
+/// Assumptions:
+/// - The shop ([`shop_frames`], `base.binary`), asked at 2024-03-01 for
+///   users 0 and 1.
+/// - The same refusal on every route: `INVALID_REQUEST`, rule
+///   `forecast_assuming`; SQLite's run validates the query first, which
+///   refuses it alike.
+#[test]
+fn an_assumption_beside_a_forecast_is_refused_before_anything_is_read() {
+    let forecast =
+        "PREDICT SUM(orders.price, 0, 7, days) FORECAST 2 TIMEFRAMES FOR EACH users.user_id";
+    let assuming = " ASSUMING COUNT(orders.*, 0, 7, days) > 0";
+    let single = "PREDICT SUM(orders.price, 0, 7, days) FOR EACH users.user_id";
+    let both = format!("{forecast}{assuming}");
+    let bases = shop_case::shop();
+    let asked = |pql: &str| {
+        let indices = [0, 1].map(|key| json!({"t": "i64", "v": key.to_string()}));
+        shop_case::asked(pql, indices.to_vec(), "1709251200000000000")
+    };
+
+    let error = shop_frames(&both).unwrap_err();
+    assert_eq!(
+        (error.code, error.sentence),
+        (ErrorCode::InvalidRequest, Sentence::ForecastAssuming)
+    );
+    let run = |source: &str, given: &Case| match source {
+        "duckdb" => host::run(given, &bases).unwrap(),
+        _ => host::run_sqlite(given, &bases, &root()).unwrap(),
+    };
+    for source in ["duckdb", "sqlite"] {
+        let mut given = asked(&both);
+        let refused = run(source, &given);
+        let Answer::Error { code, fields, .. } = &refused.answer else {
+            panic!("{source}: not refused: {:?}", refused.answer)
+        };
+        assert_eq!(
+            (code.as_str(), fields.get("rule").map(String::as_str)),
+            ("INVALID_REQUEST", Some("forecast_assuming")),
+            "{source}"
+        );
+        given.until = Until::FromSource;
+        assert_eq!(refused.fetches, run(source, &given).fetches, "{source}");
+    }
+    for alone in [forecast.to_owned(), format!("{single}{assuming}")] {
+        assert!(shop_frames(&alone).is_ok(), "{alone}");
+        for source in ["duckdb", "sqlite"] {
+            let answer = run(source, &asked(&alone)).answer;
+            assert!(
+                matches!(answer, Answer::Materialized(_)),
+                "{source} {alone}: {answer:?}"
+            );
+        }
+    }
 }
 
 #[test]

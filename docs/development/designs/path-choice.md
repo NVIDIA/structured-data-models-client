@@ -1,5 +1,10 @@
 # Path choice
 
+Superseded: `via` and the choice by rows reached are removed.
+A query writes the path it follows, `a.x -> b.x -> b.y`, wherever more than one route can be followed.
+With one route the path may be left out; with several the query is refused, and the message lists the path to write for each.
+See [Writing a query across tables](../../reference/queries.md#paths).
+
 Status: in progress (owner decision D1, 4 Dec).
 Replaces the coverage rule in `aggregation-along-a-chain.md` and the by-name rule for columns in `ambiguous-links.md`.
 

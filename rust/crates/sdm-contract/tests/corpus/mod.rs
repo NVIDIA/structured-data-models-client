@@ -90,6 +90,7 @@ pub fn seeds(times: &[&str]) -> KeySet {
 /// One message of every kind, each shape the contract has.
 pub fn messages() -> Vec<ControlMessage> {
     let validate = ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -417,6 +418,7 @@ pub fn messages() -> Vec<ControlMessage> {
                         end_col: 17,
                     }),
                     remedy: None,
+                    refusal_reason: None,
                 }],
                 query: None,
             }),
@@ -505,6 +507,10 @@ pub fn host() -> ProviderChoice {
         reads_nan_as_missing: false,
         derived_relations: false,
         grouped_relations: false,
+        group_memberships: false,
+        group_member_reads: false,
+        group_member_paths: false,
+        grouped_parts: false,
         derived_times: false,
         join_paths: false,
         neighbor_lookback: false,

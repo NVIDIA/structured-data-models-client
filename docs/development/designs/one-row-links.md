@@ -1,5 +1,8 @@
 # One row through a link down
 
+Since then, a column that many rows hold, in an aggregation's filter or in the entity filter, is refused, and the message gives the count to write in its place; rule 3 no longer holds.
+A link to a column that is not its table's key needs that column declared unique (B22).
+
 Pending items B21 and B22.
 
 ## Problem

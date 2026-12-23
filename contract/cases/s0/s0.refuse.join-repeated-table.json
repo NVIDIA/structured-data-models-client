@@ -116,6 +116,6 @@
     "error": "StructuredDataError",
     "code": "INVALID_REQUEST"
   },
-  "why": "A table many rows hold for each entity repeated in the entity filter other than side by side in one AND or one OR with no NOT on them: whether one row meets both comparisons is not plain (PQL_JOIN_REPEATED_TABLE_NEEDS_COUNT)",
+  "why": "A column of a table many rows hold for each entity, compared bare in the entity filter, has no one value for each entity; each comparison is refused, showing the count to write (PQL_JOIN_EVENT_COLUMN_IN_ENTITY_FILTER)",
   "source": "Correctness case s0.refuse.join-repeated-table using the shop fixture."
 }

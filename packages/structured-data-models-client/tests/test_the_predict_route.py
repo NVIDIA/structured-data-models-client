@@ -126,7 +126,15 @@ def _outcome(request: Request, url: str, **arguments: Any) -> Any:
         return error
 
 
-def test_public_prediction_preserves_payload_and_result() -> None:
+def test_public_prediction_preserves_payload_and_result(
+    answered_metadata: Any,
+) -> None:
+    """The payload is sent as materialized, and the result keeps the
+    endpoint's rows and metadata, with what it says of its query beside.
+
+    Assumptions:
+    - The scripted endpoint answers 1.0 per row and no metadata.
+    """
     request = _materialized()
     assert request._core == CoreRequest(version=2)
     with _endpoint().serve() as (url, received):
@@ -143,9 +151,10 @@ def test_public_prediction_preserves_payload_and_result() -> None:
     assert (
         result.model,
         result.request_id,
-        result.metadata,
+        answered_metadata(result.metadata),
         result.outputs,
     ) == ('kumo-relational', 'r1', {}, ('prediction',))
+    assert result.metadata['query']['entity'] == 'users.user_id'
     assert [
         (item.id, item.row_index, item.prediction) for item in result.items
     ] == [(0, 0, 1.0), (1, 1, 1.0)]
@@ -319,8 +328,14 @@ def test_an_answer_that_is_not_this_request_s_is_an_invalid_response(
 
 
 def test_distinct_answers_out_of_order_land_on_their_own_entities(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, answered_metadata: Any
 ) -> None:
+    """Answers out of order land on their own entities; the endpoint's
+    metadata is kept as it answered it.
+
+    Assumptions:
+    - The endpoint answers in reverse order, a distinct value each.
+    """
     # Entities that are not their rows' positions, answered in reverse
     # order with a distinct prediction each: a swapped column or a misplaced
     # prediction differs from the old route ( review round 1, F4).
@@ -345,7 +360,10 @@ def test_distinct_answers_out_of_order_land_on_their_own_entities(
     assert not isinstance(core, Exception), core
     # The items keep the endpoint's order, as the old route's (the core's
     # rows are ordered by row_index, with each answer's place).
-    assert (core.request_id, core.metadata) == ('r7', answer['metadata'])
+    assert (core.request_id, answered_metadata(core.metadata)) == (
+        'r7',
+        answer['metadata'],
+    )
     frame = core.to_pandas()
     assert frame['id'].tolist() == [5, 2, 7]
     assert frame['prediction'].tolist() == [10.5, 21.0, 31.5]
@@ -489,8 +507,13 @@ def test_an_answer_too_deep_for_python_s_reader_is_too_deep_on_the_core(
 
 
 def test_a_lone_surrogate_in_an_answer_is_u_fffd_on_the_core(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, answered_metadata: Any
 ) -> None:
+    """A lone surrogate in the endpoint's metadata reads as U+FFFD.
+
+    Assumptions:
+    - The surrogate is escaped in the answer's JSON.
+    """
     # Native JSON decoding replaces an isolated surrogate with U+FFFD.
     request = _materialized()
     answer = (
@@ -501,7 +524,7 @@ def test_a_lone_surrogate_in_an_answer_is_u_fffd_on_the_core(
     )
     with _answering(200, answer.encode()) as (url, _):
         result = _predict(url, request)
-    assert result.metadata == {'note': '\ufffd'}
+    assert answered_metadata(result.metadata) == {'note': '\ufffd'}
     pd.testing.assert_frame_equal(
         result.to_pandas(),
         pd.DataFrame(
@@ -527,8 +550,14 @@ def test_a_failed_transport_is_named_for_what_failed(
 
 
 def test_a_non_finite_number_anywhere_in_the_answer_is_the_old_route_s(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, answered_metadata: Any
 ) -> None:
+    """A non-finite number in the endpoint's metadata is passed on as
+    the old route passes it.
+
+    Assumptions:
+    - Each token is one of JSON's non-finite spellings.
+    """
     # One policy over the whole answer, as the Rust host's (sdm-core's
     # tests/predict.rs, the same tokens in the metadata): the
     # value is passed on, as on the old route (B-4).
@@ -543,7 +572,7 @@ def test_a_non_finite_number_anywhere_in_the_answer_is_the_old_route_s(
         with _answering(200, answer.encode()) as (url, _):
             core = _outcome(request, url)
         assert not isinstance(core, Exception), token
-        assert json.dumps(core.metadata) == json.dumps(
+        assert json.dumps(answered_metadata(core.metadata)) == json.dumps(
             json.loads(answer)['metadata']
         ), token
 

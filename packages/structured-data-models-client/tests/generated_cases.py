@@ -16,7 +16,11 @@ of its own or none) and a hub are settings of it, not shapes written by hand.
 
 A `Question` is a target (an aggregation, a class, a static column, a
 ranking, a past window), the column it reads (its data type, its semantic
-type, whether it holds nulls), a window and a filter.
+type, whether it holds nulls), a window and a filter. An aggregation
+writes the route its topology implies, joined by `->`, unless one foreign
+key of the aggregated table into the entity's key needs no path. A column
+of another table is written after its path where no one link reaches its
+table.
 
 `covering` picks rows of every setting, schema, question and source
 alike, so that every pair of two settings' values appears together at
@@ -31,7 +35,7 @@ from __future__ import annotations
 import itertools
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from typing import Any
@@ -86,11 +90,13 @@ class Topology:
       parent).
     - `key`: `int`, `text` or `uuid` (uuid-like text) keys.
     - `entity`: `key` (the entity table's key), `value` (a plain column of
-      it), `link` (the link column into it from the table before it on
-      the route, naming that link), or `composite` (a key of two columns).
+      it), `link` (its key, the route written from the link into it from
+      the table before it on the route), or `composite` (one column of a
+      key of two).
     - `time`: the aggregated table's time column: a `timestamp`, a `date`,
-      a `yyyymmdd` integer, `text`, or `linked` (read through a link to a
-      table of dates, `facts.date_id.date`).
+      a `yyyymmdd` integer, `text`, or `linked` (none: `facts` points at a
+      table of dates, and a window over `facts` names that date with `ON
+      facts.date_id -> dates.date_id -> dates.date`).
     - `orphan`: a table nothing links.
     """
 
@@ -187,8 +193,9 @@ class Question:
       by links up alone), `parent-static` (a column of `countries`, the
       entity's parent), `rank` (`LIST_DISTINCT` of a link, `RANK TOP 2`,
       with candidates), `rank-linked` (the same of a column of `d0`, a
-      table with no time, ranked over the rows of `facts`), or `past` (a
-      window ending at the prediction time).
+      table with no time, ranked over the rows of `facts`: its window
+      names the facts' date with `ON`), or `past` (a window ending at the
+      prediction time).
     - `dtype`: the data type of the column read, `value`: `int`,
       `float`, `decimal`, `bool`, `text`, `timestamp`.
     - `stype`: its semantic type, as declared on the schema.
@@ -285,9 +292,17 @@ class Question:
     def end(self) -> int:
         return 0 if self.target == 'past' else self.window[1]
 
-    def condition(self, promo: str = '1') -> str | None:
+    def condition(
+        self, promo: str = '1', read: tuple[str, ...] = ()
+    ) -> str | None:
         """The aggregation's filter; `promo` a promotion's key as the
-        query writes it."""
+        query writes it, `read` the path written before its column."""
+        column = {
+            'linked-deep': 'd0s.city',
+            'linked-role': 'p1.city',
+        }.get(self.filter)
+        if column is not None:
+            return f"{' -> '.join((*read, column))} = 'Paris'"
         return {
             'none': None,
             'entity': None,
@@ -299,16 +314,27 @@ class Question:
             'key': 'facts.fid > 20',
             'linked-text': "d0.city = 'Paris'",
             'linked-number': 'd0.rank > 3',
-            'linked-deep': "d0s.city = 'Paris'",
-            'linked-role': "p1.city = 'Paris'",
             'linked-down': f'facts_promos.promos_id = {promo}',
         }[self.filter]
 
-    def query(self, entity: str, entity_table: str, promo: str = '1') -> str:
+    def query(
+        self,
+        entity: str,
+        entity_table: str,
+        promo: str = '1',
+        path: tuple[str, ...] = (),
+        read: tuple[str, ...] = (),
+        dated: str | None = None,
+    ) -> str:
+        """The query; `path` the route written from the entity to `facts`
+        in each aggregation of it, `read` the path written before a column
+        of another table it reads; each empty where none is written.
+        `dated` the date a window over `facts` counts by, as `ON` names it,
+        where `facts` has none of its own."""
         if self.target == 'static':
             target = f'{entity_table}.value'
         elif self.target == 'linked-static':
-            target = 'd0.city'
+            target = ' -> '.join((*read, 'd0.city'))
         elif self.target == 'parent-static':
             target = 'countries.city'
         else:
@@ -319,16 +345,28 @@ class Question:
                 if self.target == 'rank-linked'
                 else 'facts.d0_id',
             }.get(aggregation, 'facts.value')
-            condition = self.condition(promo)
-            inner = column + (f' WHERE {condition}' if condition else '')
-            target = f'{aggregation}({inner}, {self.start}, {self.end}, days)'
+            items = path
+            if self.target == 'rank-linked' and path:
+                items = (*path, 'facts.d0_id', 'd0.d0_id')
+            condition = self.condition(promo, read)
+            inner = ' -> '.join((*items, column))
+            inner += f' WHERE {condition}' if condition else ''
+            # `d0` has no date: its window counts the facts reaching it.
+            on = (
+                (dated or 'facts.at') if self.target == 'rank-linked' else dated
+            )
+            window = f'{self.start}, {self.end}, days'
+            window += f' ON {on}' if on else ''
+            target = f'{aggregation}({inner}, {window})'
             if self.target == 'binary':
                 target += f' > {self.threshold}'
             if self.target in ('rank', 'rank-linked'):
                 target += ' RANK TOP 2'
         text = f'PREDICT {target} FOR EACH {entity}'
         if self.filter == 'entity':
-            text += ' WHERE COUNT(facts.*, -INF, 0, days) > 0'
+            counted = ' -> '.join((*path, 'facts.*'))
+            window = '-INF, 0, days' + (f' ON {dated}' if dated else '')
+            text += f' WHERE COUNT({counted}, {window}) > 0'
         if self.filter == 'entity-linked':
             text += " WHERE facts.status = 'paid'"
         return text
@@ -539,14 +577,97 @@ class Grown:
     tables: dict[str, pd.DataFrame]
     keys: dict[str, Any]
     links: list[Relationship]
-    #: The time column of each table that has one, as `Schema` takes it.
-    times: dict[str, str]
+    #: The time column of each table that has one, as `Schema` takes it;
+    #: None for `facts` where it has none (the `linked` time).
+    times: dict[str, str | None]
     #: Semantic types declared on the schema, by `(table, column)`.
     stypes: dict[tuple[str, str], str]
     entity: str
     entity_table: str
     indices: list[Any]
     candidates: list[Any] | None
+    #: The route an aggregation follows, as hops `(start, end)` of
+    #: `table.column`, or `table.(a, b)` for a link of several columns,
+    #: from the entity's key to `facts`: written in the
+    #: query, or where `waits`, the one the query cannot write yet. None
+    #: where one foreign key needs no path or no path can be written.
+    route: tuple[tuple[str, str], ...] | None = None
+    #: `not-a-key` (a link to a column that is not a key, which the schema
+    #: refuses), where the route needs what the query cannot write.
+    waits: str | None = None
+    #: The path written before a column of another table the question
+    #: reads (the static target, or the aggregation's filter), as hops
+    #: `(start, end)` from the table it is read on: where no one link of
+    #: that table reaches the column's table. None where none is written.
+    read: tuple[tuple[str, str], ...] | None = None
+    #: The date a window over `facts` counts by, as `ON` names it, where
+    #: `facts` has no time column of its own. None where it has one.
+    dated: str | None = None
+
+
+def written(route: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
+    """`route` as a query writes it: each hop's end, and its start only
+    where it is not the column just reached; never the entity's key."""
+    items: list[str] = []
+    at = None
+    for index, (start, end) in enumerate(route):
+        if index and start != at:
+            items.append(start)
+        items.append(end)
+        at = end
+    return tuple(items)
+
+
+def _targets(link: Relationship) -> tuple[str, ...]:
+    """The columns `link` points at: its one, or each pair's."""
+    if isinstance(link.source_column, Mapping):
+        return tuple(link.source_column.values())
+    return (str(link.target_column),)
+
+
+def _hops(t: Topology, path: list[str]) -> list[tuple[str, str]] | None:
+    """The route the topology implies from the entity's key to `facts`:
+    the p-chain, through `facts.p1_id` where two links lead to `p1`. None
+    where it leaves the entity's table by a column other than its key."""
+    first, top = path[0], path[-1]
+    chain = [
+        (f'{upper}.{upper}_id', f'{lower}.{upper}_id')
+        for upper, lower in zip(path[:0:-1], path[-2::-1], strict=True)
+    ]
+    column = {
+        'value': 'city',
+        # The link of two columns is one hop, written as a tuple.
+        'composite': f'({first}_id, part)',
+    }.get(t.first, f'{first}_id')
+    chain.append((f'{first}.{column}', f'facts.{column}'))
+    if t.reach == 'up':
+        return chain
+    if t.reach in ('bridge', 'keyless-bridge'):
+        return [
+            ('promos.promos_id', 'facts_promos.promos_id'),
+            ('facts_promos.fid', 'facts.fid'),
+        ]
+    if t.reach == 'two-turn':
+        return [
+            ('brands.brands_id', 'listings.brands_id'),
+            (f'listings.{top}_id', f'{top}.{top}_id'),
+            *chain,
+        ]
+    return None
+
+
+def _waits(t: Topology) -> str | None:
+    """What the route waits for where it crosses `facts`'s first link:
+    `facts.city`, and `listings.p1_id` beside a key of two columns (where
+    `p1` is the top), point at a column that is not a key, which the schema
+    refuses."""
+    if t.reach not in ('up', 'two-turn'):
+        return None
+    if t.first == 'value' or (
+        t.first == 'composite' and t.reach == 'two-turn' and t.depth == 1
+    ):
+        return 'not-a-key'
+    return None
 
 
 def _ids(kind: str, table: str, n: int, rng: np.random.Generator) -> pd.Series:
@@ -701,7 +822,8 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             'value': values(rng, question.dtype, FACTS, question.nulls),
         }
     )
-    times = {'facts': 'at'}
+    times: dict[str, str | None] = {'facts': 'at'}
+    dated = None
     if t.time == 'linked':
         days = sorted({s.normalize() for s in stamps})
         tables['dates'] = pd.DataFrame(
@@ -716,7 +838,10 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             [number[s.normalize()] for s in stamps], dtype='Int64'
         )
         links.append(Relationship('facts', 'date_id', 'dates', 'date_id'))
-        times['facts'] = 'date_id.date'
+        # `facts` has no date of its own: a window over it names the date of
+        # its `dates` row, which `ON` requires to be that table's time.
+        times = {'facts': None, 'dates': 'date'}
+        dated = 'facts.date_id -> dates.date_id -> dates.date'
     else:
         facts['at'] = _times(t.time, stamps)
     tables['facts'] = facts
@@ -730,7 +855,7 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         )
         doubled['part'] = doubled['part'].astype('Int64')
         tables[first] = doubled
-        keys[first] = [f'{first}_id', 'part']
+        keys[first] = (f'{first}_id', 'part')
         rows = doubled.iloc[:-1]
         picks = [int(rng.integers(len(rows))) for _ in range(FACTS)]
         facts[f'{first}_id'] = pd.Series(
@@ -747,9 +872,15 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
             ],
             dtype='Int64',
         )
-        # Declared by one column of the key: read as the whole key, since
-        # `facts` holds both (`composite-keys.md`).
-        links.append(Relationship('facts', f'{first}_id', first, f'{first}_id'))
+        # A link to the key of two columns declares both pairs, the self
+        # link as well, in its place.
+        whole = {f'{first}_id': f'{first}_id', 'part': 'part'}
+        links.append(Relationship('facts', whole, first))
+        if t.self_link:
+            at = links.index(Relationship('p1', 'prev_p1_id', 'p1', 'p1_id'))
+            links[at] = Relationship(
+                'p1', {'prev_p1_id': 'p1_id', 'part': 'part'}, 'p1'
+            )
     elif t.first == 'value':
         # `facts.city` links to `first.city`, which repeats there.
         facts['city'] = pd.Series(
@@ -847,21 +978,44 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         stypes = {(entity_table, 'value'): question.stype}
     elif question.target == 'parent-static':
         stypes[('countries', 'city')] = 'categorical'
+    hops = _hops(t, path)
     if t.entity == 'value':
         entity = f'{entity_table}.city'
         indices = sorted(entity_frame['city'].dropna().unique().tolist())
     elif t.entity == 'link':
-        assert before is not None
+        assert before is not None and hops is not None
         column = (
             f'ship_{top}_id'
             if (before == 'facts' and t.first == 'role')
             else f'{entity_table}_id'
         )
-        entity = f'{before}.{column}'
+        # The entity's key, its route leaving by the link.
+        entity = f'{entity_table}.{entity_table}_id'
+        hops[0] = (hops[0][0], f'{before}.{column}')
         indices = entity_frame[f'{entity_table}_id'].tolist()
     else:
         entity = f'{entity_table}.{entity_table}_id'
         indices = entity_frame[f'{entity_table}_id'].dropna().unique().tolist()
+    route, waits = None, None
+    if hops is not None and (question.windowed or question.filter == 'entity'):
+        waits = _waits(t)
+        key = keys[entity_table]
+        key_columns = set(key if isinstance(key, tuple) else [key])
+        into = [
+            r
+            for r in links
+            if r.source_table == 'facts'
+            and r.target_table == entity_table
+            and set(_targets(r)) <= key_columns
+        ]
+        if (
+            waits
+            or len(hops) > 1
+            or len(into) != 1
+            or t.entity == 'link'
+            or question.target == 'rank-linked'
+        ):
+            route = tuple(hops)
     if question.target in ('static', 'parent-static') or (
         question.target == 'linked-static' and t.reach == 'down'
     ):
@@ -877,6 +1031,19 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         if question.target == 'rank-linked'
         else None
     )
+    # `d0s` is two links up from `facts`, `facts` has two links to `p1`, and
+    # `d0` is two links up from `returns`: each column needs a written path.
+    read = None
+    if question.filter == 'linked-deep':
+        read = (('facts.d0_id', 'd0.d0_id'), ('d0.d0s_id', 'd0s.d0s_id'))
+    elif question.filter == 'linked-role':
+        read = ((f'facts.{first}_id', f'{first}.{first}_id'),)
+    elif (
+        question.target == 'linked-static'
+        and t.reach == 'down'
+        and t.entity == 'key'
+    ):
+        read = (('returns.fid', 'facts.fid'), ('facts.d0_id', 'd0.d0_id'))
     return Grown(
         t,
         tables,
@@ -888,6 +1055,10 @@ def grow(topology: Topology, question: Question, seed: int) -> Grown:
         entity_table,
         [_plain(i) for i in indices],
         candidates and [_plain(c) for c in candidates],
+        route,
+        waits,
+        read,
+        dated,
     )
 
 
@@ -905,25 +1076,23 @@ class Case:
 
     @property
     def query(self) -> str:
+        grown = self.grown
+        path = (
+            () if grown.route is None or grown.waits else written(grown.route)
+        )
+        # A column's path writes the start of its first hop.
+        read = (
+            ()
+            if grown.read is None
+            else (grown.read[0][0], *written(grown.read))
+        )
         return self.question.query(
-            self.grown.entity, self.grown.entity_table, self.promo
-        )
-
-    @property
-    def via(self) -> list[str]:
-        """Role fixtures ask about the original parent link unless the entity names its role."""
-        topology = self.grown.topology
-        if topology.first != 'role' or self.grown.entity == 'facts.ship_p1_id':
-            return []
-        crosses = self.question.windowed and topology.reach in (
-            'up',
-            'shared',
-            'two-turn',
-        )
-        return (
-            ['facts.p1_id']
-            if crosses or self.question.filter == 'linked-role'
-            else []
+            grown.entity,
+            grown.entity_table,
+            self.promo,
+            path,
+            read,
+            grown.dated,
         )
 
     @property

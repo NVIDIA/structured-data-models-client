@@ -3,14 +3,43 @@
  "candidates": null,
  "context_anchor_time": "2024-03-01",
  "expected": {
-  "code": "INVALID_REQUEST",
-  "one_of": [],
-  "refusal": "required-links",
-  "says": [
-   "required links",
-   "requested target windows",
-   "Repair missing parents or bridge entries"
-  ]
+  "labels": [
+   {
+    "2023-12-02": [
+     [{"type": "str", "value": "05813a4d-fb9a-60d2-0000-000000000004"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "1f0207da-14b8-1292-0000-000000000002"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "241f56f4-09fc-b973-0000-000000000001"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "2c8dcb65-4b74-94c2-0000-000000000005"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "373a92a1-7fe0-5519-0000-000000000000"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "3986541d-2707-540a-0000-000000000003"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-01": [
+     [{"type": "str", "value": "05813a4d-fb9a-60d2-0000-000000000004"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "1f0207da-14b8-1292-0000-000000000002"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "241f56f4-09fc-b973-0000-000000000001"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "2c8dcb65-4b74-94c2-0000-000000000005"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "373a92a1-7fe0-5519-0000-000000000000"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "3986541d-2707-540a-0000-000000000003"}, {"type": "bool", "value": false}]
+    ],
+    "2024-01-31": [
+     [{"type": "str", "value": "05813a4d-fb9a-60d2-0000-000000000004"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "1f0207da-14b8-1292-0000-000000000002"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "241f56f4-09fc-b973-0000-000000000001"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "2c8dcb65-4b74-94c2-0000-000000000005"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "373a92a1-7fe0-5519-0000-000000000000"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "3986541d-2707-540a-0000-000000000003"}, {"type": "bool", "value": false}]
+    ],
+    "2024-03-01": [
+     [{"type": "str", "value": "05813a4d-fb9a-60d2-0000-000000000004"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "1f0207da-14b8-1292-0000-000000000002"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "241f56f4-09fc-b973-0000-000000000001"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "2c8dcb65-4b74-94c2-0000-000000000005"}, {"type": "bool", "value": false}],
+     [{"type": "str", "value": "373a92a1-7fe0-5519-0000-000000000000"}, {"type": "bool", "value": true}],
+     [{"type": "str", "value": "3986541d-2707-540a-0000-000000000003"}, {"type": "bool", "value": true}]
+    ]
+   }
+  ],
+  "task": "binary_classification"
  },
  "indices": [
   {
@@ -80,9 +109,11 @@
   ],
   [
    "facts",
-   "p1_id",
-   "p1",
-   "p1_id"
+   {
+    "p1_id": "p1_id",
+    "part": "part"
+   },
+   "p1"
   ],
   [
    "facts",
@@ -110,7 +141,7 @@
   ]
  ],
  "name": "d3_bridge_composite_uuid_entity-key_time-date_star2-binary-decimal-numerical-nulls-0..30-where-time-frames-s0",
- "query": "PREDICT SUM(facts.value WHERE facts.at > 2024-02-01, 0, 30, days) > 20 FOR EACH promos.promos_id",
+ "query": "PREDICT SUM(facts_promos.promos_id -> facts_promos.fid -> facts.fid -> facts.value WHERE facts.at > 2024-02-01, 0, 30, days) > 20 FOR EACH promos.promos_id",
  "settings": {
   "depth": "3",
   "diamond": "False",

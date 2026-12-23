@@ -10,10 +10,11 @@
 //! check that holds the schema `materialize` is handed, each refusal
 //! seeded.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{
     ColumnRef, DescribedColumn, DescribedTable, Dtype, Given as Written, SourceDescription, Stype,
+    TimeColumns,
 };
 use sdm_contract::{
     Code, ColumnType, CoreWarning, Detail, ErrorCode, Scalar, Sentence, WarningCode,
@@ -159,8 +160,11 @@ fn table(name: &str, columns: Vec<InferredColumn>, key: Option<&str>) -> Inferre
         day_first: Vec::new(),
         tied_keys: Vec::new(),
         primary_key: key.map(Into::into).into_iter().collect(),
+        key_inferred: false,
         time: TimeChoice::default(),
         time_column: None,
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         unique: Vec::new(),
         declared,
     }
@@ -591,16 +595,10 @@ fn a_link_that_cannot_join_is_refused_by_the_consistency_check() {
     refused(&|s| s.links[0][1].table = "gone".into());
     refused(&|s| s.links[0].pop().map(|_| ()).unwrap());
     refused(&|s| s.links[0].clear());
-    // A link to one column of a key of several goes through a table of
-    // that column's values (`composite-keys.md`, point 7).
-    let mut several = description();
-    several.tables[1].primary_key.push("age".into());
-    assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
-    // A link to a table with no key goes through a table of its column's
-    // values (`per-value-entities.md`, issue 5).
-    let mut keyless = description();
-    keyless.tables[1].primary_key.clear();
-    assert!(assemble::check_links(&keyless, &assemble::HostTypes::default()).is_ok());
+    // A link to one column of a key of several, or to a table with no key,
+    // is refused: neither is the key nor a column declared unique.
+    refused(&|s| s.tables[1].primary_key.push("age".into()));
+    refused(&|s| s.tables[1].primary_key.clear());
     refused(&|s| s.tables[0].columns[1].dtype = Dtype::String);
     // A number joins a number.
     let mut widened = description();
@@ -680,6 +678,37 @@ fn a_warning_s_message_names_nothing_and_its_fields_name_everything() {
     }
 }
 
+/// A table named with no key (`None`) has none: its key's column means
+/// again what it meant before it was the key, and the key is no guess of
+/// the client's. A key of no column stays refused.
+///
+/// Assumptions:
+/// - `users`, keyed by `user_id` as a guess, which meant a number before
+///   it was the key.
+#[test]
+fn a_table_named_with_no_key_has_none() {
+    let guessed = || {
+        let mut tables = vec![users()];
+        tables[0].key_inferred = true;
+        tables[0].columns[0].stype_before_key = Some(Stype::Numerical);
+        tables
+    };
+    let apply = |tables: &mut [InferredTable], key: Written<Option<Vec<String>>>| {
+        let keys = BTreeMap::from([("users".to_owned(), key)]);
+        assemble::apply_keys_and_times(tables, &keys, &BTreeMap::new(), &BTreeMap::new())
+    };
+    let mut tables = guessed();
+    apply(&mut tables, Written::Value(None)).unwrap();
+    assert!(tables[0].primary_key.is_empty());
+    assert!(!tables[0].key_inferred);
+    assert_eq!(tables[0].columns[0].stype, Stype::Numerical);
+    let refused = apply(&mut guessed(), Written::Value(Some(Vec::new()))).unwrap_err();
+    assert_eq!(
+        refused.fields.get("reason"),
+        Some(&Detail::text("empty_key"))
+    );
+}
+
 /// The keys and time columns a caller names, applied between the
 /// reading and the count as the reference applies them, each refusal
 /// seeded: a table or column the schema does not hold, a key that cannot
@@ -705,9 +734,13 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
             .collect();
         let times = times
             .iter()
-            .map(|(t, c)| ((*t).to_owned(), Written::Value(c.map(str::to_owned))))
+            .map(|(t, c)| {
+                let column = c.map(|name| TimeColumns::One(name.to_owned()));
+                ((*t).to_owned(), Written::Value(column))
+            })
             .collect();
-        assemble::apply_keys_and_times(&mut tables, &keys, &times).map(|()| tables)
+        assemble::apply_keys_and_times(&mut tables, &keys, &times, &BTreeMap::new())
+            .map(|()| tables)
     };
     // A key moved: the new column an identifier, what it meant kept.
     let tables = named(&[("users", &["age"])], &[]).unwrap();
@@ -758,10 +791,13 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
         rule(named(&[], &[("nowhere", None)])),
         invalid("time_columns")
     );
-    // A name that is no column is resolved as a path up the links once
-    // they are known (`derive`), and the key may be the time column: a
+    // A name that is no column is refused: a time read through links is
+    // no longer declared, `ON` names it. The key may be the time column: a
     // copy of it is read as the time (step 8).
-    assert!(named(&[], &[("orders", Some("nothing"))]).is_ok());
+    assert_eq!(
+        rule(named(&[], &[("orders", Some("nothing"))])),
+        invalid("time_columns")
+    );
     let keyed = named(&[], &[("orders", Some("order_id"))]).unwrap();
     assert_eq!(keyed[0].time_column.as_deref(), Some("order_id"));
     assert_eq!(keyed[0].primary_key, ["order_id"]);
@@ -783,6 +819,67 @@ fn keys_and_time_columns_named_are_applied_and_checked() {
     // A float among them is taken, as the reference's `from_source` takes
     // one (its engine refuses it only as it folds the key).
     assert!(named(&[("orders", &["order_id", "price"])], &[]).is_ok());
+}
+
+/// Orders holding `placed`, a date, and `shipped`, text, after their key,
+/// user and price; and users.
+fn shipped_orders() -> Vec<InferredTable> {
+    let mut tables = vec![orders(Dtype::Int), users()];
+    tables[0]
+        .columns
+        .push(column("placed", Dtype::Date, Stype::Timestamp));
+    tables[0]
+        .columns
+        .push(column("shipped", Dtype::String, Stype::Text));
+    tables
+}
+
+/// [`shipped_orders`] with the time columns `names` named on orders.
+fn timed(names: &[&str]) -> Result<Vec<InferredTable>, sdm_contract::CoreError> {
+    let mut tables = shipped_orders();
+    let names = names.iter().map(|name| (*name).to_owned()).collect();
+    let times = BTreeMap::from([(
+        "orders".to_owned(),
+        Written::Value(Some(TimeColumns::Several(names))),
+    )]);
+    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &times, &BTreeMap::new())
+        .map(|()| tables)
+}
+
+/// Time columns named as a list: the first is the table's time, the others
+/// its later time columns in order, each read as a timestamp; a name given
+/// twice is taken once.
+///
+/// Assumptions:
+/// - Orders hold `placed`, a date, and `shipped`, text not yet read as a
+///   time.
+#[test]
+fn time_columns_named_as_a_list_take_the_first_as_the_time() {
+    let tables = timed(&["placed", "shipped", "shipped"]).unwrap();
+    assert_eq!(tables[0].time_column.as_deref(), Some("placed"));
+    assert_eq!(tables[0].later_time_columns, ["shipped"]);
+    assert_eq!(tables[0].columns[4].stype, Stype::Timestamp);
+}
+
+/// A later time column the table lacks, or one that cannot hold a time, is
+/// refused, naming the field.
+///
+/// Assumptions:
+/// - Orders hold no `nowhere`, and their `price` is a float.
+#[test]
+fn a_later_time_column_that_cannot_hold_a_time_is_refused() {
+    for (later, sentence) in [
+        ("nowhere", Sentence::NoColumn),
+        ("price", Sentence::MeaningNotCarried),
+    ] {
+        let error = timed(&["placed", later]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.sentence, sentence);
+        assert_eq!(
+            error.fields.get("field"),
+            Some(&Detail::text("time_columns"))
+        );
+    }
 }
 
 /// The relationships a caller gives are the schema's, in place of
@@ -812,14 +909,9 @@ fn relationships_given_are_the_schema_s_and_checked() {
     let one = [link(("orders", "user_id"), ("users", "user_id"))];
     let made = given(&one, None).unwrap();
     assert_eq!(links(&made.description).len(), 1);
-    // A link to a column that is not the key goes through a table of its
-    // values (`per-value-entities.md`, issue 5).
-    let to_a_value = [link(("orders", "user_id"), ("users", "age"))];
-    assert_eq!(
-        links(&given(&to_a_value, None).unwrap().description).len(),
-        1
-    );
+    // A link to a column neither the key nor declared unique is refused.
     for bad in [
+        link(("orders", "user_id"), ("users", "age")),
         link(("orders", "gone"), ("users", "user_id")),
         link(("orders", "price"), ("nowhere", "user_id")),
     ] {
@@ -1099,6 +1191,32 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
             ],
             vec![link(("refunds", "payer"), ("accounts", "account_id"))],
         ),
+        // A declared link to one column of a key of several columns.
+        made_of(
+            vec![
+                {
+                    let mut parents = table(
+                        "parents",
+                        vec![
+                            column("a", Dtype::Int, Stype::Id),
+                            column("b", Dtype::Int, Stype::Id),
+                        ],
+                        None,
+                    );
+                    parents.primary_key = vec!["a".into(), "b".into()];
+                    parents
+                },
+                table(
+                    "children",
+                    vec![
+                        column("child_id", Dtype::Int, Stype::Id),
+                        column("a", Dtype::Int, Stype::Numerical),
+                    ],
+                    Some("child_id"),
+                ),
+            ],
+            vec![link(("children", "a"), ("parents", "a"))],
+        ),
     ] {
         given.extend(made.warnings);
     }
@@ -1135,7 +1253,13 @@ fn every_warning_given_is_listed_and_every_listed_one_is_given() {
         WarningCode::KeyCandidatesTied,
     ];
     // Linked clocks are covered by derive and materialization tests.
-    let unsaid = [Sentence::TimeThroughLink, Sentence::LinkedTimeValuesMissing];
+    // Far dates are said only by the core, as it reads the rows.
+    let unsaid = [
+        Sentence::TimeThroughLink,
+        Sentence::LinkedTimeValuesMissing,
+        Sentence::TimeValuesFar,
+        Sentence::TimeValuesFarEmptied,
+    ];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for warning in &given {
         assert!(warning.holds_to_table(), "{warning:?}");
@@ -1196,4 +1320,124 @@ fn tied_keys_are_said_after_every_table_is_read_and_before_left_out_columns() {
             ("COLUMNS_LEFT_OUT".to_owned(), Detail::text("zzz")),
         ]
     );
+}
+
+/// Columns declared unique are the tables' as described, each once, and a
+/// relationship the caller gives to one of them is kept.
+///
+/// Assumptions:
+/// - Users hold `age`, which is not their key; it is named twice.
+#[test]
+fn a_relationship_given_to_a_column_declared_unique_is_kept() {
+    let mut tables = vec![orders(Dtype::Int), users()];
+    let unique = BTreeMap::from([(
+        "users".to_owned(),
+        Written::Value(Some(vec!["age".to_owned(), "age".to_owned()])),
+    )]);
+    assemble::apply_keys_and_times(&mut tables, &BTreeMap::new(), &BTreeMap::new(), &unique)
+        .unwrap();
+    let to_age = [link(("orders", "user_id"), ("users", "age"))];
+    let made = assemble::assemble(
+        tables,
+        vec![],
+        Given {
+            time_columns: None,
+            relationships: Some(&to_age),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        described(&made.description, "users").unique_columns,
+        ["age"]
+    );
+    assert_eq!(
+        links(&made.description),
+        [(
+            "orders".to_owned(),
+            "user_id".to_owned(),
+            "users".to_owned(),
+            "age".to_owned()
+        )]
+    );
+}
+
+/// Unique columns naming no column of the table, or given as no list of
+/// names, are refused, naming the field.
+///
+/// Assumptions:
+/// - Users hold no `nowhere`.
+#[test]
+fn unique_columns_that_name_no_column_are_refused() {
+    for (given, sentence) in [
+        (
+            Written::Value(Some(vec!["nowhere".to_owned()])),
+            Sentence::NoColumn,
+        ),
+        (Written::Unreadable, Sentence::ColumnNotAName),
+    ] {
+        let mut tables = vec![orders(Dtype::Int), users()];
+        let unique = BTreeMap::from([("users".to_owned(), given)]);
+        let error = assemble::apply_keys_and_times(
+            &mut tables,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &unique,
+        )
+        .unwrap_err();
+        assert_eq!(error.sentence, sentence);
+        assert_eq!(
+            error.fields.get("field"),
+            Some(&Detail::text("unique_columns"))
+        );
+    }
+}
+
+/// A relationship to one column of a key of several is refused, as one to
+/// any column neither the key nor unique; that column declared unique, it
+/// is kept.
+///
+/// Assumptions:
+/// - Users are keyed by `user_id` and `age`; orders link to `user_id`.
+#[test]
+fn a_relationship_to_one_column_of_a_key_of_several_needs_it_unique() {
+    let mut several = description();
+    several.tables[1].primary_key.push("age".into());
+    let error = assemble::check_links(&several, &assemble::HostTypes::default()).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkCompositeKey);
+    several.tables[1].unique_columns = vec!["user_id".into()];
+    assert!(assemble::check_links(&several, &assemble::HostTypes::default()).is_ok());
+}
+
+/// Tables read from a source whose catalog declares no foreign key get no
+/// link of pairs from matching names: a table holding every column of
+/// another's key of several columns is not linked to it.
+///
+/// Assumptions:
+/// - `offers` is keyed by `(offer_id, product_id)`; `lines` holds both
+///   columns; the catalog declares no link.
+#[test]
+fn tables_read_from_a_source_get_no_link_of_pairs_from_names() {
+    let mut offers = table(
+        "offers",
+        vec![
+            column("offer_id", Dtype::Int, Stype::Id),
+            column("product_id", Dtype::Int, Stype::Id),
+            column("price", Dtype::Float, Stype::Numerical),
+        ],
+        None,
+    );
+    offers.primary_key = vec!["offer_id".into(), "product_id".into()];
+    let lines = table(
+        "lines",
+        vec![
+            column("line_id", Dtype::Int, Stype::Id),
+            column("offer_id", Dtype::Int, Stype::Numerical),
+            column("product_id", Dtype::Int, Stype::Numerical),
+        ],
+        Some("line_id"),
+    );
+    let made = made_of(vec![lines, offers], vec![]);
+    assert!(sdm_schema::fold::composite_links(made.description.inference.as_ref()).is_empty());
+    assert!(made.description.links.is_empty());
 }

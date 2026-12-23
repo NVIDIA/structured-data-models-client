@@ -107,7 +107,7 @@ SCALE_TARGETS = [
 
 @pytest.mark.parametrize(('target', 'window_open'), SCALE_TARGETS)
 @pytest.mark.parametrize('source', ['duckdb', 'sqlite'])
-@pytest.mark.parametrize('shape', list(scale_shapes.SHAPES))
+@pytest.mark.parametrize('shape', scale_shapes.ANSWERED)
 def test_a_scale_shape_is_labelled_alike_in_one_statement(
     scale_database: Any,
     shape: str,

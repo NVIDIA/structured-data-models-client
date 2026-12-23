@@ -841,8 +841,8 @@ public final class Host {
 
   /**
    * The {@link StructuredDataException} a public call raises for the core's error: the same code,
-   * fields, kind and retryability, its sentence filled with the values this call holds, holding
-   * nothing native, the error's message closed.
+   * fields, kind and retryability, its sentence filled with the values this call holds (an internal
+   * error's followed by the core's message), holding nothing native, the error's message closed.
    */
   public static StructuredDataException error(
       NativeError raised, Map<String, Function<Map<String, Object>, Object>> held) {
@@ -856,6 +856,11 @@ public final class Host {
     Map<String, Object> given = Messages.fields(raised.message());
     raised.message().close();
     String said = held.isEmpty() ? raised.getMessage() : Wording.said(given, held);
+    // An internal error's sentence is generic: the core's own message says what failed.
+    if ("INTERNAL_ERROR".equals(raised.code()) && given.get("message") instanceof String message
+        && !message.isBlank() && !said.contains(message)) {
+      said = said + ": " + message;
+    }
     Map<String, Object> details = new LinkedHashMap<>(raised.details());
     details.putAll(more);
     if (ENDPOINT_REFUSED.equals(raised.code())) {
@@ -873,7 +878,7 @@ public final class Host {
           raised.retryable());
     }
     return new StructuredDataException(
-        said, raised.code(), details, raised.kind(), raised.retryable(), null);
+        said, raised.code(), details, raised.kind(), raised.retryable(), raised.reason().orElse(null), null);
   }
 
   /** The code of an endpoint's refusal, which Java raises as {@link ModelEndpointException}. */

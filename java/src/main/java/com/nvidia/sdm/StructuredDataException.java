@@ -27,6 +27,7 @@ public class StructuredDataException extends RuntimeException {
   private final transient byte[] answeredRows;
   private final String kind;
   private final boolean retryable;
+  private final String reason;
 
   /** An error of {@code code} with {@code details}, raised by this client itself. */
   public StructuredDataException(
@@ -42,6 +43,21 @@ public class StructuredDataException extends RuntimeException {
       String kind,
       boolean retryable,
       Throwable cause) {
+    this(message, code, details, kind, retryable, null, cause);
+  }
+
+  /**
+   * An error the core gave: its code, fields, kind, retryability and refusal reason ({@link
+   * #reason}), null where it has none.
+   */
+  public StructuredDataException(
+      String message,
+      String code,
+      Map<String, ?> details,
+      String kind,
+      boolean retryable,
+      String reason,
+      Throwable cause) {
     super(message, cause);
     this.code = code;
     this.details =
@@ -50,6 +66,7 @@ public class StructuredDataException extends RuntimeException {
     this.answeredRows = answered instanceof byte[] ipc ? ipc.clone() : null;
     this.kind = kind;
     this.retryable = retryable;
+    this.reason = reason;
   }
 
   /** The contract's error code, such as {@code INVALID_REQUEST}. */
@@ -81,6 +98,15 @@ public class StructuredDataException extends RuntimeException {
   /** Whether the same call may succeed if tried again. */
   public boolean retryable() {
     return retryable;
+  }
+
+  /**
+   * Why the request was refused, in one word a program acts on: {@code unknown_value}, {@code
+   * too_many_combinations}, {@code not_enough_history} or {@code unsupported_theme}; empty for any
+   * other error. Not the {@code reason} entry of {@link #details}, a tag some refusals carry.
+   */
+  public Optional<String> reason() {
+    return Optional.ofNullable(reason);
   }
 
   /** {@code [CODE] message}, as Python's {@code str()} of the error. */

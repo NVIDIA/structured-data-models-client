@@ -36,6 +36,35 @@ The explicit `ColumnExplanations(payload)` constructor also runs that Rust analy
 
 This pre-2.0 API change replaces the earlier direct gradient accessor: use `result.explanations().gradients()` where previous snapshots used `result.explanations()`.
 
+## Check PQL before choosing IDs
+
+Given an existing schema, validate relational PQL without reading rows or calling a model.
+
+```java
+var result = PredictiveQuery.parse(
+    "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH (customers.gender, sales.promotion_id)"
+).validate(schema);
+if (result.valid()) {
+  for (var column : result.entity().columns()) {
+    System.out.println(column.table() + "." + column.name());
+  }
+  System.out.println(result.target().operation());
+} else {
+  System.out.println(result.errors());
+}
+```
+
+Use the returned column order for scoring IDs. The example groups by gender and promotion.
+An aggregation's `condition()` filters its input rows. A comparison like `COUNT(...) > 0`
+has operation `>` and two `arguments()`, the count and the threshold.
+Use `resolvedText()` for explicit paths and the aggregation's `timeColumn()` for its date.
+The result also exposes `entity().ids()`, `assuming()`, `forecastSteps()` and `topK()`.
+Optional clauses are null when omitted. A single prediction has one forecast step.
+Rejected queries return errors without query details. Technical failures throw exceptions.
+The client logs warnings through SLF4J.
+See [query validation](../docs/reference/queries.md#inspect-a-query-before-choosing-ids)
+for key ordering, literal values and what still needs to be checked at prediction time.
+
 ## Inspect request data
 
 `request.context()` and `request.predict()` return a `RequestSplit` for either model.
@@ -227,9 +256,11 @@ The API mirrors Python's with Java names and plain data:
 | Python | Java |
 |---|---|
 | `DuckDBSource(connection)`, `SQLiteSource`, `PostgresSource(connection, schema=)`, `DatabricksSource(connection, catalog=, schema=)` | `DuckDbSource.of(connection)`, `SqliteSource.of`, `PostgresSource.of(connection[, schema])`, `DatabricksSource.of(connection[, catalog, schema])`, each over a `java.sql.Connection` the caller keeps open |
-| `Schema.from_source(source, tables, primary_keys=, time_columns=, relationships=, check_keys=)` | `Schema.fromSource(source[, FromSourceOptions])` |
-| `schema[t].primary_key = k`, `.time_column = c`, `schema[t][c].stype = s`, `del schema[t][c]`, `schema.relationships = [...]` | `withPrimaryKey`, `withoutPrimaryKey`, `withTimeColumn`, `withoutTimeColumn`, `withStype`, `withoutColumn`, `withRelationships`, `withRelationship`: each a new schema, checked and made by the core; a schema never changes, so `snapshot()` is the schema itself |
+| `Schema.from_source(source, tables, primary_keys=, unique_columns=, time_columns=, relationships=, check_keys=)` | `Schema.fromSource(source[, FromSourceOptions])` |
+| `schema[t].primary_key = k`, `schema.with_unique_columns(t, [...])`, `.time_column = c`, `schema[t][c].stype = s`, `del schema[t][c]`, `schema.relationships = [...]` | `withPrimaryKey`, `withoutPrimaryKey`, `withUniqueColumns`, `withTimeColumn`, `withoutTimeColumn`, `withStype`, `withoutColumn`, `withRelationships`, `withRelationship`: each a new schema, checked and made by the core; a schema never changes, so `snapshot()` is the schema itself |
 | `schema.tables`, `schema[t]`, `check_consistent()` | `tables()`, `table(name)`, `relationships()`, `checkConsistent()`; `Table` and `Column` |
+| `Relationship(t, c, t2, c2)`, and for several columns `Relationship(t, {c: c2, ...}, t2)` | `new Relationship(t, c, t2, c2)`, and `Relationship.of(t, Map.of(c, c2, ...), t2)`; `columns()` holds the pairs, equal in any order |
+| `query.accuracy_report(client, model=, held_back=100, random_seed=42, anchor_time=None, **options)` | `query.accuracyReport(client, schema, AccuracyOptions.builder(model).heldBack(100).randomSeed(42).anchorTime(...).materialize(MaterializeOptions))`, an `AccuracyReport` of `score`, `metric`, `heldBack`, `anchorTime`, `modelCalls` and `rows` |
 | `PredictiveQuery(text, schema).materialize(indices=, anchor_time=, **options)` | `PredictiveQuery.parse(text).materialize(schema, MaterializeOptions)`; an option is a name and a plain value (`option("num_neighbors", List.of(8, 8))`), as a keyword argument |
 | `Request.context`, `predict` and their instance/related tables | `context()`, `predict()` return `RequestSplit`: `read(allocator)`, `relatedTables()`, `readRelated(name, allocator)` |
 | `Request.context_rows`, `predict_rows`, `payloads`, ... | `Request.contextRows()`, `predictRows()`, `payloads()`, `nothingToScore()`, `entityTable()`, ... |

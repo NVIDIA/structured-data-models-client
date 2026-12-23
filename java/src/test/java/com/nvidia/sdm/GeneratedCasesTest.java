@@ -180,8 +180,10 @@ class GeneratedCasesTest {
           for (String table : tables.keySet()) given.table(table);
           for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
             given.primaryKey(key.getKey(), key.getValue().toArray(String[]::new));
+          // A null time says the table has none.
           for (var time : ((Map<String, Object>) held.get("times")).entrySet())
-            given.timeColumn(time.getKey(), (String) time.getValue());
+            if (time.getValue() == null) given.noTimeColumn(time.getKey());
+            else given.timeColumn(time.getKey(), (String) time.getValue());
           source = new TablesSource(tables);
           schema = Schema.fromSource(source, given.build());
         } else {
@@ -189,12 +191,16 @@ class GeneratedCasesTest {
           for (var key : ((Map<String, List<Object>>) held.get("keys")).entrySet())
             schema = schema.withPrimaryKey(key.getKey(), key.getValue().toArray(String[]::new));
           for (var time : ((Map<String, Object>) held.get("times")).entrySet())
-            schema = schema.withTimeColumn(time.getKey(), (String) time.getValue());
+            schema = time.getValue() == null ? schema.withoutTimeColumn(time.getKey())
+                : schema.withTimeColumn(time.getKey(), (String) time.getValue());
         }
+        // A link is saved as its four names, or as its table, its column pairs and the target table.
         List<Relationship> links = new ArrayList<>();
         for (List<Object> link : (List<List<Object>>) held.get("links"))
-          links.add(new Relationship((String) link.get(0), (String) link.get(1), (String) link.get(2),
-              (String) link.get(3)));
+          links.add(link.get(1) instanceof Map<?, ?> pairs
+              ? Relationship.of((String) link.get(0), (Map<String, String>) pairs, (String) link.get(2))
+              : new Relationship((String) link.get(0), (String) link.get(1), (String) link.get(2),
+                  (String) link.get(3)));
         schema = schema.withRelationships(links);
         for (List<Object> stype : (List<List<Object>>) held.get("stypes"))
           schema = schema.withStype((String) stype.get(0), (String) stype.get(1), (String) stype.get(2));
@@ -204,8 +210,7 @@ class GeneratedCasesTest {
             .anchorTime(LocalDate.parse((String) held.get("anchor_time")))
             .contextAnchorTime(LocalDate.parse((String) held.get("context_anchor_time")));
         if (held.get("candidates") != null) options.candidates(values((List<Object>) held.get("candidates")));
-        return PredictiveQuery.parse((String) held.get("query"))
-            .via((List<String>) held.getOrDefault("via", List.of())).materialize(schema, options.build());
+        return PredictiveQuery.parse((String) held.get("query")).materialize(schema, options.build());
       } finally {
         if (source != null) source.close();
         tables.values().forEach(Table::close);

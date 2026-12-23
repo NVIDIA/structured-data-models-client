@@ -8,8 +8,8 @@
 //! holding every shape the generated suite grows, the running schema of
 //! `data-model-design.md`, and the schemas the PQL tests share), for each
 //! entity a query may name (a key, a link, the values of a column), each
-//! pair (start, goal) keeps its paths in their order and how the named
-//! link was used. A pair no route reached before may now be reached, by
+//! pair (start, goal) keeps its paths in their order. A pair no route
+//! reached before may now be reached, by
 //! routes down, up and down alone. It lives beside the PQL tests, whose
 //! schemas are completed by `sdm-schema`, which the planner's own crate
 //! does not reach.
@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use sdm_contract::graph::{GraphColumn, GraphLink, GraphTable, SchemaGraph};
 use sdm_contract::ops::{ColumnRef, Dtype, Stype};
 use sdm_contract::plan::{EntityPlan, JoinPath};
+use sdm_contract::pql::HopKey;
 use sdm_plan::Planner;
 
 #[expect(dead_code, reason = "the schemas alone are read here")]
@@ -67,6 +68,8 @@ fn shape(tables: &[(&str, &str, &[&str])], links: &[&str]) -> SchemaGraph {
                     columns: all,
                     key: vec![(*key).into()],
                     time_column: Some("at".into()),
+                    later_time_columns: Vec::new(),
+                    unique_columns: Vec::new(),
                     end_time_column: None,
                 }
             })
@@ -230,27 +233,63 @@ fn schemas() -> Vec<(String, SchemaGraph)> {
     out
 }
 
+/// The kind of `path` as the planner ranks route kinds: up, down, one
+/// turn, two turns, then down, up and down; a pass through a table of
+/// values one step up.
+fn kind(path: &JoinPath) -> u8 {
+    let mut runs = path.step_directions();
+    runs.dedup();
+    match runs.as_slice() {
+        [] | [true] => 0,
+        [false] => 1,
+        [true, false] | [false, true] => 2,
+        [true, false, true] => 3,
+        _ => 4,
+    }
+}
+
+/// The routes from `start` to `goal` of the first kind the search lists,
+/// in its order, each read back from its hops.
+fn first_kind(planner: &Planner, start: &str, goal: &str) -> Vec<JoinPath> {
+    let paths: Vec<JoinPath> = planner
+        .candidates(goal, start)
+        .iter()
+        .map(|hops| planner.path(hops).unwrap())
+        .collect();
+    let first = paths.first().map(kind);
+    paths
+        .into_iter()
+        .take_while(|path| Some(kind(path)) == first)
+        .collect()
+}
+
 /// Each (schema, entity, start, goal) and the routes found, as text; an
 /// entity no plan is made for, as such.
 fn found() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, graph) in schemas() {
         for entity in entities(&graph) {
-            let Ok(planner) = Planner::new(&graph, &at(&entity), &[]) else {
-                out.insert(format!("{name} | {entity}"), "unplanned".to_owned());
-                continue;
-            };
+            let ColumnRef { table, column } = at(&entity);
+            let planner = Planner::new(
+                &graph,
+                &HopKey {
+                    table,
+                    columns: vec![column],
+                },
+            );
             let goals: Vec<String> = match planner.entity() {
                 EntityPlan::Values(table) => vec![table.clone()],
                 _ => graph.tables.iter().map(|t| t.name.clone()).collect(),
             };
             for start in &graph.tables {
                 for goal in &goals {
-                    let (paths, followed) = planner.routes(&start.name, goal);
-                    let paths: Vec<String> = paths.iter().map(text).collect();
+                    let paths: Vec<String> = first_kind(&planner, &start.name, goal)
+                        .iter()
+                        .map(text)
+                        .collect();
                     out.insert(
                         format!("{name} | {entity} | {} -> {goal}", start.name),
-                        format!("{followed:?} | {}", paths.join(" ; ")),
+                        paths.join(" ; "),
                     );
                 }
             }
@@ -281,7 +320,9 @@ fn digest(text: &str) -> u64 {
 /// commit before, as this test's failure prints them there.
 /// Retaken when owner decision D1 dropped the rule that put a link named
 /// like its key first: routes as short now tie by their columns alone.
-const BEFORE: (usize, u64) = (4508, 0x043f_c90d_95f2_a9b4);
+/// Retaken when the named link went: a link column now names the table of
+/// its values, and every other entity's pairs read as before.
+const BEFORE: (usize, u64) = (728, 0xda57_c6cf_68e7_22af);
 
 #[test]
 fn every_pair_reached_before_is_reached_as_before() {
@@ -290,13 +331,13 @@ fn every_pair_reached_before_is_reached_as_before() {
     let mut lines = String::new();
     let mut count = 0;
     let mut newly = 0;
-    for (pair, routes) in &now {
-        let Some((_, paths)) = routes.split_once(" | ") else {
+    for (pair, paths) in &now {
+        if paths == "unplanned" {
             // An entity no plan is made for stays so.
             count += 1;
-            lines.push_str(&format!("{pair} => {routes}\n"));
+            lines.push_str(&format!("{pair} => {paths}\n"));
             continue;
-        };
+        }
         if paths.is_empty() {
             continue;
         }
@@ -305,7 +346,7 @@ fn every_pair_reached_before_is_reached_as_before() {
             continue;
         }
         count += 1;
-        lines.push_str(&format!("{pair} => {routes}\n"));
+        lines.push_str(&format!("{pair} => {paths}\n"));
     }
     assert_eq!((count, digest(&lines)), BEFORE);
     // Some pair no route reached before is reached now.

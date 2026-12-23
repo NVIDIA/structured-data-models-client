@@ -98,6 +98,21 @@ public final class MaterializeOptions {
     return options;
   }
 
+  /** These options asked of {@code model} for the rows {@code indices}, at {@code anchorTime} where not null. */
+  MaterializeOptions forRows(String model, List<Object> indices, Object anchorTime) {
+    Builder copy = new Builder().model(model);
+    copy.task = task;
+    copy.candidates = candidates;
+    copy.indices = new ArrayList<>(indices);
+    copy.contextIndices = contextIndices;
+    copy.anchorTime = anchorTime;
+    copy.numContextSamples = numContextSamples;
+    copy.contextAnchorTime = contextAnchorTime;
+    copy.contextAnchorGiven = contextAnchorGiven;
+    copy.options.putAll(options);
+    return copy.build();
+  }
+
   /** Builds {@link MaterializeOptions}. */
   public static final class Builder {
     private String model;
@@ -222,6 +237,14 @@ public final class MaterializeOptions {
     /** How many entities one call scores ({@code rows_per_call}). */
     public Builder rowsPerCall(long rows) {
       return option("rows_per_call", rows);
+    }
+
+    /**
+     * The most groups a {@code FOR EACH} on a column that is not a key predicts for ({@code
+     * max_groups}), 10,000 where not set. A request for more is refused before any model call.
+     */
+    public Builder maxGroups(long groups) {
+      return option("max_groups", groups);
     }
 
     /**

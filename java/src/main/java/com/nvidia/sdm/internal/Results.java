@@ -4,6 +4,11 @@
 
 package com.nvidia.sdm.internal;
 
+import com.nvidia.sdm.QueryValidationResult;
+import com.nvidia.sdm.QueryValidationResult.Column;
+import com.nvidia.sdm.QueryValidationResult.Entity;
+import com.nvidia.sdm.QueryValidationResult.Expression;
+import com.nvidia.sdm.QueryValidationResult.Window;
 import com.nvidia.sdm.StructuredDataException;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,12 +58,27 @@ public final class Results {
     return new StructuredDataException("invalid supplied example metadata", "INVALID_REQUEST", Map.of(), null);
   }
 
-  /** What the core resolved of a query (the contract's {@code QueryFacts}). */
+  /**
+   * What the core resolved of a query (the contract's {@code QueryFacts}); {@code resultQuery} is
+   * what a result says of it (the contract's {@code ResultQuery}), as a plain object.
+   */
   public record QueryFacts(
-      String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity) implements RequestFacts {}
+      String entityTable, String problemType, boolean windowed, long numForecasts, String text, boolean compositeEntity,
+      Map<String, Object> resultQuery, QueryValidationResult preview) implements RequestFacts {
+    /** These facts, saying {@code said} of the query: a saved request's, with its anchor. */
+    public QueryFacts saying(Object said) {
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, saidOfQuery(said), preview);
+    }
 
-  /** One diagnostic of a query: its code, message and severity. */
-  public record Diagnostic(String code, String message, String severity) {}
+    /** These facts, saying nothing of the query: a request's that materialize did not describe. */
+    public QueryFacts unsaid() {
+      return new QueryFacts(entityTable, problemType, windowed, numForecasts, text, compositeEntity, null, preview);
+    }
+  }
+
+  /** One diagnostic and its suggested correction, when available. */
+  public record Diagnostic(
+      String code, String message, String severity, Map<String, Object> remedy) {}
 
   /** {@code validate_query}'s result. */
   public record Validated(boolean accepted, List<Diagnostic> diagnostics, QueryFacts query) {}
@@ -172,7 +192,10 @@ public final class Results {
       Map<String, Object> each = map(item);
       diagnostics.add(
           new Diagnostic(
-              text(each, "code"), text(each, "message"), text(each, "severity")));
+              text(each, "code"),
+              text(each, "message"),
+              text(each, "severity"),
+              map(each.get("remedy"))));
     }
     return new Validated(
         Boolean.TRUE.equals(read.get("accepted")), List.copyOf(diagnostics), facts(read.get("query")));
@@ -183,12 +206,87 @@ public final class Results {
       return null;
     }
     Map<String, Object> read = map(value);
+    Map<String, Object> resolved = saidOfQuery(read.get("result_query"));
+    long steps = ((Number) read.get("num_forecasts")).longValue();
     return new QueryFacts(
         text(read, "entity_table"),
         (String) read.get("problem_type"),
         Boolean.TRUE.equals(read.get("windowed")),
-        ((Number) read.get("num_forecasts")).longValue(),
-        (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")));
+        steps,
+        (String) read.get("text"), Boolean.TRUE.equals(read.get("composite_entity")),
+        resolved,
+        read.get("preview") == null ? null
+            : preview(map(read.get("preview")), text(resolved, "text"), steps));
+  }
+
+  private static Column column(Object value) {
+    Map<String, Object> source = map(value);
+    return new Column(text(source, "table"), text(source, "column"));
+  }
+
+  private static int integer(Object value) {
+    if (value instanceof Integer number) return number;
+    if (value instanceof Long number && number.intValue() == number.longValue()) {
+      return number.intValue();
+    }
+    throw new IllegalArgumentException("expected an integer in the query description");
+  }
+
+  private static Expression expression(List<Expression> nodes, Object reference) {
+    int index = integer(reference);
+    if (index < 0 || index >= nodes.size()) {
+      throw new IllegalArgumentException("invalid query expression reference");
+    }
+    return nodes.get(index);
+  }
+
+  private static Expression optionalExpression(List<Expression> nodes, Object reference) {
+    return reference == null ? null : expression(nodes, reference);
+  }
+
+  private static QueryValidationResult preview(
+      Map<String, Object> data, String resolvedText, long steps) {
+    List<Expression> nodes = new ArrayList<>();
+    for (Object raw : list(data.get("expressions"))) {
+      Map<String, Object> node = map(raw);
+      Map<String, Object> span = map(node.get("window"));
+      Window window = span == null ? null : new Window(
+          span.get("start") == null ? null : integer(span.get("start")),
+          integer(span.get("end")), text(span, "unit"));
+      nodes.add(new Expression(
+          text(node, "operation"),
+          node.get("column") == null ? null : column(node.get("column")),
+          (String) node.get("value"),
+          window,
+          optionalExpression(nodes, node.get("condition")),
+          list(node.get("arguments")).stream().map(i -> expression(nodes, i)).toList(),
+          node.get("time_column") == null ? null : column(node.get("time_column"))));
+    }
+    Entity entity = new Entity(
+        list(data.get("columns")).stream().map(Results::column).toList(),
+        optionalExpression(nodes, data.get("entity_filter")),
+        optionalExpression(nodes, data.get("entity_ids")));
+    return new QueryValidationResult(
+        true, List.of(), entity, expression(nodes, data.get("target")), resolvedText, steps,
+        (String) data.get("top_k"), optionalExpression(nodes, data.get("assuming")));
+  }
+
+  /** The contract's {@code ResultQuery}, checked field by field. */
+  private static Map<String, Object> saidOfQuery(Object value) {
+    if (!(value instanceof Map<?, ?>)) throw new IllegalArgumentException("result_query is not an object");
+    Map<String, Object> read = map(value);
+    if (!read.keySet().equals(java.util.Set.of("text", "entity", "filters", "window", "on", "anchor_time")))
+      throw new IllegalArgumentException("result_query has other fields than a result query's");
+    text(read, "text");
+    text(read, "entity");
+    for (String field : List.of("filters", "on"))
+      if (!(read.get(field) instanceof List<?> items) || !items.stream().allMatch(String.class::isInstance))
+        throw new IllegalArgumentException(field + " is not a list of text");
+    if (!(read.get("window") instanceof List<?> windows) || !windows.stream().allMatch(w -> w instanceof Map<?, ?> each
+        && each.keySet().equals(java.util.Set.of("start", "end", "unit"))))
+      throw new IllegalArgumentException("window is not a list of windows");
+    if (read.get("anchor_time") != null) text(read, "anchor_time");
+    return DirectOptions.snapshot(read);
   }
 
   private static State state(Map<String, Object> read) {

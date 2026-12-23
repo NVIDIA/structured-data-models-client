@@ -12,8 +12,20 @@
 //! dialect or a host's own, reads only columns it holds, through the
 //! requests it already answers, and the folded values never differ by how
 //! the rows were read.
+//!
+//! A part the source stores as text, and the run reads as a time, is
+//! folded as that time ([`Folds::times_of`]), as frames hold it: a part of
+//! a key or link of several columns ([`timed_keys`]), or of a group of
+//! several columns of one table. So the key or group is the same on every
+//! source.
+//!
+//! A key of one column, or a foreign key of one, that holds as text a time
+//! its source declares, as SQLite holds a date, is not folded: a key set
+//! it is read by is asked as those times ([`Folds::with_time_keys`]), so
+//! the source compares times, and a date meets a timestamp of its
+//! midnight.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -21,25 +33,126 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema};
 use sdm_contract::data::{DataRequest, Filter, KeySet, Relation, SEED_KEY, TieBreak, TieTerm};
 use sdm_contract::graph::FoldedKey as Fold;
-use sdm_contract::ops::SourceDescription;
-use sdm_contract::{CoreError, Detail, Sentence};
+use sdm_contract::ops::{DescribedColumn, SourceDescription, Stype};
+use sdm_contract::{ColumnType, CoreError, Detail, Sentence};
 
 use crate::run::{ArrowData, Asker, FetchResult, Reply, internal};
+use sdm_engine::time::text::Reader;
 
 /// One hidden column of a table: the key's columns it folds, each held as
 /// the exact text of numbers or not, and each part's type as the source
-/// holds it.
+/// holds it, or as the run reads it where it reads it as a time.
 #[derive(Debug, Clone)]
 struct Folded {
     parts: Vec<String>,
     exact: Vec<bool>,
     types: Vec<DataType>,
+    /// The parts read as times from the source's text, where any is.
+    times: Option<TimesRead>,
 }
 
-/// The hidden columns of a run, by the source relation of their table.
+/// Which parts of a hidden column the run reads as times from text, and
+/// how it reads them: the run's reader, and whether offsets are read to
+/// UTC.
+#[derive(Debug, Clone)]
+struct TimesRead {
+    parts: Vec<bool>,
+    reader: Reader,
+    utc: bool,
+}
+
+/// What a part read as a time is folded and asked as: a time of no zone.
+fn time_type() -> DataType {
+    DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None)
+}
+
+/// Whether the run reads `column` as a time though the source holds it
+/// otherwise, as SQLite holds a time as text.
+pub(crate) fn read_as_time(column: &DescribedColumn) -> bool {
+    column.stype == Stype::Timestamp
+        && !matches!(
+            column.received,
+            ColumnType::Timestamp { .. } | ColumnType::Date32
+        )
+}
+
+/// Whether `column` holds as text a time its source declares a date or a
+/// time, as SQLite holds one, and the schema means it as a time, also
+/// where joining on it made it an identifier.
+pub(crate) fn declared_time_text(column: &DescribedColumn) -> bool {
+    let declared = column
+        .catalog
+        .as_ref()
+        .map(|c| c.declared_type.as_str())
+        .or(column.declared_type.as_deref())
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
+        && column.stype_before_key.unwrap_or(column.stype) == Stype::Timestamp
+        && (declared.contains("DATE") || declared.contains("TIME"))
+}
+
+/// For each key, or link, of several columns in `folds` whose table, in
+/// `description`, holds a part the run reads as a time ([`read_as_time`]):
+/// the table, the column the key folds into, and which parts it reads so,
+/// to fold as those times ([`Folds::times_of`]).
+pub(crate) fn timed_keys(
+    folds: &[Fold],
+    description: &SourceDescription,
+) -> Vec<(String, String, Vec<bool>)> {
+    let mut timed = Vec::new();
+    for fold in folds.iter().filter(|f| f.parts.len() > 1) {
+        let Some(table) = description.tables.iter().find(|t| t.name == fold.table) else {
+            continue;
+        };
+        let read: Vec<bool> = fold
+            .parts
+            .iter()
+            .map(|p| {
+                table
+                    .columns
+                    .iter()
+                    .any(|c| &c.name == p && read_as_time(c))
+            })
+            .collect();
+        if read.contains(&true) {
+            timed.push((fold.table.clone(), fold.column.clone(), read));
+        }
+    }
+    timed
+}
+
+/// The hidden columns of a run, by the source relation of their table,
+/// and the keys of one column it reads key sets of as times.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Folds {
     by_source: BTreeMap<Vec<String>, BTreeMap<String, Folded>>,
+    time_keys: Option<TimeKeys>,
+}
+
+/// The keys of one column, and foreign keys of one, that hold as text a
+/// time their source declares ([`declared_time_text`]), by the source
+/// relation of their table, and how the run reads them: its reader, and
+/// whether offsets are read to UTC.
+#[derive(Debug, Clone)]
+struct TimeKeys {
+    by_source: BTreeMap<Vec<String>, BTreeSet<String>>,
+    reader: Reader,
+    utc: bool,
+}
+
+impl TimeKeys {
+    /// `values`, text, as the times the run reads; none where any value
+    /// reads as no time, which is then compared as it is held.
+    fn read(&self, values: &ArrayRef) -> Option<ArrayRef> {
+        let text: Vec<Option<&str>> = values.as_string_opt::<i32>()?.iter().collect();
+        let read = self.reader.column(&text, self.utc).ok()?;
+        let nanos = read
+            .into_iter()
+            .map(|at| at.and_then(|at| at.to_count(arrow_schema::TimeUnit::Nanosecond, "").ok()))
+            .collect::<Vec<_>>();
+        Some(Arc::new(arrow_array::TimestampNanosecondArray::from(nanos)))
+    }
 }
 
 impl Folds {
@@ -68,6 +181,7 @@ impl Folds {
                     .iter()
                     .map(|p| column(p).map_or(DataType::Null, |c| c.received.to_arrow()))
                     .collect(),
+                times: None,
             };
             out.by_source
                 .entry(table.source.source.clone())
@@ -78,7 +192,148 @@ impl Folds {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_source.is_empty()
+        self.by_source.is_empty() && self.time_keys.is_none()
+    }
+
+    /// These folds, and each key of one column, or foreign key of one, of
+    /// `description` that holds as text a time its source declares
+    /// ([`declared_time_text`]): a key set it is read by is asked as the
+    /// times `reader` reads, offsets to UTC where `utc`.
+    pub(crate) fn with_time_keys(
+        mut self,
+        description: &SourceDescription,
+        reader: Reader,
+        utc: bool,
+    ) -> Folds {
+        let keys = description
+            .tables
+            .iter()
+            .filter_map(|t| match t.primary_key.as_slice() {
+                [one] => Some((t.name.as_str(), one.as_str())),
+                _ => None,
+            });
+        let linked = description
+            .links
+            .iter()
+            .filter(|link| link.len() == 2)
+            .flatten()
+            .map(|c| (c.table.as_str(), c.column.as_str()));
+        let mut by_source: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+        for (table, column) in keys.chain(linked) {
+            let Some(held) = description.tables.iter().find(|t| t.name == table) else {
+                continue;
+            };
+            if held
+                .columns
+                .iter()
+                .any(|c| c.name == column && declared_time_text(c))
+            {
+                by_source
+                    .entry(held.source.source.clone())
+                    .or_default()
+                    .insert(column.to_owned());
+            }
+        }
+        if !by_source.is_empty() {
+            self.time_keys = Some(TimeKeys {
+                by_source,
+                reader,
+                utc,
+            });
+        }
+        self
+    }
+
+    /// `given`, the key set `relation` is read by on `key`, its key asked
+    /// as the times the run reads where `key` is one of
+    /// [`Folds::with_time_keys`]'s, or as it is held where its text reads
+    /// as no time; none, `given` untouched, where `key` is not one.
+    fn time_seeds(
+        &self,
+        asker: &Asker,
+        relation: &Relation,
+        key: &[String],
+        given: &KeySet,
+    ) -> Result<Option<KeySet>, CoreError> {
+        let (Some(keys), [one]) = (&self.time_keys, key) else {
+            return Ok(None);
+        };
+        if !keys
+            .by_source
+            .get(&relation.source)
+            .is_some_and(|columns| columns.contains(one))
+        {
+            return Ok(None);
+        }
+        let data = asker.taken(given.attachment)?;
+        let batch = if data.batches.is_empty() {
+            RecordBatch::new_empty(Arc::clone(&data.schema))
+        } else {
+            arrow_select::concat::concat_batches(&data.schema, &data.batches)
+                .map_err(|_| internal("a key set does not join"))?
+        };
+        let at = batch
+            .schema()
+            .index_of(SEED_KEY)
+            .map_err(|_| internal("a key set holds no key"))?;
+        let batch = match keys.read(batch.column(at)) {
+            Some(times) => {
+                let mut fields = batch.schema().fields().to_vec();
+                fields[at] = Arc::new(ArrowField::new(SEED_KEY, time_type(), true));
+                let mut columns = batch.columns().to_vec();
+                columns[at] = times;
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+                    .map_err(|_| internal("a key set of times does not build"))?
+            }
+            None => batch,
+        };
+        let mut keyed = crate::materialize::key_set(asker, batch)?;
+        // What the given key set says of each column (a key's uniqueness, a
+        // count unread) is said of it still.
+        for column in &mut keyed.columns {
+            if let Some(from) = given.columns.iter().find(|c| c.name == column.name) {
+                column.metadata.clone_from(&from.metadata);
+            }
+        }
+        Ok(Some(keyed))
+    }
+
+    /// These folds, each hidden column `timed` names, `(table, column,
+    /// parts)`, folding each part it marks as the time `reader` reads it
+    /// as, offsets to UTC where `utc`, and asking the source for it as a
+    /// time; tables are read off `description`.
+    pub(crate) fn times_of(
+        mut self,
+        description: &SourceDescription,
+        timed: &[(String, String, Vec<bool>)],
+        reader: Reader,
+        utc: bool,
+    ) -> Folds {
+        for (table, column, parts) in timed {
+            let Some(folded) = description
+                .tables
+                .iter()
+                .find(|t| &t.name == table)
+                .and_then(|t| self.by_source.get_mut(&t.source.source))
+                .and_then(|f| f.get_mut(column))
+            else {
+                continue;
+            };
+            for (data_type, _) in folded
+                .types
+                .iter_mut()
+                .zip(parts)
+                .filter(|(_, read)| **read)
+            {
+                *data_type = time_type();
+            }
+            folded.times = Some(TimesRead {
+                parts: parts.clone(),
+                reader,
+                utc,
+            });
+        }
+        self
     }
 
     /// Whether `relation` holds a hidden column of a folded key.
@@ -86,10 +341,37 @@ impl Folds {
         self.of(relation).is_some_and(|f| !f.is_empty())
     }
 
+    /// Whether `column` of `relation` is a hidden column of a folded key.
+    pub(crate) fn folds_column(&self, relation: &Relation, column: &str) -> bool {
+        self.of(relation).is_some_and(|f| f.contains_key(column))
+    }
+
+    /// These folds and the hidden column `column` of the relation `source`
+    /// names, folded from `parts`, each held as the exact text of numbers
+    /// where `exact` says, of the types `types`: a table of several
+    /// columns' combinations a provider builds, read as any other table of
+    /// a key of several columns.
+    pub(crate) fn with_column(
+        mut self,
+        source: &[String],
+        column: &str,
+        parts: &[String],
+        exact: &[bool],
+        types: &[DataType],
+    ) -> Folds {
+        self.by_source.entry(source.to_vec()).or_default().insert(
+            column.to_owned(),
+            Folded {
+                parts: parts.to_vec(),
+                exact: exact.to_vec(),
+                types: types.to_vec(),
+                times: None,
+            },
+        );
+        self
+    }
+
     fn of(&self, relation: &Relation) -> Option<&BTreeMap<String, Folded>> {
-        if relation.group.is_some() {
-            return None;
-        }
         self.by_source.get(&relation.source)
     }
 }
@@ -289,7 +571,7 @@ fn order(given: &Option<TieBreak>, folds: &BTreeMap<String, Folded>) -> Option<T
                                 data_type,
                                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                             ),
-                            as_timestamp: false,
+                            as_timestamp: data_type == &time_type() && folded.times.is_some(),
                             ..term.clone()
                         })
                         .collect::<Vec<_>>(),
@@ -378,11 +660,17 @@ impl Unfold {
             for (name, folded) in &self.outputs {
                 match folded {
                     Some(folded) => {
-                        let parts = folded
+                        let mut parts = folded
                             .parts
                             .iter()
                             .map(|p| Ok(Arc::clone(batch.column(positions[self.at(p)?]))))
                             .collect::<Result<Vec<_>, CoreError>>()?;
+                        if let Some(times) = &folded.times {
+                            for (part, _) in parts.iter_mut().zip(&times.parts).filter(|(_, r)| **r)
+                            {
+                                *part = times.read(part)?;
+                            }
+                        }
                         let values =
                             sdm_engine::fold::encode_arrays(&parts, &folded.parts, &folded.exact)?;
                         columns.push(Arc::new(values));
@@ -404,6 +692,30 @@ impl Unfold {
             .iter()
             .position(|c| c == name)
             .ok_or_else(|| internal("a folded answer lacks a column it was asked"))
+    }
+}
+
+impl TimesRead {
+    /// `part`, a part as the source answers it, as the time the run reads
+    /// it as; a value read as no time is none, a key missing that part.
+    fn read(&self, part: &ArrayRef) -> Result<ArrayRef, CoreError> {
+        let text = match part.data_type() {
+            DataType::Utf8 => Arc::clone(part),
+            DataType::LargeUtf8 | DataType::Utf8View => arrow_cast::cast(part, &DataType::Utf8)
+                .map_err(|_| internal("a time's text could not be read"))?,
+            // A source handing over a time, or no value at all, holds it so.
+            _ => return Ok(Arc::clone(part)),
+        };
+        let values: Vec<Option<&str>> = text.as_string::<i32>().iter().collect();
+        let read = self
+            .reader
+            .column(&values, self.utc)
+            .map_err(crate::materialize::text_unread)?;
+        let nanos = read
+            .into_iter()
+            .map(|at| at.and_then(|at| at.to_count(arrow_schema::TimeUnit::Nanosecond, "").ok()))
+            .collect::<Vec<_>>();
+        Ok(Arc::new(arrow_array::TimestampNanosecondArray::from(nanos)))
     }
 }
 
@@ -473,8 +785,20 @@ fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreE
     Ok(keyed)
 }
 
+/// `request`, a `neighbors` or `lookup` read, with `seeds` as its key set.
+fn with_seeds(request: &DataRequest, seeds: KeySet) -> DataRequest {
+    let mut asked = request.clone();
+    if let DataRequest::Neighbors { seeds: own, .. } | DataRequest::Lookup { seeds: own, .. } =
+        &mut asked
+    {
+        *own = seeds;
+    }
+    asked
+}
+
 /// `request` as the provider is asked it, and how to fold its answer back;
-/// none where it names no hidden column.
+/// none where it names no hidden column, nor a key read as times
+/// ([`Folds::with_time_keys`]).
 pub(crate) fn rewrite(
     asker: &Asker,
     folds: &Folds,
@@ -482,14 +806,15 @@ pub(crate) fn rewrite(
 ) -> Result<Option<(DataRequest, Option<Unfold>)>, CoreError> {
     let named = |relation: &Relation| folds.of(relation).filter(|f| !f.is_empty());
     Ok(Some(match request {
-        // The core reads a route in one statement only where no table of it
-        // folds a key ([`crate::run::Asker::folds_any`]).
-        DataRequest::PathTotals { .. } => {
-            if request
-                .relations()
-                .iter()
-                .any(|(_, relation)| named(relation).is_some())
-            {
+        // The core reads a route in one statement only where it joins on
+        // no folded column, and the aggregated table folds none
+        // ([`crate::materialize::path::in_one`]).
+        DataRequest::PathTotals { path, .. } => {
+            let joins_folded = path.hops.iter().any(|hop| {
+                folds.folds_column(&hop.table, &hop.key)
+                    || folds.folds_column(&hop.table, &hop.column)
+            });
+            if joins_folded || named(&path.table).is_some() {
                 return Err(crate::run::internal(
                     "a join path read names a table whose key is folded",
                 ));
@@ -618,12 +943,16 @@ pub(crate) fn rewrite(
             order: tie,
         } => {
             let Some(f) = named(table) else {
-                return Ok(None);
+                return Ok(folds
+                    .time_seeds(asker, table, key, given)?
+                    .map(|seeds| (with_seeds(request, seeds), None)));
             };
             let asked = expanded(columns, f);
             let keyed = match key_of(key, f) {
                 Some(folded) => seeds(asker, given, folded)?,
-                None => given.clone(),
+                None => folds
+                    .time_seeds(asker, table, key, given)?
+                    .unwrap_or_else(|| given.clone()),
             };
             (
                 DataRequest::Neighbors {
@@ -645,12 +974,16 @@ pub(crate) fn rewrite(
             seeds: given,
         } => {
             let Some(f) = named(table) else {
-                return Ok(None);
+                return Ok(folds
+                    .time_seeds(asker, table, key, given)?
+                    .map(|seeds| (with_seeds(request, seeds), None)));
             };
             let asked = expanded(columns, f);
             let keyed = match key_of(key, f) {
                 Some(folded) => seeds(asker, given, folded)?,
-                None => given.clone(),
+                None => folds
+                    .time_seeds(asker, table, key, given)?
+                    .unwrap_or_else(|| given.clone()),
             };
             (
                 DataRequest::Lookup {
@@ -708,9 +1041,11 @@ mod tests {
                             parts: vec!["a".into(), "b".into()],
                             exact: vec![false, false],
                             types: vec![DataType::Int64, DataType::Int64],
+                            times: None,
                         },
                     )]),
                 )]),
+                time_keys: None,
             });
             let request = DataRequest::Scan {
                 table: "events".into(),
@@ -773,6 +1108,7 @@ mod tests {
             parts: vec!["a".into(), "b".into()],
             exact: vec![false, false],
             types: vec![DataType::Int64, DataType::Int64],
+            times: None,
         };
         let folds = BTreeMap::from([("h".to_owned(), folded)]);
         let columns = vec!["x".to_owned(), "h".to_owned()];

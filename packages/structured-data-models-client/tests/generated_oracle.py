@@ -9,33 +9,33 @@ Written from `docs/development/designs/generated-coverage.md`, section 2,
 and `routes-in-any-direction.md`, points 2 to 5, not from the client's
 search:
 
+- **Links.** A link points at its table's key; a link to a key of several
+  columns names a pair for each. A link to any other column is refused as
+  the schema is built, whatever the query asks.
 - **Routes.** A route is a list of steps from the aggregated table to the
   entity's, each a declared link walked up (child to parent) or down
   (parent to child). A link to a column that repeats in its parent, which
   is not the parent's key, stands for a table of its values: walked
-  either way it is one step up. Kinds, tried in order, the search
-  stopping at the first that has a route: up only; one step down; one
-  turn (up then down, a shared parent; down then up, a bridge); two turns
-  (up, down, up); down, up, down. Where the entity is the values of a column, the route
-  ends in one more step up, into those values. No table twice, so no
-  cycle; a link from a table to
-  itself only as a whole route of one step up; at most six links.
-- **Choice within the kind,** rules in order until one route is left
-  (`path-choice.md`): fewest links; reach, the most rows of the route's
-  first table that join a row of its last along it; first by its steps,
-  `table.column` and then the direction.
-- **A column of another table** (`data-model-design.md`, 2.5): read on
-  the row of the table it is asked of, its home (the aggregated table
-  inside an aggregation's filter, else the entity's), along a route
-  chosen by the same kinds and rules;
-  where the home and the table are an aggregation's pair, its route. A
-  route of links up alone reads one value (null where a link is null or
-  dangling); any other route tests whether some row it reaches holds the
-  condition. A static target is such a read, and has no answer where the
-  route is not up alone.
-- **A named link** (`FOR EACH T.c`, `c` a link): a route of any kind to
-  `T`, then that link; only where none reaches `T`, a route to the
-  table it points at.
+  either way it is one step up.
+- **An aggregation's route** is the path the query writes (the case's
+  `route`); with none written, the one link from the aggregated table to
+  the key of the entity's table. Two such links have no answer. With no
+  such link, the language follows the one route that can be followed; the
+  shapes drawn here with no such link (a table beside or below `facts`)
+  have no such route either, so they have no answer.
+  Where the entity is the values of a column, the route reaches its
+  table, and each row counts toward its value.
+- **A column of another table** is read on the rows of its home: the
+  aggregated table inside an aggregation's filter, else the entity's
+  table. It follows the path the query writes before it. With none
+  written, it follows the one link from its home up to its table's key.
+  It reads one value, null where a link is null or dangling. Two such
+  links, or none, have no answer. Where none is found but routes reach
+  the table, each through many rows of a table, the refusal says so for
+  where the column is read: the target, the entity filter or an
+  aggregation's filter. Such a route has at most six links, no table
+  twice, and goes up only, down only, or turns at most twice. A column
+  read on the values of a column has no answer.
 - **Meaning.** An entity's label aggregates the set of the aggregated
   table's rows the route joins to it: set semantics over (entity, row)
   pairs, each row once per entity and possibly toward several. A null or
@@ -43,13 +43,18 @@ search:
   steps, read from its own side, break has no label (a step into a
   table of values breaks on a null, not on a value nothing else holds);
   any other entity joined to no row gets 0 for `SUM`, `COUNT` and `COUNT_DISTINCT` and no
-  label otherwise. For multi-hop targets (approved 7 Dec), every required
-  link of an in-window fact must exist, including intermediate bridge
-  entries. Missing links refuse instead of silently dropping facts; an
-  optional final child and existing single-hop behavior are preserved.
-- **Window** `(anchor + start, anchor + end]` on the aggregated table's
-  time; a null time, or for an aggregation of a column a null value, is
-  skipped.
+  label otherwise.
+- **Unlinked rows** (owner, 17 Dec). A row whose link is empty (null or
+  NaN) or names no row of its parent counts for nobody, on a route of any
+  length; the run goes on and reports each such link once, with the rows
+  it leaves empty and those it leaves unmatched: every link a route of
+  the query walks, and every link of a key of several columns.
+- **Window** `(anchor + start, anchor + end]` on the date the window
+  counts by: the aggregated table's own time; where it has none, the date
+  `ON` names, read along its path (a null or dangling link reads none); a
+  ranked column of a table with no time counts the facts that reach it,
+  by their date. A null date, or for an aggregation of a column a null
+  value, is skipped.
 - **Targets.** `SUM`, `AVG`, `MIN` and `MAX` read a numerical column;
   `COUNT` any rows; `COUNT_DISTINCT`, `FIRST` and `LAST` (owner-approved,
   1 Dec) any column a model can predict; a comparison is a binary class;
@@ -74,8 +79,9 @@ class over booleans with their text, `'True'` and `'False'`.
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -125,20 +131,30 @@ class Link:
         return f'{self.child}.{", ".join(self.child_columns)}'
 
 
-def links_of(grown: Any, via: list[str] | None = None) -> list[Link]:
-    """The declared links; one naming a column of a key of several, from a
-    table holding every column of it, is read as the whole key."""
+def key_of(grown: Any, table: str) -> tuple[str, ...]:
+    """The columns of `table`'s key: a name, or a tuple of names."""
+    key = grown.keys.get(table)
+    return key if isinstance(key, tuple) else (key,)
+
+
+def links_of(grown: Any) -> list[Link]:
+    """The declared links; a link of pairs is read in its parent's key
+    order."""
     out = []
     for relationship in grown.links:
         child, parent = relationship.source_table, relationship.target_table
-        key = grown.keys.get(parent)
-        key_columns = tuple(key) if isinstance(key, list) else (key,)
-        if (
-            len(key_columns) > 1
-            and relationship.target_column in key_columns
-            and all(c in grown.tables[child].columns for c in key_columns)
-        ):
-            out.append(Link(child, key_columns, parent, key_columns, False))
+        key_columns = key_of(grown, parent)
+        if isinstance(relationship.source_column, Mapping):
+            named = {t: s for s, t in relationship.source_column.items()}
+            out.append(
+                Link(
+                    child,
+                    tuple(named[column] for column in key_columns),
+                    parent,
+                    key_columns,
+                    False,
+                )
+            )
             continue
         column = relationship.target_column
         held = grown.tables[parent][column].dropna()
@@ -152,16 +168,7 @@ def links_of(grown: Any, via: list[str] | None = None) -> list[Link]:
                 value,
             )
         )
-    selected = {
-        (link.child, link.parent): link
-        for link in out
-        if link.named in (via or [])
-    }
-    return [
-        link
-        for link in out
-        if selected.get((link.child, link.parent), link) == link
-    ]
+    return out
 
 
 @dataclass(frozen=True)
@@ -194,50 +201,37 @@ class Step:
         values."""
         return self.forward or self.link.value
 
-    @property
-    def shown(self) -> tuple[str, int]:
-        return (self.link.named, 0 if self.forward else 1)
-
 
 Route = tuple[Step, ...]
 
 
-def kind(route: Route, tail: bool = False) -> int | None:
-    """1 up only, 2 one step down, 3 one turn, 4 two turns, 5 down, up,
-    down; None for a shape no route takes. The empty route, a table to itself, is 0.
-    `tail`: the route ends in a step up into the values of a column, the
-    entity's own (`routes-in-any-direction.md`: the values of a column of
-    a table reached through a shared parent need up, then down, then
-    up)."""
-    if not route and not tail:
+#: The kinds of route by the directions its steps take, each run of one
+#: direction once: up only, down only, one turn, two turns (up, down,
+#: up), and down, up, down.
+KINDS = {
+    (True,): 1,
+    (False,): 2,
+    (True, False): 3,
+    (False, True): 3,
+    (True, False, True): 4,
+    (False, True, False): 5,
+}
+
+
+def kind(route: Route) -> int | None:
+    """The route's kind; None for a shape no route takes. The empty
+    route, a table to itself, is 0."""
+    if not route:
         return 0
-    shape = ''.join('U' if step.up else 'D' for step in route)
-    shape += 'U' if tail else ''
-    if 'DD' in shape:
-        return None
-    turns = sum(a != b for a, b in itertools_pairwise(shape))
-    if 'D' not in shape:
-        return 1
-    if shape == 'D':
-        return 2
-    if turns == 1:
-        return 3
-    if turns == 2 and shape[0] == 'U':
-        return 4
-    if turns == 2:
-        return 5
-    return None
-
-
-def itertools_pairwise(text: str) -> Iterator[tuple[str, str]]:
-    return zip(text, text[1:], strict=False)
+    runs = tuple(up for up, _ in itertools.groupby(s.up for s in route))
+    return KINDS.get(runs)
 
 
 def every_route(
-    links: Sequence[Link], start: str, end: str, tail: bool = False
+    links: Sequence[Link], start: str, end: str, most: int = MOST_LINKS
 ) -> list[Route]:
-    """Every route from `start` to `end` of a kind, within the hop limit;
-    `tail` as `kind` takes it."""
+    """Every route from `start` to `end` of a kind, of at most `most`
+    links."""
     if start == end:
         found: list[Route] = [()]
         found.extend(
@@ -250,10 +244,10 @@ def every_route(
 
     def walk(at: str, so_far: Route, seen: frozenset[str]) -> None:
         if at == end:
-            if kind(so_far, tail) is not None:
+            if kind(so_far) is not None:
                 found.append(so_far)
             return
-        if len(so_far) == MOST_LINKS:
+        if len(so_far) == most:
             return
         for link in links:
             if link.child == link.parent:
@@ -263,8 +257,7 @@ def every_route(
                 if step.start != at or step.end in seen:
                     continue
                 route = (*so_far, step)
-                shape = ''.join('U' if s.up else 'D' for s in route)
-                if 'DD' in shape or shape.count('D') > 2:
+                if kind(route) is None:
                     continue
                 walk(step.end, route, seen | {step.end})
 
@@ -272,58 +265,146 @@ def every_route(
     return found
 
 
-def reach(tables: dict[str, pd.DataFrame], route: Route) -> int:
-    """How many rows of the route's first table join a row of its last."""
-    return len(set(walk(tables, route, route[0].start)['row']))
+def item(written: str) -> tuple[str, frozenset[str]]:
+    """A route item, `table.column` or `table.(a, b)`, as its table and its
+    columns, in any order."""
+    table, columns = written.split('.', 1)
+    names = columns.strip('()').split(',')
+    return table, frozenset(name.strip() for name in names)
 
 
-def choose(
-    tables: dict[str, pd.DataFrame], found: list[Route], tail: bool = False
-) -> Route:
-    best_kind = min(kind(r, tail) for r in found)  # type: ignore[type-var]
-    left = [r for r in found if kind(r, tail) == best_kind]
-    fewest = min(len(r) for r in left)
-    left = [r for r in left if len(r) == fewest]
-    if len(left) > 1:
-        reached_rows = [reach(tables, r) for r in left]
-        best = max(reached_rows)
-        left = [r for r, n in zip(left, reached_rows, strict=True) if n == best]
-    return min(left, key=lambda r: [s.shown for s in r])
+def walked(route: Sequence[tuple[str, str]], links: Sequence[Link]) -> Route:
+    """`route`, hops `(start, end)` as a query writes them, as steps in
+    that order: a hop from a child to its parent walks up. A link of
+    several columns is named by all its columns."""
+    steps = []
+    for start, end in route:
+        hop = (item(start), item(end))
+        for link in links:
+            child = (link.child, frozenset(link.child_columns))
+            parent = (link.parent, frozenset(link.parent_columns))
+            if hop == (child, parent):
+                steps.append(Step(link, True))
+                break
+            if hop == (parent, child):
+                steps.append(Step(link, False))
+                break
+        else:
+            raise AssertionError(f'no link joins {start} and {end}')
+    return tuple(steps)
 
 
-def reached(
+def along(route: Sequence[tuple[str, str]], links: Sequence[Link]) -> Route:
+    """`route`, hops from the entity's key to `facts` as a query writes
+    them, as steps from `facts`."""
+    return tuple(
+        Step(s.link, not s.forward) for s in reversed(walked(route, links))
+    )
+
+
+def aggregation_route(grown: Any, links: Sequence[Link], target: str) -> Route:
+    """The route an aggregation follows from `facts` to the entity's
+    table: the one the query writes, or with none written, the one link
+    from the aggregated table to that table's key."""
+    if grown.route is not None:
+        return along(grown.route, links)
+    table = grown.entity.split('.')[0]
+    key_columns = key_of(grown, table)
+    counted = 'd0' if target == 'rank-linked' else 'facts'
+    into = [
+        link
+        for link in links
+        if link.child == counted
+        and link.parent == table
+        and link.parent_columns == key_columns
+    ]
+    if not into:
+        raise NoAnswer(
+            'missing-foreign-key', f'no link of {counted} to the key of {table}'
+        )
+    if len(into) > 1:
+        raise NoAnswer(
+            'ambiguous-foreign-key',
+            f'{len(into)} links of {counted} to the key of {table}',
+        )
+    return (Step(into[0], True),)
+
+
+#: The rule a column of another table is refused by where only routes
+#: through many rows reach it, by where it is read.
+MANY_ROWS = {
+    'target': 'linked-target',
+    'entity': 'event-column',
+    'filter': 'many-rows',
+}
+
+
+def up_links(grown: Any, home: str, table: str) -> list[Link]:
+    """The links of `home` up to `table`'s key."""
+    key_columns = key_of(grown, table)
+    return [
+        link
+        for link in links_of(grown)
+        if link.child == home
+        and link.parent == table
+        and link.parent_columns == key_columns
+    ]
+
+
+def read_route(
     case: Any,
     home: str,
     table: str,
-    column: str,
-    aggregated: Route | None = None,
-) -> tuple[Route, dict[int, list[Any]]] | None:
-    """The route a column of `table` is read along on the rows of
-    `home`, and for each row of `home` the values of `column` of the rows
-    of `table` it reaches; None where no route reaches it. Where the
-    aggregation's route, `aggregated`, joins the same two tables, it is
-    the one."""
-    links = links_of(case.grown, case.via)
-    found = every_route(links, home, table)
-    if not found:
-        return None
-    route = choose(case.grown.tables, found)
-    if aggregated and home == 'facts' and aggregated[-1].end == table:
-        route = aggregated
-    tables = case.grown.tables
-    pairs = walk(tables, route, home)
+    where: str,
+    written: Sequence[tuple[str, str]] | None = None,
+    values: str | None = None,
+) -> Route:
+    """The route a column of `table` is read along on the rows of `home`:
+    `written`, the path the query writes before it, else the one link up
+    to `table`'s key. `where` it is read (`MANY_ROWS`) names the rule
+    where only routes through many rows reach `table`. `values` names
+    `home`'s column where the column is read on the table of its values,
+    which leads only down to `home` and whose routes count one link more."""
+    links = links_of(case.grown)
+    if written is not None:
+        return walked(written, links)
+    start, most = home, MOST_LINKS
+    if values is None:
+        up = up_links(case.grown, home, table)
+        if len(up) == 1:
+            return (Step(up[0], True),)
+        if up:
+            raise NoAnswer(
+                'ambiguous-foreign-key',
+                f'{len(up)} links of {home} to {table}',
+            )
+    else:
+        start, most = f'values of {home}.{values}', MOST_LINKS + 1
+        links = [*links, Link(home, (values,), start, (values,), False)]
+    found = every_route(links, start, table, most)
+    if found and not any(
+        all(s.forward and not s.link.value for s in r) for r in found
+    ):
+        raise NoAnswer(
+            MANY_ROWS[where], f'{table} holds many rows for one {start}'
+        )
+    raise NoAnswer(
+        'missing-foreign-key', f'no link of {start} to the key of {table}'
+    )
+
+
+def read_values(
+    tables: dict[str, pd.DataFrame], route: Route, table: str, column: str
+) -> dict[int, list[Any]]:
+    """For each row of the route's first table, the values of `column`
+    of the rows of `table` it reaches along `route`."""
+    pairs = walk(tables, route, route[0].start)
     out: dict[int, list[Any]] = {}
     for row, at in zip(pairs['row'], pairs['at'], strict=True):
         out.setdefault(int(row), []).append(
             _plain(tables[table][column].loc[at])
         )
-    return route, out
-
-
-def reads_one(route: Route) -> bool:
-    """A route of links up alone, none into a table of values: it reads
-    one value."""
-    return all(step.forward and not step.link.value for step in route)
+    return out
 
 
 def holds(values: list[Any], wanted: Any) -> bool:
@@ -393,6 +474,27 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def check_links(grown: Any) -> None:
+    """Refuse a schema holding a link of one column to a column that is
+    not its table's key: `link-composite-key` where it is one column of a
+    key of several, `link-not-the-key` otherwise. A link of pairs names
+    the whole key."""
+    for relationship in grown.links:
+        if isinstance(relationship.source_column, Mapping):
+            continue
+        child, parent = relationship.source_table, relationship.target_table
+        key_columns = key_of(grown, parent)
+        column = relationship.target_column
+        if (column,) == key_columns:
+            continue
+        raise NoAnswer(
+            'link-composite-key'
+            if column in key_columns
+            else 'link-not-the-key',
+            f'{child}.{relationship.source_column} -> {parent}.{column}',
+        )
+
+
 # --- the answer ----------------------------------------------------------------
 
 
@@ -412,9 +514,6 @@ class Answer:
     route: Route | None
     #: A static target's value per entity.
     static: dict[Any, Any] = field(default_factory=dict)
-    #: The route, where it joins `facts` to a table the query names (the
-    #: entity's, by its key or a link it names), not to a table of values.
-    pair_route: Route | None = None
 
     def describe(self) -> str:
         if self.route is None:
@@ -432,41 +531,36 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
     question = case.question
     grown = case.grown
     tables = grown.tables
+    # The schema refuses its links as it is built, before any meaning is
+    # declared on it.
+    check_links(grown)
     for (table, column), stype in grown.stypes.items():
         dtype = dtype_of(tables[table][column])
         if stype not in MEANINGS[dtype]:
             raise NoAnswer('meaning', f'{dtype} as {stype}')
     stype = question.stype
     target = question.target
-    if target in ('linked-static', 'parent-static'):
-        read = 'd0' if target == 'linked-static' else 'countries'
-        home, home_column = grown.entity.split('.')
-        found_read = (
-            reached(case, home, read, 'city')
-            if grown.keys.get(home) == home_column
-            else None
+    home, home_column = grown.entity.split('.')
+    # A column read for each value of a column is read on their table.
+    values = home_column if grown.topology.entity == 'value' else None
+    static_read = {'linked-static': 'd0', 'parent-static': 'countries'}
+    # A value, or one column of a key of several, names a group of rows: a
+    # column read for it must be aggregated (owner, 17 Dec).
+    if target in static_read and grown.topology.entity in (
+        'value',
+        'composite',
+    ):
+        raise NoAnswer(
+            'group-not-aggregated', f'{target} for each value of {grown.entity}'
         )
-        if found_read is None or not reads_one(found_read[0]):
-            raise NoAnswer(
-                'linked-target', f'{read}.city is not one value per entity'
-            )
+    if target in static_read:
+        read = static_read[target]
+        read_route(case, home, read, 'target', grown.read, values)
     if question.filter == 'entity-linked':
-        # A column many rows hold for one entity is read as some such row
-        # up to the anchor meeting it, a count over a window open to the
-        # past (owner decision D5, 3 Dec); with no window to the target, a
-        # static query, it has no one value and is refused.
-        home, home_column = grown.entity.split('.')
-        found_read = (
-            reached(case, home, 'facts', 'status')
-            if grown.keys.get(home) == home_column
-            else None
-        )
-        if found_read is None or (
-            not reads_one(found_read[0]) and not question.windowed
-        ):
-            raise NoAnswer(
-                'event-column', 'facts.status is not one value per entity'
-            )
+        read_route(case, home, 'facts', 'entity', values=values)
+    if question.filter in REFERENCED:
+        on = REFERENCED[question.filter][0]
+        read_route(case, 'facts', on, 'filter', grown.read)
     if target == 'past':
         raise NoAnswer('past', 'the window ends at the prediction time')
     # Numbers declared categorical are still numbers: their sum and mean
@@ -476,9 +570,11 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         stype == 'numerical' or (stype == 'categorical' and numbers)
     ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
-    # The least and greatest value of any column a model predicts: a number,
-    # a category or an ID (`aggregation-types.md`).
-    if target in ('MIN', 'MAX') and stype not in PREDICTABLE:
+    # The least and greatest value of a number, also one declared a
+    # category or an ID; never of text or a yes/no (owner, 17 Dec).
+    if target in ('MIN', 'MAX') and not (
+        stype == 'numerical' or (stype in ('categorical', 'ID') and numbers)
+    ):
         raise NoAnswer('aggregate', f'{target} of a {stype} column')
     # A distinct count is a count whatever its column holds.
     if target in ('FIRST', 'LAST', 'static') and (stype not in PREDICTABLE):
@@ -489,50 +585,20 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
             read = pd.to_datetime(held, errors='coerce', format='ISO8601')
             if held.size and read.isna().all():
                 raise NoAnswer('not-dates', f'{table}.{column} holds no dates')
-    links = links_of(grown, case.via)
     table, column = grown.entity.split('.')
-    named = next(
-        (
-            link
-            for link in links
-            if link.child == table
-            and link.child_columns[0] == column
-            and not link.value
-            and link.child != link.parent
-        ),
-        None,
-    )
     route: Route | None = None
-    if named is not None:
-        found = every_route(links, 'facts', named.child)
-        if found:
-            route = choose(tables, found)
-            pairs = walk(tables, route, 'facts')
-            values = tables[named.child][column]
-            route = (*route, Step(named, True))
-        else:
-            table, column = named.parent, named.parent_columns[0]
-            named = None
-    if named is None:
-        # The values of a column, not a key: the route ends in a step up
-        # into them.
-        tail = grown.keys.get(table) != column
-        found = every_route(links, 'facts', table, tail)
-        if not found:
-            raise NoAnswer('no-route', f'no route from facts to {table}')
-        route = choose(tables, found, tail)
+    members: dict[Any, set[int]] = {}
+    if question.windowed or question.filter == 'entity':
+        route = aggregation_route(grown, links_of(grown), target)
         pairs = walk(tables, route, 'facts')
         values = tables[table][column]
-    key = grown.keys.get(table)
-    keyed = named is None and key == column
-    members: dict[Any, set[int]] = {}
-    for row, at in zip(pairs['row'], pairs['at'], strict=True):
-        value = values.loc[at]
-        if pd.isna(value):
-            continue
-        members.setdefault(_plain(value), set()).add(int(row))
+        for row, at in zip(pairs['row'], pairs['at'], strict=True):
+            value = values.loc[at]
+            if pd.isna(value):
+                continue
+            members.setdefault(_plain(value), set()).add(int(row))
+    keyed = grown.keys.get(table) == column
     unlabelled: set[Any] = set()
-    assert route is not None
     last = route[-1] if route else None
     if keyed and last is not None and not last.up:
         # The entity's own leading up step, the route's last step read
@@ -549,47 +615,31 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
         held = tables[table][list(last.end_columns)].notna().all(axis=1)
         for row in tables[table].index[~held]:
             unlabelled.add(_plain(tables[table].loc[row, column]))
-    entity_frame = tables[named.parent if named is not None else table]
-    entity_column = named.parent_columns[0] if named is not None else column
-    entities = [
-        _plain(v) for v in pd.unique(entity_frame[entity_column].dropna())
-    ]
+    entities = [_plain(v) for v in pd.unique(tables[table][column].dropna())]
     static: dict[Any, Any] = {}
     if target == 'static':
         frame = tables[table]
         for value, label in zip(frame[column], frame['value'], strict=True):
             if pd.notna(value):
                 static[_plain(value)] = _plain(label)
-    if target in ('linked-static', 'parent-static'):
-        read = 'd0' if target == 'linked-static' else 'countries'
-        found_read = reached(case, table, read, 'city')
-        assert found_read is not None
+    if target in static_read:
+        read = static_read[target]
+        found_read = read_values(
+            tables,
+            read_route(case, table, read, 'target', grown.read),
+            read,
+            'city',
+        )
         frame = tables[table]
         for row, value in zip(frame.index, frame[column], strict=True):
-            held = found_read[1].get(int(row), [])
+            held = found_read.get(int(row), [])
             if pd.notna(value) and held and held[0] is not None:
                 static[_plain(value)] = held[0]
     result = Answer(
-        task_of(question),
-        entities,
-        members,
-        unlabelled,
-        route,
-        static,
-        route if keyed or named is not None else None,
+        task_of(question), entities, members, unlabelled, route, static
     )
-    if context_anchor is not None:
-        empty = no_context(case, result, context_anchor)
-        try:
-            require_complete(case, result, context_anchor)
-        except NoAnswer as no:
-            if empty:
-                # Both causes are independently proved. Refusal order is
-                # not a semantic promise; neither permits returning totals.
-                raise NoAnswer('required-links-or-no-context', str(no)) from no
-            raise
-        if empty:
-            raise NoAnswer('no-context')
+    if context_anchor is not None and no_context(case, result, context_anchor):
+        raise NoAnswer('no-context')
     return result
 
 
@@ -606,41 +656,89 @@ def context_anchors(case: Any, latest: pd.Timestamp) -> Iterator[pd.Timestamp]:
         anchor -= step
 
 
-def require_complete(case: Any, found: Answer, latest: pd.Timestamp) -> None:
-    """Approved required-link completeness for multi-hop target windows.
-
-    Check actual row joins, including every outgoing bridge edge, before
-    target or entity filters. A missing required parent or intermediate
-    bridge entry has no complete answer. A parent need not have a final
-    child entity. Single logical links retain their prior semantics.
-    Physical existence and temporal eligibility differ: a future parent
-    exists, but does not propagate obligations to later steps.
-    """
-    route = found.route
-    if not case.question.windowed or route is None or len(route) < 2:
-        return
-    tables = case.grown.tables
-    when = times(case)
-    for anchor in context_anchors(case, latest):
-        lower = anchor + pd.Timedelta(days=case.question.start)
-        upper = anchor + pd.Timedelta(days=case.question.end)
-        rows = set(when.index[(when > lower) & (when <= upper)])
-        for index, step in enumerate(route):
-            pairs = walk(tables, (step,), step.start)
-            pairs = pairs[pairs['row'].isin(rows)]
-            final_child = index == len(route) - 1 and not step.forward
-            missing = rows - set(pairs['row'])
-            if missing and not final_child:
-                raise NoAnswer(
-                    'required-links',
-                    f'{step.link.named}: rows {sorted(missing)} have no '
-                    f'required match in {step.end}',
+def unlinked(
+    case: Any, found: Answer
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """The links the run reports, each as (child, parent) named as the
+    report names them, with its rows left empty and those left unmatched:
+    the links the routes of the query walk, and every link of a key of
+    several columns. A link whose rows all match is not reported."""
+    question = case.question
+    grown = case.grown
+    links = links_of(grown)
+    walked: list[Link] = [s.link for s in found.route or ()]
+    home, home_column = grown.entity.split('.')
+    values = home_column if grown.topology.entity == 'value' else None
+    static_read = {'linked-static': 'd0', 'parent-static': 'countries'}
+    if question.target in static_read:
+        route = read_route(
+            case,
+            home,
+            static_read[question.target],
+            'target',
+            grown.read,
+            values,
+        )
+        walked += [s.link for s in route]
+    if question.filter == 'entity-linked':
+        route = read_route(case, home, 'facts', 'entity', values=values)
+        walked += [s.link for s in route]
+    # A filter on another table's column is the aggregation's own.
+    if question.windowed and question.filter in REFERENCED:
+        on = REFERENCED[question.filter][0]
+        walked += [
+            s.link for s in read_route(case, 'facts', on, 'filter', grown.read)
+        ]
+    if (
+        question.windowed
+        and question.filter in ('linked-text', 'linked-number')
+    ) or question.target == 'rank-linked':
+        walked += up_links(grown, 'facts', 'd0')
+    # A table of a column's values is the run's own: no link of the data.
+    walked = [
+        link
+        for link in walked
+        if not link.child.startswith('values of')
+        and not link.parent.startswith('values of')
+    ]
+    walked += [link for link in links if len(link.parent_columns) > 1]
+    out: dict[tuple[str, str], tuple[int, int]] = {}
+    for link in walked:
+        missing, unmatched = _unlinked_rows(grown.tables, link)
+        if missing or unmatched:
+            out[
+                (
+                    _named(link.child, link.child_columns),
+                    _named(link.parent, link.parent_columns),
                 )
-            rows = set(pairs['at'])
-            clock = case.grown.times.get(step.end)
-            if clock and index < len(route) - 1:
-                at = pd.to_datetime(tables[step.end][clock])
-                rows.intersection_update(at.index[at <= upper])
+            ] = (missing, unmatched)
+    return out
+
+
+def _named(table: str, columns: tuple[str, ...]) -> str:
+    """A link's end as the report names it."""
+    if len(columns) == 1:
+        return f'{table}.{columns[0]}'
+    return f'{table}.({", ".join(columns)})'
+
+
+def _unlinked_rows(
+    tables: dict[str, pd.DataFrame], link: Link
+) -> tuple[int, int]:
+    """The child's rows whose link is empty in some column, and those whose
+    values, of their types, name no row of the parent."""
+    child = tables[link.child][list(link.child_columns)].astype(object)
+    parent = tables[link.parent][list(link.parent_columns)].astype(object)
+    empty = child.isna().any(axis=1)
+    held = {
+        tuple(f'{_kind(v)}:{_plain(v)!r}' for v in row)
+        for row in parent[parent.notna().all(axis=1)].itertuples(index=False)
+    }
+    named = [
+        tuple(f'{_kind(v)}:{_plain(v)!r}' for v in row)
+        for row in child[~empty].itertuples(index=False)
+    ]
+    return int(empty.sum()), sum(1 for row in named if row not in held)
 
 
 def dtype_of(series: pd.Series) -> str:
@@ -676,13 +774,14 @@ def task_of(question: Any) -> str:
             else 'multiclass_classification'
         )
     if target in ('MIN', 'MAX'):
-        # A number's extreme is a number, unless the number is an ID; a
-        # value that is not a number is one of its classes.
+        # A number's extreme is a number, also where the number is declared
+        # a category or an ID (as on main); a value that is not a number is
+        # one of its classes.
         numbers = question.dtype in ('int', 'float', 'decimal')
         return (
             'regression'
             if question.stype == 'numerical'
-            or (numbers and question.stype == 'categorical')
+            or (numbers and question.stype in ('categorical', 'ID'))
             else 'multiclass_classification'
         )
     return 'regression'
@@ -692,18 +791,22 @@ def task_of(question: Any) -> str:
 
 
 def times(case: Any) -> pd.Series:
-    """The aggregated table's time per row, as a timestamp, read the way
-    its kind is written; a time read through a link, through it."""
+    """The date each fact is counted by, as a timestamp: where `facts` has
+    no time of its own, the date `ON` names, read along its path; else its
+    own time, read the way its kind is written."""
     grown = case.grown
     facts = grown.tables['facts']
+    if grown.dated is not None:
+        *path, date = grown.dated.split(' -> ')
+        hops = list(zip(path[::2], path[1::2], strict=True))
+        pairs = walk(grown.tables, walked(hops, links_of(grown)), 'facts')
+        table, column = date.split('.')
+        out = pd.Series(pd.NaT, index=facts.index, dtype='datetime64[ns]')
+        out.loc[pairs['row'].to_numpy()] = pd.to_datetime(
+            grown.tables[table][column].loc[pairs['at']]
+        ).to_numpy()
+        return out
     kind_ = grown.topology.time
-    if kind_ == 'linked':
-        dates = grown.tables['dates'].set_index('date_id')['date']
-        return (
-            facts['date_id']
-            .map(lambda k: dates.get(k) if pd.notna(k) else pd.NaT)
-            .astype('datetime64[ns]')
-        )
     column = facts['at']
     if kind_ == 'yyyymmdd':
         return pd.to_datetime(column.astype('string'), format='%Y%m%d')
@@ -713,16 +816,16 @@ def times(case: Any) -> pd.Series:
 
 
 #: The filters on a column of another table, read along a route: the
-#: table, its column, and the value it must hold.
+#: table, its column, and the value it must hold. `linked-down` is
+#: refused before any row is read: one fact has many `facts_promos` rows.
 REFERENCED = {
     'linked-deep': ('d0s', 'city', 'Paris'),
     'linked-role': ('p1', 'city', 'Paris'),
+    'linked-down': ('facts_promos', 'promos_id', None),
 }
 
 
-def kept(
-    case: Any, rows: pd.DataFrame, at: pd.Series, route: Route | None = None
-) -> pd.Series:
+def kept(case: Any, rows: pd.DataFrame, at: pd.Series) -> pd.Series:
     """Whether each of `rows` passes the question's filter: a column of
     `facts`, or of `d0`, read through `facts.d0_id` (no row, or a null,
     passes nothing); or a column read along a route."""
@@ -730,16 +833,12 @@ def kept(
     true = pd.Series(True, index=rows.index)
     if which in ('none', 'entity', 'entity-linked'):
         return true
-    if which in REFERENCED or which == 'linked-down':
-        if which == 'linked-down':
-            table, column = 'facts_promos', 'promos_id'
-            wanted = _plain(case.grown.tables['promos']['promos_id'].iloc[0])
-        else:
-            table, column, wanted = REFERENCED[which]
-        found = reached(case, 'facts', table, column, route)
-        assert found is not None, f'no route from facts to {table}'
+    if which in REFERENCED:
+        table, column, wanted = REFERENCED[which]
+        route = read_route(case, 'facts', table, 'filter', case.grown.read)
+        found = read_values(case.grown.tables, route, table, column)
         return pd.Series(
-            [holds(found[1].get(int(row), []), wanted) for row in rows.index],
+            [holds(found.get(int(row), []), wanted) for row in rows.index],
             index=rows.index,
             dtype=bool,
         )
@@ -799,18 +898,21 @@ def label(case: Any, found: Answer, entity: Any, anchor: pd.Timestamp) -> Any:
     )
     inside = inside.fillna(False).astype(bool)
     rows, at = rows[inside], at[inside]
-    held = kept(case, rows, at, found.pair_route)
+    held = kept(case, rows, at)
     rows, at = rows[held], at[held]
     if question.target == 'rank':
         ranked = set(rows['d0_id'].dropna().map(_plain))
         return [c in ranked for c in case.grown.candidates]
     if question.target == 'rank-linked':
-        found_read = reached(case, 'facts', 'd0', 'd0s_id', found.pair_route)
-        assert found_read is not None
+        # The route goes on from `facts` up its one link to `d0`.
+        (link,) = up_links(case.grown, 'facts', 'd0')
+        found_read = read_values(
+            case.grown.tables, (Step(link, True),), 'd0', 'd0s_id'
+        )
         ranked = {
             v
             for row in rows.index
-            for v in found_read[1].get(int(row), [])
+            for v in found_read.get(int(row), [])
             if v is not None and not pd.isna(v)
         }
         return [c in ranked for c in case.grown.candidates]
@@ -894,31 +996,16 @@ def passes_entity_filter(
     case: Any, found: Answer, entity: Any, anchor: pd.Timestamp
 ) -> bool:
     """`COUNT(facts.*, -INF, 0, days) > 0` at `anchor`; or `facts.status =
-    'paid'`: read on the entity's row as the row it reaches up links is
-    now, whatever the anchor; or, where it reaches many `facts` rows, as
-    some of them up to `anchor` holding it (owner decision D5)."""
+    'paid'`, read on the entity's row as the row its one link reaches is
+    now, whatever the anchor."""
     if case.question.filter == 'entity-linked':
         grown = case.grown
         table, column = grown.entity.split('.')
         frame = grown.tables[table]
-        found_read = reached(case, table, 'facts', 'status')
-        if found_read is None:
-            return False
+        route = read_route(case, table, 'facts', 'entity')
+        found_read = read_values(grown.tables, route, 'facts', 'status')
         rows = frame.index[frame[column].map(_plain) == entity]
-        if reads_one(found_read[0]):
-            return any(
-                holds(found_read[1].get(int(row), []), 'paid') for row in rows
-            )
-        mine = {int(row) for row in rows}
-        pairs = walk(grown.tables, found_read[0], table)
-        when = times(case)
-        status = grown.tables['facts']['status']
-        return any(
-            int(row) in mine
-            and holds([_plain(status.loc[at])], 'paid')
-            and bool(when.loc[at] <= anchor)
-            for row, at in zip(pairs['row'], pairs['at'], strict=True)
-        )
+        return any(holds(found_read.get(int(row), []), 'paid') for row in rows)
     if case.question.filter != 'entity':
         return True
     when = times(case)

@@ -46,7 +46,7 @@ pub fn profile(name: &str) -> Profile {
     })
 }
 
-fn table(
+pub fn table(
     name: &str,
     key: &str,
     time: Option<&str>,
@@ -56,6 +56,8 @@ fn table(
         name: name.into(),
         key: vec![key.into()],
         time_column: time.map(str::to_owned),
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         columns: columns
             .iter()
@@ -68,7 +70,7 @@ fn table(
     }
 }
 /// A link: `child.column` holds values of `parent`'s key column.
-fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
+pub fn link(child: (&str, &str), parent: (&str, &str)) -> GraphLink {
     GraphLink {
         child: child.0.into(),
         child_columns: vec![child.1.into()],
