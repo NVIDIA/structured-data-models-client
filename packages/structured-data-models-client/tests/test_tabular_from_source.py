@@ -1111,6 +1111,17 @@ UNTYPED: dict[str, tuple[Any, ...]] = {
         'frame',
         '2',
     ),
+    'text-in-a-float-target-described-by-its-first-rows': (
+        (
+            'ALTER TABLE users RENAME COLUMN label TO was',
+            'ALTER TABLE users ADD COLUMN label REAL',
+            'UPDATE users SET label = CASE WHEN id < 1000 THEN was + 0.5 '
+            "ELSE 'n/a' END",
+        ),
+        'indices',
+        1,
+        1100,
+    ),
     'real-in-the-row-scored-among-text': (
         (
             'ALTER TABLE users ADD COLUMN zip NUMERIC',
@@ -1162,6 +1173,34 @@ def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
     how = FORMS[form](shop)
     there = _outcome(shop, schema, **how)
     assert there == _outcome(shop, shop.in_memory(schema), **how)
+
+
+@pytest.mark.parametrize(
+    ('statements', 'given'),
+    [
+        ((), '2'),
+        (("UPDATE users SET id = 'A' || id WHERE id % 2 = 1",), 2),
+    ],
+    ids=['text-of-a-number-key', 'number-of-a-key-carried-as-text'],
+)
+def test_a_supplied_id_names_a_sqlite_key_written_as_it_is(
+    statements: tuple[str, ...],
+    given: Any,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> None:
+    r"""SQLite holds a number in one row and text in another of one key
+    column, and a fetch of it is numbers or text by the rows it holds."""
+    shop = _sqlite(request, tmp_path, _duck(USERS))
+    with shop.source._connection.cursor() as cursor:
+        for statement in statements:
+            cursor.execute(statement)
+    shop.source._connection.commit()
+    frame = pd.DataFrame({'id': [given], 'age': [30], 'country': ['US']})
+    there = _ask(shop, shop.in_source(), predict=frame)
+    context = there.context.instance_table
+    assert len(context) == 31
+    assert '2' not in set(context['id'].astype(str))
 
 
 @pytest.mark.parametrize(

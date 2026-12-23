@@ -187,7 +187,7 @@ fn numbers_in_order(texts: &ArrayRef) -> ArrayRef {
 
 /// What an id or a key is worth when two are compared: text, or the number
 /// it holds as the one text every type holding that number gives it.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Worth {
     Text(String),
     Number(String),
@@ -413,8 +413,15 @@ fn labels(target: &ArrayRef) -> Vec<bool> {
 /// Postgres holds a NaN in a decimal, which is handed over as no value. A
 /// provider that declares no comparison is sent none, since a value filter
 /// reaches a source only where it declares the kind, and the draw is
-/// checked here.
-fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Filter>, CoreError> {
+/// checked here. Nor is a source that types a fetch by its values
+/// (`by_value`): its column of numbers can hold text, which it orders past
+/// every number, so a bound would leave that label out.
+fn labelled_filters(
+    asker: &Asker,
+    table: &Table,
+    target: &str,
+    by_value: bool,
+) -> Result<Vec<Filter>, CoreError> {
     let mut filters = vec![Filter::NotNull {
         column: target.to_owned(),
     }];
@@ -426,7 +433,7 @@ fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Fi
         .capabilities()?
         .filters
         .contains(&sdm_contract::data::FilterKind::Compare);
-    if holds_nan && compared {
+    if holds_nan && compared && !by_value {
         for (op, value) in [
             (sdm_contract::data::CompareOp::Ge, f64::MIN),
             (sdm_contract::data::CompareOp::Le, f64::MAX),
@@ -504,17 +511,28 @@ fn kept_rows<O: Ord>(
 /// The keys of a draw that a supplied id names, by what each is worth.
 /// The lookup compares as the source does, which is not by value where a
 /// column holds more than one type, so a row it did not find can be drawn.
-fn named_by<'a>(
-    keys: &'a [Option<Key>],
-    ids: &'a BTreeSet<Worth>,
+/// A source that types a fetch by its values (`by_value`) holds a number in
+/// one row and text in another of one column, and hands a number over as
+/// either, so there an id and a key are each worth the text that writes
+/// them in full.
+fn named_by(
+    keys: &[Option<Key>],
+    ids: &BTreeSet<Worth>,
     written: bool,
-) -> impl Iterator<Item = Key> + 'a {
+    by_value: bool,
+) -> Vec<Key> {
+    let held = |worth: Worth| match worth {
+        Worth::Number(number) if by_value => Worth::Text(in_full(&number)),
+        worth => worth,
+    };
+    let ids: BTreeSet<Worth> = ids.iter().cloned().map(held).collect();
     keys.iter()
         .flatten()
-        .filter(move |&key| {
-            Worth::of(key.clone(), written).is_some_and(|worth| ids.contains(&worth))
+        .filter(|&key| {
+            Worth::of(key.clone(), written).is_some_and(|worth| ids.contains(&held(worth)))
         })
         .cloned()
+        .collect()
 }
 
 fn attached(asker: &Asker, batch: RecordBatch) -> Result<AttachmentId, CoreError> {
@@ -810,7 +828,8 @@ async fn gather(
         order.sort_by_key(|&row| looked.positions[row]);
         looked_rows = Some(take_batch(&looked.rows, &order)?);
     }
-    let filters = labelled_filters(asker, &table, &target)?;
+    let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
+    let filters = labelled_filters(asker, &table, &target, by_value)?;
     let known = row_count(
         &ask(
             asker,
@@ -863,7 +882,6 @@ async fn gather(
             held = labels(named(&drawn, &target)?);
         }
     }
-    let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
     let (drawn, looked_rows) = alike(&table, by_value, drawn, looked_rows)?;
     let mut scored_keys: BTreeSet<Key> = match &looked_rows {
         Some(rows) => crate::subgraph::key_values(&table, &key, named(rows, &key)?)?
@@ -877,6 +895,7 @@ async fn gather(
         &keys,
         &ids,
         crate::subgraph::exact_text(&table, &key),
+        by_value,
     ));
     let declared_text = table
         .column(&key)
