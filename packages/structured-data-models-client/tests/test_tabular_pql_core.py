@@ -234,6 +234,31 @@ def test_supplied_frame_excludes_matching_keys_and_unknown_targets() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    'backed, ids',
+    [
+        ('string[pyarrow]', [1, 2**64]),
+        ('int64[pyarrow]', [1, 2**64]),
+        ('int64[pyarrow]', ['1', 'new']),
+    ],
+)
+def test_a_key_backed_by_arrow_excludes_what_the_same_key_in_numpy_does(
+    backed: str, ids: list[Any]
+) -> None:
+    data = frame()
+    if backed.startswith('string'):
+        data['id'] = data['id'].astype(str).astype(object)
+    scoring = pd.DataFrame({'id': pd.Series(ids, dtype=object), 'feature': 0.5})
+    plain, arrow = (
+        query(rows).materialize(predict=scoring, task='regression')
+        for rows in (data, data.astype({'id': backed}))
+    )
+    assert (
+        arrow.context.instance_table['id'].tolist()
+        == plain.context.instance_table['id'].tolist()
+    )
+
+
 def test_missing_key_diagnostic_keeps_repetitions() -> None:
     with pytest.raises(
         Exception, match='2 of the 3 indices are not in data.id:'

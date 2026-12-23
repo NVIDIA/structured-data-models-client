@@ -742,9 +742,6 @@ def _outcome(shop: Shop, schema: Schema, **how: Any) -> Any:
 def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     source: str, key: str, ids: str
 ) -> None:
-    r"""A text key and an id past int64 are held to the source route alone:
-    in memory ``materialize`` raises an ``OverflowError`` for them on some
-    pandas versions."""
     duck = _duck(
         f'CREATE TABLE users AS SELECT {KEYS[key]} AS id, 20 + i AS age, '
         'CASE WHEN i = 7 THEN NULL ELSE i % 2 END AS label '
@@ -757,9 +754,6 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
         given = pd.Series(given, dtype=object).infer_objects()
     frame = pd.DataFrame({'id': given, 'age': [30, 40, 50]})
     there = _outcome(shop, schema, predict=frame)
-    if key == 'text' and ids in ('uint64', 'past-int64', 'past-128-bits'):
-        assert len(there['context']['instance_table']['rows']) == 11
-        return
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 

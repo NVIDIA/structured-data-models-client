@@ -35,6 +35,10 @@ these packages. The three Python distributions share one version.
   Matching the row-level draws of the other dialects holds for unique keys; with repeated keys, a key's rows are kept or dropped together.
 - **Java Model Serving requests lacked the Databricks partner identifier.**
   The Java client now names itself `nvidia_structured-data-models-client/<version>` in the User-Agent, as the Python client does, so Databricks attributes its requests to the same partner product.
+- **A frame of rows to score raised a bare error over a key backed by Arrow.**
+  `materialize(predict=<frame>)` over rows in memory raised `OverflowError` or a pyarrow error when the key column was backed by Arrow, as text is by default on pandas 3, and an id was an integer past int64 or another value pyarrow cannot compare with the key.
+  Such an id now matches no row, as it does for a key that is not backed by Arrow.
+  An `ArrowDtype` key also stops matching an id of another type that spells it, such as `'1'` for `1`.
 - **pandas 3.1.2 refused `Decimal` row labels.**
   A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
   The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.

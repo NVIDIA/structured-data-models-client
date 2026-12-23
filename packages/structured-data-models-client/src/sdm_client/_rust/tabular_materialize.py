@@ -180,6 +180,14 @@ def _missing(indices: list[Any], ordinals: list[int], entity: str) -> None:
     )
 
 
+def _as_values(keys: pd.Series) -> pd.Series:
+    r"""An Arrow-backed key column as Python values, since ``isin`` on one
+    raises for an id pyarrow cannot type or cast to the key's type."""
+    if isinstance(keys.array, pd.arrays.ArrowExtensionArray):
+        return keys.astype(object)
+    return keys
+
+
 def _filtered(
     frame: pd.DataFrame,
     known: Any,
@@ -534,7 +542,8 @@ def materialize(
         elif entity in frame.columns and entity in predict.columns:
             keys = set(predict[entity])
             if keys:
-                candidates = _filtered(frame, ~frame[entity].isin(keys), [])
+                held = _as_values(frame[entity])
+                candidates = _filtered(frame, ~held.isin(keys), [])
         if selected is None and target in candidates:
             candidates = _filtered(candidates, candidates[target].notna(), [])
         remedy = (
