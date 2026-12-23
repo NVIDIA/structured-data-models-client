@@ -150,6 +150,15 @@ def test_duplicate_rows_do_not_force_a_full_column_read(membership):
     with pytest.raises(StructuredDataError, match='Unknown value') as caught:
         missing.labels(30, anchor_time=ANCHOR)
     assert caught.value.details['values'] == absent
+    if membership:
+        ranges = [
+            read.filters
+            for read in source.requests
+            if isinstance(read, p.Scan)
+            and 'code' in read.columns
+            and read.limit == 1
+        ]
+        assert len(ranges) == 3  # One comparison per literal without AnyOf.
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])

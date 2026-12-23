@@ -120,6 +120,7 @@ def test_each_cutoff_uses_the_latest_answer_known_by_then(prepare):
             ),
         }
     )
+    answers.loc[4, 'WINDOW_END'] = pd.NaT
     used = [
         list(zip(training.ENTITY, training.TARGET, strict=True))
         for training, _ in split(answers, scoring)
@@ -127,3 +128,5 @@ def test_each_cutoff_uses_the_latest_answer_known_by_then(prepare):
     assert used == [[(1, 55)], [(1, 40), (2, 7)], [(1, 50), (2, 7)]]
     with pytest.raises(ValueError, match='one answer per'):
         next(split(pd.concat([answers, answers.iloc[:1]]), scoring))
+    with pytest.raises(ValueError, match='known by 2024-04-01'):
+        next(split(answers[answers.ENTITY == 2], scoring.iloc[[1, 0]]))

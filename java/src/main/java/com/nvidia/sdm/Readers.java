@@ -141,7 +141,7 @@ public final class Readers {
       if (s3) configureS3(connection, options);
       String read;
       if (format == ReadOptions.Format.CSV) {
-        read = "read_csv(" + literal(path) + ", header=true, all_varchar=true, nullstr='')";
+        read = "read_csv(" + literal(path) + ", header=true, all_varchar=true, null_padding=true, nullstr='')";
       } else {
         String files = literal(path);
         if (directory) {
@@ -162,6 +162,18 @@ public final class Readers {
       Table raw = readQuery(connection, "SELECT * FROM " + read, allocator);
       if (format != ReadOptions.Format.CSV) return raw;
       try (raw) {
+        var fields = raw.getSchema().getFields();
+        // Padding can give a field beyond the header a generated name. Check only that case.
+        if (!fields.isEmpty() && fields.get(fields.size() - 1).getName().matches("column[0-9]+")) {
+          String header = "SELECT * FROM read_csv(" + literal(path)
+              + ", header=false, all_varchar=true, null_padding=true, nullstr='NULL') LIMIT 1";
+          try (var stmt = connection.createStatement(); var first = stmt.executeQuery(header)) {
+            if (first.next() && (first.getMetaData().getColumnCount() < fields.size()
+                || first.getString(fields.size()) == null)) {
+              throw new IllegalArgumentException("CSV row has more fields than the header.");
+            }
+          }
+        }
         return com.nvidia.sdm.internal.CsvTypes.infer(raw, options, allocator);
       }
     }

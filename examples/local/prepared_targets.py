@@ -46,7 +46,7 @@ def examples_by_cutoff(
         raise ValueError(
             'Supply an ENTITY and ANCHOR_TIMESTAMP for each prediction.'
         )
-    train = train.dropna(subset=[*keys, *dates])
+    train = train.dropna(subset=[*keys, 'KNOWN_AT'])
     if train.TARGET.isna().all():
         raise ValueError('No complete training answers with known dates.')
     for table, times in [
@@ -69,26 +69,34 @@ def examples_by_cutoff(
 
     # Hold out every scored pair before splitting by date or batch.
     held_out = pd.MultiIndex.from_frame(predict)
+    completed = train.ANCHOR_TIMESTAMP.lt(
+        train.WINDOW_END
+    ) & train.WINDOW_END.le(train.KNOWN_AT)
+    withdrawn = train.TARGET.isna() & train.ANCHOR_TIMESTAMP.lt(train.KNOWN_AT)
     eligible = train.loc[
         ~pd.MultiIndex.from_frame(train[keys]).isin(held_out)
-        & train.ANCHOR_TIMESTAMP.lt(train.WINDOW_END)
-        & train.WINDOW_END.le(train.KNOWN_AT)
+        & (completed | withdrawn)
     ].sort_values('KNOWN_AT')
     if eligible.duplicated([*keys, 'KNOWN_AT']).any():
         raise ValueError(
             'Supply one answer per ENTITY, ANCHOR_TIMESTAMP and KNOWN_AT.'
         )
 
-    def known_by(cutoff):
-        rows = eligible.loc[eligible.KNOWN_AT.le(cutoff), labels]
-        # Drop missing targets last so a withdrawn answer stays withdrawn.
-        rows = rows.drop_duplicates(keys, keep='last').dropna().sort_index()
-        if rows.empty:
-            raise ValueError(
-                f'No completed training answers were known by {cutoff}.'
-            )
-        return rows
+    # A withdrawal can leave a later cutoff empty. Check all dates before yielding.
+    cutoffs = predict.ANCHOR_TIMESTAMP.unique()
+    stops = eligible.KNOWN_AT.searchsorted(cutoffs, side='right')
+    active = eligible.TARGET.notna().astype('int64')
+    previous = active.groupby(
+        [eligible[key] for key in keys], sort=False
+    ).shift(fill_value=0)
+    counts = np.cumsum(np.r_[0, (active - previous).to_numpy()])
+    if (empty := counts[stops] == 0).any():
+        raise ValueError(
+            f'No completed training answers were known by {cutoffs[empty].min()}.'
+        )
 
-    known_by(predict.ANCHOR_TIMESTAMP.min())
-    for cutoff, rows in predict.groupby('ANCHOR_TIMESTAMP', sort=False):
-        yield known_by(cutoff), rows
+    for stop, (_, rows) in zip(
+        stops, predict.groupby('ANCHOR_TIMESTAMP', sort=False), strict=True
+    ):
+        known = eligible.iloc[:stop][labels].drop_duplicates(keys, keep='last')
+        yield known.dropna().sort_index(), rows

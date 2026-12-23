@@ -205,6 +205,12 @@ def test_personal_key_requires_key_approval(contacts):
         )
 
 
+def test_excluded_fields_preserve_invalid_schema_diagnostics(contacts):
+    with pytest.raises(StructuredDataError) as caught:
+        Schema.from_data(contacts, time_columns={'Customers': {'x' * 3000: 1}})
+    assert caught.value.code == 'INVALID_REQUEST'
+
+
 @pytest.mark.parametrize('name', ['ApiToken', 'secret'])
 def test_secret_beats_permission_even_if_missing(name):
     frame = inputs()['Credentials']

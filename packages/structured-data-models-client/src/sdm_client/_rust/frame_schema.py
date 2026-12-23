@@ -216,7 +216,10 @@ def assemble(
                 if end['table'] == name
             }
             for declarations in (encoded_keys, clocks, unique):
-                value = declarations.get(name, {}).get('value')
+                declaration = declarations.get(name)
+                if not isinstance(declaration, dict):
+                    continue  # The core reports unreadable declarations.
+                value = declaration.get('value')
                 if value:
                     required.update(
                         [value] if isinstance(value, str) else value

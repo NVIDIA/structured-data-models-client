@@ -134,6 +134,22 @@ class ReadersTest {
     }
   }
 
+  @Test void csvPadsOnlyMissingTrailingFields() throws Exception {
+    Path path = directory.resolve("short.csv");
+    Files.writeString(path, "id,amount,note\n001,2.5,NA\n002,3.5\n");
+    try (var allocator = new RootAllocator()) {
+      var options = ReadOptions.builder().build();
+      try (var rows = Readers.read(path.toUri(), options, allocator)) {
+        assertEquals("002", value(rows, 0, 1).toString());
+        assertEquals("NA", value(rows, 2, 0).toString());
+        assertNull(value(rows, 2, 1));
+      }
+      Files.writeString(path, "id,amount\n1,2.5\n2,3.5,extra\n");
+      var error = assertThrows(IllegalArgumentException.class, () -> Readers.read(path.toUri(), options, allocator));
+      assertTrue(error.getMessage().contains("more fields than the header"));
+    }
+  }
+
   @Test void csvDeclaredTypeFailureNamesTheColumnRowAndValue() throws Exception {
     Path path = directory.resolve("declared.csv");
     Files.writeString(path, "amount\n1.5\nNA\n");

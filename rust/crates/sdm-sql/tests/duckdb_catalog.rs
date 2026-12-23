@@ -41,7 +41,7 @@ const REFERENCE: [&str; 12] = [
          WHEN 'TIMESTAMP WITH TIME ZONE' THEN TRY(CAST(CAST(max_raw AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS))
          ELSE TRY(CAST(max_time AS TIMESTAMP_NS))
        END AS max_date,
-       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(max_date)) AS __kumo_time_overflow__
+       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(min_date) OR NOT isfinite(max_date)) AS __kumo_time_overflow__
 FROM (
   SELECT COUNT("ts") > 0 AS has_time,
          MIN("ts") AS min_raw, MAX("ts") AS max_raw,

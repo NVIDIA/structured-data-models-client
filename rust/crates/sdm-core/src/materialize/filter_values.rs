@@ -221,12 +221,15 @@ impl Search {
         }
         let taken = &asker.capabilities()?.filters;
         let mut width = self.wanted.len();
+        let mut membership = taken.contains(&FilterKind::In);
         let mut absent = BTreeMap::new();
         while !self.wanted.is_empty() {
-            let Some((filter, count)) = self.probe(table, column, taken, width) else {
+            let requested = if membership { width } else { 1 };
+            let Some((filter, count)) = self.probe(table, column, taken, requested) else {
                 self.wanted.append(&mut absent);
                 return Ok(false);
             };
+            membership &= count == requested;
             let before = self.wanted.len();
             let exhausted = scan(
                 asker,
@@ -242,7 +245,7 @@ impl Search {
                 width = found.min(self.wanted.len());
                 continue;
             }
-            if width < before && count == width && taken.contains(&FilterKind::In) {
+            if membership && width < before {
                 width = before;
                 continue;
             }
@@ -444,11 +447,6 @@ async fn scan(
     let mut read = asker.fetch_within(request, budget.clone())?;
     while let Some(reply) = read.next_page(budget.clone()).await {
         for page in crate::describe::data(reply, "scan")?.batches {
-            let page = if suggest && page.num_rows() as u64 > budget.rows {
-                page.slice(0, budget.rows as usize)
-            } else {
-                page
-            };
             budget.rows = budget.rows.saturating_sub(page.num_rows() as u64);
             let (page, _) = conform_batch(table, page)?;
             search.observe(named(&page, column)?, None)?;

@@ -52,8 +52,9 @@ on the entire scoring list before making requests.
   answer. `WINDOW_END` is the actual end of the future outcome period.
   `KNOWN_AT` is when that version of the complete answer first became available.
 - Each prediction date uses the latest version known by then. A version with a
-  missing `TARGET` withdraws the earlier answer. Two versions of one answer
-  with the same `KNOWN_AT` are refused.
+  missing `TARGET` withdraws the earlier answer at `KNOWN_AT`, even when
+  the withdrawal has no `WINDOW_END`. Two versions of one answer with the
+  same `KNOWN_AT` are refused.
 - Keep only complete rows with `ANCHOR_TIMESTAMP < WINDOW_END <= KNOWN_AT`.
   For each prediction date, the helper uses answers known by that instant,
   including an answer published exactly then. A missing answer stays out.
@@ -73,9 +74,8 @@ for training, scoring in examples_by_cutoff(answers, requested):
 Here Results holds evaluation data. Prefer leaving it out when building
 the schema. The helper excludes every requested entity and date pair from
 all training batches, even for a later prediction. Other dates for that
-entity remain eligible. Predictions contain only IDs and dates. If no
-answer is usable at the earliest cutoff, preparation stops before yielding
-any requests.
+entity remain eligible. Predictions contain only IDs and dates. If any
+cutoff has no usable answers, preparation stops before yielding any requests.
 
 ## Totals for promotions
 

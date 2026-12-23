@@ -454,7 +454,7 @@ impl SqlDialect for Duckdb {
             "SELECT {position} AS table_index,
        {} AS min_date,
        {} AS max_date,
-       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(max_date)) AS {}
+       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(min_date) OR NOT isfinite(max_date)) AS {}
 FROM (
   SELECT COUNT({time}) > 0 AS has_time,
          MIN({time}) AS min_raw, MAX({time}) AS max_raw,

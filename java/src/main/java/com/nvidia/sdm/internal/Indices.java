@@ -153,7 +153,7 @@ public final class Indices {
     if (wideSingle) {
       throw new StructuredDataException(
           "Mixed indices contain an ambiguous integer ID in float32. "
-              + "Supply original integers or use a single floating type.",
+              + "Supply original integers.",
           "INVALID_REQUEST", Map.of(), null);
     }
     if (reals && real) {
