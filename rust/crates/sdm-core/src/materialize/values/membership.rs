@@ -189,10 +189,11 @@ pub(super) fn add(
 pub(in crate::materialize) fn serve(
     tables: &mut [ValueTable],
     graph: &Graph,
-    can: &sdm_contract::data::ProviderCapabilities,
+    asker: &Asker,
     description: &sdm_contract::ops::SourceDescription,
     folds: &[sdm_contract::graph::FoldedKey],
 ) -> Result<(), CoreError> {
+    let can = asker.capabilities()?;
     if !(can.group_memberships && can.group_member_reads && can.grouped_relations) {
         return Ok(());
     }
@@ -208,11 +209,17 @@ pub(in crate::materialize) fn serve(
         if table.several() && !can.grouped_parts {
             continue;
         }
+        // Membership checks the summed row's key. A later table may be
+        // joined by other columns, leaving its own missing key unchecked.
         let once = counted_once(&group.summed)
-            && group
-                .paths
-                .iter()
-                .all(|path| path.tables().iter().all(|t| counted_once(t)));
+            && group.paths.iter().all(|path| {
+                path.tables().into_iter().skip(1).all(|name| {
+                    counted_once(name)
+                        && graph
+                            .table(name)
+                            .is_some_and(|t| asker.required_key(&t.source).is_none())
+                })
+            });
         if can.group_member_paths {
             table.paths = folds
                 .iter()

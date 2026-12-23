@@ -408,7 +408,7 @@ def test_an_anchor_time_given_as_text_is_that_timestamp(
 
 
 @pytest.mark.parametrize('call', ['labels', 'materialize'])
-@pytest.mark.parametrize('text', ['soon', '', '2024-13-45'])
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45', '3000-01-01'])
 def test_an_anchor_time_text_that_is_no_date_is_refused(
     call: str, text: str
 ) -> None:
@@ -447,7 +447,7 @@ def test_a_context_anchor_time_given_as_text_is_that_timestamp(
     )
 
 
-@pytest.mark.parametrize('text', ['soon', '', '2024-13-45'])
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45', '1500-01-01'])
 def test_a_context_anchor_time_text_that_is_no_date_is_refused(
     text: str,
 ) -> None:

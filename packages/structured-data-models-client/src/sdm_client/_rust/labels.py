@@ -24,7 +24,9 @@ def extract(
     size: int,
     anchor_time: Any,
     random_seed: int | None,
-    max_iterations: int,
+    max_iterations: int = 10,
+    *,
+    accuracy_coverage: Any = None,
 ) -> pd.DataFrame:
     for name, value, minimum in (
         ('size', size, 0),
@@ -53,6 +55,8 @@ def extract(
         'seed': codec.seed(random_seed),
         'unseeded': random_seed is None,
     }
+    if accuracy_coverage is not None:
+        call['accuracy_coverage'] = accuracy_coverage
     schema = materializer.schema
     if schema.source is None:
         with materializer._core_frame_lock:

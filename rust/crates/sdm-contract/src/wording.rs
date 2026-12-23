@@ -1503,6 +1503,10 @@ pub fn template(sentence: Sentence) -> Template {
         S::DataCoverageUnknown => said(
             "Confirmed data coverage is unknown for {tables}; context sampling keeps its existing behavior and may include incomplete answer periods.",
         ),
+        S::AccuracyCoverageUnknown => said(
+            "Confirmed data coverage is unknown for {tables}. The accuracy report may score incomplete periods.",
+        ),
+        S::AccuracyCoverageIncomplete => said("Cannot score this period. {reason}"),
         S::ContextCoverageAdjusted => said(
             "Moved the context anchor from {previous_anchor!t} to {context_anchor!t} so past examples have complete answer periods. Prediction dates are unchanged.",
         ),

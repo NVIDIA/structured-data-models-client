@@ -2900,9 +2900,41 @@ fn keep_far_checked(memo: &mut Memo<'_>, times: &Times) {
     }
 }
 
-/// The smallest and largest time of each table's time column, in the
-/// order asked, one request for them all.
+/// Keep the batched bounds request for unaffected tables. Only read dates
+/// locally when incomplete keys could change a table's time range.
 async fn read_bounds(
+    asker: &Asker,
+    times: &Times,
+    tables: &[(&Table, String)],
+) -> Result<Vec<(Option<i64>, Option<i64>)>, CoreError> {
+    if tables
+        .iter()
+        .all(|(t, _)| asker.required_key(&t.source).is_none())
+    {
+        return source_bounds(asker, times, tables).await;
+    }
+    let mut bounds = vec![(None, None); tables.len()];
+    let mut pushed = Vec::new();
+    let mut positions = Vec::new();
+    for (at, (table, column)) in tables.iter().enumerate() {
+        if composite::needs_filtered_bounds(asker, table, column).await? {
+            times.far.check(&table.name, column);
+            bounds[at] = in_range_bounds(asker, times, table, column).await?;
+        } else {
+            pushed.push((*table, column.clone()));
+            positions.push(at);
+        }
+    }
+    if !pushed.is_empty() {
+        let read = source_bounds(asker, times, &pushed).await?;
+        for (at, pair) in positions.into_iter().zip(read) {
+            bounds[at] = pair;
+        }
+    }
+    Ok(bounds)
+}
+
+async fn source_bounds(
     asker: &Asker,
     times: &Times,
     tables: &[(&Table, String)],
@@ -4811,7 +4843,7 @@ pub(crate) async fn one(
     kept_checks(&description)?;
     date_keys::validate(asker, &description, frames.as_ref()).await?;
     let reader = crate::describe::text_reader(&facts)?;
-    composite::warn_unlinked(asker, &description, frames.as_ref(), &reader).await?;
+    composite::prepare(asker, &description, frames.as_ref(), &reader).await?;
     let lookup_frames = frames.clone();
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
@@ -4908,13 +4940,7 @@ pub(crate) async fn one(
         values::tables(validation.plan.as_ref().map_or(&[], |p| &p.tables), &folds);
     // A group whose membership rows the source serves is read through them.
     if frames.is_none() {
-        values::serve(
-            &mut value_tables,
-            &graph,
-            asker.capabilities()?,
-            &description,
-            &folds,
-        )?;
+        values::serve(&mut value_tables, &graph, asker, &description, &folds)?;
     }
     let served = value_tables.iter().any(|t| t.served);
     // A table of several columns' combinations is keyed, and linked to the

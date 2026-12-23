@@ -358,6 +358,32 @@ def test_a_group_over_lines_keyed_by_two_columns_is_served_alike(
     assert shop.route() == route
 
 
+def test_a_linked_date_does_not_restore_an_incomplete_line() -> None:
+    """Order 12 contributes only its second line when the first has no ID."""
+    shop = Shop()
+    data = shop.tables()
+    lines = data['order_lines']
+    lines['line_no'] = lines.line_no.astype('Int64')
+    lines.loc[(lines.order_id == 12) & (lines.line_no == 1), 'line_no'] = pd.NA
+    source = FullSource(data, paths=True)
+    schema = Schema.from_source(source, **shop.options())
+    query = PredictiveQuery(
+        f'PREDICT SUM(order_lines.amount, 0, 30, days ON {ORDERED}) '
+        'FOR EACH customers.customer_id',
+        schema,
+    )
+    actual = query.labels(3, anchor_time=ANCHOR)
+    assert any(
+        isinstance(read, p.Neighbors) and read.table.derived_time is not None
+        for read in source.requests
+    )
+    assert dict(zip(actual.ENTITY, actual.TARGET, strict=True)) == {
+        1: 16.0,
+        2: 64.0,
+        3: 32.0,
+    }
+
+
 @ROUTES
 def test_two_parts_through_the_join_table_are_served_alike(route: str) -> None:
     """A group of a gender and a promotion through the join table of no key
@@ -373,6 +399,27 @@ def test_two_parts_through_the_join_table_are_served_alike(route: str) -> None:
 
     assert got == TWO_PARTS
     assert shop.route() == route
+
+
+def test_incomplete_bridge_key_cannot_add_a_promotion() -> None:
+    """Order 12 reaches promotion 1 only. Its link to 2 has no row ID."""
+    shop = Shop()
+    data = shop.tables()
+    links = data['order_promotions']
+    links['row_id'] = pd.Series(links.index, dtype='Int64')
+    links.loc[(links.order_id == 12) & (links.promotion_id == 2), 'row_id'] = (
+        pd.NA
+    )
+    options = shop.options()
+    options['primary_keys']['order_promotions'] = ('order_id', 'row_id')
+    source = FullSource(data, paths=True)
+    schema = Schema.from_source(source, **options)
+    query = PredictiveQuery(BY_GENDER_AND_PROMOTION, schema)
+    request = query.materialize(indices=GROUPS, anchor_time=A_MONTH_LATER)
+    assert labels(request) == [
+        (group, date, 0.0 if group == ('F', 2) else amount)
+        for group, date, amount in TWO_PARTS
+    ]
 
 
 @ROUTES

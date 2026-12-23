@@ -199,6 +199,14 @@ def test_the_context_holds_each_combination_s_label(shop: Shop) -> None:
     assert context_labels(request) == sorted(AT_ANCHOR.items())
 
 
+def test_a_comma_list_samples_the_same_rows_as_a_tuple(shop: Shop) -> None:
+    """The two spellings of the same group must send the same model inputs."""
+    schema = shop.schema()
+    named, _ = materialize(SUM + 'city, customers.segment', schema, THREE)
+    paired, _ = materialize(CITY_SEGMENT, schema, THREE)
+    assert named.payloads is not None and named.payloads == paired.payloads
+
+
 @ORDERS
 def test_predictions_come_back_under_the_tuples_asked(
     shop: Shop, query: str, requests_mock: Any

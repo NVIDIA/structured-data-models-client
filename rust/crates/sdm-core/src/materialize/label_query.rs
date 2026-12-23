@@ -22,6 +22,7 @@ pub(crate) struct Inputs {
     pub facts: HostFacts,
     pub zones: Arc<dyn sdm_engine::time::Zones>,
     pub anchor_time: Option<Scalar>,
+    pub accuracy_coverage: Option<serde_json::Value>,
     pub anchor_entity: bool,
     pub seed: Option<Seed>,
     pub unseeded: bool,
@@ -79,6 +80,7 @@ pub(crate) fn source(
                 facts,
                 zones,
                 anchor_time: call.anchor_time,
+                accuracy_coverage: call.accuracy_coverage,
                 anchor_entity: call.anchor_entity,
                 seed: call.seed,
                 unseeded: call.unseeded,
@@ -173,7 +175,7 @@ pub(crate) async fn extract(
     kept_checks(&inputs.description)?;
     super::date_keys::validate(asker, &inputs.description, frames.as_ref()).await?;
     let reader = crate::describe::text_reader(&inputs.facts)?;
-    super::composite::warn_unlinked(asker, &inputs.description, frames.as_ref(), &reader).await?;
+    super::composite::prepare(asker, &inputs.description, frames.as_ref(), &reader).await?;
     // Each table with no date of its own, dated for this query by the row
     // its windows' `ON` reads through links.
     if let Some(timed) = super::clock::timed(
@@ -261,7 +263,7 @@ pub(crate) async fn extract(
         values::serve(
             &mut value_tables,
             &graph,
-            asker.capabilities()?,
+            asker,
             &inputs.description,
             &folds,
         )?;
@@ -337,6 +339,12 @@ pub(crate) async fn extract(
         asker.fold(read);
     }
     let asked = asked(&target_query, &plan)?;
+    let scoring = inputs
+        .accuracy_coverage
+        .as_ref()
+        .filter(|_| asked.range.is_some())
+        .map(|value| coverage::Coverage::for_accuracy(value, &graph))
+        .transpose()?;
     if let Some(entity) = graph.table(&asked.entity_table) {
         asker.scores_entities_of(&entity.source);
     }
@@ -502,12 +510,14 @@ pub(crate) async fn extract(
             Offset::of(range.end, range.unit),
         )
     });
-    let bounds = if inputs.anchor_entity || bounded.is_empty() {
+    let confirmed = scoring.as_ref().is_some_and(|c| c.known(&asked));
+    let bounds = if inputs.anchor_entity || bounded.is_empty() || confirmed {
         None
     } else {
         let read = time_bounds(&mut memo, &times, &bounded).await?;
         Some(super::dated(asker, &times, &bounded, read).await?)
     };
+    let explicit_anchor = inputs.anchor_time.is_some();
     let anchor = match inputs.anchor_time {
         Some(Scalar::Timestamp {
             unit: Unit::Ns,
@@ -527,6 +537,8 @@ pub(crate) async fn extract(
                 "anchor_time must be a timestamp",
             ));
         }
+        // Confirmed intervals set the upper bound, even if the last period was quiet.
+        None if confirmed => i64::MAX,
         None => {
             // Far enough back that every window a label reads, nested ones
             // too, ends inside the data.
@@ -547,6 +559,10 @@ pub(crate) async fn extract(
                 None => latest,
             }
         }
+    };
+    let anchor = match scoring {
+        Some(coverage) => coverage.scoring_anchor(asker, &asked, anchor, explicit_anchor)?,
+        None => anchor,
     };
     // No history before the data starts: `materialize`'s reason for the
     // same anchor (`anchor_before_data`).

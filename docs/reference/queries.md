@@ -289,15 +289,18 @@ A date's group is its midnight timestamp, as in `indices=[pd.Timestamp('2023-01-
 
 ### Several columns of one table
 
-`FOR EACH Customers.(Segment, RegionKey)` predicts once per combination of a segment and a region that some customer holds:
+List the columns after `FOR EACH` to predict once per combination of a segment and a region that some customer holds.
 
 ```python
 request = PredictiveQuery(
-    'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.(Segment, RegionKey)', schema
+    'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.Segment, Customers.RegionKey', schema
 ).materialize(indices=[('a', 1), ('b', 2)])
 ```
 
-Name each combination as a tuple, its values in the order the query writes the columns; in Java, as an ordered list.
+The older spelling `FOR EACH Customers.(Segment, RegionKey)` gives the same groups and model inputs.
+Use parentheses for a composite primary key, as in `FOR EACH Budget.(StoreKey, Month)`.
+
+Name each combination as a tuple in query order. In Java, use an ordered list.
 Results come back under the same tuples.
 A row missing a part is in no group.
 A combination that no row holds is refused, though each of its values is held.

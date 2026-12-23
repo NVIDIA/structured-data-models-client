@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.table.Table;
 import org.apache.arrow.vector.util.Text;
 
@@ -44,7 +45,7 @@ final class HeldBack {
 
   AccuracyReport report() {
     boolean windowed = windowed();
-    Drawn drawn = draw();
+    Drawn drawn = draw(windowed);
     Request request;
     try {
       request = query.materialize(schema, options.materialize().forRows(
@@ -93,8 +94,9 @@ final class HeldBack {
   }
 
   /** The held-back rows: a sample of those with a known answer, drawn by the query's labels. */
-  private Drawn draw() {
+  private Drawn draw(boolean windowed) {
     LabelsOptions.Builder labels = LabelsOptions.builder(options.heldBack()).randomSeed(options.randomSeed());
+    if (windowed) labels.accuracyCoverage(options.materialize().options().get("data_coverage"));
     if (options.anchorTime() != null) labels.anchorTime(options.anchorTime());
     List<Object> ids = new ArrayList<>();
     List<Object> answers = new ArrayList<>();
@@ -104,7 +106,7 @@ final class HeldBack {
         FieldVector anchors = table.getVectorCopy("ANCHOR_TIMESTAMP");
         FieldVector targets = table.getVectorCopy("TARGET")) {
       for (int row = 0; row < table.getRowCount(); row++) {
-        ids.add(plain(entities.getObject(row)));
+        ids.add(entityId(entities, row));
         answers.add(plain(targets.getObject(row)));
         if (row == 0) anchor = (LocalDateTime) anchors.getObject(row);
       }
@@ -114,6 +116,13 @@ final class HeldBack {
           "INVALID_REQUEST", Map.of(), null);
     }
     return new Drawn(ids, answers, anchor);
+  }
+
+  private static Object entityId(FieldVector entities, int row) {
+    if (entities instanceof StructVector tuple) {
+      return tuple.getChildrenFromFields().stream().map(part -> plain(part.getObject(row))).toList();
+    }
+    return plain(entities.getObject(row));
   }
 
   /** A value read from Arrow as plain Java: text as a {@code String}. */

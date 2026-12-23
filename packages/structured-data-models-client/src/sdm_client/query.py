@@ -201,10 +201,13 @@ class PredictiveQuery:
         does, predicts them, and compares. A yes/no or class prediction
         scores the share predicted right; a number, the mean absolute error.
 
-        A query with a time window is scored at one past date: the latest
-        whose window is complete, or ``anchor_time``. Gathering, predicting
-        and scoring is one call, with one model call per 10,000 held-back
-        rows. A forecast and a ranking are refused before any source is read.
+        Pass ``data_coverage`` to score the latest fully recorded period.
+        The full window at an explicit ``anchor_time`` must be covered.
+        If coverage is unknown, the report warns that answers may be
+        incomplete and uses observed dates for the default.
+
+        The report calls the model once per 10,000 held-back rows.
+        A forecast and a ranking are refused before any source is read.
 
         Args:
             client: The client that calls the model.
@@ -222,7 +225,7 @@ class PredictiveQuery:
 
         Raises:
             StructuredDataError: If the query is a forecast or a ranking, or
-                no row has a known answer.
+                no row has a known answer, or no complete scoring period fits.
         """
         from sdm_client.accuracy import _HeldBack
 

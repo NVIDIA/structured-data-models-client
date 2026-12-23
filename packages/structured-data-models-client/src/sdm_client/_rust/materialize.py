@@ -98,7 +98,7 @@ def _seconds(value: Any) -> Any:
     )
 
 
-def _anchor(value: Any) -> dict[str, Any] | None:
+def _anchor(value: Any, field: str = 'anchor_time') -> dict[str, Any] | None:
     r"""The anchor time as the contract's ``ts`` scalar, in nanoseconds; a
     zoned one as its UTC instant with its zone, which the core reads at its
     UTC wall clock, as the engine reads it. Other text than ``'entity'`` is
@@ -109,19 +109,28 @@ def _anchor(value: Any) -> dict[str, Any] | None:
 
     if value is None or (isinstance(value, str) and value == 'entity'):
         return None
+    given = value
     if isinstance(value, str):
-        value = _read_anchor(value)
+        value = _read_anchor(value, field)
     if not isinstance(value, pd.Timestamp):
         raise StructuredDataError(
-            "'anchor_time' must be a pandas.Timestamp, a date as text or "
+            f"'{field}' must be a pandas.Timestamp, a date as text or "
             f"the literal 'entity' (got {type(value).__name__})",
             code='INVALID_REQUEST',
         )
     zone = None if value.tzinfo is None else str(value.tzinfo)
-    return codec.timestamp(int(value.as_unit('ns').value), 'ns', zone)
+    try:
+        nanos = value.as_unit('ns').value
+    except (ValueError, OverflowError) as error:
+        raise StructuredDataError(
+            f"'{field}' {given!r} is outside the supported range "
+            f'({pd.Timestamp.min} to {pd.Timestamp.max})',
+            code='INVALID_REQUEST',
+        ) from error
+    return codec.timestamp(int(nanos), 'ns', zone)
 
 
-def _read_anchor(text: str, field: str = 'anchor_time') -> pd.Timestamp:
+def _read_anchor(text: str, field: str) -> pd.Timestamp:
     r"""``text``, given as ``field``, as ``pandas.Timestamp`` reads it;
     refused, quoted, where it reads no date: an empty text or ``'NaT'``
     reads as no date."""
@@ -155,10 +164,8 @@ def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
     value = options['context_anchor_time']
     if value is None or (isinstance(value, str) and value == 'entity'):
         return {'context_anchor_time': value}
-    if isinstance(value, str):
-        value = _read_anchor(value, 'context_anchor_time')
-    if isinstance(value, pd.Timestamp):
-        return {'context_anchor_time': _anchor(value)}
+    if isinstance(value, (str, pd.Timestamp)):
+        return {'context_anchor_time': _anchor(value, 'context_anchor_time')}
     return {'context_anchor_time': 'unreadable'}
 
 

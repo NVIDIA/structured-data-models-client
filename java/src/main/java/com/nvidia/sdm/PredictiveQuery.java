@@ -123,13 +123,14 @@ public final class PredictiveQuery {
    * client}, and compare. A yes/no or class prediction scores the share predicted right; a number,
    * the mean absolute error.
    *
-   * <p>A query with a time window is scored at one past date: the latest whose window is complete,
-   * or the options' anchor time. Gathering, predicting and scoring is one call, with one model call
-   * per 10,000 held-back rows. A forecast and a ranking are refused before any source is read.
+   * <p>Pass {@code data_coverage} in the materialize options to score the latest fully recorded
+   * period. An explicit anchor time must have a complete window. Where coverage is unknown, the
+   * report warns that answers may be incomplete and uses observed dates for the default.
+   * The report calls the model once per 10,000 held-back rows.
    *
    * @throws StructuredDataException {@code UNSUPPORTED_REQUEST} for a forecast or a ranking; {@code
-   *     INVALID_REQUEST} where no row has a known answer, or holding back the rows leaves none for
-   *     the model to learn from
+   *     INVALID_REQUEST} where no complete scoring window fits, no row has a known answer, or
+   *     holding back the rows leaves none for the model to learn from
    */
   public AccuracyReport accuracyReport(SdmClient client, Schema schema, AccuracyOptions options) {
     Objects.requireNonNull(client, "client");

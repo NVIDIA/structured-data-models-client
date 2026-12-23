@@ -188,6 +188,15 @@ confirmed coverage, calendar month steps use the actual month lengths,
 including leap years. Unknown coverage keeps the previous sampling schedule.
 Neither mode changes the windows specified by the query.
 
+`accuracy_report()` also checks the period used to score the model. By
+default it chooses the latest date whose answer and condition windows fit
+within the confirmed intervals. This includes periods with no sales.
+If no complete window fits, or a requested `anchor_time` crosses a gap,
+the report stops before calling the model. It never moves an explicit date.
+If a table lacks coverage, the report warns that answers may be incomplete.
+It uses the usual date based on observed events as the upper limit for the
+default and still checks every known interval.
+
 `labels()` warns under `ANCHOR_AFTER_DATA` where its anchor is after the
 latest time in the data, in the words `materialize()` uses. It warns too where
 its window ends after that time, since such labels count only the data up to

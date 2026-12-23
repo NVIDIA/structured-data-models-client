@@ -12,6 +12,7 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +44,25 @@ class GroupsAcrossTablesTest {
   static final String THROUGH_THE_BRIDGE = SPEND
       + "(customers.gender, sales.sale_id -> sale_promotions.sale_id -> sale_promotions.promotion_id)";
   static final List<List<Object>> BOTH = List.of(List.of("F", 1L), List.of("M", 2L));
+
+  @ParameterizedTest
+  @ValueSource(strings = {"frames", "duckdb"})
+  void accuracyMatchesEachPredictionToItsTypedGroup(String route) throws Exception {
+    try (Connection connection = shop(false);
+        AccuracyReportTest.Endpoint endpoint = new AccuracyReportTest.Endpoint(payload -> 1.5);
+        SdmClient client = endpoint.client()) {
+      AccuracyReport report = PredictiveQuery.parse(GENDER_AND_PROMOTION).accuracyReport(client,
+          described(route, connection, false),
+          AccuracyOptions.builder(SdmClient.KUMO_RELATIONAL).heldBack(2).build());
+      Map<Object, Double> actual = new HashMap<>();
+      for (var row : report.rows()) {
+        actual.put(row.id(), ((Number) row.actual()).doubleValue());
+        assertEquals(1.5, row.predicted());
+      }
+      assertEquals(Map.of(BOTH.get(0), 200.0, BOTH.get(1), 0.0), actual);
+      assertEquals(100.0, report.score());
+    }
+  }
 
   /** {@code query}'s labels at each of {@code days}, by day, then by group as text. */
   static Map<String, Map<String, Double>> labels(Schema schema, String query, String... days) throws Exception {

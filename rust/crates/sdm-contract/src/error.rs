@@ -1285,6 +1285,8 @@ sentences! {
     StaticRangeIncomplete = "static_range_incomplete", W::StaticRangeIncomplete;
     StaticRangeMissingAmounts = "static_range_missing_amounts", W::StaticRangeMissingAmounts;
     DataCoverageUnknown = "data_coverage_unknown", W::DataCoverageUnknown;
+    AccuracyCoverageUnknown = "accuracy_coverage_unknown", W::DataCoverageUnknown;
+    AccuracyCoverageIncomplete = "accuracy_coverage_incomplete", E::InvalidRequest;
     ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
     ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;
     ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;

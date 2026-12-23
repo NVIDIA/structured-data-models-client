@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/105",
+  "$id": "sdm-contract/106",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -8624,6 +8624,9 @@
               "type": "null"
             }
           ]
+        },
+        "accuracy_coverage": {
+          "description": "Supplied only for held-back scoring. An empty map means coverage is unknown."
         },
         "anchor_entity": {
           "type": "boolean",
@@ -17740,6 +17743,8 @@
         "static_range_incomplete",
         "static_range_missing_amounts",
         "data_coverage_unknown",
+        "accuracy_coverage_unknown",
+        "accuracy_coverage_incomplete",
         "context_coverage_adjusted",
         "context_coverage_shortage",
         "context_coverage_incomplete",

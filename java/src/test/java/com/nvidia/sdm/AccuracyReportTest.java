@@ -265,6 +265,25 @@ class AccuracyReportTest {
     }
   }
 
+  @ParameterizedTest @ValueSource(strings = {"frames", "duckdb"})
+  void onlyCompletePeriodsAreScored(String route) throws Exception {
+    try (Shop shop = new Shop(); Endpoint endpoint = new Endpoint(payload -> 0.0);
+        SdmClient client = endpoint.client()) {
+      Schema schema = shop.schema(route);
+      PredictiveQuery query = PredictiveQuery.parse(SPENT);
+      var coverage = MaterializeOptions.builder()
+          .option("data_coverage", Map.of("Sales", List.of(List.of("2023-12-01", "2024-04-15")))).build();
+      var refused = assertThrows(StructuredDataException.class, () -> query.accuracyReport(client, schema,
+          relational(5).materialize(coverage).anchorTime(LATEST).build()));
+      assertEquals("INVALID_REQUEST", refused.code());
+      assertTrue(refused.getMessage().contains("anchor_time"));
+      assertTrue(endpoint.payloads.isEmpty());
+      AccuracyReport report = query.accuracyReport(client, schema, relational(5).materialize(coverage).build());
+      assertEquals(LocalDateTime.of(2024, 3, 16, 0, 0).minusNanos(1), report.anchorTime());
+      assertEquals(meanAbsoluteError(ids(report), 0.0, AccuracyReportTest::spent), report.score(), 1e-9);
+    }
+  }
+
   /**
    * A yes/no prediction given as a word, in any case, compares as true or false with the answer.
    *

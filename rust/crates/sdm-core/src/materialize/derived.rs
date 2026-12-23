@@ -906,7 +906,11 @@ pub(crate) fn operational(
     }
     let mut computed = Vec::new();
     for one in derived {
-        match in_source(&run, &one) {
+        match in_source(&run, &one).filter(|(time, _)| {
+            time.steps
+                .iter()
+                .all(|step| asker.required_key(&step.table).is_none())
+        }) {
             Some((time, received)) => {
                 let table = run
                     .tables
@@ -1205,6 +1209,8 @@ pub(crate) async fn warn_unread(
     if !source {
         return Ok(());
     }
+    // The warning counts missing dates on the source, including discarded keys.
+    let asker = &asker.with_incomplete_keys();
     for table in &graph.tables {
         let Some(column) = table.time_column.as_ref() else {
             continue;

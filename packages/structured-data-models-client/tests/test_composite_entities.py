@@ -147,12 +147,14 @@ def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
     }
 
 
-@pytest.mark.parametrize('source', ['frames', 'partial', 'duckdb'])
+@pytest.mark.parametrize(
+    'source', ['frames', 'partial', 'duckdb', 'sqlite', 'postgres']
+)
 def test_composite_sales_join_needs_both_parts_and_the_right_window(
     source, tmp_path
 ):
     budget = budgets()
-    keys = {'Budget': ('StoreKey', 'Month'), 'Sales': 'SaleKey'}
+    keys = {'Budget': ('StoreKey', 'Month'), 'Sales': ('SaleKey', 'Line')}
     anchor = pd.Timestamp('2024-06-01')
     sales = pd.DataFrame(
         [
@@ -166,12 +168,19 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
                     ('S2', 0, 4, 53.0),
                     ('S2', 0, -1, 61.0),
                     ('S2', None, 1, 71.0),
+                    ('S3', 0, 1, 89.0),
+                    ('S2', 0, 3, 101.0),
                 ]
             )
         ],
         columns=['SaleKey', 'StoreKey', 'Month', 'Purchased', 'Amount'],
     )
     sales['Month'] = sales.Month.astype('Int64')
+    # A complete link and a valid date cannot make up for a missing sale ID.
+    sales['Line'] = pd.Series(1, index=sales.index, dtype='Int64')
+    sales.loc[sales.Amount == 101, 'Line'] = pd.NA
+    # Missing dates use a separate filter on the same neighbor read.
+    sales.loc[sales.Amount == 89, 'Purchased'] = pd.NaT
     tables = {'Budget': budget, 'Sales': sales}
     opened_db = (
         nullcontext(
@@ -200,7 +209,8 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         q = PredictiveQuery(
             f'PREDICT SUM(Sales.Amount, 0, 3, days) FOR EACH {ENTITY}', schema
         )
-        labels = q.labels(100, anchor_time=anchor)
+        with pytest.warns(UserWarning, match='Sales.*(Line|no primary key)'):
+            labels = q.labels(100, anchor_time=anchor)
         got = dict(zip(labels.ENTITY, labels.TARGET, strict=True))
         assert got == {
             (store, month): {
@@ -212,6 +222,15 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
                 index=False, name=None
             )
         }
+        # The invalid sale is newest. It must not consume the only slot.
+        request = q.materialize(
+            indices=[('S2', 0)],
+            anchor_time=anchor + pd.Timedelta(days=3),
+            context_anchor_time=anchor,
+            num_neighbors=[1],
+        )
+        history = request.payloads[0]['predict']['related_tables']['Sales']
+        assert frame(history).Amount.tolist() == [7.0]
 
 
 def rare_repeat(target: float) -> pd.DataFrame:

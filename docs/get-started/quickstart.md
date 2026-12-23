@@ -481,9 +481,11 @@ print(report.rows.head(3))  # id, actual, predicted
 ```
 
 A yes-or-no or class prediction scores the share predicted right. A number
-scores the mean absolute error. A query with a window is scored at one past
-date: the latest whose window is complete, or `anchor_time`. `random_seed`,
-42 by default, draws the rows, and `held_back` is 100 by default. The report
+scores the mean absolute error. For a time window, pass [`data_coverage`](../reference/date-rules.md)
+to score the latest complete period or check a specific `anchor_time`.
+Without confirmed coverage, the report warns that answers may be incomplete.
+
+`random_seed`, 42 by default, draws the rows, and `held_back` is 100 by default. The report
 calls the model once per 10,000 held-back rows, and counts the calls in
 `report.model_calls`. A forecast and a ranking are refused before any read.
 In Java, call `query.accuracyReport(client, schema,

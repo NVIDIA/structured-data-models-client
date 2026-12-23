@@ -35,6 +35,9 @@ pub struct LabelsCall {
     pub size: u64,
     pub max_iterations: u64,
     pub anchor_time: Option<Scalar>,
+    /// Supplied only for held-back scoring. An empty map means coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_coverage: Option<serde_json::Value>,
     #[serde(default)]
     pub anchor_entity: bool,
     pub seed: Option<Seed>,

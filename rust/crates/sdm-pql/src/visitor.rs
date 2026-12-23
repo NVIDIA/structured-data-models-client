@@ -252,8 +252,25 @@ impl Visitor<'_> {
         if forecast.is_some() && problem_type.is_none() {
             problem_type = Some(ProblemType::Forecast);
         }
+        let mut entity_key = self.entity_key(&prog.entity);
+        let mut group = self.group(&prog.entity);
+        // A bare list on one table is the same entity as t.(a, b).
+        // Written paths and parenthesized groups still start at the target.
+        if let Entity::Group { span, .. } = &prog.entity
+            && self.tokens[span.start].kind != Kind::Open
+            && let Some(Group { parts, .. }) = &group
+            && parts
+                .iter()
+                .all(|part| part.path.is_empty() && part.column.table_name == entity_key.table)
+        {
+            entity_key.columns = parts
+                .iter()
+                .map(|part| part.column.col_name.clone())
+                .collect();
+            group = None;
+        }
         Ok(ParsedQuery {
-            entity_key: self.entity_key(&prog.entity),
+            entity_key,
             entity_ast,
             target_ast,
             whatif_ast,
@@ -265,7 +282,7 @@ impl Visitor<'_> {
             num_forecasts: forecast.unwrap_or_else(|| PyInt::from_i64(1)),
             evaluate,
             explain,
-            group: self.group(&prog.entity),
+            group,
         })
     }
 

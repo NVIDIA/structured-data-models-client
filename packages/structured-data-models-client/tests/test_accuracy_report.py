@@ -25,6 +25,7 @@ from sdm_client import (
     PredictiveQuery,
     Schema,
     SDMClient,
+    SDMWarning,
     StructuredDataError,
 )
 
@@ -168,9 +169,12 @@ def test_a_windowed_query_is_scored_at_the_latest_complete_window(
         described('frames', purchases(), tmp_path) as schema,
         SDMClient(URL, max_retries=0) as client,
     ):
-        report = PredictiveQuery(SPENT_OVER_200, schema).accuracy_report(
-            client, model=KumoRelational(), held_back=5
-        )
+        with pytest.warns(
+            SDMWarning, match='accuracy report may score incomplete'
+        ):
+            report = PredictiveQuery(SPENT_OVER_200, schema).accuracy_report(
+                client, model=KumoRelational(), held_back=5
+            )
     over = {k: total > 200 for k, total in spent(LATEST).items()}
     ids = list(report.rows.id)
     assert report.anchor_time == LATEST
@@ -178,6 +182,125 @@ def test_a_windowed_query_is_scored_at_the_latest_complete_window(
     assert list(report.rows.actual) == [over[k] for k in ids]
     assert report.metric == 'share correct'
     assert report.score == sum(over[k] for k in ids) / 5
+
+
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'partial'])
+def test_only_complete_periods_are_scored(source, tmp_path, requests_mock):
+    """A late sale for one customer does not confirm all customers' sales."""
+    tables = purchases()
+    sales = tables['Sales']
+    tables['Sales'] = sales[
+        (sales.PurchasedAt <= LATEST) | (sales.CustomerKey == 0)
+    ]
+    coverage = {'Sales': [['2023-12-01', '2024-04-15']]}
+    endpoint = Endpoint(requests_mock, lambda _: 0.0)
+    with (
+        described(source, tables, tmp_path, expect_time_bounds=False) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        query = PredictiveQuery(SPENT, schema)
+        with pytest.raises(StructuredDataError, match='anchor_time') as error:
+            query.accuracy_report(
+                client,
+                model=KumoRelational(),
+                held_back=5,
+                anchor_time=LATEST,
+                data_coverage=coverage,
+            )
+        assert error.value.code == 'INVALID_REQUEST'
+        assert not endpoint.payloads
+        report = query.accuracy_report(
+            client, model=KumoRelational(), held_back=5, data_coverage=coverage
+        )
+    latest = pd.Timestamp('2024-03-16') - pd.Timedelta(1, 'ns')
+    assert report.anchor_time == latest
+    assert anchors_sent(endpoint) == {latest.floor('us')}
+    totals = spent(latest)
+    assert list(report.rows.actual) == [totals[k] for k in report.rows.id]
+    assert report.score == pytest.approx(report.rows.actual.mean())
+
+
+def test_coverage_of_a_condition_still_limits_the_score(
+    tmp_path, requests_mock
+):
+    """Only even-numbered customers have updates in the last covered month."""
+    tables = purchases()
+    details = tables['CustomerDetails']
+    details['UpdatedAt'] = pd.to_datetime(
+        details.CustomerKey.map(
+            lambda k: '2024-03-01' if k % 2 else '2024-04-01'
+        )
+    )
+    Endpoint(requests_mock, lambda _: 0.0)
+    with (
+        described('frames', tables, tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        schema['CustomerDetails'].time_column = 'UpdatedAt'
+        query = PredictiveQuery(
+            SPENT + ' WHERE COUNT(CustomerDetails.*, -30, 0, days) > 0',
+            schema,
+        )
+        with pytest.warns(SDMWarning, match='Sales.*accuracy report'):
+            report = query.accuracy_report(
+                client,
+                model=KumoRelational(),
+                held_back=5,
+                data_coverage={
+                    'CustomerDetails': [['2023-12-01', '2024-04-15']]
+                },
+            )
+    assert report.held_back == 5
+    assert (report.rows.id % 2 == 0).all()
+    assert report.anchor_time == pd.Timestamp('2024-04-15') - pd.Timedelta(
+        1, 'ns'
+    )
+
+
+def test_confirmed_quiet_month_counts_as_zero(tmp_path, requests_mock):
+    """A full month with no sales is valid even after the last recorded sale."""
+    endpoint = Endpoint(requests_mock, lambda _: 1.0)
+    with (
+        described('frames', purchases(), tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        query = PredictiveQuery(SPENT.replace('30, days', '1, months'), schema)
+        report = query.accuracy_report(
+            client,
+            model=KumoRelational(),
+            held_back=5,
+            data_coverage={'Sales': [['2023-12-01', '2024-09-01']]},
+        )
+    assert report.anchor_time == pd.Timestamp('2024-08-01') - pd.Timedelta(
+        1, 'ns'
+    )
+    assert list(report.rows.actual) == [0.0] * 5
+    assert report.score == 1.0
+    assert len(endpoint.payloads) == 1
+
+
+@pytest.mark.parametrize(
+    'intervals',
+    [
+        [],
+        [['2024-02-01', '2024-02-20'], ['2024-02-21', '2024-03-15']],
+    ],
+)
+def test_no_scoring_window_can_span_a_gap(intervals, tmp_path, requests_mock):
+    endpoint = Endpoint(requests_mock, lambda _: 0.0)
+    with (
+        described('frames', purchases(), tmp_path) as schema,
+        SDMClient(URL, max_retries=0) as client,
+    ):
+        with pytest.raises(StructuredDataError, match='data_coverage') as error:
+            PredictiveQuery(SPENT, schema).accuracy_report(
+                client,
+                model=KumoRelational(),
+                held_back=5,
+                data_coverage={'Sales': intervals},
+            )
+    assert error.value.code == 'INVALID_REQUEST'
+    assert not endpoint.payloads
 
 
 def test_a_windowed_query_is_scored_at_the_anchor_time_given(

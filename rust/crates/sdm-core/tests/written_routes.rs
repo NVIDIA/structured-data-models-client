@@ -571,6 +571,7 @@ fn labels_run_at(graph: Attachment, query: &str, anchor: Option<Scalar>) -> Run 
         size: 10,
         max_iterations: 1,
         anchor_time: anchor,
+        accuracy_coverage: None,
         anchor_entity: false,
         seed: Some(7u128.into()),
         unseeded: false,

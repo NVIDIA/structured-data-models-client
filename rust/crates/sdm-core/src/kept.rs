@@ -10,8 +10,8 @@
 //! every one of its columns, so the row kept answers any later lookup and
 //! a row is told from it by all its values. A count of every row of such a
 //! table is of its rows kept, and a seed read for its first rows is given
-//! as many rows kept as it asks. A table whose schema counts no repeat, or
-//! holds no count, is read as it was. Rows whose time column holds no date
+//! as many rows kept as it asks. Incomplete composite keys are excluded
+//! before checking for repeats. Rows whose time column holds no date
 //! are left out too, as frames leave them out ([`Undated`]), but where they
 //! are the run's entities' own rows, or the rows the report of a link's
 //! unlinked rows counts ([`Asker::with_undated`]).
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
+use arrow_buffer::NullBuffer;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sdm_contract::CoreError;
@@ -34,6 +35,77 @@ use sdm_contract::ops::SourceDescription;
 use sdm_schema::derive::Derived;
 
 use crate::run::{ArrowData, Asker, internal};
+
+#[derive(Clone)]
+pub(crate) struct RequiredKey {
+    pub table: String,
+    pub parts: Vec<String>,
+    pub reported: bool,
+}
+
+impl RequiredKey {
+    /// Keep complete keys, even if the source returned extra rows. Remove
+    /// only columns added for this check, preserving seed and match columns.
+    pub(crate) fn complete(
+        &self,
+        mut data: ArrowData,
+        asked: &[String],
+    ) -> Result<(ArrowData, bool), CoreError> {
+        let mut dropped = false;
+        let parts = self
+            .parts
+            .iter()
+            .map(|name| {
+                data.schema
+                    .index_of(name)
+                    .map_err(|_| internal("a read lacks part of its primary key"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let keep: Vec<_> = (0..data.schema.fields().len())
+            .filter(|&i| !parts.contains(&i) || asked.contains(data.schema.field(i).name()))
+            .collect();
+        let project = keep.len() != data.schema.fields().len();
+        let invalid = |_| internal("a primary key read could not be projected");
+        for batch in &mut data.batches {
+            let mut valid = None;
+            for &i in &parts {
+                let column = batch.column(i);
+                let present = match column.data_type() {
+                    DataType::Float32 => Some(NullBuffer::from_iter(
+                        column
+                            .as_primitive::<arrow_array::types::Float32Type>()
+                            .iter()
+                            .map(|v| v.is_some_and(|x| !x.is_nan())),
+                    )),
+                    DataType::Float64 => Some(NullBuffer::from_iter(
+                        column
+                            .as_primitive::<arrow_array::types::Float64Type>()
+                            .iter()
+                            .map(|v| v.is_some_and(|x| !x.is_nan())),
+                    )),
+                    _ => column.logical_nulls(),
+                };
+                valid = NullBuffer::union(valid.as_ref(), present.as_ref());
+            }
+            if let Some(mask) = valid.filter(|v| v.null_count() > 0) {
+                dropped = true;
+                *batch =
+                    arrow_select::filter::filter_record_batch(batch, &mask.into_inner().into())
+                        .map_err(|_| {
+                            internal("rows without a primary key could not be excluded")
+                        })?;
+            }
+            if project {
+                *batch = batch.project(&keep).map_err(invalid)?;
+            }
+        }
+        if project {
+            data.schema = Arc::new(data.schema.project(&keep).map_err(invalid)?);
+            data.received = Arc::new(data.received.project(&keep).map_err(invalid)?);
+        }
+        Ok((data, dropped))
+    }
+}
 
 /// Each table of `description`, read from a source, whose schema counts
 /// rows repeating its key, kept to one row a key for the run: a key of one
@@ -527,12 +599,12 @@ pub(crate) fn rows_kept(data: ArrowData, repeats: u64) -> Result<ArrowData, Core
     })
 }
 
-/// A `neighbors` read of each seed's first rows of a table whose key
-/// repeats, held to `limit` rows a seed: each seed is given its first
+/// A `neighbors` read of each seed's first rows of a table with dropped
+/// rows, held to `limit` rows a seed: each seed is given its first
 /// `limit` rows kept, and a seed given fewer, a row read dropped, is read
 /// again for more, as frames hold no dropped row to count.
 pub(crate) struct Limited {
-    /// The read as asked, every column of the table among its columns.
+    /// The read widened to include the columns needed to check each row.
     request: DataRequest,
     /// The read's seeds, as attached.
     seeds: ArrowData,
@@ -625,10 +697,9 @@ impl Limited {
         Ok(())
     }
 
-    /// The seeds to read again, as their rows, their batch positions kept,
-    /// each asked as many more rows as the seed most short lacks; none
-    /// where no seed is short.
-    pub(crate) fn again(&mut self) -> Result<Option<ArrowData>, CoreError> {
+    /// Only the seeds still short, numbered from zero for providers that
+    /// identify a seed by its position in the request.
+    pub(crate) fn again(&mut self) -> Result<Option<(ArrowData, ArrayRef)>, CoreError> {
         let Some(lacking) = self.short.values().map(|kept| self.limit - kept).max() else {
             return Ok(None);
         };
@@ -647,7 +718,33 @@ impl Limited {
             .collect::<Result<Vec<u32>, CoreError>>()?;
         let taken = arrow_select::take::take_record_batch(&seeds, &UInt32Array::from(rows))
             .map_err(|_| internal("the seeds read again cannot be taken"))?;
-        Ok(Some(ArrowData::new(taken.schema(), vec![taken])))
+        let mut columns = taken.columns().to_vec();
+        let positions = Arc::new(Int64Array::from_iter_values(0..taken.num_rows() as i64));
+        let original = std::mem::replace(&mut columns[at], positions);
+        let dense = RecordBatch::try_new(taken.schema(), columns)
+            .map_err(|_| internal("the seeds read again cannot be numbered"))?;
+        Ok(Some((
+            ArrowData::new(dense.schema(), vec![dense]),
+            original,
+        )))
+    }
+
+    /// Put each returned neighbor back under its original seed.
+    pub(crate) fn restore(data: &mut ArrowData, original: &ArrayRef) -> Result<(), CoreError> {
+        let at = data
+            .schema
+            .index_of(BATCH_COLUMN)
+            .map_err(|_| internal("a neighbors read holds no seed positions"))?;
+        let checked = arrow_select::take::TakeOptions { check_bounds: true };
+        for batch in &mut data.batches {
+            let mut columns = batch.columns().to_vec();
+            columns[at] =
+                arrow_select::take::take(original, batch.column(at), Some(checked.clone()))
+                    .map_err(|_| internal("a neighbors read returned an unknown seed"))?;
+            *batch = RecordBatch::try_new(batch.schema(), columns)
+                .map_err(|_| internal("a neighbors read cannot restore seed positions"))?;
+        }
+        Ok(())
     }
 
     /// The read of the seeds attached as `seeds`, each asked the rows

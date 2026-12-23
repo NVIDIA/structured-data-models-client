@@ -89,9 +89,17 @@ class _HeldBack:
                 'rows, at least 1',
                 code='INVALID_REQUEST',
             )
+        from sdm_client._rust.labels import extract
+
         windowed = self._windowed()
-        drawn = self._query.labels(
-            held_back, anchor_time=anchor_time, random_seed=random_seed
+        coverage = self._options.get('data_coverage') if windowed else None
+        drawn = extract(
+            self._query._relational_materializer,
+            self._query.text,
+            held_back,
+            anchor_time,
+            random_seed,
+            accuracy_coverage={} if windowed and coverage is None else coverage,
         )
         if drawn.empty:
             raise StructuredDataError(

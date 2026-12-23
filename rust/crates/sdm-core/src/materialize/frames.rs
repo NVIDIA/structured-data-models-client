@@ -778,6 +778,7 @@ pub(crate) async fn labels(
         facts,
         zones,
         anchor_time: call.anchor_time,
+        accuracy_coverage: call.accuracy_coverage,
         anchor_entity: call.anchor_entity,
         seed: call.seed,
         unseeded: call.unseeded,

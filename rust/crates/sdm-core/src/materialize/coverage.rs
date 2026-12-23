@@ -124,6 +124,66 @@ impl Coverage {
         !windows.is_empty() && windows.iter().all(|w| self.tables.contains_key(&w.table))
     }
 
+    pub(super) fn for_accuracy(
+        value: &serde_json::Value,
+        graph: &Graph,
+    ) -> Result<Self, CoreError> {
+        if value.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok(Self::default());
+        }
+        let bytes = serde_json::to_vec(value).map_err(|_| invalid_coverage("invalid intervals"))?;
+        let value =
+            sdm_wire::json::read(&bytes).map_err(|_| invalid_coverage("invalid intervals"))?;
+        Self::read(Some(&value), graph)
+    }
+
+    /// Known intervals constrain the score even when another table lacks coverage.
+    pub(super) fn scoring_anchor(
+        &self,
+        asker: &Asker,
+        asked: &Asked,
+        ceiling: i64,
+        explicit: bool,
+    ) -> Result<i64, CoreError> {
+        let mut windows = required(asked);
+        let missing: BTreeSet<_> = windows
+            .iter()
+            .filter(|w| !self.tables.contains_key(&w.table))
+            .map(|w| w.table.as_str())
+            .collect();
+        if !missing.is_empty() {
+            asker.warn(
+                CoreWarning::new(
+                    Sentence::AccuracyCoverageUnknown,
+                    "coverage is unknown for some scoring windows",
+                )
+                .with_fields([("tables", names(missing))]),
+            );
+            windows.retain(|w| self.tables.contains_key(&w.table));
+        }
+        let selected = self.latest(&windows, ceiling, i64::MAX)?;
+        if explicit && selected != Some(ceiling) {
+            return Err(invalid(
+                Sentence::AccuracyCoverageIncomplete,
+                "the requested scoring window is incomplete",
+                "anchor_time",
+            )
+            .with_field("anchor", at_detail(ceiling))
+            .with_field("reason", Detail::text("Choose an anchor_time whose answer and condition windows fall entirely within data_coverage.")));
+        }
+        selected.ok_or_else(|| {
+            invalid(
+                Sentence::AccuracyCoverageIncomplete,
+                "no complete scoring window is available",
+                "data_coverage",
+            )
+            .with_field(
+                "reason",
+                Detail::text("No complete answer and condition windows fit within data_coverage."),
+            )
+        })
+    }
+
     /// Latest joint solution. Each window returns its latest allowed anchor
     /// at or before the candidate; lowering the candidate cannot skip a joint solution.
     fn latest(
