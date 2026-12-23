@@ -238,13 +238,16 @@ final class TabularSource {
   /**
    * What {@code typed}, which {@code Schema.fromData} read of the rows gathered, holds, with each
    * column meaning what {@code table}, left in its source, says it means. The key is the source's:
-   * the rows are a sample, so the core is told they hold it once and does not count them again.
+   * the rows are a sample, so the core is told they hold it once and does not count them again. A
+   * column the rows read as their key stops meaning an id once the key is the source's, so what it
+   * means is said again.
    */
   private static Map<String, Object> said(Table table, Schema typed, long rows) {
     String name = table.name();
     List<String> key = table.primaryKey();
+    List<String> read = typed.table(name).primaryKey();
     Map<String, Object> held = typed.toHeld();
-    if (!typed.table(name).primaryKey().equals(key)) {
+    if (!read.equals(key)) {
       held = edited(held, name, rows, "primary_key", "key", key.isEmpty() ? null : key);
     }
     for (Column column : table.columns()) {
@@ -252,7 +255,8 @@ final class TabularSource {
         if (inferred.name().equals(column.name())
             && !key.contains(column.name())
             && column.stype() != null
-            && !Objects.equals(inferred.stype(), column.stype())) {
+            && (read.contains(column.name())
+                || !Objects.equals(inferred.stype(), column.stype()))) {
           held = edited(held, name, rows, "stype", "stype", column.stype(), column.name());
         }
       }

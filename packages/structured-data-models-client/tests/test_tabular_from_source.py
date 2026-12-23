@@ -1036,7 +1036,7 @@ NOTED = (
     "user ' || id || ', long enough to be read as text' END"
 )
 
-UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
+UNTYPED: dict[str, tuple[Any, ...]] = {
     'null-in-the-row-scored': (
         ('UPDATE users SET country = NULL WHERE id = 1',),
         'indices',
@@ -1074,6 +1074,27 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
     'number-of-a-key-among-text': (
         ("UPDATE users SET id = 'A' || id WHERE id % 2 = 1",),
         'indices',
+        '2',
+    ),
+    'text-of-a-frame-in-a-key-described-by-its-first-rows': (
+        (
+            'ALTER TABLE users RENAME COLUMN id TO was',
+            'ALTER TABLE users ADD COLUMN id NUMERIC',
+            'UPDATE users SET id = CASE WHEN was < 1000 THEN was '
+            "ELSE 'A' || was END",
+        ),
+        'frame',
+        'A1051',
+        1100,
+    ),
+    'number-of-a-frame-in-a-key-of-no-type-among-text': (
+        (
+            'ALTER TABLE users RENAME COLUMN id TO was',
+            'ALTER TABLE users ADD COLUMN id',
+            "UPDATE users SET id = CASE WHEN was % 2 = 1 THEN 'A' || was "
+            'ELSE was END',
+        ),
+        'frame',
         '2',
     ),
     'real-in-the-row-scored-among-text': (
@@ -1115,8 +1136,9 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
 def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
     case: str, request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
-    statements, form, scored = UNTYPED[case]
-    shop = _sqlite(request, tmp_path, _duck(USERS.replace('(40)', '(400)')))
+    statements, form, scored, *rows = UNTYPED[case]
+    users = USERS.replace('(40)', f'({rows[0] if rows else 400})')
+    shop = _sqlite(request, tmp_path, _duck(users))
     with shop.source._connection.cursor() as cursor:
         for statement in statements:
             cursor.execute(statement)
@@ -1129,19 +1151,48 @@ def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
 
 
 @pytest.mark.parametrize(
-    ('held', 'scored'),
+    ('statements', 'how'),
     [
-        ("CASE WHEN id % 2 = 1 THEN 'A' || id ELSE id + 0.5 END", '2.5'),
         (
-            "CASE WHEN id = 32 THEN 'A32' WHEN id % 2 = 1 THEN id "
-            'ELSE id + 0.5 END',
-            '5',
+            (
+                "UPDATE users SET id = CASE WHEN id % 2 = 1 THEN 'A' || id "
+                'ELSE id + 0.5 END',
+            ),
+            {'indices': ['2.5']},
+        ),
+        (
+            (
+                "UPDATE users SET id = CASE WHEN id = 32 THEN 'A32' "
+                'WHEN id % 2 = 1 THEN id ELSE id + 0.5 END',
+            ),
+            {'indices': ['5']},
+        ),
+        (
+            (
+                'ALTER TABLE users RENAME COLUMN id TO was',
+                'ALTER TABLE users ADD COLUMN id',
+                "UPDATE users SET id = CASE WHEN was % 2 = 1 THEN 'A' || was "
+                'ELSE was + 0.5 END',
+            ),
+            {
+                'predict': pd.DataFrame(
+                    {
+                        'id': ['2.500000e+00'],
+                        'age': [30],
+                        'country': ['US'],
+                        'was': [2],
+                    }
+                )
+            },
         ),
     ],
-    ids=['alone', 'beside-integers'],
+    ids=['alone', 'beside-integers', 'in-a-frame-the-lookup-does-not-find'],
 )
 def test_a_sqlite_key_of_reals_and_text_is_not_scored(
-    held: str, scored: str, request: pytest.FixtureRequest, tmp_path: Path
+    statements: tuple[str, ...],
+    how: dict[str, Any],
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
 ) -> None:
     r"""The driver writes a real beside text one way in the rows it types
     a read by and another way after them, and a whole number read after a
@@ -1149,10 +1200,11 @@ def test_a_sqlite_key_of_reals_and_text_is_not_scored(
     keys."""
     shop = _sqlite(request, tmp_path, _duck(USERS))
     with shop.source._connection.cursor() as cursor:
-        cursor.execute(f'UPDATE users SET id = {held}')
+        for statement in statements:
+            cursor.execute(statement)
     shop.source._connection.commit()
     with pytest.raises(StructuredDataError, match='reals beside text'):
-        _ask(shop, shop.in_source(), indices=[scored])
+        _ask(shop, shop.in_source(), **how)
 
 
 class TypedByValue(SqlSource):
@@ -1193,6 +1245,7 @@ def test_a_column_a_source_types_by_each_fetch_is_scored_as_it_is_held(
     shop = Shop(TypedByValue(engine, optional=_ANSWERED), lambda: None)
     asked = _ask(shop, shop.in_source(), indices=[5])
     assert asked.predict.instance_table['x'].tolist() == [scored]
+    assert len(asked.context.instance_table) == 19
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:

@@ -187,7 +187,7 @@ fn numbers_in_order(texts: &ArrayRef) -> ArrayRef {
 
 /// What an id or a key is worth when two are compared: text, or the number
 /// it holds as the one text every type holding that number gives it.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Worth {
     Text(String),
     Number(String),
@@ -229,6 +229,10 @@ impl Worth {
     }
 }
 
+/// The supplied ids that are a key's value, each in the key's type, and
+/// the position each was supplied at.
+type Supplied = Option<(ArrayRef, Vec<usize>)>;
+
 /// The ids of supplied rows that are a key's value, each in the key's type,
 /// and the position each was supplied at. A supplied id only leaves the row
 /// holding it out of the context, as the rows in memory compare it, by
@@ -240,16 +244,19 @@ impl Worth {
 /// rounds, a whole number past where a float counts every one, is read
 /// from its text in full instead. Each column holds the ids of one type, a dictionary's
 /// as the values it encodes. None where no
-/// id is a key's value.
+/// id is a key's value. With them, what every id is worth, the ids that
+/// are no value of the key's type included: a source that types a fetch by
+/// its values may still draw a row whose key is one.
 fn supplied_keys(
     data: &ArrowData,
     table: &Table,
     key: &str,
     key_type: &DataType,
-) -> Result<Option<(ArrayRef, Vec<usize>)>, CoreError> {
+) -> Result<(Supplied, BTreeSet<Worth>), CoreError> {
     let batch = one_batch(data)?;
     let written = crate::subgraph::exact_text(table, key);
     let (mut cast, mut positions) = (Vec::new(), Vec::new());
+    let mut every = BTreeSet::new();
     for ids in batch.columns() {
         let ids = match ids.data_type() {
             DataType::Dictionary(_, values) => arrow_cast::cast(ids, values)
@@ -290,14 +297,15 @@ fn supplied_keys(
                     break;
                 }
             }
+            every.insert(supplied);
         }
     }
     if cast.is_empty() {
-        return Ok(None);
+        return Ok((None, every));
     }
     let cast: Vec<&dyn Array> = cast.iter().map(|one| one.as_ref()).collect();
     arrow_select::concat::concat(&cast)
-        .map(|keys| Some((keys, positions)))
+        .map(|keys| (Some((keys, positions)), every))
         .map_err(|_| internal("the supplied keys do not make one column"))
 }
 
@@ -379,7 +387,8 @@ fn projected(batch: &RecordBatch, names: &[String]) -> Result<RecordBatch, CoreE
 
 /// For each row of a target column, whether it holds a label: a value,
 /// and for a float a finite one, since the rows in memory read a NaN as no
-/// value and no request carries an infinity.
+/// value and no request carries an infinity. A column of Arrow's null type
+/// holds no value, though it marks no row as missing one.
 fn labels(target: &ArrayRef) -> Vec<bool> {
     let finite = target
         .data_type()
@@ -389,9 +398,11 @@ fn labels(target: &ArrayRef) -> Vec<bool> {
     let finite = finite
         .as_ref()
         .map(|floats| floats.as_primitive::<arrow_array::types::Float64Type>());
+    let missing = target.logical_nulls();
     (0..target.len())
         .map(|row| {
-            target.is_valid(row) && finite.is_none_or(|floats| floats.value(row).is_finite())
+            missing.as_ref().is_none_or(|missing| missing.is_valid(row))
+                && finite.is_none_or(|floats| floats.value(row).is_finite())
         })
         .collect()
 }
@@ -487,6 +498,22 @@ fn kept_rows<O: Ord>(
     Ok(offsets.into_iter().map(|at| rows[at]).collect())
 }
 
+/// The keys of a draw that a supplied id names, by what each is worth.
+/// The lookup compares as the source does, which is not by value where a
+/// column holds more than one type, so a row it did not find can be drawn.
+fn named_by<'a>(
+    keys: &'a [Option<Key>],
+    ids: &'a BTreeSet<Worth>,
+    written: bool,
+) -> impl Iterator<Item = Key> + 'a {
+    keys.iter()
+        .flatten()
+        .filter(move |&key| {
+            Worth::of(key.clone(), written).is_some_and(|worth| ids.contains(&worth))
+        })
+        .cloned()
+}
+
 fn attached(asker: &Asker, batch: RecordBatch) -> Result<AttachmentId, CoreError> {
     asker.attach(Attachment::Arrow(ArrowData::new(
         batch.schema(),
@@ -567,11 +594,10 @@ fn exponent_form(real: f64) -> String {
 /// read before it, so one row can be two keys in two fetches. `nan` is
 /// text, SQLite storing no real that is not a number. A column declared
 /// text holds no number, so its keys are not asked.
-fn written_as_a_real<'a>(mut keys: impl Iterator<Item = &'a Key>) -> bool {
-    keys.any(|key| {
-        matches!(key, Key::Text(text) if text
-            .parse::<f64>()
-            .is_ok_and(|real| !real.is_nan() && exponent_form(real) == *text))
+fn written_as_a_real<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
+    keys.any(|text| {
+        text.parse::<f64>()
+            .is_ok_and(|real| !real.is_nan() && exponent_form(real) == text)
     })
 }
 
@@ -723,9 +749,9 @@ async fn gather(
         .received
         .to_arrow();
     let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-    let supplied = match &scored {
+    let (supplied, ids) = match &scored {
         Some(data) if call.supplied => supplied_keys(data, &table, &key, &key_type)?,
-        _ => None,
+        _ => (None, BTreeSet::new()),
     };
     let asked = match (&supplied, &scored) {
         (Some((keys, _)), _) => Some(Arc::clone(keys)),
@@ -836,7 +862,7 @@ async fn gather(
     }
     let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
     let (drawn, looked_rows) = alike(&table, by_value, drawn, looked_rows)?;
-    let scored_keys: BTreeSet<Key> = match &looked_rows {
+    let mut scored_keys: BTreeSet<Key> = match &looked_rows {
         Some(rows) => crate::subgraph::key_values(&table, &key, named(rows, &key)?)?
             .into_iter()
             .flatten()
@@ -844,14 +870,30 @@ async fn gather(
         None => BTreeSet::new(),
     };
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+    scored_keys.extend(named_by(
+        &keys,
+        &ids,
+        crate::subgraph::exact_text(&table, &key),
+    ));
     let declared_text = table
         .column(&key)
         .and_then(|column| column.catalog.as_ref())
         .is_some_and(|declared| declared.dtype == Some(Dtype::String));
+    let texts = scored_keys
+        .iter()
+        .chain(keys.iter().flatten())
+        .filter_map(|key| match key {
+            Key::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .chain(ids.iter().filter_map(|id| match id {
+            Worth::Text(text) => Some(text.as_str()),
+            _ => None,
+        }));
     if by_value
         && !declared_text
-        && !scored_keys.is_empty()
-        && written_as_a_real(scored_keys.iter().chain(keys.iter().flatten()))
+        && !(scored_keys.is_empty() && ids.is_empty())
+        && written_as_a_real(texts)
     {
         return Err(refused(&format!(
             "key {key} holds reals beside text, and its source writes a number there in \

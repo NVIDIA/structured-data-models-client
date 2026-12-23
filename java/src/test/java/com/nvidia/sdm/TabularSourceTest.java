@@ -184,6 +184,29 @@ class TabularSourceTest {
     }
   }
 
+  /**
+   * The rows gathered read the first column that could be their key as their key. Once the key is
+   * the schema's, that column means what its source says it means.
+   */
+  @Test
+  void aColumnTheRowsReadAsTheirKeyMeansWhatItsSourceSays() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator();
+        TabularTest.Endpoint endpoint = new TabularTest.Endpoint();
+        SdmClient client = SdmClient.connect(endpoint.url())) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("ALTER TABLE users RENAME TO held");
+        statement.execute("CREATE TABLE users AS SELECT user_id + 100 AS account_id, * FROM held");
+      }
+      Schema source = inSource(Shop.source("duckdb", connection));
+      for (Schema schema : List.of(source, inMemory(connection, source, allocator))) {
+        client.predict(
+            asked(schema, List.of(1L), null, connection, allocator), SdmClient.KUMO_TABULAR);
+      }
+      assertEquals(posted(endpoint.calls.get(1)), posted(endpoint.calls.get(0)));
+    }
+  }
+
   private static final List<String> TYPED =
       List.of(
           "shop-numeric", "shop-date", "shop-null", "shop-text", "shop-temporal",
