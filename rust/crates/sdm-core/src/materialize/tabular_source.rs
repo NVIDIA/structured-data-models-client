@@ -408,22 +408,25 @@ fn labels(target: &ArrayRef) -> Vec<bool> {
 }
 
 /// The filters a row holding a label meets: its target is held and, for a
-/// float, is within the finite doubles, which leaves a NaN out in every
-/// dialect, where it orders past every number or with none. A provider
-/// that declares no comparison is sent none, since a value filter reaches
-/// a source only where it declares the kind, and the draw is checked here.
+/// float or a decimal, is within the finite doubles, which leaves a NaN out
+/// in every dialect, where it orders past every number or with none.
+/// Postgres holds a NaN in a decimal, which is handed over as no value. A
+/// provider that declares no comparison is sent none, since a value filter
+/// reaches a source only where it declares the kind, and the draw is
+/// checked here.
 fn labelled_filters(asker: &Asker, table: &Table, target: &str) -> Result<Vec<Filter>, CoreError> {
     let mut filters = vec![Filter::NotNull {
         column: target.to_owned(),
     }];
-    let float = table
-        .column(target)
-        .is_some_and(|column| column.received.to_arrow().is_floating());
+    let holds_nan = table.column(target).is_some_and(|column| {
+        let received = column.received.to_arrow();
+        received.is_floating() || received.is_decimal()
+    });
     let compared = asker
         .capabilities()?
         .filters
         .contains(&sdm_contract::data::FilterKind::Compare);
-    if float && compared {
+    if holds_nan && compared {
         for (op, value) in [
             (sdm_contract::data::CompareOp::Ge, f64::MIN),
             (sdm_contract::data::CompareOp::Le, f64::MAX),

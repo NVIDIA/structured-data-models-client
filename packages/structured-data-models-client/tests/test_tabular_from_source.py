@@ -525,9 +525,23 @@ def _nan_in_a_stand_in(shop: Shop) -> Shop:
     return shop
 
 
+def _nan_in_a_decimal(request: pytest.FixtureRequest) -> Shop:
+    r"""A NUMERIC of a declared scale, which Postgres lets hold a NaN and
+    hands over as a decimal."""
+    shop = _postgres(request, _duck(NAN))
+    shop.source._connection.execute(
+        'ALTER TABLE users ALTER COLUMN label TYPE NUMERIC(10, 2)'
+    )
+    return shop
+
+
 NANS: dict[str, tuple[Callable[[pytest.FixtureRequest, Path], Shop], int]] = {
     'duckdb': (lambda request, tmp_path: _duckdb(NAN), 10),
     'postgres': (lambda request, tmp_path: _postgres(request, _duck(NAN)), 10),
+    'postgres-decimal': (
+        lambda request, tmp_path: _nan_in_a_decimal(request),
+        10,
+    ),
     'databricks-sql': (
         lambda request, tmp_path: _nan_in_a_stand_in(_databricks(spark=False)),
         2,
