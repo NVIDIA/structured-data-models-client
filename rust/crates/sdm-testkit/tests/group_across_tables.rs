@@ -732,9 +732,8 @@ fn a_source_reading_membership_relations_builds_the_group_s_rows() {
             assert_eq!(
                 (unseeded.len(), built_here(&requests)),
                 (0, !served),
-                "{} {}: {requests:?}",
-                run.source,
-                asked.query
+                "{}: {requests:?}",
+                run.source
             );
             let seeded = run
                 .fetches
@@ -744,7 +743,7 @@ fn a_source_reading_membership_relations_builds_the_group_s_rows() {
                         && !fetch["request"]["seeds"].is_null()
                 })
                 .count();
-            assert_eq!(seeded > 0, served, "{} {}", run.source, asked.query);
+            assert_eq!(seeded > 0, served, "{}", run.source);
         }
     }
 }
@@ -778,9 +777,8 @@ fn the_label_read_is_seeded_only_with_the_sales_in_the_examples_widest_window() 
             let seeds = run.sale_label_seed_counts();
             assert!(
                 !seeds.is_empty() && seeds.iter().all(|&keys| keys == 2),
-                "{} {}: {seeds:?}",
-                run.source,
-                asked.query
+                "{}: {seeds:?}",
+                run.source
             );
         }
     }
@@ -816,7 +814,7 @@ fn a_source_groups_the_membership_relation_into_the_group_s_table() {
                 "memory" => vec![],
                 _ => vec![read.clone()],
             };
-            assert_eq!(run.groupings(), expected, "{} {}", run.source, asked.query);
+            assert_eq!(run.groupings(), expected, "{}", run.source);
         }
     }
 }

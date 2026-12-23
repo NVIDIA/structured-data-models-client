@@ -29,16 +29,34 @@ def infer(schema: Schema, links: bool) -> Schema:
 
     if not schema.tables:
         return schema.snapshot()
+    from sdm_client._rust.inputs import reviewed_roles
+
     if schema.source is None:
-        candidate = Schema.from_data(
+        from sdm_client._rust.frame_schema import from_data
+
+        candidate = from_data(
+            Schema,
             {
                 name: cast(Table, table).data.loc[:, list(table.columns)]
                 for name, table in schema.tables.items()
-            }
+            },
+            reviewed=reviewed_roles(schema),
         )
     else:
-        candidate = Schema.from_source(
+        from sdm_client._rust.schema import from_source
+
+        candidate = from_source(
+            Schema,
             schema.source,
+            primary_keys=None,
+            time_columns=None,
+            relationships=None,
+            check_keys=True,
+            reviewed=reviewed_roles(schema),
+            columns={
+                name: list(table.columns)
+                for name, table in schema.tables.items()
+            },
             tables={
                 name: cast(SourceTable, table).source_name
                 for name, table in schema.tables.items()

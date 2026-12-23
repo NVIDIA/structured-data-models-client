@@ -49,6 +49,7 @@ struct Folded {
     types: Vec<DataType>,
     /// The parts read as times from the source's text, where any is.
     times: Option<TimesRead>,
+    timestamp_types: Vec<Option<String>>,
 }
 
 /// Which parts of a hidden column the run reads as times from text, and
@@ -174,6 +175,19 @@ impl Folds {
                         column(p).is_some_and(|c| {
                             c.exact_number.is_some() && c.received.to_arrow() == DataType::Utf8
                         })
+                    })
+                    .collect(),
+                timestamp_types: fold
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        let c = column(part)?;
+                        match c.received {
+                            sdm_contract::types::ColumnType::Timestamp { .. } => {
+                                c.declared_type.clone()
+                            }
+                            _ => None,
+                        }
                     })
                     .collect(),
                 types: fold
@@ -365,6 +379,7 @@ impl Folds {
                 parts: parts.to_vec(),
                 exact: exact.to_vec(),
                 types: types.to_vec(),
+                timestamp_types: vec![None; parts.len()],
                 times: None,
             },
         );
@@ -773,13 +788,22 @@ fn seeds(asker: &Asker, given: &KeySet, folded: &Folded) -> Result<KeySet, CoreE
     // the same column, and each part of the key is what the folded key was.
     let said = |name: &str| given.columns.iter().find(|c| c.name == name);
     for column in &mut keyed.columns {
-        let from = if names.contains(&column.name) {
+        let part = names.iter().position(|name| name == &column.name);
+        let from = if part.is_some() {
             said(SEED_KEY)
         } else {
             said(&column.name)
         };
         if let Some(from) = from {
             column.metadata.clone_from(&from.metadata);
+        }
+        if let Some(at) = part
+            && let Some(declared) = &folded.timestamp_types[at]
+        {
+            column.metadata.insert(
+                sdm_contract::data::SEED_KEY_TYPE.to_owned(),
+                declared.clone(),
+            );
         }
     }
     Ok(keyed)
@@ -905,6 +929,7 @@ pub(crate) fn rewrite(
             )
         }
         DataRequest::SampleEntities {
+            inference,
             table,
             key,
             n,
@@ -921,6 +946,7 @@ pub(crate) fn rewrite(
             let folded_key = key_of(key, f).is_some();
             (
                 DataRequest::SampleEntities {
+                    inference: *inference,
                     table: table.clone(),
                     key: expanded(key, f),
                     n: *n,
@@ -1042,6 +1068,7 @@ mod tests {
                             exact: vec![false, false],
                             types: vec![DataType::Int64, DataType::Int64],
                             times: None,
+                            timestamp_types: vec![None, None],
                         },
                     )]),
                 )]),
@@ -1109,6 +1136,7 @@ mod tests {
             exact: vec![false, false],
             types: vec![DataType::Int64, DataType::Int64],
             times: None,
+            timestamp_types: vec![None, None],
         };
         let folds = BTreeMap::from([("h".to_owned(), folded)]);
         let columns = vec!["x".to_owned(), "h".to_owned()];

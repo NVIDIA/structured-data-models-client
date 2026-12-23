@@ -4,6 +4,9 @@
 
 """Small data-preparation examples. Run equivalent joins in the source for large tables."""
 
+from collections.abc import Iterator
+
+import numpy as np
 import pandas as pd
 
 
@@ -14,4 +17,66 @@ def duration_seconds(values: pd.Series) -> pd.Series:
             f'{values.name}: expected timedeltas. Parse values with an explicit '
             'format or unit first. Calendar intervals need a reference date and rule.'
         )
-    return values.dt.total_seconds()
+    # Divide signed ticks directly so equal and opposite corrections cancel.
+    return values / np.timedelta64(1, 's')
+
+
+def examples_by_cutoff(
+    answers: pd.DataFrame,
+    scoring: pd.DataFrame,
+) -> Iterator[tuple[pd.DataFrame, pd.DataFrame]]:
+    """Yield completed training answers and scoring rows for each prediction date.
+
+    Supply the actual end and publication time of each future outcome.
+    The scoring index returned here is its position in the original request.
+    """
+    keys = ['ENTITY', 'ANCHOR_TIMESTAMP']
+    dates = ['WINDOW_END', 'KNOWN_AT']
+    labels = [*keys, 'TARGET']
+    for table, columns in [(answers, [*labels, *dates]), (scoring, keys)]:
+        if not table.columns.is_unique:
+            raise ValueError('Example columns must be unique.')
+        for name in columns:
+            if name not in table:
+                raise ValueError(f'Missing required column {name}.')
+    train = answers[[*labels, *dates]].reset_index(drop=True)
+    predict = scoring[keys].reset_index(drop=True)
+    if predict.empty or predict.isna().any().any():
+        raise ValueError(
+            'Supply an ENTITY and ANCHOR_TIMESTAMP for each prediction.'
+        )
+    train = train.dropna()
+    if train.empty:
+        raise ValueError('No complete training answers with known dates.')
+    for table, times in [
+        (train, ['ANCHOR_TIMESTAMP', *dates]),
+        (predict, ['ANCHOR_TIMESTAMP']),
+    ]:
+        for name in times:
+            if not pd.api.types.is_datetime64_any_dtype(table[name]):
+                raise ValueError(f'{name}: provide parsed timestamps.')
+            table[name] = (
+                pd.to_datetime(table[name], utc=True)
+                .dt.tz_localize(None)
+                .astype('datetime64[ns]')
+            )
+    kind = pd.api.types.infer_dtype(train.ENTITY)
+    if kind not in ('integer', 'string') or kind != pd.api.types.infer_dtype(
+        predict.ENTITY
+    ):
+        raise ValueError('Use matching integer or string ENTITY values.')
+
+    # Hold out every scored pair before splitting by date or batch.
+    held_out = pd.MultiIndex.from_frame(predict)
+    eligible = train.loc[
+        ~pd.MultiIndex.from_frame(train[keys]).isin(held_out)
+        & train.ANCHOR_TIMESTAMP.lt(train.WINDOW_END)
+        & train.WINDOW_END.le(train.KNOWN_AT)
+    ]
+    earliest = predict.ANCHOR_TIMESTAMP.min()
+    if not eligible.KNOWN_AT.le(earliest).any():
+        raise ValueError(
+            f'No completed training answers were known by {earliest}.'
+        )
+    for cutoff, rows in predict.groupby('ANCHOR_TIMESTAMP', sort=False):
+        yield eligible.loc[eligible.KNOWN_AT.le(cutoff), labels], rows

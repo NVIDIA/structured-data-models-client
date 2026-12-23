@@ -168,6 +168,20 @@ fn observed(
             sdm_contract::frames::FrameObservations {
                 shared,
                 dates_as_text: Vec::new(),
+                empty: table
+                    .columns
+                    .iter()
+                    .filter_map(|column| {
+                        let index = data.schema.index_of(&column.name).ok()?;
+                        data.batches
+                            .iter()
+                            .all(|batch| {
+                                let values = batch.column(index);
+                                values.logical_null_count() == values.len()
+                            })
+                            .then(|| column.name.clone())
+                    })
+                    .collect(),
             },
         );
     }

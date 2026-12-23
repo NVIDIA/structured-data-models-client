@@ -230,6 +230,10 @@ fn invalid(sentence: Sentence, message: &str, column: &str) -> CoreError {
 /// A value no request holds, with the value as Python writes a float
 /// (`inf`, `-inf`) for the host's words (the reference's `_NON_FINITE_MSG`).
 fn not_finite(column: &str, value: f64) -> CoreError {
+    non_finite_error(column, column, value, 1)
+}
+
+fn non_finite_error(column: &str, location: &str, value: f64, total: usize) -> CoreError {
     let shown = if value.is_nan() {
         "nan"
     } else if value > 0.0 {
@@ -245,6 +249,49 @@ fn not_finite(column: &str, value: f64) -> CoreError {
     .with_field("field", Detail::text("request"))
     .with_field("reason", Detail::text("not_finite"))
     .with_field("value", Detail::text(shown))
+    .with_field("location", Detail::text(location))
+    .with_field("count", count(total))
+    .with_field(
+        "unit",
+        Detail::text(if total == 1 { "value" } else { "values" }),
+    )
+}
+
+/// Check only selected values. Row positions and counts refer to this input batch.
+pub fn check_infinities(
+    table: &str,
+    column: &str,
+    values: impl Iterator<Item = Option<f64>>,
+) -> Result<(), CoreError> {
+    let mut invalid = values
+        .enumerate()
+        .filter_map(|(row, value)| value.filter(|v| v.is_infinite()).map(|v| (row, v)));
+    let Some((row, first)) = invalid.next() else {
+        return Ok(());
+    };
+    let total = 1 + invalid.count();
+    Err(
+        non_finite_error(column, &format!("{table}.{column}"), first, total)
+            .with_field("table", Detail::text(table))
+            .with_field("row", count(row)),
+    )
+}
+
+pub fn check_column(table: &str, column: &str, values: &ArrayRef) -> Result<(), CoreError> {
+    match values.data_type() {
+        DataType::Float32 => check_infinities(
+            table,
+            column,
+            values
+                .as_primitive::<Float32Type>()
+                .iter()
+                .map(|v| v.map(f64::from)),
+        ),
+        DataType::Float64 => {
+            check_infinities(table, column, values.as_primitive::<Float64Type>().iter())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn count(n: usize) -> Detail {
@@ -641,13 +688,31 @@ fn arrow_column(
 /// as the reference types a column holding lists (`_list_dtype_name`;
 /// a column of no rows holds no list, and is `string`).
 fn sampled_column(
+    table: &SampledTable,
+    answered: &BTreeSet<usize>,
     name: &str,
     column: &SampledColumn,
     rows: &[usize],
     key: bool,
 ) -> Result<FrameColumn, CoreError> {
     match column {
-        SampledColumn::Arrow(array) => arrow_column(name, array, rows, key),
+        SampledColumn::Arrow(array) => {
+            if let Err(error) = check_column(&table.name, name, array) {
+                if answered.is_empty() {
+                    return Err(error);
+                }
+                // Count only rows that survive the holdout. Keep row offsets
+                // intact for links and avoid building a mask for finite data.
+                let hidden = arrow_array::BooleanArray::from_iter(
+                    table.batch.iter().map(|id| Some(answered.contains(id))),
+                );
+                let visible = arrow_select::nullif::nullif(array.as_ref(), &hidden)
+                    .map_err(|_| internal("the held-out rows do not align"))?;
+                check_column(&table.name, name, &visible)?;
+                return arrow_column(name, &visible, rows, key);
+            }
+            arrow_column(name, array, rows, key)
+        }
         SampledColumn::Words(words) => Ok(FrameColumn {
             name: name.to_owned(),
             dtype: if rows.is_empty() {
@@ -805,16 +870,23 @@ fn target(
 /// A lagged target column of the instance table ([`LagColumn`]).
 fn lag_column(lag: &LagColumn, examples: usize) -> Result<FrameColumn, CoreError> {
     let (dtype, cells): (Dtype, Vec<Value>) = match &lag.values {
-        LagValues::Float(values) => (
-            Dtype::Float64,
-            values
-                .iter()
-                .map(|v| match v {
-                    Some(v) => float_cell(f64::from(*v), &lag.name),
-                    None => Ok(Value::Null),
-                })
-                .collect::<Result<_, _>>()?,
-        ),
+        LagValues::Float(values) => {
+            check_infinities(
+                INSTANCE_TABLE,
+                &lag.name,
+                values.iter().map(|v| v.map(f64::from)),
+            )?;
+            (
+                Dtype::Float64,
+                values
+                    .iter()
+                    .map(|v| match v {
+                        Some(v) => float_cell(f64::from(*v), &lag.name),
+                        None => Ok(Value::Null),
+                    })
+                    .collect::<Result<_, _>>()?,
+            )
+        }
         LagValues::Bool(values) => (
             Dtype::Bool,
             values
@@ -939,6 +1011,7 @@ fn supplied_target(
         _ => true,
     };
     if !finite {
+        check_column("context", TARGET, labels)?;
         return Err(invalid(
             Sentence::SchemaRefinement,
             "supplied labels must be finite",
@@ -1261,7 +1334,8 @@ fn build_mode(
             }
             let key = table.primary_key.as_deref() == Some(name.as_str());
             frame.columns.push(
-                sampled_column(name, column, &rows, key).map_err(|e| in_table(e, &table.name))?,
+                sampled_column(table, &answered, name, column, &rows, key)
+                    .map_err(|e| in_table(e, &table.name))?,
             );
         }
         let mut stypes = vec![(INSTANCE_ID.to_owned(), Stype::Id)];

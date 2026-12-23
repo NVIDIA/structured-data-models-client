@@ -243,6 +243,7 @@ impl SqlDialect for Sqlite {
             group_member_paths: false,
             grouped_parts: true,
             derived_times: false,
+            stable_inference: true,
             join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
@@ -357,6 +358,13 @@ impl SqlDialect for Sqlite {
 
     fn order_term(&self, term: &TieTerm, alias: &str, windowed: Option<&str>) -> String {
         order_term(term, alias, windowed)
+    }
+
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        // SQLite has no built-in text hash. Rank by the actual key so
+        // text and composite IDs are stable even when rowids change.
+        let rank = format!("ROW_NUMBER() OVER (ORDER BY {keys})");
+        format!("{}, {keys}", crate::sql::seeded_hash(seed.into(), &rank))
     }
 
     /// A non-negative integer of any size (register RS-7); the core refuses

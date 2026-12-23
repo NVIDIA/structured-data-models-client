@@ -641,7 +641,8 @@ def test_the_schema_s_warnings_are_worded_here_as_the_reference_words_them() -> 
             "[LINK_CANNOT_JOIN] orders.user_id names the key of 'users' and "
             "holds 'string' where that key holds 'int64', which cannot match, "
             'so no relationship was made from it. Store the two as one type '
-            'if they are the same identifier.',
+            'if they are the same identifier. If an ID lost leading zeros, '
+            'reload the original data with both key columns as text.',
         )
     ]
     assert _shown(

@@ -86,14 +86,7 @@ FROM "users""#,
         r#"{"part": "indexes", "request": "describe", "tables": []}"#,
         r#"SELECT table_name, expressions FROM duckdb_indexes()"#,
     ),
-    (
-        r#"{"columns": [{"column": "ts", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
-        r#"SELECT
-  0 as table_index,
-  MIN(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as min_date,
-  MAX(CASE WHEN typeof("ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("ts" AS TIMESTAMP) END) as max_date
-FROM "orders""#,
-    ),
+    // The bounds statement is pinned once in duckdb_catalog.rs.
     (
         r#"{"columns": ["user_id"], "filters": [{"column": "user_id", "filter": "not_null"}], "key": ["user_id"], "n": 10000, "request": "sample_entities", "seed": {"t": "u64", "v": "42"}, "table": {"source": ["users"]}}"#,
         r#"SELECT "user_id"

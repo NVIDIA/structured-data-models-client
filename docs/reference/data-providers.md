@@ -144,6 +144,70 @@ var schema =
         .withRelationships(List.of(new Relationship("orders", "user_id", "users", "id")));
 ```
 
+## Keep sensitive data out of predictions
+
+When you build a schema, the SDK checks column names, sensitivity labels and
+your permissions before requesting row previews or samples. It skips an
+entire table if a column looks like a secret, even if you approved the
+column. A personal identifier such as an email address stays out unless
+you approve how to use it. Warnings name the table or column without
+showing values.
+
+Suppose a customer table contains email addresses and the login table
+stores an API token under the name `Blob`. To match spending predictions
+by customer ID, leave email out and mark the token explicitly.
+
+```python
+permissions = {
+    'Logins': {'Blob': 'secret'},
+    'Customers': {
+        'CustomerKey': {'key': 'Match spending predictions to customers'},
+        'Email': 'exclude',
+    },
+}
+schema = Schema.from_source(
+    source,
+    primary_keys={'Customers': 'CustomerKey'},
+    column_permissions=permissions,
+)
+```
+
+Use `Schema.from_data(tables, column_permissions=permissions)` for pandas.
+Java accepts `ColumnPermissions` in `Schema.fromData` or through
+`FromSourceOptions.builder().columnPermissions(permissions)`.
+
+```java
+var permissions = new ColumnPermissions()
+    .secret("Logins", "Blob")
+    .allowKey("Customers", "CustomerKey", "Match spending predictions to customers")
+    .exclude("Customers", "Email");
+```
+
+- Permission names use the schema's table aliases and exact column names.
+  A matching key can appear in model input to identify rows and join tables.
+  It cannot become a feature through a schema edit. Declare the primary key
+  or relationship for matching. An excluded required key needs review.
+- Use `{'feature': 'Predict contact preference'}` or Java `allowFeature` only
+  if that use is approved. Give each approval a nonempty purpose. The SDK
+  enforces the role. Your application must enforce the business purpose.
+  The purpose text stays out of model requests.
+- A custom Source can return `{'Logins': {'Blob': 'secret'}}` from
+  `column_sensitivity()` or the equivalent map from Java `columnSensitivity()`.
+  Use the exact physical table name, including case and any schema or catalog
+  in the source reference. Label each field `secret` or `personal`. For pandas,
+  set `frame.attrs['sdm_sensitivity'] = {'Blob': 'secret'}`. For Java Arrow,
+  set the field metadata entry `sdm_sensitivity` to the label.
+- Names such as `ApiToken` and `Email` are hints. The SDK cannot find every
+  secret. Built-in SQL Sources do not import warehouse classifications.
+  Restrict access at the source and declare sensitive fields explicitly.
+  Rebuild schemas when permissions or labels change, including saved schemas
+  created before these checks.
+- Direct tabular requests reject unapproved inputs. Remove those fields
+  before submitting the request. For calculated SQL columns on tables with
+  exclusions or matching-only grants, use a database view that exposes
+  only approved inputs. Use restricted base tables for semantic models,
+  which do not accept column permissions.
+
 ## A source over a query engine
 
 The Trino example is a complete source over a query engine the client has no built-in source for, in both languages: [`trino_source.py`](../../packages/structured-data-models-client/tests/trino_source.py), over Trino's HTTP protocol with the standard library, and [`TrinoSource.java`](../../java/src/test/java/com/nvidia/sdm/examples/TrinoSource.java), over Trino's JDBC driver.
@@ -175,8 +239,20 @@ Each value is written as a literal of its `Value.type`, so a decimal keeps its p
 Without a fallback, every request the source does not declare fails with `UNSUPPORTED_REQUEST`, so a source answering only `describe` and `scan` declares one.
 `max_rows` holds each scan on its own: a request reading several tables, such as `key_counts` over every table of a schema, may read each table up to it.
 `max_bytes` bounds the memory retained by a request: its seeds, current scan page, working state, and answer. Counts, ranges, key checks, lookups, and neighbor selection consume pages without retaining discarded rows. Exact key checks retain encoded distinct keys across pages and can still exceed this limit. Schema range and key checks share a scan where both use the fallback, and reuse a duplicate example instead of scanning again.
-Past either, the request fails with `UNSUPPORTED_REQUEST`, rule `fallback_limit`.
-Declaring `sample_entities` lets the source draw samples itself, which matters for a large table. The fallback preserves its exact seeded permutation of canonically sorted rows: it counts rows, shuffles rank indices, then locates the selected ranks with bounded scans. It retains rank indices and selected rows rather than the whole table, but may read the source several times. Each scan obeys `max_rows`, and insufficient space for the indices or retained values fails with the same `max_bytes` error.
+If either limit is exceeded, the request fails with `UNSUPPORTED_REQUEST` and rule `fallback_limit`. A schema check that reaches a limit cannot substitute a preview for the full column. A new request reads the current data.
+
+### Schema discovery
+
+The client keeps declared types and reuses counts it already has. It previews up to 1,000 rows. When a column's meaning depends on its values, a large table can need one additional sample of up to 1,000 rows shared across columns. The warning includes the row count and seed. The default seed is 42, capped at the source's maximum. Samples can differ across engines and can miss rare values.
+
+The built-in SQL sources order rows by a seeded hash using the key or, for keyless tables, the retained columns. SQLite hashes positions in key order. A custom source can provide seeded, stable `sample_entities` for keyed tables. Otherwise a bounded scan can collect a sample, check for missing values and share work with key and time checks. A keyed scan reuses measures identified by name and numeric columns with 1,000 distinct values in the preview. For other numeric columns, the scan stops counting distinct values at 1,000. Reaching that threshold anywhere in the table confirms a numerical column even when the sample contains mostly repeats. If neither method is available, the client warns when it has to rely on the preview.
+
+A blank sample alone cannot prove a column is empty. The client checks whole-table counts when available and warns if it cannot confirm. An empty column stays in the schema. In Python, `column.untyped` marks a column with neither a type declaration nor a type from the source. Its string placeholder carries nulls. Describe the table again when values appear. A later read that would lose numeric precision when converted to the saved type fails with the column name.
+
+### Prediction sampling
+
+Declare `sample_entities` to draw samples in the source. Otherwise the client counts eligible rows and shuffles their positions in sorted order using the requested seed. When space permits, it records the first 16 bytes of each encoded sort key during that scan. A second scan finds the selected rows even if the source returns batches in a different order. Shared prefixes or a tight memory budget can require more scans to resolve the exact order. Each scan obeys `max_rows`. The index, selected rows and working memory count toward `max_bytes`.
+
 Text clock batches may need a second read of the same selection to resolve date order without buffering the column.
 
 A source that declares any request comparing text must also declare its text order, `fallback_text_order` (Java `fallbackTextOrder`).
@@ -677,7 +753,7 @@ Each default is a plain source of tables, so a source declares only what differs
 | `index_advice` | `indexAdvice` | Which indexes serve the sampler's reads, for its warning of missing ones |
 | `sample_by_row_count` | `sampleByRowCount` | Size a sample by the table's rows, which the client counts first |
 | `sample_by_key_type` | `sampleByKeyType` | Order a seeded sample by the key's data type, which the client names |
-| `neighbor_lookback` | `neighborLookback` | Look back from each seed only as far as the table's rate of rows says |
+| `neighbor_lookback` | `neighborLookback` | Limit neighbor history using the table's average event rate |
 | `keys_optional` | `keysOptional` | Read a failed read of declared keys as no declared keys |
 | `key_enforcement` | `keyEnforcement` | The catalog answers which tables enforce their keys |
 | `compares_stored_times` | `comparesStoredTimes` | Compare a window's bounds with the stored text of its column |
@@ -686,6 +762,11 @@ Each default is a plain source of tables, so a source declares only what differs
 | `fallback_text_order` | `fallbackTextOrder` | How the source compares text, where the fallback compares it by its bytes; needed only by a source that also answers a request comparing text itself |
 
 A built-in source's `capabilities()` returns what its engine declares, in the same type.
+
+Leave `neighbor_lookback` disabled to keep older purchases for customers who
+buy infrequently. Databricks and Snowflake apply each customer's time cutoff
+before selecting the most recent rows up to the requested limit. A busy
+table can have years of gaps for an individual customer.
 
 For `compares_stored_times` sources, including SQLite, the client parses text
 clocks before time bounds, windows or ordering can discard rows. The parsed
@@ -701,6 +782,14 @@ held by the surrounding fallback request. A refused scan reports the limit
 it exceeded.
 
 ## Filters
+
+For equality and `IN` filters on text or categorical columns, the SDK checks
+each value against rows visible to the connector, across all dates. A text
+lookup can confirm a match when the source supports the filter. If a lookup
+cannot confirm every value, the SDK can stream that column within the
+source's fallback limits. A limit error leaves the result unknown. Only a
+complete check can report an absent value. A text error can show up to five
+visible spellings that differ only in case or surrounding spaces.
 
 A `scan` or `sample_entities` carries the conditions its rows must meet; all of them hold.
 
@@ -781,3 +870,115 @@ So a time bound is never shifted, and a source never reads fewer rows than a fil
 
 The library reads a source's `capabilities()` once as each operation starts, then calls `answer()` from the thread that runs the operation, one request at a time.
 It never closes the source, and a source, or a schema over one, cannot be pickled or saved.
+
+## Scoring values
+
+Use the same meaning for each column in training and scoring. Convert text
+such as `"false"` to a Boolean using the source's definitions. For a date
+such as `"2026-01-04"`, decide which time and time zone it represents before
+converting it to a timestamp. Timestamps with different time zones preserve
+the same instant. A timestamp without a zone is treated as UTC for scoring.
+An integer amount can accept cents when both inputs keep their precision.
+Leave missing feature values empty.
+
+Keep integer IDs as integers from the first read. For example, storing
+`9007199254740993` as a double can turn it into the adjacent customer's ID,
+`9007199254740992`. For integer keys the client rejects floating-point IDs
+with a fractional part or an absolute value of at least `2^24` for float32
+or `2^53` for float64. Read the original ID again. Converting an already
+rounded value back to an integer cannot recover it. Avoid mixing large
+float32 keys with other types in one list. The client rejects the mix
+when conversion would hide the original precision.
+
+## Numbers stored as text
+
+Changing a column's semantic type does not parse its values. To use a text
+amount in a sum, review it before building the schema. Imports stay unchanged.
+
+```python
+import pandas as pd
+from sdm_client import NumericConversion
+
+sales = pd.DataFrame({"Amount": ["12.5", None, "bad", "-2.50"]})
+review = NumericConversion(sales["Amount"])
+print(review.preview())
+```
+
+Two amounts convert exactly. The blank stays missing. Row offset 2 contains
+`"bad"`. Correct it and review again, or explicitly accept that this amount
+will be missing. Keep the original table for corrections.
+
+```python
+clean = sales.assign(Amount=review.accept(allow_missing=True))
+assert clean["Amount"].sum() == 10.0
+```
+
+`accept()` returns a new float64 column. It refuses unapproved losses.
+`allow_missing=True` covers rejected text, including nonfinite values and
+overflow. `allow_rounding=True` separately allows loss of precision.
+For example, float64 cannot store `0.1` or `9007199254740993` exactly.
+Keep IDs as text and use integer cents when amounts must be exact.
+
+The preview shows totals and up to five examples per kind of loss.
+`review.rejected` and `review.rounded` keep every affected value by
+zero-based position, even with duplicate index labels. They may contain
+sensitive data. Preview and acceptance reuse the parsed values. If the input
+changes or rows move, create a new review.
+
+Java accepts an Arrow text vector. Keep the original vector unchanged and
+close the new vector after use.
+
+```java
+var review = new NumericConversion(amounts);
+System.out.println(review.preview());
+boolean allowMissing = true;
+boolean allowRounding = false;
+try (var clean = review.accept(allocator, allowMissing, allowRounding)) {
+  // Use the accepted vector in the new table.
+}
+```
+
+Use `rejected()` and `rounded()` for the complete Java reports. Both clients
+accept signed decimals and scientific notation with surrounding whitespace.
+Nulls and whitespace-only fields stay missing. For SQL or a custom Source,
+prepare the column before exposing it to the SDK. Use the same approved
+float64 values for statistics, sampling and scoring. For batched inputs,
+retain each batch identifier with its report. The helper never updates
+a database or reads additional rows.
+
+## Infinite values
+
+Dividing profit by zero hours can produce `+inf` or `-inf`.
+The client stops before sending a numeric prediction request and names the first
+affected column and the count in that batch. For example, if two stores have
+infinite rates and another rate is missing, the count is two. The count covers
+selected cells, so a value sampled for several examples can occur more than once.
+A total also checks the amounts in its window after filtering. Opposite infinities
+cannot cancel and leave an unexplained missing answer.
+
+Fix the calculation when possible. For example, if the rate is undefined for
+zero hours, use `profit / NULLIF(hours, 0)` in a SQL view. To treat existing
+infinite values as missing, clean the column explicitly before building the
+schema. Use the same cleaned data for statistics, training and scoring.
+
+```python
+from sdm_client import replace_infinities
+
+stores["ProfitPerHour"], changed = replace_infinities(stores["ProfitPerHour"])
+print(len(changed))
+```
+
+`changed` contains the original signed values and index entries in row order.
+Use store IDs as the index to identify the stores. The function accepts a
+floating-point Series and leaves the input, finite values, nulls and NaNs alone.
+
+In Java, call `Readers.replaceInfinitiesInPlace(rates)` on a nullable
+`Float4Vector` or `Float8Vector` you own. It replaces infinities with nulls and
+returns a map from zero-based row offsets to the original signed values.
+For a custom Source, apply the same conversion to each batch before computing
+statistics or returning values. Keep the batch identifier with each report.
+
+Reading raw data or inspecting metadata does not trigger a full-table check.
+A count of distinct source values still uses the original data unless you
+clean it first. Missing target values can make examples unusable, so review
+the replacements before training.

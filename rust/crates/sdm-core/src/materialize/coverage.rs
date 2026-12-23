@@ -337,7 +337,7 @@ fn incomplete(reason: &str, anchor: i64) -> CoreError {
     .with_field("context_anchor", at_detail(anchor))
 }
 
-fn at_detail(value: i64) -> Detail {
+pub(super) fn at_detail(value: i64) -> Detail {
     Detail::Scalar(Scalar::Timestamp {
         unit: Unit::Ns,
         zone: None,

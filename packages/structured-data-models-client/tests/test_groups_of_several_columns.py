@@ -185,6 +185,18 @@ def test_each_combination_is_labelled_by_its_own_customers(
     assert all(type(entity) is tuple for entity in got)
 
 
+def test_a_group_filter_checks_each_original_column(shop: Shop) -> None:
+    schema = shop.schema()
+    query = CITY_SEGMENT + (
+        " WHERE customers.city = 'Paris' AND customers.segment = 'retail'"
+    )
+    assert labels_at_anchor(query, schema) == {('Paris', 'retail'): 112.0}
+    with pytest.raises(StructuredDataError, match=r'customers\.segment') as exc:
+        labels_at_anchor(query.replace("'retail'", "'RETAIL'"), schema)
+    assert exc.value.reason == 'unknown_value'
+    assert exc.value.details['suggestions'] == ['retail']
+
+
 def test_the_context_holds_each_combination_s_label(shop: Shop) -> None:
     """The context a materialized request sends holds each combination's
     hand-counted label at ANCHOR, once.

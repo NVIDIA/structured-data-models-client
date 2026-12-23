@@ -145,12 +145,52 @@ pub fn scored(
     table: &DescribedTable,
     flags: &[ColumnFlags],
     arriving: &[Dtype],
+    scoring: &[arrow_array::RecordBatch],
     supports: fn(Stype, Dtype) -> bool,
 ) -> Result<(), CoreError> {
-    for (name, dtype) in shape.predict.columns.iter().zip(arriving) {
-        scored_column(table, flags, name, Some(*dtype), supports)?;
+    for (at, (name, dtype)) in shape.predict.columns.iter().zip(arriving).enumerate() {
+        scored_arrow_column(table, flags, name, *dtype, supports, scoring, at)?;
     }
     scored_complete(shape, table)
+}
+
+pub(crate) fn all_missing(scoring: &[arrow_array::RecordBatch], at: usize) -> bool {
+    // An empty batch still declares a type. Only actual nulls may inherit one.
+    scoring.iter().any(|batch| batch.num_rows() > 0)
+        && scoring
+            .iter()
+            .all(|batch| batch.column(at).null_count() == batch.num_rows())
+}
+
+pub(crate) fn scored_arrow_column(
+    table: &DescribedTable,
+    flags: &[ColumnFlags],
+    name: &str,
+    dtype: Dtype,
+    supports: fn(Stype, Dtype) -> bool,
+    scoring: &[arrow_array::RecordBatch],
+    at: usize,
+) -> Result<(), CoreError> {
+    if all_missing(scoring, at) {
+        return Ok(());
+    }
+    scored_column(table, flags, name, Some(dtype), supports)?;
+    if matches!(dtype, Dtype::Float32 | Dtype::Float64)
+        && table.primary_key.iter().any(|key| key == name)
+        && table
+            .columns
+            .iter()
+            .any(|c| c.name == name && matches!(c.dtype, Dtype::Int32 | Dtype::Int64))
+    {
+        for batch in scoring {
+            sdm_engine::keys::check_integer_ids(
+                batch.column(at),
+                &arrow_schema::DataType::Int64,
+                name,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn scored_column(
@@ -167,8 +207,25 @@ pub fn scored_column(
         if flags.is_some_and(|flags| flags.untyped && !flags.stype_declared) {
             return Ok(());
         }
-        if !supports(column.stype, dtype) {
+        let temporal = |d| matches!(d, Dtype::Time | Dtype::Date);
+        let incompatible = !flags.is_some_and(|f| f.untyped)
+            && ((column.dtype == Dtype::Bool) != (dtype == Dtype::Bool)
+                || temporal(column.dtype) != temporal(dtype));
+        if incompatible || !supports(column.stype, dtype) {
+            let hint = match column.dtype {
+                Dtype::Bool => {
+                    "Convert the source values to booleans explicitly, preserving missing values."
+                }
+                Dtype::Time | Dtype::Date => {
+                    "Specify the time and time zone before converting the values to timestamps."
+                }
+                _ if column.stype == Stype::Numerical && dtype == Dtype::String => {
+                    "Convert the values to numbers before scoring."
+                }
+                _ => "Convert the scoring values to the training type before scoring.",
+            };
             return Err(invalid(Sentence::DirectScored)
+                .with_field("hint", Detail::text(hint))
                 .with_field("arriving", Detail::text(dtype.wire_name()))
                 .with_field("column", Detail::text(name))
                 .with_field("dtype", Detail::text(column.dtype.wire_name()))

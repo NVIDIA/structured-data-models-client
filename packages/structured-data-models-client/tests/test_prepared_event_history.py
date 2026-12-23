@@ -601,3 +601,147 @@ def test_separate_shipping_schema_preserves_order_dates_and_pending_orders(
                 frame(related['Shipments']).ShipDate, utc=True
             ).dt.strftime('%Y-%m-%d')
         ) == {'2024-02-02', '2024-03-01'}
+
+
+def net_inputs():
+    customers = pd.DataFrame({'CustomerKey': ['C1', '007']})
+    sales = pd.DataFrame(
+        {
+            'SaleID': ['S0', 'S1', 'S2', 'S3', 'S4'],
+            'CustomerKey': ['C1', 'C1', '007', '007', 'C1'],
+            'Day': pd.to_datetime(
+                [
+                    '2024-03-10',
+                    '2024-04-05',
+                    '2024-04-06',
+                    '2024-05-31',
+                    '2024-06-01',
+                ]
+            ),
+            'Amount': [45, 100, 100, 25, 5000],
+            'Currency': 'USD',
+            'Unit': 'dollars',
+            'Notes': None,
+        }
+    )
+    refunds = pd.DataFrame(
+        {
+            'RefundID': ['R1', 'R2', 'R3', 'R4'],
+            'SaleID': ['S1', 'S1', 'S2', 'S2'],
+            'IssuedAt': pd.to_datetime(
+                ['2024-04-10', '2024-05-03', '2024-04-07', '2024-05-01'],
+                utc=True,
+            ),
+            'Amount': pd.Series([20, 10, 20, 15], dtype='uint32'),
+            'Currency': 'USD',
+            'Unit': 'dollars',
+        }
+    )
+    return customers, sales, refunds
+
+
+NET_GRAPH = dict(
+    primary_keys={'Customers': 'CustomerKey', 'Events': 'EventID'},
+    relationships=[
+        Relationship('Events', 'CustomerKey', 'Customers', 'CustomerKey')
+    ],
+    time_columns={'Events': 'Day'},
+)
+NET_QUERY = (
+    'PREDICT SUM(Events.Amount, 0, 30, days) FOR EACH Customers.CustomerKey'
+)
+
+
+def net_tables(build):
+    customers, sales, refunds = net_inputs()
+    events = build(
+        customers,
+        sales,
+        refunds,
+        refund_date='IssuedAt',
+        currency='USD',
+        unit='dollars',
+    )
+    assert list(events) == ['EventID', 'CustomerKey', 'Day', 'Amount']
+    assert events.EventID.is_unique and len(events) == len(sales) + len(refunds)
+    return {'Customers': customers, 'Events': events}
+
+
+def check_net_totals(schema):
+    query = PredictiveQuery(NET_QUERY, schema)
+    for start, expected in [
+        ('2024-04-01', {'C1': 80, '007': 65}),
+        ('2024-05-01', {'C1': -10, '007': 25}),
+    ]:
+        labels = query.labels(10, anchor_time=pd.Timestamp(start))
+        assert labels.ENTITY.is_unique
+        assert labels.set_index('ENTITY').TARGET.to_dict() == expected
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_net_sales_use_the_refund_date(prepare, source, tmp_path):
+    tables = net_tables(prepare['net_sales_events'])
+    with described(source, tables, NET_GRAPH, tmp_path) as schema:
+        check_net_totals(schema)
+
+
+def test_net_sales_require_known_links_and_consistent_amounts(prepare):
+    customers, sales, refunds = net_inputs()
+    build = prepare['net_sales_events']
+    options = dict(refund_date='IssuedAt', currency='USD', unit='dollars')
+    for bad, reason in [
+        (pd.concat([refunds, refunds.iloc[:1]]), 'ID'),
+        (refunds.assign(SaleID='missing'), 'SaleID'),
+        (refunds.assign(RefundID=['S1', 'R2', 'R3', 'R4']), 'ID'),
+        (refunds.assign(IssuedAt=pd.NaT), 'IssuedAt'),
+        (refunds.assign(CustomerKey='C1'), 'CustomerKey'),
+        (refunds.assign(IssuedAt=pd.Timestamp('2024-04-04')), 'before'),
+        (refunds.assign(Currency='EUR'), 'currency'),
+        (refunds.assign(Unit='cents'), 'unit'),
+        (refunds.assign(Amount=-1), 'amount'),
+        (
+            refunds.assign(Amount=pd.Series([0, 10, None, 2], dtype='UInt8')),
+            'amount',
+        ),
+        (refunds.assign(Amount=2**63), 'amount'),
+        (refunds.assign(Amount=float('inf')), 'amount'),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            build(customers, sales, bad, **options)
+    with pytest.raises(ValueError, match='CustomerKey'):
+        build(customers.iloc[:1], sales, refunds, **options)
+    with pytest.raises(ValueError, match='SaleID'):
+        build(customers, pd.concat([sales, sales.iloc[:1]]), refunds, **options)
+
+
+def test_net_sales_preserve_source_ids_and_values(prepare):
+    customers, sales, refunds = net_inputs()
+    build = prepare['net_sales_events']
+    options = dict(refund_date='IssuedAt', currency='USD', unit='dollars')
+    expected = build(customers, sales, refunds, **options)
+    actual = build(customers, sales.iloc[::-1], refunds.iloc[::-1], **options)
+    pd.testing.assert_frame_equal(
+        expected.set_index('EventID').sort_index(),
+        actual.set_index('EventID').sort_index(),
+    )
+    for table, original in zip(
+        (customers, sales, refunds), net_inputs(), strict=True
+    ):
+        pd.testing.assert_frame_equal(table, original)
+    partial = refunds.assign(
+        CustomerKey=pd.Series(
+            ['C1', 'C1', '007', '007'], dtype='string[pyarrow]'
+        ),
+        PostedAt=refunds.IssuedAt + pd.Timedelta(days=1),
+        Amount=[5.5, 10.0, 0.0, 20.0],
+    )
+    changed = build(
+        customers, sales, partial, **{**options, 'refund_date': 'PostedAt'}
+    )
+    assert changed.set_index('EventID').loc[
+        'R1', ['Day', 'Amount']
+    ].tolist() == [pd.Timestamp('2024-04-11'), -5.5]
+    with pytest.raises(ValueError, match='precision'):
+        build(customers, sales.assign(Amount=2**53 + 1), partial, **options)
+    only_sales = build(customers, sales, refunds.iloc[:0], **options)
+    assert only_sales.Amount.tolist() == sales.Amount.tolist()

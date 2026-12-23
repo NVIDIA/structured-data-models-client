@@ -11,6 +11,7 @@ can take, and the two that used to round.
 
 from __future__ import annotations
 
+import gzip
 import sqlite3
 from decimal import Decimal
 
@@ -39,28 +40,127 @@ def wire(series: pd.Series) -> list:
 # --- CSV: a blank must not promote the column -------------------------------
 
 
-def test_a_csv_integer_column_with_a_blank_stays_exact(tmp_path):
+def test_csv_preserves_text_and_applies_missing_values_by_column(tmp_path):
+    path = tmp_path / 'codes.csv'
+    path.write_text(
+        'code,country,amount,flag,reference,quantity\n'
+        '7,NA,12.5,TRUE,12,9007199254740993\n'
+        '"007",US,NA,NA,NA,NA\n'
+        ',"",,false,8,3\n'
+        '009,NULL,0.5,true,9,0\n'
+    )
+    markers = {name: ['NA'] for name in ('amount', 'flag', 'quantity')}
+    frame = read(path, csv_missing_values=markers)
+    assert frame['code'].dropna().tolist() == ['7', '007', '009']
+    assert frame['country'].dropna().tolist() == ['NA', 'US', 'NULL']
+    assert frame['reference'].tolist() == ['12', 'NA', '8', '9']
+    assert frame.iloc[2, :3].isna().all()
+    assert frame['amount'].dropna().tolist() == [12.5, 0.5]
+    assert frame['flag'].dropna().tolist() == [True, False, True]
+    assert frame['quantity'].dropna().tolist() == [BIG, 3, 0]
+    assert frame.iloc[1, [2, 3, 5]].isna().all()
+
+
+def test_csv_decides_type_from_the_whole_column_without_numeric_padding(
+    tmp_path,
+):
+    path = tmp_path / 'codes.csv.gz'
+    with gzip.open(path, 'wt') as stream:
+        stream.write('id,reference,amount\n')
+        # Cross the parallel decoding threshold before the first padded key.
+        stream.write('7,1234567890123456789,0.25\n' * 262_144)
+        stream.write('007,8,0.5\n')
+    frame = read(path, csv_text_columns=['reference'])
+    assert frame.iloc[0].tolist() == ['7', '1234567890123456789', 0.25]
+    assert frame.iloc[-1].tolist() == ['007', '8', 0.5]
+
+
+def test_csv_exact_markers_do_not_change_similar_values_or_valid_strings(
+    tmp_path,
+):
+    path = tmp_path / 'codes.csv'
+    path.write_text(
+        'token,marker,qty,empty\n'
+        '"n,a",NA,001,\n'
+        '"n,a ",na,1,\n'
+        'NULL,NaN,unknown,\n'
+        'None,N/A,2,\n'
+    )
+    frame = read(
+        path,
+        csv_missing_values={
+            'token': ['n,a'],
+            'marker': ['NA'],
+            'qty': ['001', 'unknown'],
+        },
+    )
+    assert frame['qty'].dropna().tolist() == [1, 2]
+    assert frame['token'].dropna().tolist() == ['n,a ', 'NULL', 'None']
+    assert frame['marker'].dropna().tolist() == ['na', 'NaN', 'N/A']
+    assert frame['empty'].isna().all()
+
+
+@pytest.mark.parametrize(
+    'rules',
+    [
+        {'csv_missing_values': {'other': ['NA']}},
+        {'csv_missing_values': {'amount': [None]}},
+        {'csv_text_columns': ['other']},
+        {'csv_text_columns': 'amount'},
+    ],
+)
+def test_csv_rejects_invalid_column_rules(tmp_path, rules):
+    path = tmp_path / 'data.csv'
+    path.write_text('amount\n3\n')
+    with pytest.raises(ConnectorError) as exc:
+        read(path, **rules)
+    assert exc.value.code == 'INVALID_CONNECTOR_ARGS'
+
+
+def test_csv_preserves_exact_values_at_numeric_boundaries(tmp_path):
+    path = tmp_path / 'numbers.csv'
+    path.write_text(
+        'id,id,,hex,overflow,mixed,rate,positive\n'
+        '18446744073709551615,0,NaN,0x10,1e400,9007199254740993,inf,+3\n'
+        ',1,1,2,1,0.5,-inf,-2\n'
+    )
+    frame = read(path)
+    assert int(frame['id'].iloc[0]) == 2**64 - 1
+    assert pd.isna(frame['id'].iloc[1])
+    assert frame['id.1'].tolist() == [0, 1]
+    assert frame['Unnamed: 2'].dropna().tolist() == ['NaN', '1']
+    assert frame['hex'].tolist() == ['0x10', '2']
+    assert frame['overflow'].tolist() == ['1e400', '1']
+    assert frame['mixed'].tolist() == [str(BIG), '0.5']
+    assert frame['rate'].tolist() == [float('inf'), -float('inf')]
+    assert frame['positive'].tolist() == [3, -2]
+
+
+def test_parquet_keeps_literal_codes_and_real_nulls(tmp_path):
+    path = tmp_path / 'codes.parquet'
+    pd.DataFrame({'code': ['007', 'NA', None]}).to_parquet(path)
+    values = read(path)['code']
+    assert values.dropna().tolist() == ['007', 'NA']
+    assert pd.isna(values.iloc[2])
+    with pytest.raises(ConnectorError) as exc:
+        read(path, csv_missing_values={'code': ['NA']})
+    assert exc.value.code == 'INVALID_CONNECTOR_ARGS'
+
+
+def test_csv_blanks_keep_integer_and_float_values_exact_on_the_wire(tmp_path):
     path = tmp_path / 'ids.csv'
-    path.write_text(f'id,v\n{BIG},1.0\n,2.0\n{BIG + 2},3.0\n')
+    path.write_text(f'id,amount\n{BIG},1.5\n,\n{BIG + 2},2.5\n')
     frame = read(str(path))
     assert wire(frame['id']) == [str(BIG), None, str(BIG + 2)]
+    assert pd.api.types.is_float_dtype(frame['amount'])
+    assert wire(frame['amount']) == [1.5, None, 2.5]
 
 
 def test_a_csv_without_a_blank_keeps_its_plain_dtypes(tmp_path):
     """Nothing ordinary should start looking unusual."""
     path = tmp_path / 'plain.csv'
-    path.write_text('a,b,c\n1,x,1.5\n2,y,2.5\n')
-    frame = read(str(path))
-    assert frame.dtypes.equals(pd.read_csv(path).dtypes)
-
-
-def test_a_csv_float_column_with_a_blank_is_still_a_float(tmp_path):
-    path = tmp_path / 'floats.csv'
-    # Two columns, so the gap is a blank field rather than a blank line.
-    path.write_text('f,g\n1.5,1\n,2\n2.5,3\n')
-    frame = read(str(path))
-    assert pd.api.types.is_float_dtype(frame['f'])
-    assert wire(frame['f']) == [1.5, None, 2.5]
+    path.write_text('id,code,amount,flag\n1,x,1.5,true\n2,y,2.5,FALSE\n')
+    pd.testing.assert_frame_equal(read(path), pd.read_csv(path))
 
 
 # --- rows: the DataFrame constructor promotes too ----------------------------
@@ -237,13 +337,6 @@ def test_a_numpy_integer_with_a_null_stays_exact():
 def test_an_empty_column_is_left_alone():
     frame = from_rows(id=[], v=[])
     assert len(frame) == 0
-
-
-def test_a_string_column_lands_where_a_plain_read_would_put_it(tmp_path):
-    """The null-aware backend must not change what an ordinary read gives."""
-    path = tmp_path / 'strings.csv'
-    path.write_text('a,b\n1,x\n2,y\n')
-    assert read(str(path))['b'].dtype == pd.read_csv(path)['b'].dtype
 
 
 def test_an_unreachable_store_error_carries_a_code():

@@ -488,6 +488,48 @@ def infer_frame_schema(
     return schema
 
 
+def check_scored_column(
+    schema: Any,
+    entity: str,
+    name: str,
+    series: pd.Series,
+    finding: dict[str, Any],
+    call: Callable[..., Any],
+    flags: Callable[..., Any],
+) -> None:
+    from sdm_client.schema import _as_key_tuple
+
+    table = schema[entity]
+    column = table.columns[name]
+    if (
+        finding['untyped']
+        or (column.untyped and not column.stype_declared)
+        or (
+            column.dtype != finding['dtype']
+            and not series.empty
+            and series.isna().all()
+        )
+    ):
+        return
+    if (
+        column.dtype in ('int32', 'int64')
+        and finding['dtype'] in ('float32', 'float64')
+        and name in _as_key_tuple(table.primary_key)
+    ):
+        direct_dtypes.check_integer_ids(name, series)
+    call(
+        'check_direct_preparation',
+        {
+            'kind': 'scored_column',
+            'table': entity,
+            'schema': spec.held_schema(schema),
+            'flags': flags(schema, entity),
+            'name': name,
+            'finding': finding,
+        },
+    )
+
+
 def prepare(
     context: pd.DataFrame,
     scoring: pd.DataFrame,
@@ -513,17 +555,15 @@ def prepare(
         column = table.columns.get(name)
         if column is None or column.untyped and not column.stype_declared:
             continue
-        finding = direct_dtypes.observe(scoring[name], call)
-        call(
-            'check_direct_preparation',
-            {
-                'kind': 'scored_column',
-                'table': entity,
-                'schema': spec.held_schema(schema),
-                'flags': flags(schema, entity),
-                'name': name,
-                'finding': finding,
-            },
+        series = scoring[name]
+        check_scored_column(
+            schema,
+            entity,
+            name,
+            series,
+            direct_dtypes.observe(series, call),
+            call,
+            flags,
         )
     direct_admission.missing_features(
         context, scoring, target, table.primary_key, call

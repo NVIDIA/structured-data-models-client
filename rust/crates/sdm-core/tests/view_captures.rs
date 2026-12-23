@@ -373,6 +373,7 @@ fn through_kit(
 /// In particular, each explicit override is a tagged `Given` value.
 fn source_spec() -> SourceSpec {
     SourceSpec {
+        input_policy: Default::default(),
         timestamp_formats: Default::default(),
         tables: Vec::new(),
         primary_keys: BTreeMap::new(),
@@ -1341,6 +1342,7 @@ fn logical_table_aliases_and_swapped_names_survive_describe_and_materialize() {
     let recorded = case(&document, "view.metric.from-source");
     for (buyers, transactions) in [("buyers", "transactions"), ("orders", "users")] {
         let spec = SourceSpec {
+            input_policy: Default::default(),
             timestamp_formats: Default::default(),
             tables: vec![
                 NamedTable {

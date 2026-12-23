@@ -312,21 +312,22 @@ pub(crate) fn coerced(
     };
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let parts = key_columns(&names);
-    let several = parts.len() > 1;
-    let is_part = |name: &str| several && parts.contains(&name);
+    let binding = |field: &Field| {
+        if field.name() == SEED_KEY {
+            Some(arrow_key_type(field.data_type()))
+        } else if parts.len() > 1 && parts.contains(&field.name().as_str()) {
+            Some(part_binding(field.data_type()))
+        } else {
+            None
+        }
+    };
     let mut fields = Vec::new();
     for field in schema.fields() {
         if field.name() == SEED_BATCH {
             continue;
         }
-        let bound = if is_part(field.name()) {
-            part_binding(field.data_type()).bound_type()
-        } else if field.name() == SEED_KEY {
-            match arrow_key_type(field.data_type()) {
-                KeyType::Integer => DataType::Int64,
-                KeyType::Double => DataType::Float64,
-                KeyType::Text => DataType::Utf8,
-            }
+        let bound = if let Some(key) = binding(field) {
+            key.bound_type()
         } else {
             match field.data_type() {
                 DataType::Timestamp(_, None) => DataType::Utf8,
@@ -344,14 +345,8 @@ pub(crate) fn coerced(
                 continue;
             }
             let column = batch.column(at);
-            let bound: ArrayRef = if is_part(field.name()) {
-                part_binding(field.data_type()).bound(column, integer_range_error)?
-            } else if field.name() == SEED_KEY {
-                match arrow_key_type(field.data_type()) {
-                    KeyType::Integer => arrow_cast(column, &DataType::Int64, integer_range_error)?,
-                    KeyType::Double => arrow_cast(column, &DataType::Float64, integer_range_error)?,
-                    KeyType::Text => arrow_cast(column, &DataType::Utf8, integer_range_error)?,
-                }
+            let bound: ArrayRef = if let Some(key) = binding(field) {
+                key.bound(column, integer_range_error)?
             } else {
                 let times = arrow_cast(
                     column,
@@ -373,12 +368,7 @@ pub(crate) fn coerced(
     Ok((out, rewritten))
 }
 
-/// How one part of a key of several columns is bound
-/// (`composite-keys.md`, point 5): each by its own exact type, never
-/// through the one key's [`KeyType`]. In the key set's JSON an integer is
-/// a number, a float a double and text a string; a decimal with a
-/// fraction, a date, a timestamp and a boolean are text the statement casts
-/// back to the part's type, so no value passes through a double.
+/// The JSON representation and SQL cast for a key or a part of a composite key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartBinding {
     Integer,
@@ -532,34 +522,28 @@ pub(crate) fn exact_clock_text(nanos: i64) -> String {
     format!("{text}.{}", digits.trim_end_matches('0'))
 }
 
-/// How a key is written in a key set's JSON, as the old client coerces
-/// one (`_coerce_id`) and casts it in SQL: an integer (or a decimal of
-/// scale 0), a double (a float, or a decimal with a fraction), or text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyType {
-    Integer,
-    Double,
-    Text,
-}
-
-/// The [`KeyType`] of a key of `column_type`.
-pub(crate) fn key_type(column_type: &ColumnType) -> KeyType {
+/// Single keys keep their original numeric binding. Date and timestamp keys
+/// use the same exact text as temporal parts of composite keys.
+pub(crate) fn key_type(column_type: &ColumnType) -> PartBinding {
     use ColumnType as T;
     match column_type {
         T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::Uint8 | T::Uint16 | T::Uint32 | T::Uint64 => {
-            KeyType::Integer
+            PartBinding::Integer
         }
-        T::Decimal128 { scale: 0, .. } | T::Decimal256 { scale: 0, .. } => KeyType::Integer,
-        T::Float32 | T::Float64 | T::Decimal128 { .. } | T::Decimal256 { .. } => KeyType::Double,
-        _ => KeyType::Text,
+        T::Decimal128 { scale: 0, .. } | T::Decimal256 { scale: 0, .. } => PartBinding::Integer,
+        T::Float32 | T::Float64 | T::Decimal128 { .. } | T::Decimal256 { .. } => {
+            PartBinding::Double
+        }
+        T::Date32 | T::Timestamp { .. } => part_binding_of(column_type),
+        _ => PartBinding::Text,
     }
 }
 
-/// The [`KeyType`] of a key of Arrow type `data_type`.
-fn arrow_key_type(data_type: &DataType) -> KeyType {
+/// The binding of a key of Arrow type `data_type`.
+fn arrow_key_type(data_type: &DataType) -> PartBinding {
     match ColumnType::from_arrow("key", data_type) {
         Ok(column_type) => key_type(&column_type),
-        Err(_) => KeyType::Text,
+        Err(_) => PartBinding::Text,
     }
 }
 

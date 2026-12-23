@@ -104,9 +104,22 @@ File readers require the caller-provided DuckDB JDBC driver; its S3 extensions d
 S3 reads accept native credential-chain profiles or explicit temporary credentials through `ReadOptions`.
 The tested refreshed AWS CLI login profile is not understood by DuckDB's native profile provider; export temporary credentials in the caller's environment or supply them explicitly.
 No subprocess or AWS CLI dependency is added to the library.
-CSV uses standard pandas missing-value tokens, keeps dates as strings, and preserves wide integers exactly instead of rounding them through floating point.
-`ReadOptions.csvTypes(Map.of("id", ReadOptions.CsvType.STRING))` overrides selected CSV types using a fixed enum; arbitrary SQL options are not accepted.
-Mixed fractional and integers above the exact float range remain strings, an intentional precision improvement over implicit float conversion.
+CSV keeps padded codes such as `007` and dates as text. Empty fields are missing.
+Other strings, including `NA`, remain literal unless a named column uses them as missing markers.
+For example, keep `NA` in `country` while allowing a missing amount.
+
+```java
+ReadOptions options = ReadOptions.builder()
+    .csvTypes(Map.of("customer_id", ReadOptions.CsvType.STRING))
+    .csvMissingValues(Map.of("amount", Set.of("NA", "NULL")))
+    .build();
+```
+
+Use the same text type for linked IDs even in files with no padding. If a
+previous export lost the zeros, reload the original data.
+CSV keeps wide integers exact. If a column mixes fractional values with integers
+that would lose precision in a double, it stays text.
+
 CSV names include `.csv` and `.txt`; Parquet includes `.parquet`, `.parq`, `.pq` and directories.
 CSV gzip/zstd compression is decoded by DuckDB; bzip2/xz and single-file ZIP/TAR archives use streaming decompression into private temporary data files.
 Temporary files are removed on success or failure; archive entry paths are never extracted.

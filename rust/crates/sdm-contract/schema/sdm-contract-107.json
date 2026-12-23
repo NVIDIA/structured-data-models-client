@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/106",
+  "$id": "sdm-contract/107",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -1750,6 +1750,19 @@
       "description": "Engine-owned inference provenance, retained without reconstructing history in hosts.",
       "type": "object",
       "properties": {
+        "input_roles": {
+          "description": "Persist role restrictions across edits, without the caller's purpose text.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/InputRole"
+            }
+          }
+        },
         "unknown_tables": {
           "description": "Older records have no evidence of whether missing choices were explicit.",
           "type": "array",
@@ -1829,6 +1842,14 @@
         "time_declared",
         "times",
         "links"
+      ]
+    },
+    "InputRole": {
+      "type": "string",
+      "enum": [
+        "excluded",
+        "key",
+        "feature"
       ]
     },
     "InferredTime": {
@@ -8594,6 +8615,13 @@
             "type": "string"
           },
           "default": []
+        },
+        "empty": {
+          "description": "Columns with no non-null value in any row.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -9223,6 +9251,33 @@
         {
           "type": "object",
           "properties": {
+            "tables": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "policy": {
+              "$ref": "#/$defs/InputPolicy"
+            },
+            "kind": {
+              "type": "string",
+              "const": "input_columns"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tables",
+            "policy"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "inferred": {
               "$ref": "#/$defs/Stype"
             },
@@ -9589,6 +9644,86 @@
             "count"
           ]
         }
+      ]
+    },
+    "InputPolicy": {
+      "type": "object",
+      "properties": {
+        "reviewed": {
+          "description": "Roles already approved for a held schema during refinement.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/InputRole"
+            }
+          },
+          "default": {}
+        },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/ColumnPermission"
+            }
+          },
+          "default": {}
+        },
+        "sensitivity": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/Sensitivity"
+            }
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "ColumnPermission": {
+      "description": "Column decisions are local to schema construction. Purpose text never enters a model request.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "secret",
+            "exclude"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "feature": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "feature"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Sensitivity": {
+      "type": "string",
+      "enum": [
+        "secret",
+        "personal"
       ]
     },
     "AdmissionObservation": {
@@ -11797,6 +11932,9 @@
       "description": "The tables a source is described by, and what the caller declared of\nthem.",
       "type": "object",
       "properties": {
+        "input_policy": {
+          "$ref": "#/$defs/InputPolicy"
+        },
         "timestamp_formats": {
           "type": "object",
           "additionalProperties": {
@@ -14308,7 +14446,15 @@
               "$ref": "#/$defs/AttachmentId"
             },
             "indices": {
-              "$ref": "#/$defs/AttachmentId"
+              "description": "Omitted when the PQL names the entities to score.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "context_indices": {
               "description": "Optional typed keys eligible to supply labelled context.",
@@ -14341,8 +14487,7 @@
           "required": [
             "op",
             "graph",
-            "input",
-            "indices"
+            "input"
           ]
         },
         {
@@ -16065,6 +16210,10 @@
           "description": "The provider reads the core's derived time columns\n([`Relation::derived_time`]), following all links and preserving\nmissing values. Left out, `false`: the core computes such a time\non the rows it reads.",
           "type": "boolean"
         },
+        "stable_inference": {
+          "description": "The built-in kit can order an inference sample by a seeded hash\nof the key independently of its prediction sampler.",
+          "type": "boolean"
+        },
         "sample_rows": {
           "description": "The provider sizes an entity sample by the table's rows, as the\nreference's warehouse samplers do (a sampled percentage of the\nrows): the core counts each sampled table's rows first and names\nthe count on the sample ([`DataRequest::SampleEntities`]'s `rows`;\ncontract v28). Left out, `false`.",
           "type": "boolean"
@@ -17628,6 +17777,8 @@
         "composite_key_name_taken",
         "reserved_name",
         "reserved_names",
+        "schema_observation",
+        "input_excluded",
         "schema_refinement",
         "relationship_target_repeated",
         "unlinked_rows_missing_one",
@@ -17666,6 +17817,8 @@
         "frame_key_missing_parts",
         "frame_no_valid_rows",
         "sampled_context_changed",
+        "unknown_filter_value",
+        "unknown_filter_value_with_matches",
         "not_in_table",
         "unresolved",
         "anchor_not_a_time",
@@ -17720,6 +17873,9 @@
         "context_before_data_untimed",
         "anchor_after_data",
         "label_window_after_data",
+        "prediction_in_past",
+        "prediction_in_future",
+        "explicit_prediction_in_future",
         "float32_overflow",
         "context_after_anchor",
         "context_leaks",
@@ -18291,6 +18447,10 @@
           "description": "A seeded sample of `n` entities of `table` by `key`: `columns` in\norder, from the rows meeting every filter. `key_dtype`, where given,\nis the data type of a key of one column the draw orders by: the type\nthe source declares it where its catalog fixes one, else the\nschema's; a dialect that hashes only some types (SQLite's, which\nhashes an integer key and the `rowid` otherwise) chooses by it once\nfor the column. Left out, the dialect decides by itself.",
           "type": "object",
           "properties": {
+            "inference": {
+              "description": "Request the kit's stable key order for schema inference only.",
+              "type": "boolean"
+            },
             "table": {
               "$ref": "#/$defs/Relation"
             },
@@ -19146,6 +19306,17 @@
           "description": "A materialized request, held by the host and handed back to `predict`.",
           "type": "object",
           "properties": {
+            "selected": {
+              "description": "Typed scoring keys in request order when PQL names the entities.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AttachmentId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "state": {
               "$ref": "#/$defs/RequestState"
             },
@@ -19873,6 +20044,17 @@
       "description": "How one part's context examples were drawn from the source.",
       "type": "object",
       "properties": {
+        "prediction_window": {
+          "description": "Scoring dates for this part, independent of the dates sampled for training.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PredictionWindow"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "draws": {
           "description": "The draws of the entity table: more than one where the first kept\ntoo few examples.",
           "type": "integer",
@@ -19921,6 +20103,41 @@
         "asked",
         "stopped",
         "filtered_at_source"
+      ]
+    },
+    "PredictionWindow": {
+      "description": "UTC nanoseconds. A bound can be absent outside the timestamp range.",
+      "type": "object",
+      "properties": {
+        "anchor_ns": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "start_exclusive_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "end_inclusive_ns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "inferred_from": {
+          "description": "The target time column that supplied the latest timestamp, or None for an explicit anchor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "anchor_ns"
       ]
     },
     "ContextStop": {

@@ -2853,7 +2853,7 @@
         "snowflake",
         "snowflake-semantic"
       ],
-      "pql": "PREDICT SUM(events.feature, 0, 30, days) FOR EACH users.id WHERE users.class IN ('3', '4') OR users.value > 48.5",
+      "pql": "PREDICT SUM(events.feature, 0, 30, days) FOR EACH users.id WHERE users.class IN ('3', '1') OR users.value > 48.5",
       "fixture": "fixtures/context.json",
       "options": {
         "indices": [
@@ -2894,7 +2894,7 @@
       "context": {
         "asked": 40,
         "kept": [
-          100
+          565
         ],
         "stopped": "full",
         "filtered_at_source": true,
@@ -2907,7 +2907,7 @@
       "variants": {
         "snowflake-semantic": {
           "fixture": "fixtures/context-snowflake-semantic.json",
-          "pql": "PREDICT SUM(events.FEATURE, 0, 30, days) FOR EACH users.ID WHERE users.CLASS IN ('3', '4') OR users.VALUE > 48.5",
+          "pql": "PREDICT SUM(events.FEATURE, 0, 30, days) FOR EACH users.ID WHERE users.CLASS IN ('3', '1') OR users.VALUE > 48.5",
           "preparation": {
             "users.CLASS": "string",
             "users.FLAG": "boolean-from-0-or-1",
@@ -2919,7 +2919,7 @@
           "context": {
             "asked": 40,
             "kept": [
-              100
+              565
             ],
             "stopped": "full",
             "filtered_at_source": false,
@@ -3885,7 +3885,9 @@
           "Table.primary_key",
           "Table.time_column",
           "Column.stype",
-          "Column.timestamp_format"
+          "Column.timestamp_format",
+          "Schema.from_data",
+          "Schema.from_source"
         ],
         "java": [
           "Schema.checkConsistent",
@@ -3895,7 +3897,14 @@
           "Schema.withStype",
           "Column.timestampFormat",
           "FromSourceOptions.Builder.timestampFormat",
-          "Schema.withTimestampFormat"
+          "Schema.withTimestampFormat",
+          "ColumnPermissions",
+          "ColumnPermissions.allowFeature",
+          "ColumnPermissions.allowKey",
+          "ColumnPermissions.exclude",
+          "ColumnPermissions.secret",
+          "FromSourceOptions.Builder.columnPermissions",
+          "Schema.fromData"
         ]
       },
       "tests": {
@@ -3921,7 +3930,9 @@
           "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_column_timestamp_format_can_be_set_and_cleared",
           "packages/structured-data-models-client/tests/test_timestamp_formats.py::test_clearing_epoch_format_restores_integer_calendar_default",
           "packages/structured-data-models-client/tests/test_relationship_pairs.py",
-          "packages/structured-data-models-client/tests/test_a_schema_is_what_it_is_now.py::test_a_table_given_none_as_its_key_has_no_key"
+          "packages/structured-data-models-client/tests/test_a_schema_is_what_it_is_now.py::test_a_table_given_none_as_its_key_has_no_key",
+          "packages/structured-data-models-client/tests/test_input_permissions.py::test_classified_values_and_explicit_purpose",
+          "packages/structured-data-models-client/tests/test_input_permissions.py::test_catalog_permissions_survive_inference_and_scan_fallback"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/SchemaTest.java#theShopIsDescribedAsTheReferenceDescribesIt",
@@ -3935,21 +3946,25 @@
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#explicitTaskOverridesPqlInferenceForBothScoringPaths",
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#frameKeyEditsCheckActualRowsAndPreserveOriginalSchema",
           "java/src/test/java/com/nvidia/sdm/TimestampFormatsTest.java",
-          "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java"
+          "java/src/test/java/com/nvidia/sdm/RelationshipPairsTest.java",
+          "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
           "rust/crates/sdm-core/src/edit.rs",
-          "rust/crates/sdm-engine/src/time/text.rs"
+          "rust/crates/sdm-engine/src/time/text.rs",
+          "rust/crates/sdm-schema/src/inputs.rs",
+          "rust/crates/sdm-core/src/describe.rs"
         ],
         "operations": [
           "edit_schema",
           "check_column",
           "assemble_frame_schema",
           "prepare_frame_graph",
-          "describe_source"
+          "describe_source",
+          "check_direct_preparation"
         ]
       },
       "scope": {
@@ -4335,14 +4350,20 @@
           "sdm_connectors.read",
           "sdm_connectors.read_table",
           "SnowflakeSource",
-          "SnowflakeSource.semantic_model"
+          "SnowflakeSource.semantic_model",
+          "sdm_client.replace_infinities",
+          "sdm_client.NumericConversion"
         ],
         "java": [
           "Readers.read",
           "Readers.readTable",
           "Readers.readQuery",
           "SnowflakeSource.of",
-          "SnowflakeSource.semanticModel"
+          "SnowflakeSource.semanticModel",
+          "Readers.replaceInfinitiesInPlace",
+          "ReadOptions.csvMissingValues",
+          "ReadOptions.Builder.csvMissingValues",
+          "NumericConversion"
         ]
       },
       "tests": {
@@ -4373,7 +4394,12 @@
           "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
           "packages/structured-data-models-client/tests/test_built_in_sources.py::test_both_databricks_connections_are_read_by_their_own_driver",
           "packages/structured-data-models-client/tests/test_built_in_sources.py::test_what_a_source_cannot_be_is_refused",
-          "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_answers_directly_what_a_run_receives"
+          "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_answers_directly_what_a_run_receives",
+          "packages/structured-data-models-client/tests/test_infinities.py::test_replace_infinities_preserves_index_dtype_and_source",
+          "packages/structured-data-models-connectors/tests/test_reader_exactness.py::test_csv_preserves_text_and_applies_missing_values_by_column",
+          "packages/structured-data-models-connectors/tests/test_reader_exactness.py::test_csv_decides_type_from_the_whole_column_without_numeric_padding",
+          "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_conversion_keeps_offsets_and_requires_each_loss_to_be_approved",
+          "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_preview_limits_display_only_and_nonfinite_text_cannot_escape"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/ReadersTest.java#parquetPreservesTimezoneNanosecondsAndNulls",
@@ -4387,16 +4413,26 @@
           "java/src/test/java/com/nvidia/sdm/SparkSourceTest.java#aCallersSessionReadsTypedRowsAndBoundNativeSqlIntact",
           "java/src/test/java/com/nvidia/sdm/SnowflakeTest.java#sourceUsesExistingCoreDialectNamespaceAndViewWithoutChangingConnection",
           "java/src/test/java/com/nvidia/sdm/ReadersTest.java#customS3EndpointIsScopedAndValidated",
-          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives"
+          "java/src/test/java/com/nvidia/sdm/BuiltInSourceAnswerTest.java#aBuiltInSourceAnswersDirectlyWhatARunReceives",
+          "java/src/test/java/com/nvidia/sdm/ReadersTest.java#onlyInfiniteCellsBecomeNullAndKeepTheirOffsetsAndSigns",
+          "java/src/test/java/com/nvidia/sdm/ReadersTest.java#csvKeepsPaddedKeysAndUsesExactMarkersOnlyInNamedColumns",
+          "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+          "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#previewLimitsDisplayOnlyAndRejectsNonDecimalOrInfiniteText"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "packages/structured-data-models-connectors/src/sdm_connectors"
+          "packages/structured-data-models-connectors/src/sdm_connectors",
+          "packages/structured-data-models-client/src/sdm_client/sanitization.py",
+          "java/src/main/java/com/nvidia/sdm/Readers.java",
+          "java/src/main/java/com/nvidia/sdm/ReadOptions.java",
+          "java/src/main/java/com/nvidia/sdm/internal/CsvTypes.java",
+          "packages/structured-data-models-client/src/sdm_client/numeric_conversion.py",
+          "java/src/main/java/com/nvidia/sdm/NumericConversion.java"
         ],
         "operations": [],
-        "host_only_reason": "Drivers and file I/O remain host-owned; admission is tested separately."
+        "host_only_reason": "Drivers, file I/O and explicit conversion of host columns belong to each host. Rust validates the selected numeric data before prediction."
       },
       "scope": {
         "scenarios": {
@@ -4486,11 +4522,19 @@
           "Source",
           "provider.Source",
           "provider.Capabilities",
-          "provider.DataRequest"
+          "provider.DataRequest",
+          "DatabricksSource.column_sensitivity",
+          "DuckDBSource.column_sensitivity",
+          "PostgresSource.column_sensitivity",
+          "SQLiteSource.column_sensitivity",
+          "SnowflakeSource.column_sensitivity",
+          "Source.column_sensitivity",
+          "provider.Source.column_sensitivity"
         ],
         "java": [
           "Source",
-          "provider.DataRequest.KeySet.openReader"
+          "provider.DataRequest.KeySet.openReader",
+          "Source.columnSensitivity"
         ]
       },
       "tests": {
@@ -4509,7 +4553,8 @@
           "java/src/test/java/com/nvidia/sdm/SourceStreamingTest.java",
           "java/src/test/java/com/nvidia/sdm/internal/ArrowPageTest.java",
           "java/src/test/java/com/nvidia/sdm/OptimizedSourceTest.java",
-          "java/src/test/java/com/nvidia/sdm/KeySetRereadTest.java"
+          "java/src/test/java/com/nvidia/sdm/KeySetRereadTest.java",
+          "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#removeBeforeSnapshotAndPreview"
         ],
         "python": [
           "packages/structured-data-models-client/tests/test_data_providers.py::test_each_request_is_read_as_the_shared_vectors_say",
@@ -4534,7 +4579,9 @@
           "packages/structured-data-models-client/tests/test_groups_across_tables.py::test_the_membership_rows_are_read_only_by_seeds_on_the_full_route",
           "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_building_the_table_of_combinations_gives_the_hand_counts",
           "packages/structured-data-models-client/tests/test_groups_of_several_columns.py::test_a_source_without_grouped_parts_is_never_sent_parts",
-          "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py"
+          "packages/structured-data-models-client/tests/test_a_custom_source_serves_keyed_lines.py",
+          "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+          "packages/structured-data-models-client/tests/test_input_permissions.py::test_source_labels_apply_to_physical_tables_even_under_aliases"
         ]
       },
       "gate": "local",
@@ -5457,13 +5504,17 @@
         "python": [
           "Request.context_report",
           "ContextReport",
-          "ContextDraw"
+          "ContextDraw",
+          "Request.prediction_windows",
+          "PredictionWindow"
         ],
         "java": [
           "Request.contextReport",
           "ContextReport",
           "ContextDraw",
-          "MaterializeOptions.Builder.contextTimeLimit"
+          "MaterializeOptions.Builder.contextTimeLimit",
+          "Request.predictionWindows",
+          "PredictionWindow"
         ]
       },
       "tests": {
@@ -5474,18 +5525,26 @@
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_smaller_context_asked_for_is_not_drawn_again_for_more",
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_drawing_stops_at_the_time_limit_with_the_examples_kept",
           "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_time_limit_that_is_not_seconds_is_refused",
-          "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_draw_slower_than_the_time_limit_is_the_last"
+          "packages/structured-data-models-client/tests/test_context_filters_in_the_source.py::test_a_draw_slower_than_the_time_limit_is_the_last",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_only_target_dates_set_the_prediction_window",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_one_warning_for_the_whole_inferred_forecast",
+          "packages/structured-data-models-client/tests/test_prediction_windows.py::test_explicit_backtest_retains_the_instant_and_existing_gap_warning"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/RelationalTest.java#multipleTablesSelectRelationalAndSurviveCallerClosure",
           "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
-          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#theContextTimeLimitReachesTheCoreAsSeconds"
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#theContextTimeLimitReachesTheCoreAsSeconds",
+          "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries"
         ]
       },
       "gate": "local",
       "ownership": {
         "paths": [
-          "rust/crates/sdm-core/src/materialize.rs"
+          "rust/crates/sdm-core/src/materialize.rs",
+          "packages/structured-data-models-client/src/sdm_client/context_report.py",
+          "packages/structured-data-models-client/src/sdm_client/request.py",
+          "java/src/main/java/com/nvidia/sdm/PredictionWindow.java",
+          "java/src/main/java/com/nvidia/sdm/Request.java"
         ],
         "operations": [
           "materialize"
@@ -6470,7 +6529,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "0537c2f86eda91ed6fa18e15c250852046793ce1e4a393ed448b9f41d2717a9b",
+  "public_api_snapshot_sha256": "888a8d7bb289ddce3f64c048699e8f1306b54de687dc17ebffe16ce81d61c05e",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -7690,6 +7749,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_a_schema_is_what_it_is_now.py::test_a_table_given_none_as_its_key_has_no_key",
             "behavior": "A table given None in primary_keys has no key, though a key would be inferred for it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_input_permissions.py::test_classified_values_and_explicit_purpose",
+            "behavior": "A classified secret excludes its table before inference. A personal feature needs a purpose and the purpose stays out of the request."
           }
         ]
       },
@@ -7716,6 +7779,10 @@
           {
             "test": "packages/structured-data-models-client/tests/test_a_schema_is_what_it_is_now.py::test_a_table_given_none_as_its_key_has_no_key",
             "behavior": "A table given None in primary_keys has no key, though a key would be inferred for it."
+          },
+          {
+            "test": "packages/structured-data-models-client/tests/test_input_permissions.py::test_catalog_permissions_survive_inference_and_scan_fallback",
+            "behavior": "The source receives no requests for excluded values during preview, link inference or fallback scans."
           }
         ]
       },
@@ -9827,7 +9894,17 @@
         "capability": "sql-helpers"
       },
       "sdm_connectors.read": {
-        "capability": "readers"
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-connectors/tests/test_reader_exactness.py::test_csv_preserves_text_and_applies_missing_values_by_column",
+            "behavior": "CSV preserves padded IDs and literal text. Declared markers affect only the selected columns before numeric and boolean inference."
+          },
+          {
+            "test": "packages/structured-data-models-connectors/tests/test_reader_exactness.py::test_csv_decides_type_from_the_whole_column_without_numeric_padding",
+            "behavior": "A late padded code and explicit text columns keep their original spelling throughout a compressed file."
+          }
+        ]
       },
       "sdm_connectors.read_table": {
         "capability": "readers"
@@ -10516,6 +10593,141 @@
           {
             "test": "packages/structured-data-models-client/tests/test_query_validation.py::test_forecast_group_uses_original_columns_in_the_filter",
             "behavior": "Each grouped forecast retains its three steps."
+          }
+        ]
+      },
+      "sdm_client.PredictionWindow": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_prediction_windows.py::test_only_target_dates_set_the_prediction_window",
+            "behavior": "Use the latest target timestamp and its public column even when a filter table has newer rows."
+          }
+        ]
+      },
+      "sdm_client.Request.prediction_windows": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_prediction_windows.py::test_one_warning_for_the_whole_inferred_forecast",
+            "behavior": "Return ordered intervals for the full forecast and only the corresponding interval on each step."
+          }
+        ]
+      },
+      "sdm_client.replace_infinities": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_infinities.py::test_replace_infinities_preserves_index_dtype_and_source",
+            "behavior": "The cleaned column preserves the original dtype, row order and missing values. Each conversion retains its original index and sign."
+          }
+        ]
+      },
+      "sdm_client.DatabricksSource.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+            "behavior": "Built-in sources return no sensitivity labels by default."
+          }
+        ]
+      },
+      "sdm_client.DuckDBSource.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+            "behavior": "Built-in sources return no sensitivity labels by default."
+          }
+        ]
+      },
+      "sdm_client.PostgresSource.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+            "behavior": "Built-in sources return no sensitivity labels by default."
+          }
+        ]
+      },
+      "sdm_client.SQLiteSource.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+            "behavior": "Built-in sources return no sensitivity labels by default."
+          }
+        ]
+      },
+      "sdm_client.SnowflakeSource.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_built_in_sources.py::test_a_built_in_source_is_a_source_over_its_connection",
+            "behavior": "Built-in sources return no sensitivity labels by default."
+          }
+        ]
+      },
+      "sdm_client.Source.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_input_permissions.py::test_source_labels_apply_to_physical_tables_even_under_aliases",
+            "behavior": "Labels on physical tables still protect columns when the caller renames a table."
+          }
+        ]
+      },
+      "sdm_client.provider.Source.column_sensitivity": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_input_permissions.py::test_source_labels_apply_to_physical_tables_even_under_aliases",
+            "behavior": "Labels on physical tables still protect columns when the caller renames a table."
+          }
+        ]
+      },
+      "sdm_client.NumericConversion": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_conversion_keeps_offsets_and_requires_each_loss_to_be_approved",
+            "behavior": "Inspect a text column without modifying its original entries."
+          }
+        ]
+      },
+      "sdm_client.NumericConversion.rejected": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_conversion_keeps_offsets_and_requires_each_loss_to_be_approved",
+            "behavior": "Preserve the original invalid text at its zero-based position."
+          }
+        ]
+      },
+      "sdm_client.NumericConversion.rounded": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_conversion_keeps_offsets_and_requires_each_loss_to_be_approved",
+            "behavior": "Identify the exact values that would lose precision in float64."
+          }
+        ]
+      },
+      "sdm_client.NumericConversion.preview": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_preview_limits_display_only_and_nonfinite_text_cannot_escape",
+            "behavior": "Show both totals and limit the displayed examples while retaining every failure."
+          }
+        ]
+      },
+      "sdm_client.NumericConversion.accept": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "packages/structured-data-models-client/tests/test_numeric_conversion.py::test_conversion_keeps_offsets_and_requires_each_loss_to_be_approved",
+            "behavior": "Refuse each unapproved loss and produce an independent numeric column after approval."
           }
         ]
       }
@@ -12347,7 +12559,13 @@
         "capability": "readers"
       },
       "com.nvidia.sdm.Readers#public static org.apache.arrow.vector.table.Table read(java.net.URI, com.nvidia.sdm.ReadOptions, org.apache.arrow.memory.BufferAllocator) throws java.lang.Exception;": {
-        "capability": "readers"
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReadersTest.java#csvKeepsPaddedKeysAndUsesExactMarkersOnlyInNamedColumns",
+            "behavior": "CSV keeps padded text and literal country codes while a declared marker leaves the amount numeric."
+          }
+        ]
       },
       "com.nvidia.sdm.Readers#public static org.apache.arrow.vector.table.Table read(java.nio.file.Path, org.apache.arrow.memory.BufferAllocator) throws java.lang.Exception;": {
         "capability": "readers"
@@ -14100,6 +14318,258 @@
             "behavior": "The COUNT window starts at 0 and ends at 30 in days."
           }
         ]
+      },
+      "com.nvidia.sdm.PredictionWindow": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public com.nvidia.sdm.PredictionWindow(java.time.Instant, java.time.Instant, java.time.Instant, java.util.Optional<java.lang.String>);": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final boolean equals(java.lang.Object);": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
+            "behavior": "Restored requests retain their original prediction intervals, scoped to each part, with no interval for static targets."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final int hashCode();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public final java.lang.String toString();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant anchorTime();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant endInclusive();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.time.Instant startExclusive();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.PredictionWindow#public java.util.Optional<java.lang.String> inferredFrom();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/RelationalTest.java#forecastDatesUseTheLatestSaleAndSurviveCalendarBoundaries",
+            "behavior": "A monthly forecast retains its source, prediction date and exact calendar boundaries across steps."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Request#public java.util.List<com.nvidia.sdm.PredictionWindow> predictionWindows();": {
+        "capability": "context-reports",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/PersistenceTest.java#gatheredRelationalRestoresExactPayloadsPartsAndPredictsWithoutSampling",
+            "behavior": "Restored requests retain their original prediction intervals, scoped to each part, with no interval for static targets."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Readers#public static java.util.Map<java.lang.Integer, java.lang.Double> replaceInfinitiesInPlace(org.apache.arrow.vector.FieldVector);": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReadersTest.java#onlyInfiniteCellsBecomeNullAndKeepTheirOffsetsAndSigns",
+            "behavior": "The explicit conversion records both signs and the changed row offsets, leaving finite values, nulls and NaNs alone."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "One set of column decisions applies to both Arrow tables and database reads."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions#public com.nvidia.sdm.ColumnPermissions allowFeature(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "The approved email column is available to the schema, without persisting its purpose."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions#public com.nvidia.sdm.ColumnPermissions allowKey(java.lang.String, java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "A matching-only grant cannot become a feature when the primary key changes, including after a snapshot round trip."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions#public com.nvidia.sdm.ColumnPermissions exclude(java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "The explicitly excluded country column is absent after source and frame inference."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions#public com.nvidia.sdm.ColumnPermissions secret(java.lang.String, java.lang.String);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "Marking a column as secret removes its entire table from the schema."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ColumnPermissions#public com.nvidia.sdm.ColumnPermissions();": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "One set of column decisions applies to both Arrow tables and database reads."
+          }
+        ]
+      },
+      "com.nvidia.sdm.FromSourceOptions$Builder#public com.nvidia.sdm.FromSourceOptions$Builder columnPermissions(com.nvidia.sdm.ColumnPermissions);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "The builder applies the permissions when reading a database."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Schema#public static com.nvidia.sdm.Schema fromData(java.util.Map<java.lang.String, org.apache.arrow.vector.table.Table>, com.nvidia.sdm.ColumnPermissions);": {
+        "capability": "schema-edits",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#permissionsRestrictRolesAndSourceReads",
+            "behavior": "The Arrow snapshot contains approved fields and preserves matching-only restrictions."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Source#public default java.util.Map<java.lang.String, java.util.Map<java.lang.String, java.lang.String>> columnSensitivity();": {
+        "capability": "data-providers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/InputPermissionsTest.java#removeBeforeSnapshotAndPreview",
+            "behavior": "The Source labels a column as personal and no preview asks for that column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ReadOptions#public java.util.Map<java.lang.String, java.util.Set<java.lang.String>> csvMissingValues();": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReadersTest.java#csvKeepsPaddedKeysAndUsesExactMarkersOnlyInNamedColumns",
+            "behavior": "Reading options returns the exact marker set for the named column."
+          }
+        ]
+      },
+      "com.nvidia.sdm.ReadOptions$Builder#public com.nvidia.sdm.ReadOptions$Builder csvMissingValues(java.util.Map<java.lang.String, java.util.Set<java.lang.String>>);": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/ReadersTest.java#csvKeepsPaddedKeysAndUsesExactMarkersOnlyInNamedColumns",
+            "behavior": "The builder copies each set of missing markers before the caller can change it."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+            "behavior": "Inspect a text column without modifying its original entries."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion#public com.nvidia.sdm.NumericConversion(org.apache.arrow.vector.FieldVector);": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+            "behavior": "Inspect a text column without modifying its original entries."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion#public java.lang.String preview();": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#previewLimitsDisplayOnlyAndRejectsNonDecimalOrInfiniteText",
+            "behavior": "Show both totals and limit the displayed examples while retaining every failure."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion#public java.util.Map<java.lang.Integer, java.lang.String> rejected();": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+            "behavior": "Preserve the original invalid text at its zero-based position."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion#public java.util.Map<java.lang.Integer, java.lang.String> rounded();": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+            "behavior": "Identify the exact values that would lose precision in float64."
+          }
+        ]
+      },
+      "com.nvidia.sdm.NumericConversion#public org.apache.arrow.vector.Float8Vector accept(org.apache.arrow.memory.BufferAllocator, boolean, boolean);": {
+        "capability": "readers",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/NumericConversionTest.java#approvalUsesTheReviewedValuesAndKeepsTheOriginals",
+            "behavior": "Refuse each unapproved loss and produce an independent numeric column after approval."
+          }
+        ]
       }
     }
   },
@@ -15121,7 +15591,7 @@
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
       "record": "api_contracts/data-providers",
-      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations."
+      "reason": "Exercise bounded batch consumption through the public custom Source interface, including whole-table schema facts beyond the preview and existing source limits. Page custom Source streams across Python and Java boundaries with run-owned cursor cleanup. Preserve bounded reductions through parsed and linked clocks, and retain only demanded parent values. Preserves the Java KeySet.reader cursor used by existing Source loops and adds KeySet.openReader for explicitly independent replay. The KeySetRereadTest journeys check repeated-accessor loop termination, rereading, interleaved readers and closed-owner refusal. The existing Java per-symbol collector excludes the public provider package; this capability records the behavior without claiming direct inventory coverage for its previously omitted declarations. A Source can supply column sensitivity metadata before schema discovery and can opt into stable samples. Existing Sources can use bounded fallback reads."
     },
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
@@ -15156,7 +15626,7 @@
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
       "record": "api_contracts/schema-edits",
-      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading."
+      "reason": "The frame time-edit test is renamed for its new behavior: a table's key may also be its time column and stays the key, as the owner's rule to refuse only when no answer exists asks; the other schema-edit tests and the API are unchanged. Column-level timestamp formats and epoch units share Rust parsing in frame, database and custom Source schema journeys. Clearing a format restores default time reading. Exclude secret tables and unapproved personal data before inference. Explicit permissions distinguish matching keys from model features. Retain existing time and unique column declarations on included tables."
     },
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
@@ -15176,7 +15646,7 @@
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
       "record": "api_inventory",
-      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions."
+      "reason": "KeySet's reader and schema are now public attributes of the Python type, as they are of the Java record, so a source reads a key set as often as it needs; each is mapped to the shared request vectors that read it. Maps the changed Python materialize signature and both new Java contextIndices builder overloads to their exact context-selection behavior assertions. Map the Python and Java permission, conversion, CSV and prediction window APIs to their behavior tests. Keep the validation, accuracy, unique column and multiple time column APIs."
     },
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
@@ -15186,7 +15656,7 @@
     {
       "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
       "record": "public_api_snapshot_sha256",
-      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs."
+      "reason": "The snapshot records the move from 2.0.0 to 2.1.0rc1, KeySet's public reader and schema attributes, and PredictiveQuery.materialize(context_indices=) for selecting eligible context independently of scored IDs. Record the optional column permissions, CSV markers, conversion helpers and prediction window accessors while preserving the resolved PQL and schema APIs."
     },
     {
       "base_commit": "111d99c278984f3dafcbde8c152e5cd96d499de2",
@@ -15267,6 +15737,81 @@
       "base_commit": "1c2032ff1f9ffb9507253172667fdf075d93efac",
       "record": "public_api_snapshot_sha256",
       "reason": "Expose the resolved query and its clauses through the new validation result without changing a released signature."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/accuracy-report",
+      "reason": "Python accuracy_report and Java accuracyReport score held-back examples without exposing their answers. Confirmed coverage constrains both training and scoring. An incomplete explicit scoring period fails, the default selects the latest complete period and unknown coverage produces a warning."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/context-reports",
+      "reason": "Report the chosen anchor, source and UTC bounds for each forecast step or candidate. Static requests and older snapshots have no prediction windows."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/errors",
+      "reason": "Expose an optional reason on Python and Java errors so callers can distinguish unknown values, excessive combinations, insufficient history and unsupported features without parsing the message. The existing error code and details remain available."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/query-validation",
+      "reason": "Python validate() and Java validate(schema) check the query without fetching rows or calling the model. They return the resolved entity, paths, filters, window dates, assumptions and forecast or ranking limits. Data-dependent checks still run at materialization."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/readers",
+      "reason": "Keep padded IDs and literal NA in CSV files. Callers can declare missing strings per column. Numeric conversion reports rejected and rounded values for explicit approval and infinity replacement reports each changed value."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "scenarios/context.where-in-or",
+      "reason": "Exercise IN and OR with two classes present in the fixture. Class 4 is absent and now causes an unknown value error. The two existing classes and the value condition select 113 users across five anchors each."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "type_contracts/arrow-admission-and-inference",
+      "reason": "Keep an Arrow Null column with no declaration as untyped. Its string placeholder preserves missing values. A prediction target still needs a known type."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/context-reports",
+      "reason": "Report the chosen anchor, source and UTC bounds for each forecast step or candidate. Static requests and older snapshots have no prediction windows."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/data-providers",
+      "reason": "A Source can supply column sensitivity metadata before schema discovery and can opt into stable samples. Existing Sources can use bounded fallback reads."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/readers",
+      "reason": "Keep padded IDs and literal NA in CSV files. Callers can declare missing strings per column. Numeric conversion reports rejected and rounded values for explicit approval and infinity replacement reports each changed value."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_contracts/schema-edits",
+      "reason": "Exclude secret tables and unapproved personal data before inference. Explicit permissions distinguish matching keys from model features. Retain existing time and unique column declarations on included tables."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "api_inventory",
+      "reason": "Map the Python and Java permission, conversion, CSV and prediction window APIs to their behavior tests. Keep the validation, accuracy, unique column and multiple time column APIs."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "public_api_snapshot_sha256",
+      "reason": "Record the optional column permissions, CSV markers, conversion helpers and prediction window accessors while preserving the resolved PQL and schema APIs."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "scenarios/context.where-in-or",
+      "reason": "Exercise IN and OR with two classes present in the fixture. Class 4 is absent and now causes an unknown value error. The two existing classes and the value condition select 113 users across five anchors each."
+    },
+    {
+      "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
+      "record": "type_contracts/arrow-admission-and-inference",
+      "reason": "Keep an Arrow Null column with no declaration as untyped. Its string placeholder preserves missing values. A prediction target still needs a known type."
     }
   ],
   "capabilities": [
@@ -17191,7 +17736,7 @@
         ]
       },
       "evidence_level": "local-boundary",
-      "vectors_sha256": "98cd6e5638af8bad60583b0bdc537bd8d47ca363608350d96c5555b2b2e3b515"
+      "vectors_sha256": "bd1b360757db9870592b7e5a4c57c7877821015eb3741e86de00ed81c3128624"
     },
     {
       "id": "semantic-types",

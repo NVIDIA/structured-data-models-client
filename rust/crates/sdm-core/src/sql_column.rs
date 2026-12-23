@@ -48,6 +48,7 @@ async fn run(
             "the calculated column name is reserved by the engine",
         ));
     }
+    sdm_schema::inputs::check_calculation(&held, &call.table, &call.name)?;
     let original = held.clone();
     let mut description = crate::describe::initialize(&asker, Some(&held), &facts)
         .await?

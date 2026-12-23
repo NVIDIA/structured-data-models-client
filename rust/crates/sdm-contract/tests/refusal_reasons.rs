@@ -32,7 +32,7 @@ fn each_reason_is_written_as_decided() {
     }
 }
 
-/// Exactly these twelve sentences carry a reason: IDs and values not in
+/// Only these sentences carry a reason: IDs and values not in
 /// the data, the anchors the data has no history for, the link prediction
 /// no released model serves, and a request for more groups than
 /// `max_groups`.
@@ -62,6 +62,8 @@ fn the_sentences_that_carry_a_reason_are_the_decided_ones() {
             ("temporal_link_unserved", UnsupportedTheme),
             ("too_many_groups", TooManyCombinations),
             ("too_many_groups_one", TooManyCombinations),
+            ("unknown_filter_value", UnknownValue),
+            ("unknown_filter_value_with_matches", UnknownValue),
             ("values_absent", UnknownValue),
             ("values_absent_near", UnknownValue),
         ])

@@ -13,14 +13,7 @@ use sdm_sql::plan::{Dialect, SqlChoice, SqlPlan};
 
 /// Each request, as the contract writes it, and its statement.
 const PINS: &[(&str, &str)] = &[
-    (
-        r#"{"columns": [{"column": "happened", "table": {"source": ["orders"]}}], "request": "time_bounds"}"#,
-        r#"SELECT
-  0 as table_index,
-  MIN(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as min_date,
-  MAX(CASE WHEN typeof("happened") = 'TIMESTAMP WITH TIME ZONE' THEN CAST("happened" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST("happened" AS TIMESTAMP) END) as max_date
-FROM "orders""#,
-    ),
+    // The bounds statement is pinned once in duckdb_catalog.rs.
     (
         r#"{"columns": ["order_id", "user_id", "price", "happened"], "limit": 1000, "request": "preview", "table": {"source": ["orders"]}}"#,
         r#"SELECT "order_id", "user_id", "price", "happened" FROM "orders" LIMIT 1000"#,

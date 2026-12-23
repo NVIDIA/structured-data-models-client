@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from sdm_client.context_report import ContextReport
+from sdm_client.context_report import ContextReport, PredictionWindow
 from sdm_client.core.warnings import SDMWarning, caller_stacklevel
 from sdm_client.decompose import Decomposition
 from sdm_client.errors import StructuredDataError, UnsupportedRequestError
@@ -343,6 +343,16 @@ class Request:
     _result_query: Mapping[str, Any] | None = None
     _sanitization_report: SanitizationReport
     _context_report: ContextReport
+    _prediction_windows: tuple[PredictionWindow, ...] = ()
+
+    @property
+    def prediction_windows(self) -> tuple[PredictionWindow, ...]:
+        """UTC prediction dates and intervals in request order.
+
+        One per forecast step or ranking candidate. Empty for requests
+        without a resolved PQL window or saved before dates were recorded.
+        """
+        return self._prediction_windows
 
     @property
     def context_report(self) -> ContextReport:

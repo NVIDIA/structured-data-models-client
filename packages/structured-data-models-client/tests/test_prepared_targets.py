@@ -85,3 +85,9 @@ def test_duration_conversion_refuses_unknown_units_by_column_name(prepare):
     for values in [['2 months'], [7200], ['two hours']]:
         with pytest.raises(ValueError, match='Duration'):
             prepare['duration_seconds'](pd.Series(values, name='Duration'))
+
+
+def test_opposite_durations_cancel_exactly(prepare):
+    values = pd.Series(pd.to_timedelta([177_463, -177_463], unit='ns'))
+    seconds = prepare['duration_seconds'](values)
+    assert seconds.tolist() == [0.000177463, -0.000177463]

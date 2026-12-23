@@ -40,6 +40,7 @@ from sdm_client import (
     SnowflakeSource,
     StructuredDataError,
 )
+from sdm_client.provider import CountRows, Relation
 
 
 @pytest.fixture(autouse=True)
@@ -978,33 +979,39 @@ def test_each_materialize_reads_the_session_again() -> None:
 
 
 def test_row_counts_name_the_exact_object() -> None:
-    warehouse = _Warehouse('base.binary')
-    schema = _described(warehouse, **_NAMED)
-    mark = len(warehouse.calls)
-    _materialize_reads(schema)
-    asked = warehouse.calls[mark:]
-    for name in ('users', 'orders'):
-        assert (
+    warehouse = _Warehouse('snowflake.rowcount.view-as-table')
+    source = SnowflakeSource(warehouse, **_NAMED)
+    for name, expected in [('users', 8), ('orders', 80), ('users_v', 8)]:
+        relation = Relation((DB, SCHEMA, name))
+        answer = source.answer(CountRows(relation, ()), None)
+        assert pa.table(answer).column(0).to_pylist() == [expected]
+        assert warehouse.calls[-1] == (
             f'SELECT COUNT(*) AS "rows" FROM "{DB}"."{SCHEMA}"."{name}"',
             [],
-        ) in asked
-    assert not any(text.startswith('SHOW TABLES LIKE') for text, _ in asked)
+        )
+    assert not any(
+        text.startswith('SHOW TABLES LIKE') for text in warehouse.asked()
+    )
 
 
-def test_a_view_materializes_when_counted_exactly() -> None:
+def test_a_view_materializes_without_counting_every_table() -> None:
     warehouse = _Warehouse('snowflake.rowcount.view-as-table')
     schema = _described(
         warehouse,
         **_NAMED,
         tables={'users': 'users_v', 'orders': 'orders'},
     )
+    mark = len(warehouse.calls)
     request = _materialize(
         schema, 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
     )
     assert request is not None
-    assert any(
-        'COUNT(*)' in text and '"users_v"' in text
-        for text, _ in warehouse.calls
+    reads = warehouse.asked(mark)
+    assert any('"users_v"' in text for text in reads)
+    # Link diagnostics count matching rows. Sampling needs no full table count.
+    assert not any(
+        text.startswith('SELECT COUNT(*) AS "rows"') and ' WHERE ' not in text
+        for text in reads
     )
 
 

@@ -55,8 +55,23 @@ public final class Request {
   /** How the context examples were drawn from the source. */
   public ContextReport contextReport() { return contextReport; }
 
-  Request withContextReport(ContextReport report) {
-    this.contextReport = report;
+  private List<PredictionWindow> predictionWindows = List.of();
+
+  /** UTC intervals in forecast step or candidate order. Empty without a resolved PQL window. */
+  public List<PredictionWindow> predictionWindows() { return predictionWindows; }
+
+  Request withReports(Object context) {
+    contextReport = ContextReport.reported(context);
+    if (context instanceof List<?> parts) {
+      predictionWindows = parts.stream()
+          .map(part -> ((Map<?, ?>) part).get("prediction_window"))
+          .filter(java.util.Objects::nonNull)
+          .map(PredictionWindow::read)
+          .toList();
+      if (!predictionWindows.isEmpty() && predictionWindows.size() != parts.size()) {
+        throw new IllegalArgumentException("incomplete prediction windows");
+      }
+    }
     return this;
   }
 
@@ -74,10 +89,16 @@ public final class Request {
   /** Direct Tabular request with optional explicit schema and entity-table name. */
   public Request(org.apache.arrow.vector.table.Table context,
       org.apache.arrow.vector.table.Table predict, String target, String task, RequestOptions options) {
-    this(ArrowTabular.snapshot(context), ArrowTabular.snapshot(predict),
+    this(checkedContext(context, predict, options), ArrowTabular.snapshot(predict),
         directOptions(target, task, options), "");
     this.inference = options.inference();
     this.taskOptions = options.taskOptions();
+  }
+
+  private static byte[] checkedContext(org.apache.arrow.vector.table.Table context,
+      org.apache.arrow.vector.table.Table predict, RequestOptions options) {
+    Schema.checkDirect(context, predict, options);
+    return ArrowTabular.snapshot(context);
   }
 
   private Map<String, Object> inference = Map.of();
@@ -166,6 +187,9 @@ public final class Request {
     Map<String, Object> saved = new java.util.LinkedHashMap<>();
     saved.put("sanitization_report", sanitizationReport.saved());
     saved.put("context_report", contextReport.saved());
+    if (!predictionWindows.isEmpty()) {
+      saved.put("prediction_windows", predictionWindows.stream().map(PredictionWindow::saved).toList());
+    }
     saved.put("schema", schema.saved(writer));
     if(facts instanceof Results.ExampleFacts e) saved.put("example_facts", Map.of("entity_table",e.entityTable(),"kind",e.problemType(),"windowed",e.windowed(),"num_forecasts",e.numForecasts()));
     // Validated again on restore, the query would lose its anchor.
@@ -263,6 +287,18 @@ public final class Request {
     }
     if (saved.containsKey("context_report")) {
       request.contextReport = ContextReport.restored(saved.get("context_report"));
+    }
+    if (saved.containsKey("prediction_windows")) {
+      try {
+        request.predictionWindows = Snapshots.list(saved.get("prediction_windows")).stream()
+            .map(PredictionWindow::read).toList();
+      } catch (IllegalArgumentException e) {
+        throw Snapshots.invalid("invalid prediction windows", e);
+      }
+      int expected = request.asked().isPresent() ? request.payloads.size() : 1;
+      if (!request.targetMovesWithTime() || request.predictionWindows.size() != expected) {
+        throw Snapshots.invalid("prediction windows disagree with request", null);
+      }
     }
     request.inference = inference;
     request.taskOptions = taskOptions;
@@ -431,10 +467,13 @@ public final class Request {
         Results.Validated validated = (Results.Validated) Results.expect(finished.result(), "validate_query");
         if (!validated.accepted() || validated.query() == null)
           throw new StructuredDataException("core produced an invalid request part", "INTERNAL_ERROR", Map.of(), null);
-        // A part says nothing of its query, as in Python: materialize described only the whole.
-        result.add(new Request(schema, part, text, validated.query().unsaid(), inferenceAsked)
-            .withSanitizationReport(sanitizationReport)
-            .withContextReport(contextReport));
+        Request child = new Request(schema, part, text, validated.query().unsaid(), inferenceAsked)
+            .withSanitizationReport(sanitizationReport);
+        child.contextReport = contextReport;
+        if (!predictionWindows.isEmpty()) {
+          child.predictionWindows = List.of(predictionWindows.get(result.size()));
+        }
+        result.add(child);
       }
     }
     return Optional.of(List.copyOf(result));

@@ -48,6 +48,15 @@ class Refusal:
 
 REGISTER: list[Refusal] = [
     Refusal(
+        reason='unknown-value',
+        sentence='unknown_filter_value',
+        other_sentences=('unknown_filter_value_with_matches',),
+        why='An exact text filter names a value absent from its column.',
+        remedy='Use the spelling, case and spacing stored in the column.',
+        says=('Unknown value',),
+        approved='2026-12-15',
+    ),
+    Refusal(
         reason='past',
         sentence='unresolved',
         why='A target window that ends at the prediction time reads rows '

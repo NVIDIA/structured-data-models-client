@@ -1086,7 +1086,7 @@ def test_a_listed_table_is_held_to_the_schema_s_rule_on_names(
 
 
 # DuckDB 2 adds MAP-valued tags to duckdb_columns and untyped NULL
-# fields to pg_class. These remain outside the supported source type contract.
+# fields to pg_class. The latter are held as untyped columns.
 _CATALOG_COLUMN_RULE = (
     'column_type' if int(duckdb.__version__.split('.')[0]) >= 2 else None
 )
@@ -1103,13 +1103,13 @@ SYSTEM_VIEWS = [
     (
         'one table',
         'pg_class',
-        _CATALOG_COLUMN_RULE,
+        None,
         None,
     ),
     (
         'shop',
         'pg_class',
-        _CATALOG_COLUMN_RULE,
+        None,
         None,
     ),
     (
@@ -1160,7 +1160,10 @@ def test_a_system_view_named_as_a_table_is_pinned_on_both_routes(
         else:
             assert types['relacl'] == '"NULL"'
     if core_rule is None:
-        assert list(_named_view(base, view).tables) == ['x']
+        schema = _named_view(base, view)
+        assert list(schema.tables) == ['x']
+        if _CATALOG_COLUMN_RULE and view == 'pg_class':
+            assert schema['x']['relacl'].untyped
     else:
         with pytest.raises(StructuredDataError) as refused:
             _named_view(base, view)

@@ -158,7 +158,7 @@ public final class HostProviders {
       }
       if (wire instanceof Map<?, ?> map) {
         if (map.containsKey("group") || map.containsKey("mask") || map.containsKey("membership")
-            || map.containsKey("derived_time")) {
+            || map.containsKey("derived_time") || Boolean.TRUE.equals(map.get("inference"))) {
           return true;
         }
         return map.values().stream().anyMatch(Adapter::namesTheCores);

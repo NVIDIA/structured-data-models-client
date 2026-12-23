@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use duckdb::Connection;
-use duckdb::arrow::array::{Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use duckdb::arrow::array::{Array, Int32Array, Int64Array, StringArray, TimestampNanosecondArray};
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::DataType;
 use duckdb::arrow::record_batch::RecordBatch;
@@ -982,12 +982,12 @@ fn bounds(zone: Option<&str>) -> (Vec<Vec<i64>>, ArrowData) {
     let low = whole
         .column(1)
         .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
+        .downcast_ref::<TimestampNanosecondArray>()
         .unwrap();
     let high = whole
         .column(2)
         .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
+        .downcast_ref::<TimestampNanosecondArray>()
         .unwrap();
     assert!(low.timezone().is_none());
     assert!(high.timezone().is_none());

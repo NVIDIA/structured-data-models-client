@@ -1481,7 +1481,7 @@ mod tests {
                 asker: &asker,
                 memo: SamplerMemo::default(),
             };
-            let (anchor, context_anchor, earliest) = anchors_checked(
+            let (anchor, context_anchor, bounds) = anchors_checked(
                 &asker,
                 &mut memo,
                 &times,
@@ -1502,7 +1502,7 @@ mod tests {
                 anchor,
                 context_anchor,
                 false,
-                earliest.unwrap_or(TIME_MAX),
+                bounds.map_or(TIME_MAX, |b| b.min),
                 None,
             )?;
             let mut rng = default_rng(&Entropy::from_hex("7").unwrap());

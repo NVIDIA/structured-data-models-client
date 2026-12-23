@@ -13,13 +13,40 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.Float4Vector;
+import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.table.Table;
 
 /** Read one table into owned Arrow data for either model's in-memory API. */
 public final class Readers {
   private Readers() {}
+
+  /**
+   * Replace infinities with nulls in an owned, nullable floating-point vector before use.
+   * Returns each changed row offset and its original signed value. NaNs and nulls are unchanged.
+   */
+  public static Map<Integer, Double> replaceInfinitiesInPlace(FieldVector column) {
+    if (!(column instanceof Float4Vector || column instanceof Float8Vector)
+        || !column.getField().isNullable()) {
+      throw new IllegalArgumentException("Expected a nullable floating-point column");
+    }
+    Map<Integer, Double> changes = new LinkedHashMap<>();
+    for (int row = 0; row < column.getValueCount(); row++) {
+      if (column.isNull(row)) continue;
+      double value = column instanceof Float4Vector floats
+          ? floats.get(row) : ((Float8Vector) column).get(row);
+      if (Double.isInfinite(value)) {
+        changes.put(row, value);
+        column.setNull(row);
+      }
+    }
+    return changes;
+  }
 
   /**
    * Read the table {@code name} through the caller's {@code connection}, which stays open. Each
@@ -83,7 +110,9 @@ public final class Readers {
       Path decoded = ReaderFiles.decode(uri, options);
       Table result = null;
       try {
-        result = read(decoded.toUri(), ReadOptions.builder().format(decodedFormat).csvTypes(options.csvTypes()).build(), allocator);
+        ReadOptions local = ReadOptions.builder().format(decodedFormat).csvTypes(options.csvTypes())
+            .csvMissingValues(options.csvMissingValues()).build();
+        result = read(decoded.toUri(), local, allocator);
         Files.deleteIfExists(decoded);
         return result;
       } catch (Exception | Error failure) {
@@ -104,13 +133,15 @@ public final class Readers {
         format = ReadOptions.Format.PARQUET;
       } else throw new IllegalArgumentException("unknown file format; provide ReadOptions.format");
     }
+    if (format != ReadOptions.Format.CSV
+        && (!options.csvTypes().isEmpty() || !options.csvMissingValues().isEmpty())) {
+      throw new IllegalArgumentException("CSV column rules require CSV input");
+    }
     try (Connection connection = DriverManager.getConnection("jdbc:duckdb:")) {
       if (s3) configureS3(connection, options);
       String read;
       if (format == ReadOptions.Format.CSV) {
-        read = "read_csv(" + literal(path) + ", header=true, all_varchar=true, nullstr="
-            + "['', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', "
-            + "'1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null'])";
+        read = "read_csv(" + literal(path) + ", header=true, all_varchar=true, nullstr='')";
       } else {
         String files = literal(path);
         if (directory) {
@@ -131,7 +162,7 @@ public final class Readers {
       Table raw = readQuery(connection, "SELECT * FROM " + read, allocator);
       if (format != ReadOptions.Format.CSV) return raw;
       try (raw) {
-        return com.nvidia.sdm.internal.CsvTypes.infer(raw, options.csvTypes(), allocator);
+        return com.nvidia.sdm.internal.CsvTypes.infer(raw, options, allocator);
       }
     }
   }

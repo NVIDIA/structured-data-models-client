@@ -15,11 +15,8 @@ The regressions cover:
   materialize, is refused VALUE_OUT_OF_RANGE naming the column;
 - on the 1,200-row witness whose wide values come after the 1,000 rows a
   preview reads (the type set's ``lossless.hugeint-wide-after-preview``),
-  a ``column_ranges`` the source fails at describe leaves the preview's
-  tier standing, and materialize, reaching the wide rows, is refused
-  VALUE_OUT_OF_RANGE naming the column, never handed a changed tier.
-
-Both passed at 08c531b5; they hold the behaviour through the fix.
+  a failed ``column_ranges`` still allows the shared sample to widen
+  the tier before it is saved. Later requests retain the chosen tier.
 """
 
 from __future__ import annotations
@@ -123,7 +120,7 @@ class _FailingRanges(_rust_providers.DuckDBProvider):
         return super().__call__(step, keys)
 
 
-def test_a_failed_column_ranges_leaves_the_preview_s_tier_and_refuses_later(
+def test_the_sample_widens_the_preview_when_column_ranges_fail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     witness = _type_set_witness('lossless.hugeint-wide-after-preview')
@@ -136,4 +133,5 @@ def test_a_failed_column_ranges_leaves_the_preview_s_tier_and_refuses_later(
     assert any('f' in r.get('columns', []) for r in _FailingRanges.asked), (
         _FailingRanges.asked
     )
-    _refused_out_of_range(schema, 'f')
+    assert schema['users']['f']._source.received['type'] == 'decimal128'
+    assert _materialized(schema)._payloads

@@ -456,6 +456,9 @@ pub(crate) async fn extract(
     times.name_routes(&graph);
     super::derived::register(asker, &graph, &times, &derived_times)?;
     super::derived::warn_unread(asker, &graph, &times, frames.is_none()).await?;
+    super::filter_values::Checks::collect(validated)
+        .validate(asker, frames.as_ref(), &graph, &plan)
+        .await?;
     let values = if value_tables.is_empty() {
         None
     } else {
@@ -643,6 +646,7 @@ pub(crate) async fn extract(
                 &ask(
                     &asker.with_undated(),
                     DataRequest::SampleEntities {
+                        inference: false,
                         table: entity.source.clone(),
                         key: vec![key.into()],
                         n: trials as u64,
@@ -682,20 +686,15 @@ pub(crate) async fn extract(
     let shown_key = if let Some(dtype) = &composite {
         sdm_request::temporal_ids::tuple_column(&entity_key, dtype)?
     } else {
-        match crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str())) {
-            Some(column) => {
-                let held = column_type(&graph, frames.as_ref(), &entity.name, &column)?;
-                crate::folding::unfolded_column(&entity_key, &held)?
-            }
-            // A table of dates gives each date as frames hold it, the
-            // timestamp of its midnight, whatever the source holds it as.
-            None if entity_key.data_type() == &DataType::Date32
-                && value_tables.iter().any(|t| t.name == entity.name) =>
-            {
-                arrow_cast::cast(&entity_key, &midnight_type())
-                    .map_err(|_| internal("a date could not be read as its midnight"))?
-            }
-            None => entity_key.clone(),
+        // A table of dates gives each date as frames hold it, the
+        // timestamp of its midnight, whatever the source holds it as.
+        if entity_key.data_type() == &DataType::Date32
+            && value_tables.iter().any(|t| t.name == entity.name)
+        {
+            arrow_cast::cast(&entity_key, &midnight_type())
+                .map_err(|_| internal("a date could not be read as its midnight"))?
+        } else {
+            super::identity::visible(&entity_key, entity, frames.as_ref(), key)?
         }
     };
     // A value of a column's values exists once its first member row does.
@@ -896,6 +895,11 @@ fn target_type(
             // table it reaches ([`super::held_by`]).
             let (table, column) = super::held_by(plan, &asked.entity_table, column)?;
             let dtype = column_type(graph, frames, &table, &column)?;
+            if dtype == DataType::Null {
+                return Err(sdm_schema::inputs::invalid(format!(
+                    "Target {table}.{column} has no known type. Describe the table again with typed values."
+                )));
+            }
             // Ask the actual target conversion about an empty column. This also
             // refuses unsupported target storage without sampling any rows.
             let array = arrow_array::new_empty_array(&dtype);

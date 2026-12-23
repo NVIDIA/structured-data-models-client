@@ -9,6 +9,9 @@ operate on small pandas tables before schema creation. Save the prepared data
 and use the same keys on every read. For large tables, perform these joins in
 the source and preserve the same rules.
 
+For lifetime totals, prepared reports, prior model scores and changing status,
+see [Prepare historical features](prepared-features.md).
+
 ## Keep sale IDs stable
 
 Two purchases by the same customer need different sale IDs, even when all
@@ -35,6 +38,52 @@ repeated purchases. Customers without a country do not belong to a country
 entity, and the SDK warns about the missing values. The rules for a prediction
 per value of a column are in
 [Writing a query across tables](queries.md#one-prediction-per-value-of-a-column).
+
+## Net sales after refunds
+
+A customer paid $100 on April 5. Refunds of $20 on April 10 and $10 on May 3
+give $80 in the first 30 days after April 1 and −$10 in the next 30 days.
+This example counts each refund when issued. Confirm which date to use,
+the currency and the unit with the reporting team first.
+
+| Input | Required columns |
+| --- | --- |
+| Customers | `CustomerKey` |
+| Sales | `SaleID`, `CustomerKey`, `Day`, `Amount`, `Currency`, `Unit` |
+| Refunds | `RefundID`, `SaleID`, the selected refund date, `Amount`, `Currency`, `Unit` |
+
+Use stable IDs that are unique across sales and refunds. Several refunds can
+reference one sale. Each needs its own ID. Supply nonnegative amounts on
+both sides. Convert currencies and units upstream if needed. Integer minor
+units such as cents preserve exact amounts. Use parsed dates known at the
+time of each event. Times without a zone mean UTC.
+
+```python
+import pandas as pd
+from examples.local.prepared_event_history import net_sales_events
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+events = net_sales_events(
+    customers, sales, refunds,
+    refund_date='IssuedAt', currency='USD', unit='dollars',
+)
+schema = Schema.from_data(
+    {'Customers': customers[['CustomerKey']], 'Events': events},
+    primary_keys={'Customers': 'CustomerKey', 'Events': 'EventID'},
+    relationships=[Relationship('Events', 'CustomerKey', 'Customers', 'CustomerKey')],
+    time_columns={'Events': 'Day'},
+)
+query = PredictiveQuery(
+    'PREDICT SUM(Events.Amount, 0, 30, days) FOR EACH Customers.CustomerKey',
+    schema,
+)
+answers = query.labels(10, anchor_time=pd.Timestamp('2024-04-01'))
+```
+
+Prepare Events once and reuse it. The helper matches each refund to its sale,
+uses that sale's customer and stores the refund as a negative amount. Keep the
+original sales and refunds outside this schema so each event appears once.
+The query excludes April 1 and includes May 1.
 
 ## Use the region recorded at purchase
 

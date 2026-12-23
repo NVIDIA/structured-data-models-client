@@ -110,11 +110,21 @@ pub(crate) fn column(
     floats: Floats,
 ) -> Result<Vec<Option<Value>>, CoreError> {
     let mut out = Vec::new();
+    visit(batches, index, floats, |value| out.push(value))?;
+    Ok(out)
+}
+
+fn visit(
+    batches: &[RecordBatch],
+    index: usize,
+    floats: Floats,
+    mut emit: impl FnMut(Option<Value>),
+) -> Result<(), CoreError> {
     for batch in batches {
         let array = batch.column(index);
         let n = array.len();
         let mut push = |i: usize, value: Value| {
-            out.push(if array.is_null(i) { None } else { Some(value) });
+            emit(if array.is_null(i) { None } else { Some(value) });
         };
         macro_rules! ints {
             ($t:ty) => {{
@@ -125,6 +135,7 @@ pub(crate) fn column(
             }};
         }
         match array.data_type() {
+            DataType::Null => (0..n).for_each(|_| emit(None)),
             DataType::Boolean => {
                 let a = array.as_boolean();
                 for i in 0..n {
@@ -159,7 +170,7 @@ pub(crate) fn column(
                 let a = array.as_primitive::<Decimal128Type>();
                 for i in 0..n {
                     let value = decimal_to_f64(a.value(i), *scale);
-                    out.push(float(
+                    emit(float(
                         array.is_null(i),
                         false,
                         value == 0.0,
@@ -182,7 +193,7 @@ pub(crate) fn column(
                 let a = array.as_primitive::<Float32Type>();
                 for i in 0..n {
                     let value = a.value(i);
-                    out.push(float(
+                    emit(float(
                         array.is_null(i),
                         value.is_nan(),
                         value == 0.0,
@@ -196,7 +207,7 @@ pub(crate) fn column(
                 let a = array.as_primitive::<Float64Type>();
                 for i in 0..n {
                     let value = a.value(i);
-                    out.push(float(
+                    emit(float(
                         array.is_null(i),
                         value.is_nan(),
                         value == 0.0,
@@ -227,7 +238,47 @@ pub(crate) fn column(
             _ => return Err(not_yet("column_type")),
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Track distinct evidence only until a full preview's worth of numbers
+/// is known. The caller charges new entries to the scan's memory limit.
+#[derive(Default)]
+pub struct NumericCount(BTreeSet<i128>);
+
+impl NumericCount {
+    // A number plus space for partially filled tree nodes.
+    const ENTRY_BYTES: u64 = 48;
+    pub const FULL_BYTES: u64 = Self::ENTRY_BYTES * crate::infer::PREVIEW_ROWS;
+
+    pub fn observe(
+        &mut self,
+        batch: &RecordBatch,
+        index: usize,
+        floats: Floats,
+        mut reserve: impl FnMut(u64) -> Result<(), CoreError>,
+    ) -> Result<bool, CoreError> {
+        const FULL: usize = crate::infer::PREVIEW_ROWS as usize;
+        let mut budget = Ok(());
+        visit(std::slice::from_ref(batch), index, floats, |value| {
+            if self.0.len() >= FULL || budget.is_err() {
+                return;
+            }
+            let number = match value {
+                Some(Value::Int(n)) => n,
+                Some(Value::Float(bits)) => i128::from(bits),
+                _ => return,
+            };
+            if !self.0.contains(&number) {
+                budget = reserve(Self::ENTRY_BYTES);
+                if budget.is_ok() {
+                    self.0.insert(number);
+                }
+            }
+        })?;
+        budget?;
+        Ok(self.0.len() == FULL)
+    }
 }
 
 /// A float as the reference's frame holds it (`floats`), given whether it

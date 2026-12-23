@@ -64,7 +64,9 @@ pub struct MaterializeFrames {
     pub graph: AttachmentId,
     /// FrameCall encoded as JSON bytes.
     pub input: AttachmentId,
-    pub indices: AttachmentId,
+    /// Omitted when the PQL names the entities to score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<AttachmentId>,
     /// Optional typed keys eligible to supply labelled context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_indices: Option<AttachmentId>,
@@ -131,6 +133,9 @@ pub struct FrameObservations {
     /// holds rows.
     #[serde(default)]
     pub dates_as_text: Vec<String>,
+    /// Columns with no non-null value in any row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

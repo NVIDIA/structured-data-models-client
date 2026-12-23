@@ -110,7 +110,8 @@ final class HeldBack {
         FieldVector entities = table.getVectorCopy("ENTITY");
         FieldVector anchors = table.getVectorCopy("ANCHOR_TIMESTAMP");
         FieldVector targets = table.getVectorCopy("TARGET")) {
-      for (int row = 0; row < table.getRowCount(); row++) {
+      int rows = Math.toIntExact(table.getRowCount());
+      for (int row = 0; row < rows; row++) {
         ids.add(entityId(entities, row));
         answers.add(plain(targets.getObject(row)));
         if (row == 0) anchor = (LocalDateTime) anchors.getObject(row);

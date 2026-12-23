@@ -106,9 +106,13 @@ class PredictiveQuery:
                 'query must be a non-empty string', code='INVALID_REQUEST'
             )
         self.text = query
-        self.schema = (
-            data if isinstance(data, Schema) else Schema.from_data(dict(data))
-        )
+        if isinstance(data, Schema):
+            self.schema = data
+        else:
+            from sdm_client._rust.frame_schema import from_data
+
+            # An empty target already has a specific error at materialization.
+            self.schema = from_data(Schema, dict(data), report_empty=False)
         self._relational_materializer = RelationalMaterializer(self.schema)
 
     def validate(self) -> QueryValidationResult:
@@ -264,7 +268,10 @@ class PredictiveQuery:
 
         Args:
             indices: Keys of rows already present in the tables. Mutually
-                exclusive with ``predict``. On the relational route, more than
+                exclusive with ``predict``. A relational query with ``FOR t.id = v``
+                or ``FOR t.id IN (...)`` can omit this argument. If both are
+                given, only listed keys are scored, in the supplied order.
+                ``FOR EACH`` still requires indices. More entities than
                 the endpoint scores in one call are gathered as several calls,
                 and:meth:`~sdm_client.SDMClient.predict` answers them as one.
                 A question asked in parts, a ranking or a forecast, is one
@@ -316,8 +323,8 @@ class PredictiveQuery:
         Raises:
             UnknownModelError: If ``model`` is an id the contract does not
                 carry.
-            StructuredDataError: If neither ``indices`` nor ``predict`` is
-                given, if both are, if an option is not one this accepts, or if
+            StructuredDataError: If no rows are selected, if both
+                ``indices`` and ``predict`` are given, if an option is not one this accepts, or if
                 ``model`` cannot answer a schema of this shape.
             UnsupportedRequestError: If the query is a temporal link
                 prediction asked without candidates, a ``LIST_DISTINCT``
@@ -395,7 +402,6 @@ class PredictiveQuery:
             # The call's own checks first, as for any relational query.
             if task is not None:
                 _refuse_the_task(task, 'a relational query')
-            assert indices is not None
             return self._on_the_core(
                 asked,
                 indices=indices,
@@ -460,7 +466,7 @@ class PredictiveQuery:
                 code='INVALID_REQUEST',
             )
 
-        if indices is None and predict is None:
+        if not relational and indices is None and predict is None:
             raise StructuredDataError(
                 'materialize() needs the rows to score: pass indices=[...] '
                 'naming the entities. There is no all-rows default, because '
@@ -574,7 +580,7 @@ class PredictiveQuery:
         self,
         asked: CoreQuery,
         *,
-        indices: Sequence[Any],
+        indices: Sequence[Any] | None,
         context_indices: Sequence[Any] | None,
         num_context_samples: int | None,
         candidates: Sequence[Any] | None,
@@ -644,9 +650,9 @@ class PredictiveQuery:
             return whole
         if parts.kind == 'ranking':
             assert given is not None
-            return self._kept_as_parts(whole, parts, given, indices)
+            return self._kept_as_parts(whole, parts, given, whole.indices)
         return self._kept_as_steps(
-            whole, parts, Decomposition(FORECAST, ()), indices
+            whole, parts, Decomposition(FORECAST, ()), whole.indices
         )
 
     def _kept_as_parts(
@@ -684,9 +690,13 @@ class PredictiveQuery:
             )
             part._sanitization_report = whole.sanitization_report
             part._context_report = whole.context_report
+            part._prediction_windows = whole.prediction_windows[
+                len(gathered) : len(gathered) + 1
+            ]
             part._core = CoreRequest(version=version)
             gathered.append((part, query, position, named))
         carrier = copy.copy(gathered[0][0])
+        carrier._prediction_windows = whole.prediction_windows
         carrier._parts = tuple(part for part, *_ in gathered)
         carrier._decomposition = Decomposition(
             RANKING,
@@ -744,9 +754,13 @@ class PredictiveQuery:
             )
             part._sanitization_report = whole.sanitization_report
             part._context_report = whole.context_report
+            part._prediction_windows = whole.prediction_windows[
+                len(gathered) : len(gathered) + 1
+            ]
             part._core = CoreRequest(version=version)
             gathered.append((part, query, step))
         carrier = copy.copy(gathered[0][0])
+        carrier._prediction_windows = whole.prediction_windows
         carrier._parts = tuple(part for part, _, _ in gathered)
         carrier._decomposition = dataclasses.replace(
             rewritten,

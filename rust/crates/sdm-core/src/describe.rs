@@ -8,6 +8,8 @@
 //! Caller-supplied table names, keys, time columns and relationships are applied
 //! before final validation; warnings travel as structured codes and fields.
 
+mod sample;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -68,7 +70,7 @@ impl infer::WallClocks for ZoneClocks<'_> {
 /// The body of a `describe_source` run.
 pub(crate) async fn run(
     asker: Asker,
-    spec: SourceSpec,
+    mut spec: SourceSpec,
     check_keys: bool,
     facts: HostFacts,
     zones: Arc<dyn Zones>,
@@ -121,17 +123,85 @@ pub(crate) async fn run(
     // with the catalog then.
     let mut catalogs = Vec::with_capacity(names.len());
     let mut primary_constraints = Vec::with_capacity(names.len());
+    sdm_schema::inputs::check_tables(&spec.input_policy, names.iter().map(|t| t.name.as_str()))?;
+    sdm_schema::inputs::check_physical_names(
+        &spec.input_policy,
+        names.iter().map(|t| t.source.dotted()),
+    )?;
+    let mut roles = sdm_schema::inputs::roles(&spec.input_policy);
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     for table in &names {
+        let physical = table.source.dotted().to_ascii_lowercase();
+        let rules = spec.input_policy.permissions.get(&table.name);
+        if let Some(previous) = seen.insert(physical, rules)
+            && previous != rules
+        {
+            return Err(sdm_schema::inputs::invalid(
+                "Aliases of the same table need identical column permissions.",
+            ));
+        }
+    }
+    let multiple = names.len() > 1;
+    for mut table in names {
+        let mut catalog = crate::discover::inspect(&asker, &table, caller_named).await?;
+        let Some(blocked) = sdm_schema::inputs::exclusions(
+            &spec.input_policy,
+            &table.name,
+            &table.source.dotted(),
+            catalog.declared.iter().map(|c| c.name.as_str()),
+            |w| asker.warn(w),
+        )?
+        else {
+            roles.remove(&table.name);
+            spec.primary_keys.remove(&table.name);
+            spec.time_columns.remove(&table.name);
+            spec.timestamp_formats.remove(&table.name);
+            spec.unique_columns.remove(&table.name);
+            excluded.insert(table.name);
+            continue;
+        };
+        if !blocked.is_empty() || spec.input_policy.permissions.contains_key(&table.name) {
+            sdm_schema::inputs::check_required(
+                &spec,
+                &table.name,
+                &blocked,
+                &catalog.declared,
+                &catalog.keys,
+            )?;
+        }
+        if !blocked.is_empty() {
+            sdm_schema::inputs::record_exclusions(&mut roles, &table.name, &blocked);
+            catalog.declared.retain(|c| !blocked.contains(&c.name));
+            catalog
+                .keys
+                .retain(|k| !k.columns.iter().any(|c| blocked.contains(c)));
+            if let Some(kept) = &mut table.columns {
+                kept.retain(|name| !blocked.contains(name));
+            }
+        }
         // The table read as `materialize` reads a column it holds no facts
         // of (crate::discover): its catalog, its preview, each big
         // integer's tier and each exact number's type.
+        let mut discovered = crate::discover::read(&asker, &table, catalog, None).await?;
+        let (previewed, mut evidence) = sample::collect(
+            &asker,
+            &table,
+            &mut discovered,
+            spec.primary_keys
+                .get(&table.name)
+                .and_then(|given| given.value()),
+            check_keys,
+            &reader,
+        )
+        .await?;
         let crate::discover::Discovered {
             declared,
             constraints,
             preview,
             source_types: types,
             ..
-        } = crate::discover::table(&asker, table, caller_named, None).await?;
+        } = discovered;
         source_types.push(types);
         catalogs.push(
             declared
@@ -146,26 +216,13 @@ pub(crate) async fn run(
                 .map(|key| key.columns.clone())
                 .unwrap_or_default(),
         );
-        let previewed = infer::preview_keyed(
-            &table.name,
-            &table.source,
-            &declared,
-            &constraints,
-            &preview.schema,
-            &preview.batches,
-            &reader,
-            if asker.reads_nan_as_missing() {
-                infer::Floats::NanMissing
-            } else {
-                infer::Floats::NanValue
-            },
-            // A key the caller names is applied after, over any inferred.
-            spec.primary_keys.contains_key(&table.name),
-        )?;
         // A preview that may have left rows unread: the time column's
         // choice reads its timestamps over every row, as the reference's
         // asks its source (`full_range`), in one statement.
-        let asked = previewed.whole_table_columns();
+        let clocks_asked = previewed.whole_table_columns();
+        let asked = evidence
+            .request(&asker, &table.source, &clocks_asked, &preview)
+            .await?;
         let inferred = if asked.is_empty() {
             infer::first_values_past_the_years(&previewed, &clocks)?;
             infer::finish(previewed, None)?
@@ -174,6 +231,7 @@ pub(crate) async fn run(
             // from this preview. Keep only its exact counts and one duplicate
             // example for the later schema checks, avoiding a second scan.
             if check_keys
+                && !evidence.counted_key
                 && !asker
                     .capabilities()?
                     .optional
@@ -218,13 +276,18 @@ pub(crate) async fn run(
             // answer of another shape, stays the core's.
             // The reference asks before its choice reads the first values
             // (`_WholeTable`, then `_refused_for_values`).
-            let answer = ask(&asker, asking).await;
+            let answer = match evidence.ranges.take() {
+                Some(read) => Ok(read),
+                None => ask(&asker, asking).await,
+            };
             match answer {
                 Ok(read) => {
-                    check_ranges(&read, &asked, &preview)?;
-                    let whole = infer::whole_table(&asked, &read.batches, &reader)?;
+                    check_ranges(&read, &asked, &preview, clocks_asked.len())?;
+                    let mut whole = infer::whole_table(&asked, &read.batches, &reader)?;
+                    evidence.record(&whole);
+                    whole.columns.truncate(clocks_asked.len());
                     infer::first_values_past_the_years(&previewed, &clocks)?;
-                    infer::finish(previewed, Some(&whole))?
+                    infer::finish(previewed, (!clocks_asked.is_empty()).then_some(&whole))?
                 }
                 Err(failed) if falls_back(&failed) => {
                     infer::first_values_past_the_years(&previewed, &clocks)?;
@@ -233,6 +296,11 @@ pub(crate) async fn run(
                 Err(failed) => return Err(failed),
             }
         };
+        evidence.report(
+            &asker,
+            &inferred,
+            multiple && !spec.time_columns.contains_key(&table.name),
+        );
         // The engine says what it dropped as it reads each table, and the
         // day-first formats it guessed as it typed its columns, before
         // anything later can refuse.
@@ -250,7 +318,19 @@ pub(crate) async fn run(
         asker.warn(warning);
     }
 
-    let asking: Vec<DataRequest> = names
+    if tables.is_empty() {
+        return Err(sdm_schema::inputs::invalid(
+            "No table remains after excluding secrets and unapproved columns.",
+        ));
+    }
+    if let Some(links) = &mut spec.relationships {
+        links.retain(|link| {
+            !link
+                .first()
+                .is_some_and(|end| excluded.contains(&end.table))
+        });
+    }
+    let asking: Vec<DataRequest> = tables
         .iter()
         .map(|table| DataRequest::Describe {
             tables: vec![table.source.clone()],
@@ -348,7 +428,11 @@ pub(crate) async fn run(
     )?;
     if let Some(state) = &mut description.inference {
         state.key_declared.extend(spec.primary_keys.keys().cloned());
+        if !roles.is_empty() {
+            state.input_roles = Some(Box::new(roles));
+        }
     }
+    sdm_schema::inputs::validate_roles(&description)?;
     for warning in warnings {
         asker.warn(warning);
     }
@@ -400,7 +484,12 @@ pub(crate) async fn run(
 /// one row; the table's rows, then each column's smallest value, largest
 /// value and rows holding one, each count a non-null 64-bit integer and
 /// each value of the type the column's preview returned.
-fn check_ranges(read: &ArrowData, asked: &[String], preview: &ArrowData) -> Result<(), CoreError> {
+fn check_ranges(
+    read: &ArrowData,
+    asked: &[String],
+    preview: &ArrowData,
+    clocks: usize,
+) -> Result<(), CoreError> {
     let fields = read.schema.fields();
     if fields.len() != 1 + 3 * asked.len() {
         return Err(schema_mismatch(
@@ -431,7 +520,7 @@ fn check_ranges(read: &ArrowData, asked: &[String], preview: &ArrowData) -> Resu
             ));
         }
     }
-    for (at, name) in asked.iter().enumerate() {
+    for (at, name) in asked.iter().take(clocks).enumerate() {
         let previewed = preview
             .schema
             .field_with_name(name)
@@ -1367,7 +1456,7 @@ mod tests {
     }
 
     fn mismatch(read: &ArrowData) -> bool {
-        check_ranges(read, &["ts".to_owned()], &preview())
+        check_ranges(read, &["ts".to_owned()], &preview(), 1)
             .is_err_and(|err| err.code == ErrorCode::ProviderSchemaMismatch)
     }
 
@@ -1380,7 +1469,7 @@ mod tests {
             ("hi", stamp()),
             ("c", DataType::Int64),
         ];
-        assert!(check_ranges(&data(&good, 1, false), &["ts".to_owned()], &preview()).is_ok());
+        assert!(check_ranges(&data(&good, 1, false), &["ts".to_owned()], &preview(), 1).is_ok());
         // Seeded faults, each refused: no row or two; a column missing or
         // one more; a count null or of another type; a range of another
         // type than the preview's.

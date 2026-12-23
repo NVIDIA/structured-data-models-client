@@ -14,7 +14,7 @@ It provides:
   A Lakebase connection carries it as `application_name`, ahead of any you pass, within the 63 bytes Postgres keeps.
   The `WorkspaceClient` requests they make carry it too, through a copy of your client, which is left unchanged.
   A connection or Spark session you open yourself and pass to a source is used as it is, without the identifier or the tag.
-- `read(path, *, format=None, storage_options=None) -> DataFrame`: read a CSV or Parquet file as a flat pandas DataFrame, from a local path, a `file:` URI or an `s3://` URI.
+- `read(path, *, format=None, storage_options=None, csv_text_columns=(), csv_missing_values=None) -> DataFrame`: read a CSV or Parquet file as a flat pandas DataFrame, from a local path, a `file:` URI or an `s3://` URI.
 - `read_table(connection, table=…, query=…) -> DataFrame`: driver-agnostic fetch over an open connection, in that connection's own session.
 - `quote_ident(ident, char='"')` and `resolve_sql(table=…, query=…)`: SQL identifier quoting and a safe table/query guard.
 
@@ -45,6 +45,25 @@ File reads accept `.csv` / `.txt` (optionally compressed) and `.parquet` / `.pq`
 Any other suffix is rejected with `INVALID_CONNECTOR_ARGS` rather than parsed as CSV.
 Pass `format='csv'` or `format='parquet'` to read a file whose name carries no recognised suffix.
 `storage_options` applies to an `s3://` path only, and goes to `s3fs` as it is.
+
+CSV keeps a column as text if it contains padded integers such as `007`.
+Empty fields are missing. Words such as `NA` and `NULL` are literal text by default.
+List missing markers for each column that uses them, with the exact spelling.
+
+```python
+from sdm_connectors import read
+
+sales = read(
+    'sales.csv',
+    csv_text_columns=['customer_id'],
+    csv_missing_values={'amount': ['NA', 'NULL']},
+)
+```
+
+Here `NA` in `country` still means Namibia. Missing amounts do not turn the
+other amounts into text. Use `csv_text_columns` on both sides of a relationship
+if one file contains only unpadded IDs. If `007` was already saved as `7`,
+reload the original source. The reader cannot recover lost zeros.
 
 `table=` accepts only plain, unquoted, dot-separated ASCII identifiers, and
 interpolates them as written, so they are subject to each backend's default

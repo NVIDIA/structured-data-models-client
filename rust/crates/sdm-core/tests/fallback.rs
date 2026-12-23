@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int64Type, TimestampMicrosecondType};
+use arrow_array::types::{Int64Type, TimestampNanosecondType};
 use arrow_array::{
     Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
     TimestampNanosecondArray,
@@ -98,6 +98,7 @@ fn host(optional: &[OptionalRequest], fallback: Option<FallbackLimits>) -> Provi
             group_member_paths: false,
             grouped_parts: false,
             derived_times: false,
+            stable_inference: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
@@ -563,12 +564,12 @@ fn time_bounds_are_each_columns_smallest_and_largest_time() {
         answer
             .column_by_name(name)
             .unwrap()
-            .as_primitive::<TimestampMicrosecondType>()
+            .as_primitive::<TimestampNanosecondType>()
             .iter()
             .collect()
     };
-    assert_eq!(times("min_date"), [Some(5 * US)]);
-    assert_eq!(times("max_date"), [Some(50 * US)]);
+    assert_eq!(times("min_date"), [Some(5 * US * 1_000)]);
+    assert_eq!(times("max_date"), [Some(50 * US * 1_000)]);
 }
 
 #[test]
@@ -648,6 +649,7 @@ fn a_count_reads_the_rows_its_filters_keep() {
 
 fn sample(n: u64, seed: u64) -> DataRequest {
     DataRequest::SampleEntities {
+        inference: false,
         rows: None,
         table: "events".into(),
         key: vec!["user".into()],
@@ -883,12 +885,12 @@ fn a_time_held_as_text_is_read_by_the_reading_the_source_declares() {
         scan_of(table()),
     );
     let answer = ran.answer.unwrap();
-    // 2024-01-01 at midnight, in microseconds.
-    let midnight = 1_704_067_200_000_000;
+    // 2024-01-01 at midnight, in nanoseconds.
+    let midnight = 1_704_067_200_000_000_000;
     for column in [1, 2] {
         let bound = answer
             .column(column)
-            .as_primitive::<TimestampMicrosecondType>()
+            .as_primitive::<TimestampNanosecondType>()
             .value(0);
         assert_eq!(bound, midnight);
     }
@@ -1210,6 +1212,63 @@ fn paged_samples_match_fixed_numpy_permutations_and_keep_duplicate_rows() {
         paged(rows, 2),
     );
     assert_eq!(ran.answer.unwrap().num_rows(), 12);
+}
+
+#[test]
+fn sampled_ranks_use_the_whole_row_even_with_shared_prefixes_and_tight_limits() {
+    let n = 2_048_i64;
+    let mut pairs: Vec<_> = (0..n)
+        .map(|i| (i % 3, format!("long shared prefix {:04}", i % 100)))
+        .collect();
+    let rows = RecordBatch::try_from_iter([
+        (
+            "user",
+            Arc::new(Int64Array::from_iter_values(pairs.iter().map(|p| p.0))) as ArrayRef,
+        ),
+        (
+            "v",
+            Arc::new(StringArray::from_iter_values(pairs.iter().map(|p| &p.1))) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    pairs.sort();
+    // NumPy default_rng(7).permutation(2048)[:5]
+    let expected = [523, 175, 1755, 1305, 1730].map(|rank| pairs[rank].clone());
+    for bytes in [20_000, 1 << 20] {
+        let ran = run_with(
+            host(&[], Some(limits(n as u64, bytes))),
+            sample(5, 7),
+            None,
+            paged(rows.clone(), 32),
+        );
+        let got = ran.answer.unwrap();
+        let actual: Vec<_> = int64(&got, "user")
+            .into_iter()
+            .zip(text(&got, "v"))
+            .map(|(id, v)| (id.unwrap(), v.unwrap()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn a_shrinking_source_cannot_return_a_partial_sample() {
+    let first = Cell::new(true);
+    let ran = run_with(
+        host(&[], Some(limits(100, 1 << 20))),
+        sample(3, 7),
+        None,
+        |request| {
+            let rows = if first.replace(false) {
+                table()
+            } else {
+                table().slice(1, 6)
+            };
+            scan_of(rows)(request)
+        },
+    );
+    assert_eq!(ran.asked.len(), 2);
+    assert_eq!(field(refusal(&ran), "field"), Some(&Detail::text("table")));
 }
 
 #[test]

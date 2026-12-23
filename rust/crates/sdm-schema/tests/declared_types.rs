@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, NullArray, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::catalog::CatalogColumn;
 use sdm_contract::ops::Dtype;
@@ -90,8 +90,9 @@ fn a_declared_unsupported_type_is_refused_by_name_whatever_the_values() {
 #[test]
 fn a_refused_column_type_names_the_column_its_table_and_its_type() {
     let declared = previewed(Some(Dtype::Unsupported)).unwrap_err();
-    let read = previewed_as(None, Arc::new(NullArray::new(2))).unwrap_err();
-    for (refused, column_type) in [(declared, "VARIANT"), (read, "Null")] {
+    let unsupported = Arc::new(arrow_array::Date64Array::from(vec![1, 2]));
+    let read = previewed_as(None, unsupported).unwrap_err();
+    for (refused, column_type) in [(declared, "VARIANT"), (read, "Date64")] {
         assert_eq!(refused.sentence, Sentence::ColumnTypeUnsupported);
         assert_eq!(refused.fields["rule"], Detail::text("column_type"));
         assert_eq!(refused.fields["column"], Detail::text("profile"));

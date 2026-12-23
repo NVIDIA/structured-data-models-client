@@ -408,6 +408,7 @@ fn read_with_frame_widths(
         tables,
         links,
     };
+    crate::inputs::validate_roles(&description)?;
     crate::edit::validate_end_times(&description)?;
     Ok(Read {
         description,

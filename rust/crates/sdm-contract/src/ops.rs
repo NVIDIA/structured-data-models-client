@@ -303,11 +303,8 @@ impl Operation {
                 ids
             }
             Operation::MaterializeFrames(v) => {
-                let mut ids = vec![
-                    (v.graph, AttachmentKind::FrameGraph),
-                    (v.input, Bytes),
-                    (v.indices, Arrow),
-                ];
+                let mut ids = vec![(v.graph, AttachmentKind::FrameGraph), (v.input, Bytes)];
+                ids.extend(v.indices.map(|id| (id, Arrow)));
                 ids.extend(v.values.map(|id| (id, Bytes)));
                 ids.extend(v.context_indices.map(|id| (id, Arrow)));
                 ids
@@ -735,11 +732,48 @@ impl TimeColumns {
     }
 }
 
+/// Column decisions are local to schema construction. Purpose text never enters a model request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnPermission {
+    Secret,
+    Exclude,
+    Key(String),
+    Feature(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Secret,
+    Personal,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputPolicy {
+    /// Roles already approved for a held schema during refinement.
+    #[serde(default)]
+    pub reviewed: InputRoles,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, BTreeMap<String, ColumnPermission>>,
+    #[serde(default)]
+    pub sensitivity: BTreeMap<String, BTreeMap<String, Sensitivity>>,
+}
+
+impl InputPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.reviewed.is_empty() && self.permissions.is_empty() && self.sensitivity.is_empty()
+    }
+}
+
 /// The tables a source is described by, and what the caller declared of
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSpec {
+    #[serde(default, skip_serializing_if = "InputPolicy::is_empty")]
+    pub input_policy: InputPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timestamp_formats: BTreeMap<String, BTreeMap<String, String>>,
     /// The tables to describe, in order, each by the name the schema gives
@@ -1027,10 +1061,23 @@ pub struct HeldSchema {
     pub links: Vec<Vec<ColumnRef>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRole {
+    Excluded,
+    Key,
+    Feature,
+}
+
+pub type InputRoles = BTreeMap<String, BTreeMap<String, InputRole>>;
+
 /// Engine-owned inference provenance, retained without reconstructing history in hosts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaInference {
+    /// Persist role restrictions across edits, without the caller's purpose text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_roles: Option<Box<InputRoles>>,
     /// Physical columns of hidden folded keys in the operational schema.
     /// Their raw values still identify rows when they have timestamp formats.
     #[serde(skip)]
@@ -1683,9 +1730,12 @@ impl JsonSchema for Seed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Materialized {
+    /// Typed scoring keys in request order when PQL names the entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<AttachmentId>,
     pub state: RequestState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub examples: Option<crate::examples::ExampleFacts>,
+    pub examples: Option<Box<crate::examples::ExampleFacts>>,
     /// What the core resolved of the query it gathered (contract v26,
     /// ), which a host reads instead of resolving the query itself:
     /// the core resolves a query naming any column, which a host's
@@ -1704,6 +1754,9 @@ pub struct Materialized {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextReport {
+    /// Scoring dates for this part, independent of the dates sampled for training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_window: Option<Box<PredictionWindow>>,
     /// The draws of the entity table: more than one where the first kept
     /// too few examples.
     pub draws: u32,
@@ -1722,6 +1775,17 @@ pub struct ContextReport {
     /// Whether any of the query's conditions went to the source with the
     /// draw (value filters).
     pub filtered_at_source: bool,
+}
+
+/// UTC nanoseconds. A bound can be absent outside the timestamp range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PredictionWindow {
+    pub anchor_ns: i64,
+    pub start_exclusive_ns: Option<i64>,
+    pub end_inclusive_ns: Option<i64>,
+    /// The target time column that supplied the latest timestamp, or None for an explicit anchor.
+    pub inferred_from: Option<String>,
 }
 
 /// Why a part's context stopped drawing.

@@ -1566,9 +1566,9 @@ def test_text_columns_support_filters_but_not_ordering(schema_with_text):
     from sdm_client.errors import StructuredDataError
 
     for condition in (
-        "orders.note = 'x'",
+        "orders.note = 'a free note number 0'",
         "orders.note != 'x'",
-        "orders.note IN ('x', 'y')",
+        "orders.note IN ('a free note number 0', 'a free note number 1')",
         'orders.note IS NULL',
         "orders.note CONTAINS 'free note'",
         "orders.note LIKE 'a free%'",

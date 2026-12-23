@@ -10,9 +10,11 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from sdm_client._rust.direct_io import DirectOperations
+from sdm_client.errors import StructuredDataError
 from sdm_client.wire.dtypes import _is_missing, arrow_decimal_type
 
 
@@ -127,4 +129,33 @@ def observe(
             return finding
     return call(
         'observe_direct_dtype', {'kind': 'exhausted', 'finding': finding}
+    )
+
+
+def check_integer_ids(name: str, values: pd.Series | list[Any]) -> None:
+    """Check native floats before pandas lookup or conversion erases their width."""
+    if isinstance(values, pd.Series) and pd.api.types.is_float_dtype(
+        values.dtype
+    ):
+        dtype = np.dtype(getattr(values.dtype, 'numpy_dtype', values.dtype))
+        data = values.to_numpy(dtype=dtype, na_value=np.nan)
+        limit = 1 << (np.finfo(dtype).nmant + 1)
+        if not np.any(
+            (np.abs(data) >= limit) | (np.trunc(data) != data) & ~np.isnan(data)
+        ):
+            return
+    else:
+        for value in values:
+            if not isinstance(value, (float, np.floating)) or np.isnan(value):
+                continue
+            dtype = np.dtype(type(value))
+            if not value.is_integer() or abs(float(value)) >= 1 << (
+                np.finfo(dtype).nmant + 1
+            ):
+                break
+        else:
+            return
+    raise StructuredDataError(
+        f'Column {name!r} expects an integer ID but received an unsafe {dtype}. Supply the original integer.',
+        code='INVALID_REQUEST',
     )

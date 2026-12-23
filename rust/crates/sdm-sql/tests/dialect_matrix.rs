@@ -300,6 +300,7 @@ fn samples() -> Vec<DataRequest> {
                   filters: Vec<Filter>,
                   key_dtype: Option<Dtype>| {
         DataRequest::SampleEntities {
+            inference: false,
             rows: None,
             table,
             key: names(key),
@@ -884,10 +885,8 @@ fn provider_capabilities_and_namespace_probes_have_explicit_contracts() {
         );
         assert!(capabilities.derived_relations);
         assert_eq!(capabilities.sample_rows, dialect == "databricks");
-        assert_eq!(
-            capabilities.neighbor_lookback,
-            matches!(dialect, "databricks" | "snowflake")
-        );
+        // A table-wide rate cannot bound a sparse entity's last N rows.
+        assert!(!capabilities.neighbor_lookback, "{dialect}");
         assert_eq!(capabilities.keys_optional, dialect == "databricks");
         assert_eq!(capabilities.key_enforcement, dialect == "snowflake");
         assert_eq!(
@@ -1158,22 +1157,9 @@ fn key_counts_and_time_bounds_have_independent_fixed_schemas() {
                 },
                 vec![
                     field("table_index", ColumnType::Int32, false),
-                    field(
-                        "min_date",
-                        ColumnType::Timestamp {
-                            unit: Unit::Us,
-                            zone: None,
-                        },
-                        true,
-                    ),
-                    field(
-                        "max_date",
-                        ColumnType::Timestamp {
-                            unit: Unit::Us,
-                            zone: None,
-                        },
-                        true,
-                    ),
+                    field("min_date", timestamp(), true),
+                    field("max_date", timestamp(), true),
+                    field("__kumo_time_overflow__", ColumnType::Bool, false),
                 ],
             ),
         ] {
@@ -1254,6 +1240,7 @@ fn sample_seed_admission_matches_dialect_capabilities() {
             (Scalar::Utf8("42".into()), false),
         ] {
             let request = DataRequest::SampleEntities {
+                inference: false,
                 rows: Some(100),
                 table: relation(&["t"]),
                 key: names(&["id"]),

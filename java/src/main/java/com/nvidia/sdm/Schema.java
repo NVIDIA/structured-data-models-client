@@ -96,16 +96,26 @@ public final class Schema {
 
   /** Describe named in-memory Arrow tables, taking owned snapshots before returning. */
   public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables) {
+    return fromData(tables, new ColumnPermissions());
+  }
+
+  /** Review field metadata and permissions before taking any owned copies. */
+  public static Schema fromData(Map<String, org.apache.arrow.vector.table.Table> tables,
+      ColumnPermissions permissions) {
     Objects.requireNonNull(tables, "tables");
     if (tables.isEmpty()) throw new StructuredDataException(
         "an in-memory schema needs at least one table", "INVALID_REQUEST", Map.of(), null);
+    var rules = permissions.snapshot();
+    var projection = inputProjection(tables, rules, Map.of());
+    @SuppressWarnings("unchecked")
+    var removed = (Map<String,Object>) projection.get("excluded");
     Map<String, byte[]> data = new LinkedHashMap<>();
     Map<Integer, byte[]> imports = new LinkedHashMap<>();
     List<Integer> ids = new ArrayList<>();
     for (Map.Entry<String, org.apache.arrow.vector.table.Table> table : tables.entrySet()) {
-      if (table.getKey() == null || table.getKey().isEmpty()) throw new StructuredDataException(
-          "table names must be non-empty strings", "INVALID_REQUEST", Map.of(), null);
-      byte[] bytes = com.nvidia.sdm.internal.ArrowTabular.snapshot(table.getValue());
+      var excluded = (List<?>) removed.getOrDefault(table.getKey(), List.of());
+      if (excluded == null) continue;
+      byte[] bytes = com.nvidia.sdm.internal.ArrowTabular.snapshot(table.getValue(), excluded);
       data.put(table.getKey(), bytes);
       int id = imports.size() + 2;
       ids.add(id); imports.put(id, bytes);
@@ -115,7 +125,54 @@ public final class Schema {
         Map.of(1, Host.attachment(new ArrayList<>(data.keySet()))), imports, FRAME_ADVICE)) {
       Schema schema = held(com.nvidia.sdm.internal.ArrowTabular.value(finished), null);
       schema.data = java.util.Collections.unmodifiableMap(data);
+      if (projection.get("roles") instanceof Map<?, ?> roles && !roles.isEmpty()) {
+        schema.inference = new LinkedHashMap<>(schema.inference);
+        schema.inference.put("input_roles", roles);
+        schema.checkConsistent();
+      }
       return schema;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> approvedRoles() {
+    return inference == null ? Map.of() : (Map<String, Object>) inference.getOrDefault("input_roles", Map.of());
+  }
+
+  static void checkDirect(org.apache.arrow.vector.table.Table context, org.apache.arrow.vector.table.Table predict,
+      RequestOptions options) {
+    Object roles = options.schema() == null ? Map.of()
+        : options.schema().approvedRoles().getOrDefault(options.entityTable(), Map.of());
+    var result = inputProjection(Map.of("context", context, "predict", predict), Map.of(),
+        Map.of("context", roles, "predict", roles));
+    if (result.get("excluded") instanceof Map<?, ?> excluded && !excluded.isEmpty()) {
+      var first = excluded.entrySet().iterator().next();
+      String problem = first.getValue() == null ? "possible secrets or no approved columns"
+          : "unapproved columns " + first.getValue();
+      throw new StructuredDataException("Cannot send " + first.getKey() + " with " + problem + ".",
+          "INVALID_REQUEST", Map.of(), null);
+    }
+  }
+
+  private static Map<String, Object> inputProjection(
+      Map<String, org.apache.arrow.vector.table.Table> tables, Map<String, Map<String, Object>> rules, Map<String, Object> reviewed) {
+    Map<String, List<String>> names = new LinkedHashMap<>();
+    Map<String, Map<String, String>> sensitivity = new LinkedHashMap<>();
+    tables.forEach((table, data) -> {
+      if (table == null || table.isEmpty()) throw new StructuredDataException(
+          "table names must be non-empty strings", "INVALID_REQUEST", Map.of(), null);
+      var fields = data.getSchema().getFields();
+      names.put(table, fields.stream().map(f -> f.getName()).toList());
+      for (var field : fields) {
+        String tag = field.getMetadata().get("sdm_sensitivity");
+        if (tag != null) sensitivity.computeIfAbsent(table, k -> new LinkedHashMap<>()).put(field.getName(), tag);
+      }
+    });
+    var input = Map.of("kind", "input_columns", "tables", names,
+        "policy", Map.of("permissions", rules, "sensitivity", sensitivity, "reviewed", reviewed));
+    try (var finished = Host.run(Map.of("op", "check_direct_preparation", "input", 1),
+        Map.of(1, Host.attachment(input)))) {
+      return com.nvidia.sdm.internal.ArrowTabular.value(finished);
     }
   }
 
@@ -193,6 +250,10 @@ public final class Schema {
    *     refuses), or {@code PROVIDER_ERROR} when the database failed a read
    */
   public static Schema fromSource(Source source, FromSourceOptions options) {
+    return fromSource(source, options, Map.of(), Map.of());
+  }
+
+  private static Schema fromSource(Source source, FromSourceOptions options, Map<String, List<String>> projection, Map<String, Object> reviewed) {
     Objects.requireNonNull(source, "source");
     Objects.requireNonNull(options, "options");
     SourceRun chosen = SourceRun.of(source);
@@ -202,7 +263,7 @@ public final class Schema {
     operation.put("source", 1);
     operation.put("check_keys", options.checkKeys());
     Map<Integer, Object> attachments = new LinkedHashMap<>();
-    attachments.put(1, Host.attachment(options.spec()));
+    attachments.put(1, Host.attachment(options.spec(source, projection, reviewed)));
     // The source, which only this host holds, as the core's sentence of a source with no table
     // names it.
     Map<String, Function<Map<String, Object>, Object>> held = chosen.held();
@@ -359,8 +420,12 @@ public final class Schema {
     Schema candidate;
     if (source != null) {
       FromSourceOptions.Builder options = FromSourceOptions.builder();
-      for (Table table : tables) options.table(table.name(), table.sourceName());
-      candidate = fromSource(source, options.build());
+      Map<String, List<String>> projection = new LinkedHashMap<>();
+      for (Table table : tables) {
+        options.table(table.name(), table.sourceName());
+        projection.put(table.name(), table.columns().stream().map(Column::name).toList());
+      }
+      candidate = fromSource(source, options.build(), projection, approvedRoles());
     } else {
       if (data.isEmpty()) throw new StructuredDataException("inference requires table data", "INVALID_REQUEST", Map.of(), null);
       Map<Integer, byte[]> imports = new LinkedHashMap<>();

@@ -47,7 +47,7 @@ from __future__ import annotations
 import abc
 import enum
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import FrozenInstanceError, dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -422,7 +422,8 @@ class Capabilities:
             :class:`SampleEntities`.
         neighbor_lookback: Whether neighbor reads by a foreign key over a
             table with a time column look back from each seed only as far
-            as the table's rate of rows says, as warehouse samplers do.
+            as the table's rate of rows suggests. Leave this disabled to
+            keep older eligible rows for infrequent keys.
         keys_optional: Whether a failed read of a table's declared keys is
             read as no declared keys, rather than failing the description.
         key_enforcement: Whether the catalog answers which tables enforce
@@ -1342,6 +1343,14 @@ class Source(abc.ABC):
     A source holds live data access, so a source, and a schema over one,
     cannot be pickled. The library never closes it.
     """
+
+    def column_sensitivity(self) -> Mapping[str, Mapping[str, str]]:
+        """Return catalog labels by physical table and column, without reading rows.
+
+        Use "secret" for credentials and "personal" for identifiers that need
+        approval. Omit unclassified columns.
+        """
+        return {}
 
     @abc.abstractmethod
     def capabilities(self) -> Capabilities:

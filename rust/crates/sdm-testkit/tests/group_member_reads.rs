@@ -565,10 +565,10 @@ fn a_group_on_a_source_answering_it_in_full_is_given_as_on_frames() {
                 .collect()
         };
 
-        assert_eq!(given(asked, full), given(asked, frames), "{}", asked.query);
-        assert_eq!(full.groupings().len(), 1, "{}", asked.query);
-        assert_eq!(read("scan"), vec![], "{}", asked.query);
-        assert!(!read("neighbors").is_empty(), "{}", asked.query);
+        assert_eq!(given(asked, full), given(asked, frames));
+        assert_eq!(full.groupings().len(), 1);
+        assert_eq!(read("scan"), vec![]);
+        assert!(!read("neighbors").is_empty());
     }
 }
 
@@ -714,9 +714,8 @@ fn a_group_of_paired_parts_is_labelled_as_on_frames() {
             assert_eq!(
                 asked.read(&run.payload).labels(),
                 paired_labels(*promotion),
-                "{} {}",
-                run.source,
-                asked.query
+                "{}",
+                run.source
             );
         }
     }

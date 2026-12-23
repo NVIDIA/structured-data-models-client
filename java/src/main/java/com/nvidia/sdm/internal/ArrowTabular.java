@@ -28,11 +28,23 @@ public final class ArrowTabular {
    * public vector copies plus IPC also preserve dictionaries and require no public owner class.
    */
   public static byte[] snapshot(Table table) {
+    return snapshot(table, List.of());
+  }
+
+  /** Copy only permitted vectors. Leave the caller's table intact. */
+  public static byte[] snapshot(Table table, List<?> excluded) {
     java.util.Objects.requireNonNull(table, "table");
     List<FieldVector> vectors = new ArrayList<>();
     try {
-      for (int at = 0; at < table.getVectorCount(); at++) vectors.add(table.getVectorCopy(at));
-      try (VectorSchemaRoot root = new VectorSchemaRoot(table.getSchema(), vectors,
+      var schema = table.getSchema();
+      var blocked = java.util.Set.copyOf(excluded);
+      for (int at = 0; at < table.getVectorCount(); at++) {
+        if (!blocked.contains(schema.getFields().get(at).getName())) vectors.add(table.getVectorCopy(at));
+      }
+      if (!excluded.isEmpty()) {
+        schema = new org.apache.arrow.vector.types.pojo.Schema(vectors.stream().map(FieldVector::getField).toList());
+      }
+      try (VectorSchemaRoot root = new VectorSchemaRoot(schema, vectors,
           Math.toIntExact(table.getRowCount()))) {
         vectors = new ArrayList<>(); // root now owns every copied vector
         ByteArrayOutputStream out = new ByteArrayOutputStream();

@@ -96,6 +96,8 @@ public final class Indices {
     boolean wholes = true;
     boolean reals = true;
     boolean real = false;
+    boolean singles = true;
+    boolean wideSingle = false;
     boolean texts = true;
     boolean flags = true;
     boolean times = true;
@@ -115,6 +117,8 @@ public final class Indices {
       wholes &= whole(value);
       reals &= whole(value) || value instanceof Double || value instanceof Float;
       real |= value instanceof Double || value instanceof Float;
+      singles &= value instanceof Float;
+      wideSingle |= value instanceof Float f && Math.abs(f) >= 0x1.0p24;
       texts &= value instanceof String;
       flags &= value instanceof Boolean;
       times &= value instanceof LocalDateTime;
@@ -141,6 +145,16 @@ public final class Indices {
     }
     if (wholes) {
       return ArrowColumns.INT64;
+    }
+    if (singles) {
+      return ArrowColumns.FLOAT32;
+    }
+    // Widening an already rounded single hides its original precision from the core.
+    if (wideSingle) {
+      throw new StructuredDataException(
+          "Mixed indices contain an ambiguous integer ID in float32. "
+              + "Supply original integers or use a single floating type.",
+          "INVALID_REQUEST", Map.of(), null);
     }
     if (reals && real) {
       return ArrowColumns.FLOAT64;

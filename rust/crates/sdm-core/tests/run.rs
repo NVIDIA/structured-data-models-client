@@ -55,6 +55,7 @@ where
             group_member_paths: false,
             grouped_parts: false,
             derived_times: false,
+            stable_inference: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,

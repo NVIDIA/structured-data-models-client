@@ -1232,6 +1232,8 @@ class Schema:
         unique_columns: Mapping[str, Sequence[str]] | None = None,
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
+        column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+        | None = None,
     ) -> Schema:
         r"""Infer a schema from frames.
 
@@ -1244,6 +1246,10 @@ class Schema:
         Args:
             tables: Frames by table name. The name matters: a predictive query
                 names columns through it.
+            column_permissions: Decisions by table and column before inference.
+                Use "secret" to omit a table, "exclude" to omit a column,
+                or {"key": purpose} or {"feature": purpose} to approve a
+                personal identifier for a specific use. Secrets always win.
             primary_keys: Overrides for the inferred key of a table: a
                 column's name, or a tuple of names for a key of several
                 columns, such as ``('StoreKey', 'Month')``. A list names
@@ -1282,6 +1288,7 @@ class Schema:
         return from_data(
             cls,
             tables,
+            column_permissions=column_permissions,
             primary_keys=primary_keys,
             time_columns=time_columns,
             timestamp_formats=_timestamp_formats(timestamp_formats),
@@ -1319,6 +1326,8 @@ class Schema:
         timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
         relationships: Sequence[Relationship] | None = None,
         check_keys: bool = True,
+        column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+        | None = None,
     ) -> Schema:
         r"""Describe tables that stay in their source.
 
@@ -1330,18 +1339,14 @@ class Schema:
         ... time_columns={'orders': 'order_date'},
         ... )
 
-        Nothing is read into memory. Column types come from the source's
-        catalog and semantic types from a preview of at most 1,000 rows. Keys
-        and relationships come first from the constraints the catalog
-        declares. Where it declares none, they are guessed from column names:
-        a key by a scored match of its name, checked against the table's
-        rows, and a link from a column named as another table's key. A link
-        of several columns comes only from the catalog. :meth:`from_data`
-        guesses by other rules, from each column's stored type and name
-        ending, so the two can guess differently for the same data: declare
-        keys, links and types where the guess matters. When a query is
-        materialized, Rust plans sampling of the tables with SQL, a hop at a
-        time, and only the rows it samples leave the source.
+        The client reads catalog declarations and previews up to 1,000 rows.
+        When values can affect a column's meaning, it can also draw one
+        shared sample of up to 1,000 rows per table. A warning gives the
+        sample size and seed. A sample can miss rare values. Custom sources
+        without stable sampling may need a scan within their fallback limits.
+
+        Keys and relationships come from catalog constraints or, when
+        absent, from names using the same rules as :meth:`from_data`.
 
         Each key is then checked against every row, by the rules
         :meth:`from_data` applies to a frame. Databricks and Snowflake do not
@@ -1384,6 +1389,10 @@ class Schema:
                 source. Left out, every table the source describes is taken,
                 under its own name: every table in the namespace, or every
                 table of the semantic model.
+            column_permissions: Decisions by table and column before inference.
+                Use "secret" to omit a table, "exclude" to omit a column,
+                or {"key": purpose} or {"feature": purpose} to approve a
+                personal identifier for a specific use. Secrets always win.
             primary_keys: Overrides for a table's key: a column's name, or
                 a tuple of names for a key of several columns. A list is
                 refused as a key. ``None`` says the table has no key.
@@ -1423,6 +1432,7 @@ class Schema:
             cls,
             source,
             tables,
+            column_permissions=column_permissions,
             primary_keys=primary_keys,
             time_columns=time_columns,
             timestamp_formats=_timestamp_formats(timestamp_formats),

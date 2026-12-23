@@ -99,7 +99,21 @@ public final class HostFacts {
       for (String line : Files.readAllLines(proc.resolve("self/cgroup"), StandardCharsets.US_ASCII))
         if (line.startsWith("0::")) path = line.substring(3);
       if (path == null) return null;
-      Path group = cgroups.resolve(path.replaceFirst("^/+", ""));
+      Path group = cgroups.resolve(path.replaceFirst("^/+", "")).normalize();
+      Long available = null;
+      while (group != null && group.startsWith(cgroups)) {
+        Long remaining = remainingBytes(group);
+        if (remaining != null && (available == null || remaining < available)) available = remaining;
+        group = group.getParent();
+      }
+      return available;
+    } catch (IOException | RuntimeException e) {
+      return null;
+    }
+  }
+
+  private static Long remainingBytes(Path group) {
+    try {
       String limit = Files.readString(group.resolve("memory.max"), StandardCharsets.US_ASCII).strip();
       if (limit.equals("max")) return null;
       long used = Long.parseLong(Files.readString(group.resolve("memory.current"), StandardCharsets.US_ASCII).strip());
