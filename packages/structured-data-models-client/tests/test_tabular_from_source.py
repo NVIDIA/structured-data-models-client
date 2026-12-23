@@ -1318,6 +1318,20 @@ def test_a_key_several_rows_hold_is_not_scored_and_the_way_out_works(
     assert _ask(shop, kept, **how).predict_rows == len(next(iter(how.values())))
 
 
+def test_a_key_a_partial_index_keeps_once_is_not_scored_where_rows_repeat_it(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    shop = dataclasses.replace(
+        _sqlite(request, tmp_path, _duck(USERS)), check_keys=False
+    )
+    with shop.source._connection.cursor() as cursor:
+        cursor.execute("INSERT INTO users VALUES (7, 100, 'US', 1)")
+        cursor.execute('CREATE UNIQUE INDEX once ON users(id) WHERE age < 100')
+    shop.source._connection.commit()
+    with pytest.raises(StructuredDataError, match=r'of users holds: \[7\]'):
+        _ask(shop, shop.in_source(), indices=[1, 7])
+
+
 @pytest.mark.parametrize(
     'extra',
     [

@@ -310,6 +310,10 @@ struct Looked {
     rows: RecordBatch,
 }
 
+/// The rows holding the keys `asked`. A key the source says it keeps
+/// unique is joined with no count of the rows holding it, and a partial
+/// unique index leaves the rows outside it free to repeat one, so a key
+/// more than one row came back for is repeated as one counted so is.
 async fn looked_up(
     asker: &Asker,
     table: &Table,
@@ -322,24 +326,31 @@ async fn looked_up(
     let (rows, _) = big_integers(table, rows)?;
     let positions = batches(&rows, asked.len())?;
     let unique = table.column(key).is_some_and(|c| c.unique);
-    let repeated = match rows.column_by_name(MATCHES_COLUMN) {
-        None if unique => Vec::new(),
+    let mut repeated: Vec<u64> = match rows.column_by_name(MATCHES_COLUMN) {
+        None if unique => {
+            let mut held = BTreeSet::new();
+            positions
+                .iter()
+                .filter(|&&at| !held.insert(at))
+                .map(|&at| at as u64)
+                .collect()
+        }
         _ => {
             let matches = named(&rows, MATCHES_COLUMN)?
                 .as_primitive_opt::<Int64Type>()
                 .ok_or_else(|| {
                     crate::run::schema_mismatch("expected", Some(MATCHES_COLUMN), "not int64")
                 })?;
-            let mut repeated: Vec<u64> = positions
+            positions
                 .iter()
                 .enumerate()
                 .filter(|&(row, _)| matches.value(row) > 1)
                 .map(|(_, &at)| at as u64)
-                .collect();
-            repeated.sort_unstable();
-            repeated
+                .collect()
         }
     };
+    repeated.sort_unstable();
+    repeated.dedup();
     Ok(Looked {
         positions,
         repeated,
