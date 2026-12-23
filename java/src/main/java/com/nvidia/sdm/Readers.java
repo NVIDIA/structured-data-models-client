@@ -139,42 +139,55 @@ public final class Readers {
     }
     try (Connection connection = DriverManager.getConnection("jdbc:duckdb:")) {
       if (s3) configureS3(connection, options);
-      String read;
       if (format == ReadOptions.Format.CSV) {
-        read = "read_csv(" + literal(path) + ", header=true, all_varchar=true, null_padding=true, nullstr='')";
-      } else {
-        String files = literal(path);
-        if (directory) {
-          java.util.List<String> paths = new java.util.ArrayList<>();
-          try (Statement listing = connection.createStatement();
-              var rows = listing.executeQuery("SELECT file FROM glob(" + literal(path.replaceAll("/+$", "") + "/**/*") + ") ORDER BY file")) {
-            while (rows.next()) {
-              String file = rows.getString(1);
-              String relative = file.substring(Math.min(file.length(), path.replaceAll("/+$", "").length()));
-              if (java.util.Arrays.stream(relative.split("/")).noneMatch(part -> part.startsWith("_") || part.startsWith("."))) paths.add(literal(file));
-            }
-          }
-          if (paths.isEmpty()) throw new java.io.IOException("Parquet dataset contains no readable files");
-          files = "[" + String.join(",", paths) + "]";
+        try (Table raw = csvRows(connection, path, allocator)) {
+          checkCsvHeader(connection, path, raw);
+          return com.nvidia.sdm.internal.CsvTypes.infer(raw, options, allocator);
         }
-        read = "read_parquet(" + files + ", hive_partitioning=true, union_by_name=true)";
       }
-      Table raw = readQuery(connection, "SELECT * FROM " + read, allocator);
-      if (format != ReadOptions.Format.CSV) return raw;
-      try (raw) {
-        var fields = raw.getSchema().getFields();
-        // Padding can give a field beyond the header a generated name. Check only that case.
-        if (!fields.isEmpty() && fields.get(fields.size() - 1).getName().matches("column[0-9]+")) {
-          String header = "SELECT * FROM read_csv(" + literal(path)
-              + ", header=false, all_varchar=true, null_padding=true, nullstr='NULL') LIMIT 1";
-          try (var stmt = connection.createStatement(); var first = stmt.executeQuery(header)) {
-            if (first.next() && (first.getMetaData().getColumnCount() < fields.size()
-                || first.getString(fields.size()) == null)) {
-              throw new IllegalArgumentException("CSV row has more fields than the header.");
-            }
+      String files = literal(path);
+      if (directory) {
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        try (Statement listing = connection.createStatement();
+            var rows = listing.executeQuery("SELECT file FROM glob(" + literal(path.replaceAll("/+$", "") + "/**/*") + ") ORDER BY file")) {
+          while (rows.next()) {
+            String file = rows.getString(1);
+            String relative = file.substring(Math.min(file.length(), path.replaceAll("/+$", "").length()));
+            if (java.util.Arrays.stream(relative.split("/")).noneMatch(part -> part.startsWith("_") || part.startsWith("."))) paths.add(literal(file));
           }
         }
-        return com.nvidia.sdm.internal.CsvTypes.infer(raw, options, allocator);
+        if (paths.isEmpty()) throw new java.io.IOException("Parquet dataset contains no readable files");
+        files = "[" + String.join(",", paths) + "]";
+      }
+      String read = "read_parquet(" + files + ", hive_partitioning=true, union_by_name=true)";
+      return readQuery(connection, "SELECT * FROM " + read, allocator);
+    }
+  }
+
+  private static Table csvRows(Connection connection, String path, BufferAllocator allocator) throws Exception {
+    String query = "SELECT * FROM read_csv(" + literal(path)
+        + ", header=true, all_varchar=true, quote='\"', null_padding=true, nullstr=''";
+    try {
+      return readQuery(connection, query + ")", allocator);
+    } catch (java.sql.SQLException failure) {
+      // DuckDB cannot pad missing fields in parallel when a quoted field spans lines.
+      if (failure.getMessage() == null || !failure.getMessage().contains("null_padding in conjunction with quoted new lines")) {
+        throw failure;
+      }
+      return readQuery(connection, query + ", parallel=false)", allocator);
+    }
+  }
+
+  private static void checkCsvHeader(Connection connection, String path, Table raw) throws java.sql.SQLException {
+    var fields = raw.getSchema().getFields();
+    // Padding can give a field beyond the header a generated name. Check only that case.
+    if (fields.isEmpty() || !fields.get(fields.size() - 1).getName().matches("column[0-9]+")) return;
+    String header = "SELECT * FROM read_csv(" + literal(path)
+        + ", header=false, all_varchar=true, quote='\"', null_padding=true, parallel=false, nullstr='NULL') LIMIT 1";
+    try (var stmt = connection.createStatement(); var first = stmt.executeQuery(header)) {
+      if (first.next() && (first.getMetaData().getColumnCount() < fields.size()
+          || first.getString(fields.size()) == null)) {
+        throw new IllegalArgumentException("CSV row has more fields than the header.");
       }
     }
   }
