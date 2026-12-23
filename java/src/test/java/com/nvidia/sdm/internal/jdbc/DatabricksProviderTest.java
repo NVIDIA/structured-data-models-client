@@ -509,7 +509,8 @@ class DatabricksProviderTest {
     assertEquals(
         "this semantic model gives 2 tables and how they join, which the relational model reads,"
             + " and the tabular model reads one table. Use kumo-relational with indices, or keep"
-            + " one table with FromSourceOptions.builder().table(name)",
+            + " one table with Schema.fromSource(schema.source(),"
+            + " FromSourceOptions.builder().table(name, schema.table(name).sourceName()).build())",
         refused.getMessage());
   }
 

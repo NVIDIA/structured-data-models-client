@@ -843,9 +843,29 @@ class TabularSourceTest {
                   PredictiveQuery.parse(QUERY).materialize(source, tabular().indices(1L).build()));
       assertEquals(List.of(), recording.asked);
       assertEquals(
-          "INVALID_REQUEST: Tabular needs one table; choose kumo-relational for related tables, or"
-              + " keep one table with FromSourceOptions.builder().table(name)",
+          "INVALID_REQUEST: Tabular needs one table; choose kumo-relational with indices for"
+              + " related tables, or keep one table with Schema.fromSource(schema.source(),"
+              + " FromSourceOptions.builder().table(name, schema.table(name).sourceName()).build())",
           refused.code() + ": " + refused.getMessage());
+    }
+  }
+
+  @Test
+  void aTaskTheModelDoesNotServeIsRefusedBeforeTheSourceIsAsked() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      Recording recording = new Recording(DuckDbSource.of(connection));
+      Schema source = inSource(recording);
+      Schema held = inMemory(connection, source, allocator);
+      MaterializeOptions options = tabular().task("ranking").indices(1L).build();
+      PredictiveQuery query = PredictiveQuery.parse(QUERY);
+      StructuredDataException memory =
+          assertThrows(StructuredDataException.class, () -> query.materialize(held, options));
+      recording.asked.clear();
+      StructuredDataException refused =
+          assertThrows(StructuredDataException.class, () -> query.materialize(source, options));
+      assertEquals(List.of(), recording.asked);
+      assertEquals(memory.code() + memory.getMessage(), refused.code() + refused.getMessage());
     }
   }
 

@@ -28,6 +28,10 @@ import org.apache.arrow.vector.util.Text;
  * API.
  */
 final class TabularSource {
+  private static final String KEEP_ONE_TABLE =
+      "keep one table with Schema.fromSource(schema.source(),"
+          + " FromSourceOptions.builder().table(name, schema.table(name).sourceName()).build())";
+
   private TabularSource() {}
 
   /**
@@ -45,16 +49,16 @@ final class TabularSource {
       throw new StructuredDataException(
           "this semantic model gives " + schema.tables().size() + " tables and how they join,"
               + " which the relational model reads, and the tabular model reads one table. Use"
-              + " kumo-relational with indices, or keep one table with"
-              + " FromSourceOptions.builder().table(name)",
+              + " kumo-relational with indices, or "
+              + KEEP_ONE_TABLE,
           "INVALID_REQUEST",
           Map.of(),
           null);
     }
     if (schema.tables().size() != 1) {
       throw new StructuredDataException(
-          "Tabular needs one table; choose kumo-relational for related tables, or keep one table"
-              + " with FromSourceOptions.builder().table(name)",
+          "Tabular needs one table; choose kumo-relational with indices for related tables, or "
+              + KEEP_ONE_TABLE,
           "INVALID_REQUEST",
           Map.of(),
           null);
@@ -62,6 +66,10 @@ final class TabularSource {
     if (indices != null && indices.stream().anyMatch(Objects::isNull)) {
       throw new StructuredDataException(
           "missing entity keys cannot be requested", "INVALID_REQUEST", Map.of(), null);
+    }
+    if (options.task() != null && !List.of("classification", "regression").contains(options.task())) {
+      throw new StructuredDataException(
+          "target is not supported by Tabular", "INVALID_REQUEST", Map.of(), null);
     }
     String entity = predict == null ? null : column(query.text(), schema, "entity");
     if (predict != null && entity == null) {

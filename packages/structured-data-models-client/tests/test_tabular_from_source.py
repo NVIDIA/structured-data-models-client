@@ -636,7 +636,11 @@ class _Declaring(SqlSource):
 @pytest.mark.parametrize('sample', [True, False], ids=['sample', 'no-sample'])
 @pytest.mark.parametrize('count', [True, False], ids=['count', 'no-count'])
 def test_whatever_a_source_declares_the_context_is_of_labelled_rows(
-    count: bool, sample: bool, compare: bool, exact: bool
+    count: bool,
+    sample: bool,
+    compare: bool,
+    exact: bool,
+    asked: list[tuple[dict[str, Any], int]],
 ) -> None:
     duck = _duck(NAN)
     engine = Engine(
@@ -660,12 +664,16 @@ def test_whatever_a_source_declares_the_context_is_of_labelled_rows(
     shop = Shop(source, lambda: read_table(duck, table='users'))
     shop.task = 'regression'
     schema = shop.in_source()
+    counted_again = count and sample and compare and not exact
     for size, held in ((5, 5), (None, 9)):
-        asked = _ask(shop, schema, indices=[39], num_context_samples=size)
-        context = asked.context.instance_table
+        del asked[:]
+        there = _ask(shop, schema, indices=[39], num_context_samples=size)
+        context = there.context.instance_table
         assert len(context) == held
         assert context['label'].notna().all()
         assert set(context['id']) <= set(range(30, 39))
+        counts = [r for r, _ in asked if r['request'] == 'count_rows']
+        assert len(counts) == count + counted_again
 
 
 KEYS = {
@@ -734,6 +742,9 @@ def _outcome(shop: Shop, schema: Schema, **how: Any) -> Any:
 def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     source: str, key: str, ids: str
 ) -> None:
+    r"""A text key and an id past int64 are held to the source route alone:
+    in memory ``materialize`` raises an ``OverflowError`` for them on some
+    pandas versions."""
     duck = _duck(
         f'CREATE TABLE users AS SELECT {KEYS[key]} AS id, 20 + i AS age, '
         'CASE WHEN i = 7 THEN NULL ELSE i % 2 END AS label '
@@ -1462,14 +1473,19 @@ def test_what_the_rows_in_memory_refuse_is_refused_in_the_same_words(
 
 
 def test_a_context_size_is_taken_with_a_frame_over_a_source() -> None:
+    r"""One row short of the 30 that can be context, so the draw holds the
+    frame's keys."""
     shop = _duckdb()
     try:
+        frame = shop.frame()
         there = _ask(
-            shop, shop.in_source(), predict=shop.frame(), num_context_samples=3
+            shop, shop.in_source(), predict=frame, num_context_samples=29
         )
     finally:
         shop.source.connection.close()
-    assert there.context_rows == 3
+    context = there.context.instance_table
+    assert len(context) == 29
+    assert not set(context[shop.key]) & set(frame[shop.key])
 
 
 CALL_ALONE: dict[str, tuple[Callable[[Shop], dict[str, Any]], str]] = {
@@ -1610,9 +1626,9 @@ def test_several_tables_in_their_source_are_refused_with_the_ways_out() -> None:
         duck.close()
     assert str(refused.value) == (
         '[INVALID_REQUEST] kumo-tabular answers from a single table, and '
-        'this schema has 2. Pass model=KumoRelational() to gather them as a '
-        'graph, or keep one table with '
-        'Schema.from_source(schema.source, {name: name})'
+        'this schema has 2. Pass model=KumoRelational() with indices= to '
+        'gather them as a graph, or keep one table with '
+        'Schema.from_source(schema.source, {name: schema[name].source_name})'
     )
 
 
@@ -1648,7 +1664,8 @@ def test_a_semantic_model_of_several_tables_is_refused_with_the_ways_out() -> (
         '[INVALID_REQUEST] this semantic model gives 2 tables and how they '
         'join, which the relational model reads, and the tabular model reads '
         'one table. Use model=KumoRelational() with indices=, or keep one '
-        'table with Schema.from_source(schema.source, {name: name})'
+        'table with Schema.from_source(schema.source, '
+        '{name: schema[name].source_name})'
     )
 
 

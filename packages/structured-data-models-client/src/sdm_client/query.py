@@ -247,7 +247,8 @@ class PredictiveQuery:
                 f'and how they join, which the relational model reads, and '
                 f'the tabular model reads one table. Use '
                 f'model=KumoRelational() with indices=, or keep one table '
-                f'with Schema.from_source(schema.source, {{name: name}})',
+                f'with Schema.from_source(schema.source, '
+                f'{{name: schema[name].source_name}})',
                 code='INVALID_REQUEST',
             )
         self._validate_materialize_args(
@@ -345,16 +346,16 @@ class PredictiveQuery:
             )
 
         if not relational and len_schema != 1:
-            keep = (
-                ', or keep one table with '
-                'Schema.from_source(schema.source, {name: name})'
+            way_out = (
+                'Pass model=KumoRelational() with indices= to gather them as '
+                'a graph, or keep one table with Schema.from_source('
+                'schema.source, {name: schema[name].source_name})'
                 if in_place
-                else ''
+                else 'Pass model=KumoRelational() to gather them as a graph'
             )
             raise StructuredDataError(
                 f'{model_id} answers from a single table, and this schema has '
-                f'{len_schema}. Pass model=KumoRelational() to gather them as '
-                f'a graph{keep}',
+                f'{len_schema}. {way_out}',
                 code='INVALID_REQUEST',
             )
 
