@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Value filters ([`sdm_contract::data::FilterKind`]) held against rows in
-//! memory, where the in-memory fallback answers a sample for a provider
-//! that does not apply them itself.
+//! memory, where the in-memory fallback answers a sample or a count from a
+//! provider's scans. It applies every one, those the provider declares
+//! too, since a provider may return more rows than a filter holds for.
 //!
 //! A value filter narrows a read and never decides a result: the core
 //! checks every row it keeps by the query's own rules. So this reads a
@@ -143,8 +144,17 @@ fn compared(array: &ArrayRef, value: &Scalar, test: impl Fn(Ordering) -> bool) -
             (_, Some(v)) if numeric_column => match cast(array, &DataType::Float64) {
                 Ok(floats) => {
                     let floats = floats.as_primitive::<Float64Type>().clone();
-                    // A NaN orders with nothing: unsure, kept.
-                    each(&|row| floats.value(row).partial_cmp(&v))
+                    // A NaN orders with no number, or past every number
+                    // as a SQL dialect orders it: it may hold only where
+                    // a greater value does.
+                    each(&|row| {
+                        let value = floats.value(row);
+                        if value.is_nan() {
+                            Some(Ordering::Greater)
+                        } else {
+                            value.partial_cmp(&v)
+                        }
+                    })
                 }
                 Err(_) => unsure(),
             },
@@ -247,13 +257,26 @@ mod tests {
     }
 
     #[test]
-    fn a_nan_is_kept_since_it_orders_with_nothing() {
-        let kept = may_hold(
-            &rows(),
-            &[compare("score", CompareOp::Gt, Scalar::Float64(1.0))],
-        )
-        .unwrap();
-        assert_eq!(kept, [true, true, false, false]);
+    fn a_nan_holds_only_where_a_value_past_every_number_does() {
+        for (op, kept) in [
+            (CompareOp::Gt, [true, true, false, false]),
+            (CompareOp::Ge, [true, true, false, false]),
+            (CompareOp::Ne, [true, true, false, true]),
+            (CompareOp::Lt, [false, false, false, true]),
+            (CompareOp::Le, [false, false, false, true]),
+            (CompareOp::Eq, [false, false, false, false]),
+        ] {
+            let filter = compare("score", op, Scalar::Float64(1.0));
+            assert_eq!(may_hold(&rows(), &[filter]).unwrap(), kept, "{op:?}");
+        }
+        let among = Filter::In {
+            column: "score".into(),
+            values: vec![Scalar::Float64(1.5), Scalar::Float64(0.0)],
+        };
+        assert_eq!(
+            may_hold(&rows(), &[among]).unwrap(),
+            [true, false, false, true]
+        );
     }
 
     #[test]

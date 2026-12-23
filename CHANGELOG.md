@@ -7,6 +7,26 @@ these packages. The three Python distributions share one version.
 
 ## Unreleased
 
+### Added
+
+- **The tabular model reads one table where it is.**
+  `PredictiveQuery.materialize(..., model=KumoTabular())` now takes a `Schema.from_source` schema of one table.
+  The rows to score are looked up by key, and the source filters out rows without a target and reduces the context itself, so the table is not read whole.
+  It works over DuckDB, SQLite, PostgreSQL and Lakebase, Databricks, Snowflake and a `Source` of your own.
+  A `Source` of your own is read further where it leaves a request to the core's scans. A lookup answered from scans reads every row, and a count or a sample answered from scans reads every row with a non-null target.
+  Every row with a non-null target is also read when a row drawn for the context has a NaN or infinite float target. That happens for a `Source` of your own that declares no `Compare` filter or returns more rows than a comparison holds for, and on SQLite for an infinite target.
+  A float target holding a NaN counts as no target. Python treats rows in memory the same way, and Java's in-memory route takes a NaN as a label.
+  One table of a semantic model is read the same way, through the model's filter. A schema of several of its tables is refused with the ways out.
+  Java takes the same schema through `materialize(schema, options)` with `.model(SdmClient.KUMO_TABULAR)`, or with an Arrow table of rows to score.
+  [Limits](docs/reference/limits.md#one-table-in-its-source-asked-of-the-tabular-model) gives the rows read, the fixed seed and the differences from `Schema.from_data`.
+
+### Changed
+
+- **A sample or count answered from scans applies every value filter in the core.**
+  For a `Source` of your own whose samples and counts the core answers from its scans, the core now applies every value filter to the rows it scans, the ones the source declares included.
+  A NaN there orders past every number, so it fails `<`, `<=`, `=` and `IN`, where it was kept before.
+  A Kumo Relational draw over such a source can pick different rows for the same seed.
+
 ### Fixed
 
 - **Snowflake samples ignored `random_seed`.**
@@ -15,6 +35,10 @@ these packages. The three Python distributions share one version.
   Matching the row-level draws of the other dialects holds for unique keys; with repeated keys, a key's rows are kept or dropped together.
 - **Java Model Serving requests lacked the Databricks partner identifier.**
   The Java client now names itself `nvidia_structured-data-models-client/<version>` in the User-Agent, as the Python client does, so Databricks attributes its requests to the same partner product.
+- **A frame of rows to score raised a bare error over a key backed by Arrow.**
+  `materialize(predict=<frame>)` over rows in memory raised `OverflowError` or a pyarrow error when the key column was backed by Arrow, as text is by default on pandas 3, and an id was an integer past int64 or another value pyarrow cannot compare with the key.
+  Ids are now compared with such a key as Python values, as they are for a key that is not backed by Arrow, so an id equal to no key matches no row.
+  An `ArrowDtype` key therefore stops matching an id that pyarrow would cast to it, such as `'1'` for `1`, or the double `0.1` for a float32 or decimal `0.1`.
 - **pandas 3.1.2 refused `Decimal` row labels.**
   A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
   The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.

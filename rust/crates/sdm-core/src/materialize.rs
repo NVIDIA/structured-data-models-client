@@ -60,6 +60,7 @@ pub(crate) mod examples;
 pub(crate) mod frames;
 pub(crate) mod label_query;
 mod pushdown;
+pub(crate) mod tabular_source;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};

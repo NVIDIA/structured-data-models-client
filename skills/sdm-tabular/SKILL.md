@@ -212,6 +212,28 @@ filter. A schema with a second table is refused and names the model that can
 answer it. [`references/pql.md`](references/pql.md) is the whole of it, with
 each refusal quoted.
 
+## A table left in its source
+
+A table in a warehouse does not have to be read into a frame first.
+`Schema.from_source` describes it where it is, and `materialize()` asks the
+source for the rows to score and a sample of the labelled rows.
+
+```python
+schema = Schema.from_source(
+    source, {'customers': 'customers'}, primary_keys={'customers': 'customer_id'}
+)
+request = PredictiveQuery(
+    'PREDICT customers.churn FOR EACH customers.customer_id', schema
+).materialize(indices=[7, 12, 3], model=KumoTabular())
+```
+
+`source` is one of the sources in
+[the warehouse reference](../sdm-relational/references/warehouses.md).
+Name `model=KumoTabular()`, because a schema over a source goes to Kumo
+Relational otherwise. Pass a frame as `predict=` in place of `indices` to score
+rows the table does not hold. What the source is asked for is in
+[the limits reference](https://github.com/NVIDIA/structured-data-models-client/blob/main/docs/reference/limits.md).
+
 ## Asking the same context more than once
 
 A fitted context can be held open and asked repeatedly, which is worth doing

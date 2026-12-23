@@ -42,6 +42,9 @@ class Engine:
     catalog: str = 'information_schema'
 
 
+_FALLBACK = p.Fallback(5_000_000, 1 << 30)
+
+
 class SqlSource(p.Source):
     r"""Answers ``describe``, ``scan`` and the optional requests declared,
     leaving the rest to the core's in-memory fallback."""
@@ -55,13 +58,16 @@ class SqlSource(p.Source):
             p.OptionalRequest.SAMPLE_ENTITIES,
         ),
         max_keys_per_request: int | None = None,
+        fallback: p.Fallback | None = _FALLBACK,
+        fallback_text_order: p.TextOrder | None = None,
     ) -> None:
         self._engine = engine
         self._declared = p.Capabilities(
             optional=frozenset(optional),
             filters=frozenset(filters),
             max_keys_per_request=max_keys_per_request,
-            fallback=p.Fallback(5_000_000, 1 << 30),
+            fallback=fallback,
+            fallback_text_order=fallback_text_order,
         )
         #: Each request answered, in order.
         self.asked: list[Any] = []
@@ -102,6 +108,11 @@ class SqlSource(p.Source):
             )
         if isinstance(request, p.Lookup):
             return self._lookup(request)
+        if isinstance(request, p.CountRows):
+            return self._engine.query(
+                'SELECT COUNT(*) AS "rows" FROM '
+                f'{self._table(request.table)}{self._where(request.filters)}'
+            )
         raise NotImplementedError(request.name)
 
     def _describe(self, request: p.Describe) -> list[tuple[Any, ...]]:

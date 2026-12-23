@@ -434,7 +434,7 @@ def test_a_column_left_out_after_a_question_is_not_sent_by_the_next(
         del schema['users']['nope']
 
 
-def test_the_tabular_model_is_refused_rather_than_fed_nothing(
+def test_the_tabular_model_is_asked_only_when_it_is_named(
     duckdb_source: Any,
 ) -> None:
     schema = Schema.from_source(
@@ -442,8 +442,8 @@ def test_the_tabular_model_is_refused_rather_than_fed_nothing(
     )
     query = PredictiveQuery('PREDICT users.age FOR EACH users.user_id', schema)
 
-    with pytest.raises(StructuredDataError, match='only the relational'):
-        query.materialize(indices=[1], model=KumoTabular())
+    request = query.materialize(indices=[1], model=KumoTabular())
+    assert request.predict_rows == 1
     with pytest.raises(StructuredDataError, match='score with indices='):
         query.materialize(predict=USERS.head(1))
 

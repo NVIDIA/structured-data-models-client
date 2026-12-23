@@ -3857,11 +3857,13 @@
     "warehouse-tabular": {
       "python": [
         "sdm_connectors.read_table",
-        "Schema.from_data"
+        "Schema.from_data",
+        "Schema.from_source"
       ],
       "java": [
         "Readers.readTable",
-        "Schema.fromData"
+        "Schema.fromData",
+        "Schema.fromSource"
       ]
     },
     "files": {
@@ -4026,7 +4028,10 @@
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_float_refusal_keeps_specific_diagnostic",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_integer_range_after_earlier_column_mutation",
           "packages/structured-data-models-client/tests/test_tabular_input_families.py::test_native_conversion_order_and_nested_options",
-          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport"
+          "packages/structured-data-models-client/tests/test_hosted_predictions_url.py::test_the_client_hands_its_options_to_its_transport",
+          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_whatever_a_source_declares_the_context_is_of_labelled_rows",
+          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_a_context_size_is_taken_with_a_frame_over_a_source",
+          "packages/structured-data-models-client/tests/test_tabular_from_source.py::test_what_the_rows_in_memory_refuse_is_refused_in_the_same_words"
         ],
         "java": [
           "java/src/test/java/com/nvidia/sdm/DirectOptionsTest.java#directSchemaAndOptionsAreOwnedAndInferenceTravelsOnPredictAndScore",
@@ -4047,7 +4052,10 @@
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#emptyScoringDoesNotContactModelAndInvalidTasksFailAtConstruction",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#dictionaryInputPreservesValuesAndCallerOwnership",
           "java/src/test/java/com/nvidia/sdm/TabularTest.java#inferenceAdmissionIsSharedAcrossPredictionAndSessions",
-          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken"
+          "java/src/test/java/com/nvidia/sdm/internal/HostedPredictionsTest.java#anExactUrlIsPostedToAsItIsWithABearerToken",
+          "java/src/test/java/com/nvidia/sdm/TabularSourceTest.java#aTableInItsSourceIsAskedAsItsRowsInMemoryAre",
+          "java/src/test/java/com/nvidia/sdm/TabularSourceTest.java#theContextIsFilteredAndReducedWhereTheRowsAre",
+          "java/src/test/java/com/nvidia/sdm/TabularSourceTest.java#whatTheRowsInMemoryRefuseIsRefusedInTheSameWords"
         ]
       },
       "gate": "local",
@@ -11879,6 +11887,16 @@
       "base_commit": "33dfa332f45507ae2a814fc5f9f13557c84d449d",
       "record": "api_inventory/python/sdm_connectors.Source.namespace",
       "reason": "Removed with sdm_connectors.Source in 2.0: sdm_client.Source declares a source's traits through capabilities(); connection and namespace are on the built-in classes."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "input_paths",
+      "reason": "A table left in its source now reaches Kumo Tabular through Schema.from_source and Schema.fromSource when the model is named. Reading the table and building the schema from its rows remains a route."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/direct-dtypes-options",
+      "reason": "Links tests of the route that asks Kumo Tabular over one table left in its source, which PredictiveQuery.materialize and MaterializeOptions now take."
     }
   ],
   "capabilities": [

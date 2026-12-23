@@ -8,9 +8,18 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections.abc import Iterable
 from datetime import date, datetime
-from decimal import Context, FloatOperation, InvalidOperation, getcontext
+from decimal import (
+    Context,
+    Decimal,
+    FloatOperation,
+    InvalidOperation,
+    getcontext,
+)
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any
+from uuid import UUID
 
 import numpy as np
 import pandas as pd
@@ -169,6 +178,14 @@ def _missing(indices: list[Any], ordinals: list[int], entity: str) -> None:
         f'to score rows not present in the table',
         code='INVALID_REQUEST',
     )
+
+
+def _as_values(keys: pd.Series) -> pd.Series:
+    r"""An Arrow-backed key column as Python values, since ``isin`` on one
+    raises for an id pyarrow cannot type or cast to the key's type."""
+    if isinstance(keys.array, pd.arrays.ArrowExtensionArray):
+        return keys.astype(object)
+    return keys
 
 
 def _filtered(
@@ -525,7 +542,8 @@ def materialize(
         elif entity in frame.columns and entity in predict.columns:
             keys = set(predict[entity])
             if keys:
-                candidates = _filtered(frame, ~frame[entity].isin(keys), [])
+                held = _as_values(frame[entity])
+                candidates = _filtered(frame, ~held.isin(keys), [])
         if selected is None and target in candidates:
             candidates = _filtered(candidates, candidates[target].notna(), [])
         remedy = (
@@ -544,3 +562,255 @@ def materialize(
         ),
         query,
     )
+
+
+def _read(finished: Any, attachment: int) -> Any:
+    import pyarrow as pa
+
+    with pa.RecordBatchReader._import_from_c_capsule(
+        finished.take(attachment).__arrow_c_stream__()
+    ) as reader:
+        return reader.read_all()
+
+
+def _frames(tables: list[Any]) -> list[pd.DataFrame]:
+    r"""Arrow rows as the frames a read of the whole table gives, typed as
+    one: an integer column holding a null keeps a null-aware integer type
+    instead of widening to a float, and one holding none is numpy's."""
+    import pyarrow as pa
+
+    nullable = {
+        pa.int8(): pd.Int8Dtype(),
+        pa.int16(): pd.Int16Dtype(),
+        pa.int32(): pd.Int32Dtype(),
+        pa.int64(): pd.Int64Dtype(),
+        pa.uint8(): pd.UInt8Dtype(),
+        pa.uint16(): pd.UInt16Dtype(),
+        pa.uint32(): pd.UInt32Dtype(),
+        pa.uint64(): pd.UInt64Dtype(),
+    }
+    frame = pa.concat_tables(tables).to_pandas(types_mapper=nullable.get)
+    for position, dtype in enumerate(frame.dtypes):
+        if isinstance(
+            dtype, pd.api.extensions.ExtensionDtype
+        ) and pd.api.types.is_integer_dtype(dtype):
+            column = frame.iloc[:, position]
+            if not column.isna().any():
+                frame.isetitem(position, column.astype(dtype.numpy_dtype))
+    frames, start = [], 0
+    for table in tables:
+        stop = start + table.num_rows
+        frames.append(frame.iloc[start:stop].reset_index(drop=True))
+        start = stop
+    return frames
+
+
+#: What a driver gives for a key its source hands over as text.
+_AS_TEXT = (UUID, IPv4Address, IPv6Address, IPv4Network, IPv6Network)
+
+
+def _typed(value: Any) -> tuple[Any, Any] | None:
+    r"""A supplied id and the Arrow type that holds it exactly, or None
+    for an id that is neither a number nor text, which is no key. A UUID,
+    an IP address or an IP network is the text of it, which a source hands
+    its key over as."""
+    import pyarrow as pa
+
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, _AS_TEXT):
+        value = str(value)
+    if isinstance(value, str):
+        return value, pa.string()
+    if isinstance(value, float):
+        return value, pa.float64()
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value == value.to_integral_value():
+            value = int(value)
+    if isinstance(value, int):
+        value = int(value)
+        if -(2**63) <= value < 2**63:
+            return value, pa.int64()
+        if 0 <= value < 2**64:
+            return value, pa.uint64()
+        if abs(value) < 10**76:
+            return Decimal(value), pa.decimal256(76, 0)
+    elif isinstance(value, Decimal):
+        _, digits, exponent = value.as_tuple()
+        assert isinstance(exponent, int)
+        if max(len(digits), -exponent) <= 76:
+            return value, pa.decimal256(76, -exponent)
+    else:
+        return None
+    try:
+        real = float(value)
+    except OverflowError:
+        return None
+    return (real, pa.float64()) if real == value else None
+
+
+def _supplied(ids: Iterable[Any]) -> Any:
+    r"""The ids of supplied rows as one Arrow column for each type they
+    are of, an id in the column of its own type and null in the others,
+    so the core compares each by its value and none by its text: text as
+    text, a float as a double, a whole number as an ``int64``, a
+    ``uint64`` or a ``decimal256`` as it fits, a decimal as a
+    ``decimal256`` of its own scale, and a number past 76 digits as the
+    double it is exactly, or left out when it is none. A boolean is the
+    whole number Python compares it as, and a UUID, an IP address or an IP
+    network is the text of it."""
+    import pyarrow as pa
+
+    values = list(ids)
+    columns: dict[Any, list[Any]] = {}
+    for at, value in enumerate(values):
+        typed = _typed(value)
+        if typed is not None:
+            columns.setdefault(typed[1], [None] * len(values))[at] = typed[0]
+    return pa.table(
+        {str(kind): pa.array(held, kind) for kind, held in columns.items()}
+    )
+
+
+def from_source(
+    schema: Any,
+    query: Any,
+    *,
+    indices: Any = None,
+    predict: pd.DataFrame | None = None,
+    num_context_samples: int | None = None,
+    task: str | None = None,
+) -> Request:
+    r"""The request over one table left in its source.
+
+    The rows to score are looked up by key, and the context is the
+    labelled rows the source keeps after filtering and reducing them
+    itself, so no more than the request carries is read.
+    """
+    from sdm_client._rust import (
+        codec,
+        direct_admission,
+        errors,
+        host_providers,
+    )
+    from sdm_client._rust.materialize import _indices
+    from sdm_client._rust.run import run
+    from sdm_client._rust.spec import held_schema
+
+    if query.columns is None:
+        raise StructuredDataError(
+            'Rust omitted resolved Tabular columns', code='INTERNAL_ERROR'
+        )
+    table = query.columns.entity_table
+    entity = query.columns.entity_name
+    target = query.columns.target_name
+    stated = (
+        None if task is None else _task(query, pd.Series(dtype=object), task)
+    )
+    supplied = predict is not None
+    if predict is None:
+        keys = list(indices)
+    else:
+        direct_admission.scoring_columns(
+            list(schema[table].columns),
+            predict,
+            target,
+            schema[table].primary_key,
+            _call,
+        )
+        keys = (
+            list(predict[entity].dropna()) if entity in predict.columns else []
+        )
+    choice, provider = host_providers.chosen(schema.source)
+    operation = {
+        'op': 'tabular_source',
+        'provider': choice,
+        'schema': 1,
+        'input': 2,
+    }
+    attachments = {
+        1: codec.attachment(held_schema(schema)),
+        2: codec.attachment(
+            {
+                'query': query.to_string(),
+                'supplied': supplied,
+                'num_context_samples': int(num_context_samples)
+                if isinstance(num_context_samples, np.integer)
+                else num_context_samples,
+            }
+        ),
+    }
+    ids = _supplied(keys) if supplied else _indices(keys)
+    if keys and ids.num_columns:
+        operation['scored'] = 3
+        attachments[3] = ids
+    with errors.holding(**errors.source_values(schema.source)):
+        finished = run(operation, attachments, provider=provider)
+    found = finished.result
+    entity_label = f'{table}.{entity}'
+    if found['kind'] == 'missing':
+        _missing(keys, found['positions'], entity_label)
+    if found['kind'] == 'repeated':
+        values = list(dict.fromkeys(keys[at] for at in found['positions']))
+        shown = values[:10]
+        tail = '' if len(values) == len(shown) else ', ...'
+        raise StructuredDataError(
+            f'{len(values)} of the rows to score have a key that more than '
+            f'one row of {table} holds: {shown}{tail}. A row is scored and '
+            f'left out of the context by its key, so keep one row per '
+            f'value, or key the table on a column that identifies a row',
+            code='INVALID_REQUEST',
+        )
+    tables = [_read(finished, found['context'])]
+    if found['scored'] is not None:
+        tables.append(_read(finished, found['scored']))
+    context, *scored = _frames(tables)
+    if predict is None:
+        rows = scored[0] if scored else context.iloc[:0]
+        predict = rows.drop(columns=[target])
+    if found['default_reduction']:
+        warnings.warn(
+            f'{table} has {found["population"]:,} rows that could be '
+            f'context, so {found["wanted"]:,}, the default, were sampled. '
+            f'Pass num_context_samples to choose how many, or select the '
+            f'rows yourself.',
+            category=SDMWarning,
+            stacklevel=caller_stacklevel(),
+        )
+    return _asking(
+        Request(
+            context=context,
+            predict=predict,
+            target=target,
+            task=stated or _task(query, context[target], task),
+            schema=_said(schema[table], context),
+            entity_table=table,
+        ),
+        query,
+    )
+
+
+def _said(table: Any, rows: pd.DataFrame) -> Any:
+    r"""A schema over ``rows`` typed as ``Schema.from_data`` types them,
+    each column meaning what ``table``, left in its source, says it means.
+    A column holding no value in ``rows`` has no type of its own, a
+    decimal's being objects and SQLite's integers, so it is of the type
+    ``table`` says. What reading ``rows`` would warn of a key missing or
+    repeated in them is not said: they are the context, and such a row is
+    in it. No rows, and the request refuses them itself."""
+    from sdm_client._rust.frame_schema import infer_tables
+
+    if rows.empty:
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', SDMWarning)
+        read = infer_tables({table.name: rows})[0][table.name]
+    read.primary_key = table.primary_key
+    for name, column in table.columns.items():
+        if name in read.columns:
+            if rows[name].isna().all():
+                read[name].dtype = column.dtype
+            read[name].stype = column.stype
+    return read._schema

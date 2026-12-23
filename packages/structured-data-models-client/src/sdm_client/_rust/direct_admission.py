@@ -133,6 +133,23 @@ def missing_features(
         observe(call, 'missing_features', present=bool(absent))
 
 
+def scoring_columns(
+    columns: list[str],
+    scoring: Any,
+    target: Any,
+    key: Any,
+    call: Callable[..., Any],
+) -> None:
+    r"""What the columns of the rows to score are refused for against a
+    context of ``columns``, before any row of it is read."""
+    with errors.holding(direct_target=lambda fields: target):
+        observe(call, 'predict_target', present=target in scoring.columns)
+    extra = [column for column in scoring.columns if column not in columns]
+    with errors.holding(direct_columns=lambda fields: extra):
+        observe(call, 'extra_columns', present=bool(extra))
+    missing_features(pd.DataFrame(columns=columns), scoring, target, key, call)
+
+
 def constancy(
     context: Any, target: Any, task: Any, call: Callable[..., Any]
 ) -> None:
