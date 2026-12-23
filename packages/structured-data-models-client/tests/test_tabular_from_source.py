@@ -1067,6 +1067,31 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
         'indices',
         '2',
     ),
+    'real-in-the-row-scored-among-text': (
+        (
+            'ALTER TABLE users ADD COLUMN zip NUMERIC',
+            "UPDATE users SET zip = CASE WHEN id % 3 = 0 THEN 'K1A ' || id "
+            'ELSE id + 0.5 END',
+        ),
+        'indices',
+        1,
+    ),
+    'text-in-the-row-scored-among-reals': (
+        (
+            'ALTER TABLE users ADD COLUMN zip NUMERIC',
+            "UPDATE users SET zip = CASE id WHEN 5 THEN 'K1A' ELSE id + 0.5 END",
+        ),
+        'indices',
+        5,
+    ),
+    'real-of-a-key-among-text': (
+        (
+            "UPDATE users SET id = CASE WHEN id % 2 = 1 THEN 'A' || id "
+            'ELSE id + 0.5 END',
+        ),
+        'indices',
+        '2.500000e+00',
+    ),
 }
 
 
@@ -1085,6 +1110,62 @@ def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
     how = FORMS[form](shop)
     there = _outcome(shop, schema, **how)
     assert there == _outcome(shop, shop.in_memory(schema), **how)
+
+
+def test_a_sqlite_key_of_integers_reals_and_text_is_not_scored(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    r"""The driver writes a whole number read after a real as that real,
+    so the row scored and the same row drawn can be two keys."""
+    shop = _sqlite(request, tmp_path, _duck(USERS))
+    with shop.source._connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE users SET id = CASE WHEN id = 32 THEN 'A32' "
+            'WHEN id % 2 = 1 THEN id ELSE id + 0.5 END'
+        )
+    shop.source._connection.commit()
+    with pytest.raises(StructuredDataError, match='integers, reals and text'):
+        _ask(shop, shop.in_source(), indices=['5'])
+
+
+class TypedByValue(SqlSource):
+    r"""A source that types each answer by the values in it."""
+
+    def answer(self, request: Any, expected: pa.Schema | None) -> pa.Table:
+        table = super().answer(request, expected)
+        if isinstance(request, p.Describe) or not len(table):
+            return table
+        return pa.Table.from_pylist(table.to_pylist())
+
+
+@pytest.mark.parametrize(
+    ('held', 'scored'),
+    [
+        ('CASE WHEN i = 5 THEN 7 END', 7),
+        (
+            '(CASE WHEN i = 5 THEN 12345.67 ELSE i + 0.25 END)::DECIMAL(10, 2)',
+            Decimal('12345.67'),
+        ),
+    ],
+    ids=['no-value-in-the-context', 'a-wider-decimal-in-the-row-scored'],
+)
+def test_a_column_a_source_types_by_each_fetch_is_scored_as_it_is_held(
+    held: str, scored: Any
+) -> None:
+    duck = _duck(
+        f'CREATE TABLE users AS SELECT i AS id, {held} AS x, '
+        'CASE WHEN i = 5 THEN NULL ELSE i % 2 END AS label '
+        'FROM range(20) t(i)'
+    )
+    engine = Engine(
+        query=lambda sql: duck.sql(sql).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    shop = Shop(TypedByValue(engine, optional=_ANSWERED), lambda: None)
+    asked = _ask(shop, shop.in_source(), indices=[5])
+    assert asked.predict.instance_table['x'].tolist() == [scored]
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:

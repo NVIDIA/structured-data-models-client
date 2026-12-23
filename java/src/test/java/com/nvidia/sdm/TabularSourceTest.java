@@ -424,13 +424,14 @@ class TabularSourceTest {
   @CsvSource(
       delimiter = '|',
       value = {
-        "country | user_id = 1 | 1",
-        "country | age IS NOT NULL | 8",
-        "country | age IS NOT NULL | 1",
-        "spend | age IS NOT NULL | 1"
+        "country | NULL WHERE user_id = 1 | 1",
+        "country | NULL WHERE age IS NOT NULL | 8",
+        "country | NULL WHERE age IS NOT NULL | 1",
+        "spend | NULL WHERE age IS NOT NULL | 1",
+        "spend | 'n/a' WHERE user_id > 4 | 1"
       })
-  void aColumnSqliteReadsNoValueOfIsSentAsItsRowsInMemoryAre(
-      String column, String empty, long scored) throws Exception {
+  void aColumnSqliteTypesByEachFetchIsSentAsItsRowsInMemoryAre(
+      String column, String held, long scored) throws Exception {
     try (Connection connection = users("sqlite");
         BufferAllocator allocator = new RootAllocator();
         TabularTest.Endpoint endpoint = new TabularTest.Endpoint();
@@ -438,7 +439,7 @@ class TabularSourceTest {
       try (Statement statement = connection.createStatement()) {
         statement.execute("ALTER TABLE users ADD COLUMN spend REAL");
         statement.execute("UPDATE users SET spend = user_id + 0.5");
-        statement.execute("UPDATE users SET " + column + " = NULL WHERE " + empty);
+        statement.execute("UPDATE users SET " + column + " = " + held);
       }
       Schema source =
           inSource(Shop.source("sqlite", connection)).withStype("users", "country", "text");

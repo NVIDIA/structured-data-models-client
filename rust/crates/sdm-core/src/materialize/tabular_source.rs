@@ -5,7 +5,6 @@
 //! Tabular rows from a single table left in its source: the rows to score
 //! by lookup, and a context the source filters and reduces.
 use super::*;
-use sdm_contract::ops::DescribedColumn;
 use sdm_contract::tabular_source::{TabularSource, TabularSourceCall, TabularSourceRows};
 use sdm_engine::keys::Key;
 
@@ -541,39 +540,105 @@ async fn draw(
     Ok(big_integers(table, drawn)?.0)
 }
 
-/// The type one fetch of the rows of `fetched` holds a column in. A driver
-/// that types a fetch by its values, as SQLite's does, holds a column of
-/// no value as integers and a number apart from text: the column is text
-/// where a fetch holds text and a double where one holds a double, and one
-/// no fetch holds a value of is what `described` says where that is text, a
-/// time or a float, each of which such a driver holds as text or a double.
-fn one_type(described: &DescribedColumn, fetched: &[&ArrayRef]) -> DataType {
+fn unmade(name: &str) -> CoreError {
+    refused(&format!(
+        "column {name} is held in two types that do not make one"
+    ))
+}
+
+/// A double as C's `%e` writes it, which is how a driver that types a fetch
+/// by its values writes a real into a column it reads as text.
+fn exponent_form(real: f64) -> String {
+    let written = format!("{real:.6e}");
+    match written.split_once('e') {
+        Some((digits, power)) => {
+            let (sign, power) = power
+                .strip_prefix('-')
+                .map_or(('+', power), |rest| ('-', rest));
+            format!("{digits}e{sign}{power:0>2}")
+        }
+        None => written.to_lowercase(),
+    }
+}
+
+/// Whether text keys hold a whole number as its digits beside a number as
+/// [`exponent_form`] writes one. A driver that types a fetch by its values
+/// writes a whole number either way, by what it read before it, so one row
+/// can be two keys in two fetches.
+fn spelled_two_ways<'a>(keys: impl Iterator<Item = &'a Key>) -> bool {
+    let (mut digits, mut real) = (false, false);
+    for key in keys {
+        if let Key::Text(text) = key {
+            digits |= text
+                .parse::<i64>()
+                .is_ok_and(|whole| whole.to_string() == *text);
+            real |= text
+                .parse::<f64>()
+                .is_ok_and(|number| exponent_form(number) == *text);
+        }
+    }
+    digits && real
+}
+
+/// The one type that holds what two types of a column hold, as a source
+/// that types a fetch by its values reads the two together: text beside a
+/// number is text, a float beside a number a double, two integers 64 bits,
+/// and a decimal beside an integer or another decimal one of 38 digits at
+/// the larger scale. `None` for any other two.
+fn joined(one: &DataType, other: &DataType) -> Option<DataType> {
+    let text = |kind: &DataType| *kind == DataType::Utf8;
+    let scale = |kind: &DataType| match kind {
+        DataType::Decimal32(_, scale)
+        | DataType::Decimal64(_, scale)
+        | DataType::Decimal128(_, scale)
+        | DataType::Decimal256(_, scale) => *scale,
+        _ => 0,
+    };
+    if ![one, other]
+        .iter()
+        .all(|kind| text(kind) || kind.is_numeric())
+    {
+        return None;
+    }
+    Some(if text(one) || text(other) {
+        DataType::Utf8
+    } else if one.is_floating() || other.is_floating() {
+        DataType::Float64
+    } else if one.is_integer() && other.is_integer() {
+        DataType::Int64
+    } else {
+        DataType::Decimal128(38, scale(one).max(scale(other)))
+    })
+}
+
+/// The type one fetch of the rows of `fetched` holds a column in, `None`
+/// where they came in two types that make no one ([`joined`]). A fetch
+/// that holds no value of the column, as one of Arrow's null type holds
+/// none, takes the other's type. A driver that types a fetch by its
+/// values, as SQLite's does, holds a column of no value as integers: one
+/// no fetch holds a value of is what `described` says where that is text,
+/// a time or a float, each of which such a driver holds as text or a
+/// double.
+fn one_type(described: Dtype, fetched: &[&ArrayRef]) -> Option<DataType> {
     let mut held = fetched
         .iter()
-        .filter(|column| column.null_count() < column.len())
+        .filter(|column| column.logical_null_count() < column.len())
         .map(|column| column.data_type());
     match (held.next(), held.next()) {
-        (Some(one), Some(other)) if one != other => {
-            if [one, other].contains(&&DataType::Utf8) {
-                DataType::Utf8
-            } else if one.is_floating() || other.is_floating() {
-                DataType::Float64
-            } else {
-                one.clone()
-            }
-        }
-        (Some(one), _) => one.clone(),
-        (None, _) => match (fetched[0].data_type(), described.dtype) {
+        (Some(one), Some(other)) if one != other => joined(one, other),
+        (Some(one), _) => Some(one.clone()),
+        (None, _) => Some(match (fetched[0].data_type(), described) {
             (DataType::Int64, Dtype::String | Dtype::Date | Dtype::Time) => DataType::Utf8,
             (DataType::Int64, Dtype::Float | Dtype::Float32 | Dtype::Float64) => DataType::Float64,
             (came, _) => came.clone(),
-        },
+        }),
     }
 }
 
 /// `batch` with column `name` in the type `wanted`: no value of it where
-/// the column holds none, and its values cast otherwise, refused by name
-/// where one has no reading in it.
+/// the column holds none, a real written into text as [`exponent_form`]
+/// writes it, and its values cast otherwise, refused by name where one
+/// does not fit.
 fn retyped(batch: RecordBatch, name: &str, wanted: &DataType) -> Result<RecordBatch, CoreError> {
     let schema = batch.schema();
     let Ok(at) = schema.index_of(name) else {
@@ -583,18 +648,22 @@ fn retyped(batch: RecordBatch, name: &str, wanted: &DataType) -> Result<RecordBa
     if column.data_type() == wanted {
         return Ok(batch);
     }
-    let cast = if column.null_count() == column.len() {
+    let cast = if column.logical_null_count() == column.len() {
         arrow_array::new_null_array(wanted, column.len())
+    } else if *wanted == DataType::Utf8 && column.data_type().is_floating() {
+        let reals = arrow_cast::cast(column, &DataType::Float64).map_err(|_| unmade(name))?;
+        let written: arrow_array::StringArray = reals
+            .as_primitive::<Float64Type>()
+            .iter()
+            .map(|real| real.map(exponent_form))
+            .collect();
+        Arc::new(written)
     } else {
         let exact = arrow_cast::CastOptions {
             safe: false,
             ..Default::default()
         };
-        arrow_cast::cast_with_options(column, wanted, &exact).map_err(|_| {
-            refused(&format!(
-                "column {name} is held in two types that do not make one"
-            ))
-        })?
+        arrow_cast::cast_with_options(column, wanted, &exact).map_err(|_| unmade(name))?
     };
     let mut fields = schema.fields().to_vec();
     fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(wanted.clone()));
@@ -622,7 +691,7 @@ fn alike(
         if fetched.is_empty() {
             continue;
         }
-        let wanted = one_type(described, &fetched);
+        let wanted = one_type(described.dtype, &fetched).ok_or_else(|| unmade(name))?;
         drawn = retyped(drawn, name, &wanted)?;
         looked = looked
             .map(|rows| retyped(rows, name, &wanted))
@@ -771,6 +840,17 @@ async fn gather(
         None => BTreeSet::new(),
     };
     let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+    let by_value = asker.data().is_some_and(|data| !data.holds_column_types());
+    if by_value
+        && !scored_keys.is_empty()
+        && spelled_two_ways(scored_keys.iter().chain(keys.iter().flatten()))
+    {
+        return Err(refused(&format!(
+            "key {key} holds integers, reals and text, and its source writes a whole number \
+             there in two ways, so a row scored cannot be told from the rows drawn. Key the \
+             table on a column of one type"
+        )));
+    }
     if unfiltered {
         population = kept_rows(&keys, &keys, &held, &scored_keys, usize::MAX)?.len();
         decision = decided(population)?;
@@ -826,6 +906,61 @@ mod tests {
         labelled[3] = false;
         let kept = kept_rows(&drawn, &drawn, &labelled, &scored, 10).unwrap();
         assert_eq!(kept, vec![6, 5, 4, 2]);
+    }
+
+    #[test]
+    fn two_types_of_a_column_make_the_one_that_holds_both() {
+        use DataType::{Binary, Decimal128, Float64, Int8, Int16, Int64, Utf8};
+        for (one, other, both) in [
+            (Int64, Utf8, Some(Utf8)),
+            (Float64, Utf8, Some(Utf8)),
+            (Int64, Float64, Some(Float64)),
+            (Int8, Int16, Some(Int64)),
+            (Int64, Decimal128(38, 0), Some(Decimal128(38, 0))),
+            (Decimal128(4, 1), Decimal128(3, 2), Some(Decimal128(38, 2))),
+            (Decimal128(4, 1), Float64, Some(Float64)),
+            (Int64, Binary, None),
+        ] {
+            assert_eq!(joined(&one, &other), both);
+            assert_eq!(joined(&other, &one), both);
+        }
+    }
+
+    #[test]
+    fn a_fetch_retyped_holds_each_value_as_one_fetch_would() {
+        use arrow_array::{Decimal128Array, Float64Array, Int64Array, NullArray};
+        let batch = |column: ArrayRef| RecordBatch::try_from_iter([("x", column)]).unwrap();
+        let reals = Float64Array::from(vec![1.5, -0.0, 1e-5, 2.5e300, f64::INFINITY]);
+        let written = retyped(batch(Arc::new(reals)), "x", &DataType::Utf8).unwrap();
+        let written: Vec<&str> = written
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "1.500000e+00",
+                "-0.000000e+00",
+                "1.000000e-05",
+                "2.500000e+300",
+                "inf"
+            ]
+        );
+        let narrow = Decimal128Array::from(vec![255]).with_precision_and_scale(3, 2);
+        let wide = DataType::Decimal128(38, 2);
+        let widened = retyped(batch(Arc::new(narrow.unwrap())), "x", &wide).unwrap();
+        assert_eq!(
+            widened.column(0).as_primitive::<Decimal128Type>().value(0),
+            255
+        );
+        let nothing: ArrayRef = Arc::new(NullArray::new(2));
+        let whole: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        assert_eq!(
+            one_type(Dtype::Int64, &[&nothing, &whole]),
+            Some(DataType::Int64)
+        );
     }
 
     #[test]
