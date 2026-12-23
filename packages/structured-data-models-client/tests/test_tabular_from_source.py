@@ -112,12 +112,15 @@ class Shop:
         return schema
 
     def in_memory(self, like: Schema) -> Schema:
-        r"""The rows in key order, each column meaning what ``like`` says."""
+        r"""The rows in key order, each column meaning what ``like`` says,
+        and one holding no value typed as ``like`` types it."""
         rows = self.rows().sort_values(self.key, ignore_index=True)
         schema = Schema.from_data(
             {'users': rows}, primary_keys={'users': self.key}
         )
         for name in schema['users'].columns:
+            if rows[name].isna().all():
+                schema['users'][name].dtype = like['users'][name].dtype
             schema['users'][name].stype = like['users'][name].stype
         return schema
 
@@ -1002,6 +1005,47 @@ def test_a_column_of_no_value_in_the_context_is_typed_as_its_source_types_it() -
     schema = shop.in_source()
     there = _outcome(shop, schema, indices=[5, 10])
     assert there == _outcome(shop, shop.in_memory(schema), indices=[5, 10])
+
+
+NOTED = (
+    "UPDATE users SET country = CASE WHEN label IS NULL THEN 'a note about "
+    "user ' || id || ', long enough to be read as text' END"
+)
+
+UNTYPED: dict[str, tuple[tuple[str, ...], str, int]] = {
+    'null-in-the-row-scored': (
+        ('UPDATE users SET country = NULL WHERE id = 1',),
+        'indices',
+        1,
+    ),
+    'null-in-the-context': ((NOTED,), 'indices', 5),
+    'null-in-the-context-of-a-frame': ((NOTED,), 'frame', 5),
+    'whole-number-in-the-row-scored': (
+        (
+            'ALTER TABLE users ADD COLUMN spend DECIMAL(10, 2)',
+            'UPDATE users SET spend = CASE id WHEN 1 THEN 10 ELSE id + 0.5 END',
+        ),
+        'indices',
+        1,
+    ),
+}
+
+
+@pytest.mark.parametrize('case', UNTYPED)
+def test_a_column_sqlite_types_by_each_fetch_is_one_type_in_the_request(
+    case: str, request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    statements, form, scored = UNTYPED[case]
+    shop = _sqlite(request, tmp_path, _duck(USERS.replace('(40)', '(400)')))
+    with shop.source._connection.cursor() as cursor:
+        for statement in statements:
+            cursor.execute(statement)
+    shop.source._connection.commit()
+    shop.scored = (scored,)
+    schema = shop.in_source()
+    how = FORMS[form](shop)
+    there = _outcome(shop, schema, **how)
+    assert there == _outcome(shop, shop.in_memory(schema), **how)
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:

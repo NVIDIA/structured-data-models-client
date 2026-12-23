@@ -564,6 +564,29 @@ def _read(finished: Any, attachment: int) -> Any:
         return reader.read_all()
 
 
+def _alike(tables: list[Any]) -> list[Any]:
+    r"""The fetches with each column in one type. A driver that types a
+    fetch by its values, as SQLite's does, holds a column of no value as
+    integers and a whole number apart from the others: a column is of the
+    type its values have, and numbers of two types of the one that holds
+    both."""
+    import pyarrow as pa
+
+    fields = []
+    for name in tables[0].column_names:
+        held = [
+            pa.schema([table.schema.field(name)])
+            for table in tables
+            if table[name].null_count < table.num_rows
+        ]
+        fields.append(
+            pa.unify_schemas(held, promote_options='permissive').field(0)
+            if held
+            else tables[0].schema.field(name)
+        )
+    return [table.cast(pa.schema(fields), safe=False) for table in tables]
+
+
 def _frames(tables: list[Any]) -> list[pd.DataFrame]:
     r"""Arrow rows as the frames a read of the whole table gives, typed as
     one: an integer column holding a null keeps a null-aware integer type
@@ -580,7 +603,9 @@ def _frames(tables: list[Any]) -> list[pd.DataFrame]:
         pa.uint32(): pd.UInt32Dtype(),
         pa.uint64(): pd.UInt64Dtype(),
     }
-    frame = pa.concat_tables(tables).to_pandas(types_mapper=nullable.get)
+    frame = pa.concat_tables(_alike(tables)).to_pandas(
+        types_mapper=nullable.get
+    )
     for position, dtype in enumerate(frame.dtypes):
         if isinstance(
             dtype, pd.api.extensions.ExtensionDtype
@@ -786,9 +811,9 @@ def from_source(
 def _said(table: Any, rows: pd.DataFrame) -> Any:
     r"""A schema over ``rows`` typed as ``Schema.from_data`` types them,
     each column meaning what ``table``, left in its source, says it means.
-    A column of objects holding none in ``rows``, a decimal's among them,
-    has no type of its own, so it is of the type ``table`` says. No rows,
-    and the request refuses them itself."""
+    A column holding no value in ``rows`` has no type of its own, a
+    decimal's being objects and SQLite's integers, so it is of the type
+    ``table`` says. No rows, and the request refuses them itself."""
     from sdm_client._rust.frame_schema import infer_tables
 
     if rows.empty:
@@ -797,7 +822,7 @@ def _said(table: Any, rows: pd.DataFrame) -> Any:
     read.primary_key = table.primary_key
     for name, column in table.columns.items():
         if name in read.columns:
-            if rows[name].dtype == object and rows[name].isna().all():
+            if rows[name].isna().all():
                 read[name].dtype = column.dtype
             read[name].stype = column.stype
     return read._schema
