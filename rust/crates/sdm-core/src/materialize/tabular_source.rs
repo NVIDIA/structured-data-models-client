@@ -5,6 +5,7 @@
 //! Tabular rows from a single table left in its source: the rows to score
 //! by lookup, and a context the source filters and reduces.
 use super::*;
+use sdm_contract::ops::DescribedColumn;
 use sdm_contract::tabular_source::{TabularSource, TabularSourceCall, TabularSourceRows};
 use sdm_engine::keys::Key;
 
@@ -540,6 +541,96 @@ async fn draw(
     Ok(big_integers(table, drawn)?.0)
 }
 
+/// The type one fetch of the rows of `fetched` holds a column in. A driver
+/// that types a fetch by its values, as SQLite's does, holds a column of
+/// no value as integers and a number apart from text: the column is text
+/// where a fetch holds text and a double where one holds a double, and one
+/// no fetch holds a value of is what `described` says where that is text, a
+/// time or a float, each of which such a driver holds as text or a double.
+fn one_type(described: &DescribedColumn, fetched: &[&ArrayRef]) -> DataType {
+    let mut held = fetched
+        .iter()
+        .filter(|column| column.null_count() < column.len())
+        .map(|column| column.data_type());
+    match (held.next(), held.next()) {
+        (Some(one), Some(other)) if one != other => {
+            if [one, other].contains(&&DataType::Utf8) {
+                DataType::Utf8
+            } else if one.is_floating() || other.is_floating() {
+                DataType::Float64
+            } else {
+                one.clone()
+            }
+        }
+        (Some(one), _) => one.clone(),
+        (None, _) => match (fetched[0].data_type(), described.dtype) {
+            (DataType::Int64, Dtype::String | Dtype::Date | Dtype::Time) => DataType::Utf8,
+            (DataType::Int64, Dtype::Float | Dtype::Float32 | Dtype::Float64) => DataType::Float64,
+            (came, _) => came.clone(),
+        },
+    }
+}
+
+/// `batch` with column `name` in the type `wanted`: no value of it where
+/// the column holds none, and its values cast otherwise, refused by name
+/// where one has no reading in it.
+fn retyped(batch: RecordBatch, name: &str, wanted: &DataType) -> Result<RecordBatch, CoreError> {
+    let schema = batch.schema();
+    let Ok(at) = schema.index_of(name) else {
+        return Ok(batch);
+    };
+    let column = batch.column(at);
+    if column.data_type() == wanted {
+        return Ok(batch);
+    }
+    let cast = if column.null_count() == column.len() {
+        arrow_array::new_null_array(wanted, column.len())
+    } else {
+        let exact = arrow_cast::CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        arrow_cast::cast_with_options(column, wanted, &exact).map_err(|_| {
+            refused(&format!(
+                "column {name} is held in two types that do not make one"
+            ))
+        })?
+    };
+    let mut fields = schema.fields().to_vec();
+    fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(wanted.clone()));
+    let mut columns = batch.columns().to_vec();
+    columns[at] = cast;
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns)
+        .map_err(|_| internal("a fetch's column does not read back into its rows"))
+}
+
+/// The rows drawn and those looked up with each column of `table` in one
+/// type ([`one_type`]), so a key is the same key in both and the two make
+/// one table.
+fn alike(
+    table: &Table,
+    mut drawn: RecordBatch,
+    mut looked: Option<RecordBatch>,
+) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
+    for described in &table.columns {
+        let name = &described.name;
+        let fetched: Vec<&ArrayRef> = std::iter::once(&drawn)
+            .chain(&looked)
+            .filter_map(|fetch| fetch.column_by_name(name))
+            .collect();
+        if fetched.is_empty() {
+            continue;
+        }
+        let wanted = one_type(described, &fetched);
+        drawn = retyped(drawn, name, &wanted)?;
+        looked = looked
+            .map(|rows| retyped(rows, name, &wanted))
+            .transpose()?;
+    }
+    Ok((drawn, looked))
+}
+
 async fn gather(
     asker: &Asker,
     held: sdm_contract::ops::HeldSchema,
@@ -581,9 +672,8 @@ async fn gather(
         }
         None => None,
     };
-    let mut scored_keys = BTreeSet::new();
     let mut labelled = 0u64;
-    let mut scored_rows = None;
+    let mut looked_rows = None;
     if let (Some(asked), Some(looked)) = (&asked, looked) {
         if !call.supplied {
             let found: BTreeSet<usize> = looked.positions.iter().copied().collect();
@@ -608,17 +698,16 @@ async fn gather(
         }
         let found = crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?;
         let known = labels(named(&looked.rows, &target)?);
+        let mut seen = BTreeSet::new();
         for (row, found) in found.into_iter().enumerate() {
             let Some(found) = found else { continue };
-            if scored_keys.insert(found) && known[row] {
+            if seen.insert(found) && known[row] {
                 labelled += 1;
             }
         }
-        if !call.supplied {
-            let mut order: Vec<usize> = (0..looked.positions.len()).collect();
-            order.sort_by_key(|&row| looked.positions[row]);
-            scored_rows = Some(projected(&take_batch(&looked.rows, &order)?, &columns)?);
-        }
+        let mut order: Vec<usize> = (0..looked.positions.len()).collect();
+        order.sort_by_key(|&row| looked.positions[row]);
+        looked_rows = Some(take_batch(&looked.rows, &order)?);
     }
     let filters = labelled_filters(asker, &table, &target)?;
     let known = row_count(
@@ -647,7 +736,8 @@ async fn gather(
         .max(1);
     let mut drawn = draw(asker, &table, &key, &columns, &filters, n, known).await?;
     let mut held = labels(named(&drawn, &target)?);
-    if held.contains(&false) {
+    let unfiltered = held.contains(&false);
+    if unfiltered {
         // The draw holds rows without a label: the source applied no
         // comparison, or returned more rows than one holds for, as it may.
         // Every row holding a target is read, which every source filters
@@ -671,12 +761,21 @@ async fn gather(
             drawn = draw(asker, &table, &key, &columns, held_target, every, every).await?;
             held = labels(named(&drawn, &target)?);
         }
-        let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+    }
+    let (drawn, looked_rows) = alike(&table, drawn, looked_rows)?;
+    let scored_keys: BTreeSet<Key> = match &looked_rows {
+        Some(rows) => crate::subgraph::key_values(&table, &key, named(rows, &key)?)?
+            .into_iter()
+            .flatten()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
+    if unfiltered {
         population = kept_rows(&keys, &keys, &held, &scored_keys, usize::MAX)?.len();
         decision = decided(population)?;
     }
     let wanted = decision.wanted.min(population);
-    let keys = crate::subgraph::key_values(&table, &key, named(&drawn, &key)?)?;
     let order = ordered(&drawn, &table, &key, &columns)?;
     let order: Vec<_> = order.iter().collect();
     let context = take_batch(
@@ -685,7 +784,10 @@ async fn gather(
     )?;
     Ok(TabularSourceRows::Rows {
         context: attached(asker, projected(&context, &columns)?)?,
-        scored: scored_rows.map(|rows| attached(asker, rows)).transpose()?,
+        scored: looked_rows
+            .filter(|_| !call.supplied)
+            .map(|rows| attached(asker, projected(&rows, &columns)?))
+            .transpose()?,
         population: population as u64,
         wanted: wanted as u64,
         reduced: decision.reduced,

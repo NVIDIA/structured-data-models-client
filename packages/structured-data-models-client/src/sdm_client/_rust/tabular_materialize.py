@@ -564,29 +564,6 @@ def _read(finished: Any, attachment: int) -> Any:
         return reader.read_all()
 
 
-def _alike(tables: list[Any]) -> list[Any]:
-    r"""The fetches with each column in one type. A driver that types a
-    fetch by its values, as SQLite's does, holds a column of no value as
-    integers and a whole number apart from the others: a column is of the
-    type its values have, and numbers of two types of the one that holds
-    both."""
-    import pyarrow as pa
-
-    fields = []
-    for name in tables[0].column_names:
-        held = [
-            pa.schema([table.schema.field(name)])
-            for table in tables
-            if table[name].null_count < table.num_rows
-        ]
-        fields.append(
-            pa.unify_schemas(held, promote_options='permissive').field(0)
-            if held
-            else tables[0].schema.field(name)
-        )
-    return [table.cast(pa.schema(fields), safe=False) for table in tables]
-
-
 def _frames(tables: list[Any]) -> list[pd.DataFrame]:
     r"""Arrow rows as the frames a read of the whole table gives, typed as
     one: an integer column holding a null keeps a null-aware integer type
@@ -603,9 +580,7 @@ def _frames(tables: list[Any]) -> list[pd.DataFrame]:
         pa.uint32(): pd.UInt32Dtype(),
         pa.uint64(): pd.UInt64Dtype(),
     }
-    frame = pa.concat_tables(_alike(tables)).to_pandas(
-        types_mapper=nullable.get
-    )
+    frame = pa.concat_tables(tables).to_pandas(types_mapper=nullable.get)
     for position, dtype in enumerate(frame.dtypes):
         if isinstance(
             dtype, pd.api.extensions.ExtensionDtype

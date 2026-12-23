@@ -189,9 +189,11 @@ class TabularSourceTest {
           "shop-numeric", "shop-date", "shop-null", "shop-text", "shop-temporal",
           "shop-temporal-micro");
 
-  /** What an engine cannot hold of a fixture: the columns left out, and why. */
+  /** What a fixture is compared without on an engine: the column left out, and why. */
   private static final Map<String, List<String>> LEFT_OUT =
-      Map.of("postgres:shop-temporal", List.of("observed_at", "Postgres holds no nanoseconds"));
+      Map.of(
+          "postgres:shop-temporal", List.of("observed_at", "Postgres holds no nanoseconds"),
+          "sqlite:shop-null", List.of("all_null", "a column of no value is integers in memory"));
 
   static Stream<Arguments> typed() {
     return Shop.DATABASES.stream()
@@ -415,6 +417,36 @@ class TabularSourceTest {
           outcome(inMemory(connection, source, allocator), indices, scoring, connection, allocator);
       assertTrue(memory.endsWith(" to score"), memory);
       assertEquals(memory, outcome(source, indices, scoring, connection, allocator), name);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "country | user_id = 1 | 1",
+        "country | age IS NOT NULL | 8",
+        "country | age IS NOT NULL | 1",
+        "spend | age IS NOT NULL | 1"
+      })
+  void aColumnSqliteReadsNoValueOfIsSentAsItsRowsInMemoryAre(
+      String column, String empty, long scored) throws Exception {
+    try (Connection connection = users("sqlite");
+        BufferAllocator allocator = new RootAllocator();
+        TabularTest.Endpoint endpoint = new TabularTest.Endpoint();
+        SdmClient client = SdmClient.connect(endpoint.url())) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute("ALTER TABLE users ADD COLUMN spend REAL");
+        statement.execute("UPDATE users SET spend = user_id + 0.5");
+        statement.execute("UPDATE users SET " + column + " = NULL WHERE " + empty);
+      }
+      Schema source =
+          inSource(Shop.source("sqlite", connection)).withStype("users", "country", "text");
+      for (Schema schema : List.of(source, inMemory(connection, source, allocator))) {
+        client.predict(
+            asked(schema, List.of(scored), null, connection, allocator), SdmClient.KUMO_TABULAR);
+      }
+      assertEquals(posted(endpoint.calls.get(1)), posted(endpoint.calls.get(0)), column);
     }
   }
 

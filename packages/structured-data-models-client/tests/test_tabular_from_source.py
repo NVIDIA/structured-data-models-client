@@ -1036,7 +1036,7 @@ NOTED = (
     "user ' || id || ', long enough to be read as text' END"
 )
 
-UNTYPED: dict[str, tuple[tuple[str, ...], str, int]] = {
+UNTYPED: dict[str, tuple[tuple[str, ...], str, Any]] = {
     'null-in-the-row-scored': (
         ('UPDATE users SET country = NULL WHERE id = 1',),
         'indices',
@@ -1044,6 +1044,7 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, int]] = {
     ),
     'null-in-the-context': ((NOTED,), 'indices', 5),
     'null-in-the-context-of-a-frame': ((NOTED,), 'frame', 5),
+    'null-in-the-context-and-the-row-scored': ((NOTED,), 'indices', 1),
     'whole-number-in-the-row-scored': (
         (
             'ALTER TABLE users ADD COLUMN spend DECIMAL(10, 2)',
@@ -1051,6 +1052,20 @@ UNTYPED: dict[str, tuple[tuple[str, ...], str, int]] = {
         ),
         'indices',
         1,
+    ),
+    'number-in-the-row-scored-among-text': (
+        (
+            'ALTER TABLE users ADD COLUMN zip NUMERIC',
+            "UPDATE users SET zip = CASE WHEN id % 3 = 0 THEN 'K1A ' || id "
+            'ELSE 90000 + id END',
+        ),
+        'indices',
+        1,
+    ),
+    'number-of-a-key-among-text': (
+        ("UPDATE users SET id = 'A' || id WHERE id % 2 = 1",),
+        'indices',
+        '2',
     ),
 }
 
