@@ -17,7 +17,7 @@ from decimal import (
     InvalidOperation,
     getcontext,
 )
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any
 from uuid import UUID
 
@@ -596,16 +596,20 @@ def _frames(tables: list[Any]) -> list[pd.DataFrame]:
     return frames
 
 
+#: What a driver gives for a key its source hands over as text.
+_AS_TEXT = (UUID, IPv4Address, IPv6Address, IPv4Network, IPv6Network)
+
+
 def _typed(value: Any) -> tuple[Any, Any] | None:
     r"""A supplied id and the Arrow type that holds it exactly, or None
-    for an id that is neither a number nor text, which is no key. A UUID
-    or an IP address is the text of it, which a source hands its key
-    over as."""
+    for an id that is neither a number nor text, which is no key. A UUID,
+    an IP address or an IP network is the text of it, which a source hands
+    its key over as."""
     import pyarrow as pa
 
     if isinstance(value, np.generic):
         value = value.item()
-    if isinstance(value, (UUID, IPv4Address, IPv6Address)):
+    if isinstance(value, _AS_TEXT):
         value = str(value)
     if isinstance(value, str):
         return value, pa.string()
@@ -646,8 +650,8 @@ def _supplied(ids: Iterable[Any]) -> Any:
     ``uint64`` or a ``decimal256`` as it fits, a decimal as a
     ``decimal256`` of its own scale, and a number past 76 digits as the
     double it is exactly, or left out when it is none. A boolean is the
-    whole number Python compares it as, and a UUID or an IP address is
-    the text of it."""
+    whole number Python compares it as, and a UUID, an IP address or an IP
+    network is the text of it."""
     import pyarrow as pa
 
     values = list(ids)

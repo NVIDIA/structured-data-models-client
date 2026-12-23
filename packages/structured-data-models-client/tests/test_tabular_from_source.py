@@ -808,9 +808,10 @@ def test_a_supplied_number_is_the_key_a_source_hands_over_as_text(
     ('kind', 'value'),
     [
         ('uuid', 'gen_random_uuid()'),
-        ('inet', "('10.0.0.' || (100 + id))::inet"),
+        ('inet', "('10.0.0.' || id)::inet"),
+        ('cidr', "('10.' || id || '.0.0/16')::cidr"),
     ],
-    ids=['uuid', 'inet'],
+    ids=['uuid', 'inet', 'cidr'],
 )
 def test_an_id_the_driver_reads_as_an_object_is_the_text_of_its_key(
     request: pytest.FixtureRequest, kind: str, value: str
@@ -820,11 +821,10 @@ def test_an_id_the_driver_reads_as_an_object_is_the_text_of_its_key(
     connection.execute(f'ALTER TABLE users ADD COLUMN uid {kind}')
     connection.execute(f'UPDATE users SET uid = {value}')
     shop = dataclasses.replace(shop, key='uid')
-    schema = shop.in_source()
     rows = shop.rows()
     frame = rows[rows['id'].isin([1, 2, 3])].drop(columns=['label'])
-    there = _kept(shop, schema, predict=frame)
-    assert there == _kept(shop, shop.in_memory(schema), predict=frame)
+    asked = _ask(shop, shop.in_source(), predict=frame)
+    assert not set(asked.context.instance_table['id']) & {1, 2, 3}
 
 
 @pytest.mark.parametrize(
