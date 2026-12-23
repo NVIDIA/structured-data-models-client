@@ -4,6 +4,8 @@
 
 """Each ranked value is reached on the filtered purchase inside its window."""
 
+import pickle
+
 import pandas as pd
 import pytest
 from customer_journeys import (
@@ -152,6 +154,24 @@ def test_ranking_limits_apply_after_entity_list_intersection(source, tmp_path):
         assert caught.value.code == 'UNSUPPORTED_REQUEST'
         assert caught.value.details['entities'] == 2
         assert caught.value.details['parts'] == 2
+
+
+def test_each_ranking_candidate_keeps_its_window_through_pickling(tmp_path):
+    with described('frames', shop(), tmp_path) as schema:
+        request = PredictiveQuery(
+            'PREDICT LIST_DISTINCT(Sales.Channel, 0, 30, days) '
+            'RANK TOP 2 FOR EACH Customers.CustomerKey',
+            schema,
+        ).materialize(
+            indices=[1], candidates=['web', 'store'], anchor_time=PREDICT_AT
+        )
+    restored = pickle.loads(pickle.dumps(request))
+    assert restored.prediction_windows == request.prediction_windows
+    for held in (request, restored):
+        assert len(held.parts) == 2
+        assert [part.prediction_windows for part in held.parts] == [
+            (window,) for window in held.prediction_windows
+        ]
 
 
 def competing_events():

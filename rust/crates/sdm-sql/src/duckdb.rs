@@ -131,7 +131,7 @@ const IN_CURRENT_SCHEMA: &str =
     "database_name = current_database() AND schema_name = current_schema()";
 
 /// The schema DuckDB's answer to `request` has: its catalog's own for a
-/// `describe`, each time bound cast to a microsecond timestamp, and what
+/// `describe`, each time bound cast to a nanosecond timestamp, and what
 /// the contract fixes for every other request (`DataRequest::expected`).
 fn expected(request: &DataRequest) -> ExpectedSchema {
     use ColumnType::{Bool, Int32, Int64, Utf8};
@@ -139,8 +139,14 @@ fn expected(request: &DataRequest) -> ExpectedSchema {
     let part = match request {
         DataRequest::Describe { part, .. } => part,
         DataRequest::TimeBounds { .. } => {
+            let mut fields = sdm_contract::data::nanosecond_time_bounds();
+            fields.push(field(
+                sdm_contract::data::results::BOUNDS_OVERFLOW,
+                Bool,
+                false,
+            ));
             return ExpectedSchema::Schema {
-                fields: sdm_contract::data::microsecond_time_bounds(),
+                fields,
                 optional: Vec::new(),
             };
         }
@@ -335,6 +341,7 @@ impl SqlDialect for Duckdb {
             group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
+            stable_inference: true,
             join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
@@ -423,16 +430,40 @@ impl SqlDialect for Duckdb {
     /// microsecond wall time is held to their range first ([`NS_HELD`]).
     /// Text that reads as no time still fails it.
     fn as_time(&self, value: &str) -> String {
+        let utc = format!("CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC'");
+        let zoned = format!("typeof({value}) = 'TIMESTAMP WITH TIME ZONE'");
+        let micros = format!("CASE WHEN {zoned} THEN {utc} ELSE CAST({value} AS TIMESTAMP) END");
         format!(
-            "CASE WHEN {} BETWEEN {NS_HELD} THEN CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END END",
-            self.time_bounds_value(value)
+            "CASE WHEN {micros} BETWEEN {NS_HELD} THEN CASE WHEN {zoned} THEN CAST({utc} AS TIMESTAMP_NS) ELSE CAST({value} AS TIMESTAMP_NS) END END"
         )
     }
 
-    /// Bounds keep the declared microsecond schema, including its range checks.
-    fn time_bounds_value(&self, value: &str) -> String {
+    /// Convert zoned extrema once. DuckDB 1.5 can throw on TRY_CAST from
+    /// microseconds to nanoseconds, so apply TRY after aggregation.
+    fn time_bounds_select(&self, position: usize, time: &str, table: &str) -> String {
+        let bound = |name: &str| {
+            format!(
+                "CASE typeof({name}_raw)
+         WHEN 'TIMESTAMP_NS' THEN CAST({name}_raw AS TIMESTAMP_NS)
+         WHEN 'TIMESTAMP WITH TIME ZONE' THEN TRY(CAST(CAST({name}_raw AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS))
+         ELSE TRY(CAST({name}_time AS TIMESTAMP_NS))
+       END"
+            )
+        };
         format!(
-            "CASE WHEN typeof({value}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({value} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({value} AS TIMESTAMP) END"
+            "SELECT {position} AS table_index,
+       {} AS min_date,
+       {} AS max_date,
+       has_time AND (min_date IS NULL OR max_date IS NULL OR NOT isfinite(min_date) OR NOT isfinite(max_date)) AS {}
+FROM (
+  SELECT COUNT({time}) > 0 AS has_time,
+         MIN({time}) AS min_raw, MAX({time}) AS max_raw,
+         MIN(CAST({time} AS TIMESTAMP)) AS min_time, MAX(CAST({time} AS TIMESTAMP)) AS max_time
+  FROM {table}
+) AS bounds",
+            bound("min"),
+            bound("max"),
+            sdm_contract::data::results::BOUNDS_OVERFLOW
         )
     }
 

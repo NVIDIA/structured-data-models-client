@@ -73,6 +73,7 @@ def _example(frame: Any, names: Sequence[str], example: Any) -> Any:
 
 def _observed(
     built: dict[str, Any],
+    report_empty: bool,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """What the core's advice on a schema of frames reads of their rows, and
     the values its words show as Python holds them.
@@ -103,11 +104,24 @@ def _observed(
             quality = _key_quality(frame, (column,))
             shared[column] = _counted(frame, (column,), quality)
             examples[(name, column)] = quality.example
+        empty = []
         dated = []
         for column, meta in table.columns.items():
+            if column in shared and shared[column]['missing'] == len(frame):
+                empty.append(column)
+                continue
             if meta.dtype != 'string':
+                if (
+                    report_empty
+                    and column not in shared
+                    and frame[column].isna().all()
+                ):
+                    empty.append(column)
                 continue
             present = frame[column].dropna()
+            if present.empty:
+                empty.append(column)
+                continue
             if not dates.looks_unambiguous(present):
                 continue
             how = dates.conversion_that_works(present)
@@ -115,7 +129,11 @@ def _observed(
                 continue
             dated.append(column)
             conversions[(name, column)] = str(how)
-        observed[name] = {'shared': shared, 'dates_as_text': dated}
+        observed[name] = {
+            'shared': shared,
+            'dates_as_text': dated,
+            'empty': empty if report_empty else [],
+        }
     return observed, {
         'direct_date_arguments': lambda fields: conversions[
             (fields['table'], fields['column'])
@@ -132,7 +150,6 @@ def infer_tables(tables: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     times: list[dict[str, Any]] = []
     for name, frame in tables.items():
         direct_admission.table_entry_name(name, direct._native_calls)
-        direct_admission.names(frame, name, direct._native_calls)
         single = direct_schema.infer_frame_schema(
             frame,
             name,
@@ -154,6 +171,8 @@ def assemble(
     time_columns: Any = None,
     relationships: Any = None,
     unique_columns: Any = None,
+    excluded: Any = None,
+    report_empty: bool = True,
 ) -> Any:
     """Let Rust settle relationships and time roles, then bind native owners.
 
@@ -175,6 +194,42 @@ def assemble(
         name: codec.given_key(key, name, 'primary_keys')
         for name, key in (primary_keys or {}).items()
     }
+    clocks = {
+        name: codec.given_time_columns(value)
+        for name, value in (time_columns or {}).items()
+    }
+    unique = {
+        name: codec.given_names(value)
+        for name, value in (unique_columns or {}).items()
+    }
+    encoded_keys = {name: encoded for name, (encoded, _) in keys.items()}
+    if excluded:
+        from sdm_client._rust.inputs import invalid
+
+        for name, blocked in excluded.items():
+            if not blocked:
+                continue
+            required = {
+                end['column']
+                for link in links or ()
+                for end in link
+                if end['table'] == name
+            }
+            for declarations in (encoded_keys, clocks, unique):
+                declaration = declarations.get(name)
+                if not isinstance(declaration, dict):
+                    continue  # The core reports unreadable declarations.
+                value = declaration.get('value')
+                if value:
+                    required.update(
+                        [value] if isinstance(value, str) else value
+                    )
+            for column in blocked:
+                if column in required:
+                    raise invalid(
+                        f"'{name}.{column}' is excluded but required by a key, "
+                        'relationship or time column. Review the column permissions.'
+                    )
     counts = {}
     for name, (_, key) in keys.items():
         names = [key] if isinstance(key, str) else key
@@ -191,7 +246,7 @@ def assemble(
         ):
             continue
         counts[name] = key_count(frame, names)
-    observed, held_values = _observed(built)
+    observed, held_values = _observed(built, report_empty)
     with errors.holding(**held_values):
         description = direct._call(
             'assemble_frame_schema',
@@ -199,23 +254,9 @@ def assemble(
                 'schema': held,
                 'times': times,
                 'key_counts': counts,
-                'primary_keys': {
-                    name: encoded for name, (encoded, _) in keys.items()
-                },
-                'time_columns': {
-                    name: codec.given_time_columns(value)
-                    for name, value in (time_columns or {}).items()
-                },
-                **(
-                    {
-                        'unique_columns': {
-                            name: codec.given_names(value)
-                            for name, value in unique_columns.items()
-                        }
-                    }
-                    if unique_columns
-                    else {}
-                ),
+                'primary_keys': encoded_keys,
+                'time_columns': clocks,
+                **({'unique_columns': unique} if unique else {}),
                 'relationships': links,
                 'observed': observed,
             },
@@ -268,6 +309,9 @@ def from_data(
     timestamp_formats: Any = None,
     relationships: Any = None,
     unique_columns: Any = None,
+    column_permissions: Any = None,
+    reviewed: Any = None,
+    report_empty: bool = True,
 ) -> Any:
     """Public frame admission followed by core inference and assembly."""
     import pandas as pd
@@ -293,6 +337,40 @@ def from_data(
         relationships = list(relationships)
         for link in relationships:
             codec.given_link(link)
+    from sdm_client._rust import inputs
+
+    for name, frame in tables.items():
+        direct_admission.names(frame, name, direct._native_calls)
+    projection = inputs.frame_projection(tables, column_permissions, reviewed)
+    removed = projection['excluded']
+    if removed:
+        omitted = {name for name, columns in removed.items() if columns is None}
+        tables = {
+            name: inputs.project(frame, removed.get(name, []))
+            for name, frame in tables.items()
+            if name not in omitted
+        }
+        primary_keys = {
+            n: k for n, k in (primary_keys or {}).items() if n not in omitted
+        }
+        time_columns = {
+            n: k for n, k in (time_columns or {}).items() if n not in omitted
+        }
+        unique_columns = {
+            n: k for n, k in (unique_columns or {}).items() if n not in omitted
+        }
+        timestamp_formats = {
+            n: k
+            for n, k in (timestamp_formats or {}).items()
+            if n not in omitted
+        }
+        if relationships is not None:
+            relationships = [
+                link
+                for link in relationships
+                if link.source_table not in omitted
+                and link.target_table not in omitted
+            ]
     built, times = infer_tables(tables)
     if timestamp_formats:
         for table, formats in timestamp_formats.items():
@@ -316,6 +394,11 @@ def from_data(
         time_columns=time_columns,
         relationships=relationships,
         unique_columns=unique_columns,
+        excluded=removed,
+        report_empty=report_empty,
     )
+    if projection['roles']:
+        result._inference['input_roles'] = projection['roles']
+        result.check_consistent()
     direct_schema.categorical_advice(result, direct._native_calls)
     return result

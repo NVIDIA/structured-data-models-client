@@ -10,14 +10,35 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.table.Table;
+import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ReadersTest {
   @TempDir Path directory;
+
+  @Test void onlyInfiniteCellsBecomeNullAndKeepTheirOffsetsAndSigns() {
+    try (var allocator = new RootAllocator();
+        var rates = new org.apache.arrow.vector.Float8Vector("rate", allocator)) {
+      rates.allocateNew(5);
+      rates.set(0, 12.5);
+      rates.set(1, Double.POSITIVE_INFINITY);
+      rates.setNull(2);
+      rates.set(3, Double.NEGATIVE_INFINITY);
+      rates.set(4, Double.NaN);
+      rates.setValueCount(5);
+      assertEquals(Map.of(1, Double.POSITIVE_INFINITY, 3, Double.NEGATIVE_INFINITY),
+          Readers.replaceInfinitiesInPlace(rates));
+      assertEquals(12.5, rates.get(0));
+      assertEquals(3, rates.getNullCount());
+      assertTrue(Double.isNaN(rates.get(4)));
+      assertTrue(Readers.replaceInfinitiesInPlace(rates).isEmpty());
+    }
+  }
 
   @Test void parquetPreservesTimezoneNanosecondsAndNulls() throws Exception {
     // Fixed PyArrow24 fixture: timestamp[ns, America/Los_Angeles], exact ticks
@@ -59,11 +80,12 @@ class ReadersTest {
   @Test void csvKeepsDateStringsMissingTokensAndExactOversizedIntegers() throws Exception {
     Path path = directory.resolve("data.txt");
     Files.writeString(path, "id,date,wide,unsigned,flag,number\n9007199254740993,2024-01-01,-1,18446744073709551615,true,1.5\nNA,NA,18446744073709551617,1,false,2.5\n");
-    try (RootAllocator allocator = new RootAllocator(); Table rows = Readers.read(path, allocator)) {
+    ReadOptions options = ReadOptions.builder().csvMissingValues(Map.of("id", Set.of("NA"))).build();
+    try (RootAllocator allocator = new RootAllocator(); Table rows = Readers.read(path.toUri(), options, allocator)) {
       assertEquals(9007199254740993L, value(rows, 0, 0));
       assertNull(value(rows, 0, 1));
       assertEquals("2024-01-01", value(rows, 1, 0).toString());
-      assertNull(value(rows, 1, 1));
+      assertEquals("NA", value(rows, 1, 1).toString());
       assertEquals("18446744073709551617", value(rows, 2, 1).toString());
       assertEquals("18446744073709551615", Long.toUnsignedString((Long) value(rows, 3, 0)));
       assertEquals(true, value(rows, 4, 0));
@@ -72,6 +94,85 @@ class ReadersTest {
     try (RootAllocator allocator = new RootAllocator(); Table rows = Readers.read(path.toUri(),
         ReadOptions.builder().csvTypes(Map.of("id", ReadOptions.CsvType.STRING)).build(), allocator)) {
       assertEquals("9007199254740993", value(rows, 0, 0).toString());
+    }
+  }
+
+  @Test void csvKeepsPaddedKeysAndUsesExactMarkersOnlyInNamedColumns() throws Exception {
+    Path path = directory.resolve("codes.csv");
+    Files.writeString(path, "id,country,amount,code,ref\n"
+        + "7,NA,1.25,001,12\n\"007\",NULL,NA,1,NA\n,\"\",,0,3\n");
+    var markers = new java.util.HashSet<>(Set.of("NA"));
+    var options = ReadOptions.builder()
+        .csvTypes(Map.of("code", ReadOptions.CsvType.STRING))
+        .csvMissingValues(Map.of("amount", markers, "code", Set.of("001"))).build();
+    markers.clear();
+    assertEquals(Set.of("NA"), options.csvMissingValues().get("amount"));
+    try (var allocator = new RootAllocator(); var rows = Readers.read(path.toUri(), options, allocator)) {
+      assertEquals("7", value(rows, 0, 0).toString());
+      assertEquals("007", value(rows, 0, 1).toString());
+      assertEquals("NA", value(rows, 1, 0).toString());
+      assertEquals("NULL", value(rows, 1, 1).toString());
+      assertEquals(1.25d, value(rows, 2, 0));
+      assertNull(value(rows, 2, 1));
+      assertNull(value(rows, 3, 0));
+      assertEquals(new Text("1"), value(rows, 3, 1));
+      assertEquals("NA", value(rows, 4, 1).toString());
+      for (int column = 0; column < 3; column++) assertNull(value(rows, column, 2));
+    }
+  }
+
+  @Test void csvKeepsBlankAndMarkerOnlyColumnsAsText() throws Exception {
+    Path path = directory.resolve("blank.csv");
+    Files.writeString(path, "id,blank,marked\n1,,NA\n2,,NA\n");
+    var options = ReadOptions.builder().csvMissingValues(Map.of("marked", Set.of("NA"))).build();
+    try (var allocator = new RootAllocator(); var rows = Readers.read(path.toUri(), options, allocator)) {
+      for (int column = 1; column < 3; column++) {
+        assertEquals(org.apache.arrow.vector.types.pojo.ArrowType.Utf8.INSTANCE,
+            rows.getSchema().getFields().get(column).getType());
+        for (int row = 0; row < 2; row++) assertNull(value(rows, column, row));
+      }
+    }
+  }
+
+  @Test void csvPadsOnlyMissingTrailingFields() throws Exception {
+    Path path = directory.resolve("short.csv");
+    int prefix = 25_000;  // The first quote is beyond DuckDB's initial sample.
+    Files.writeString(path, "id,amount,note\n" + "000,1.5,text\n".repeat(prefix)
+        + "001,2.5,\"a\nb\"\n002,3.5\n");
+    try (var allocator = new RootAllocator()) {
+      var options = ReadOptions.builder().build();
+      try (var rows = Readers.read(path.toUri(), options, allocator)) {
+        assertEquals(prefix + 2, rows.getRowCount());
+        assertEquals("002", value(rows, 0, prefix + 1).toString());
+        assertEquals("a\nb", value(rows, 2, prefix).toString());
+        assertNull(value(rows, 2, prefix + 1));
+      }
+      Files.writeString(path, "id,amount\n1,2.5\n2,3.5,extra\n");
+      var error = assertThrows(IllegalArgumentException.class, () -> Readers.read(path.toUri(), options, allocator));
+      assertTrue(error.getMessage().contains("more fields than the header"));
+    }
+  }
+
+  @Test void csvDeclaredTypeFailureNamesTheColumnRowAndValue() throws Exception {
+    Path path = directory.resolve("declared.csv");
+    Files.writeString(path, "amount\n1.5\nNA\n");
+    var options = ReadOptions.builder().csvTypes(Map.of("amount", ReadOptions.CsvType.FLOAT64)).build();
+    try (var allocator = new RootAllocator()) {
+      var error = assertThrows(IllegalArgumentException.class,
+          () -> Readers.read(path.toUri(), options, allocator));
+      assertEquals("CSV column 'amount' holds 'NA' in data row 2, which is not FLOAT64. "
+          + "Name its missing markers in csvMissingValues, or read the column as STRING.", error.getMessage());
+    }
+  }
+
+  @Test void csvRulesRejectUnknownColumnsAndOtherFormats() throws Exception {
+    Path path = directory.resolve("data.csv");
+    Files.writeString(path, "amount\n3\n");
+    var options = ReadOptions.builder().csvMissingValues(Map.of("missing", Set.of("NA"))).build();
+    try (var allocator = new RootAllocator()) {
+      assertThrows(IllegalArgumentException.class, () -> Readers.read(path.toUri(), options, allocator));
+      assertThrows(IllegalArgumentException.class, () ->
+          Readers.read(directory.resolve("data.parquet").toUri(), options, allocator));
     }
   }
 
@@ -101,7 +202,8 @@ class ReadersTest {
     for (String suffix : List.of("bz2", "xz", "zip", "tar", "tar.gz")) {
       Path path = directory.resolve("data.csv." + suffix);
       writeCompressed(path, suffix, data, false);
-      try (RootAllocator allocator = new RootAllocator(); Table rows = Readers.read(path, allocator)) {
+      ReadOptions options = ReadOptions.builder().csvMissingValues(Map.of("id", Set.of("NA"))).build();
+      try (RootAllocator allocator = new RootAllocator(); Table rows = Readers.read(path.toUri(), options, allocator)) {
         assertEquals(9007199254740993L, value(rows, 0, 0), suffix);
         assertNull(value(rows, 0, 1), suffix);
       }

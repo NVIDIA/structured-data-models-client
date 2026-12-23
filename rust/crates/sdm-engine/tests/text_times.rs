@@ -295,7 +295,7 @@ fn infer_text(
 }
 
 #[test]
-fn real_reader_inference_respects_name_weight_and_bounded_raw_samples() {
+fn real_reader_inference_uses_name_weight_and_the_whole_sample() {
     use sdm_contract::ops::Stype;
     for (name, valid, timestamp) in [
         ("ts", 7, true),
@@ -325,12 +325,17 @@ fn real_reader_inference_respects_name_weight_and_bounded_raw_samples() {
         );
     }
     for blank in [None, Some("")] {
-        let mut values = vec![blank; 100];
-        values.push(Some("2024-01-15"));
-        assert_ne!(infer_text("ts", values).unwrap(), Stype::Timestamp);
-        let mut values = vec![blank; 99];
-        values.extend([Some("2024-01-15"), Some("not a date")]);
-        assert_eq!(infer_text("ts", values).unwrap(), Stype::Timestamp);
+        for (last, timestamp) in [(blank, true), (Some("not a date"), false)] {
+            let mut values = vec![blank; 99];
+            values.extend([last, Some("2024-01-15")]);
+            let reversed = values.iter().rev().copied().collect();
+            for sample in [values, reversed] {
+                assert_eq!(
+                    infer_text("ts", sample).unwrap() == Stype::Timestamp,
+                    timestamp
+                );
+            }
+        }
     }
     assert_ne!(
         infer_text("ts", vec![Some("code"), Some("0000-01-01")]).unwrap(),

@@ -355,6 +355,16 @@ def construct(
     related = direct_admission.arguments(
         context, predict, related_tables, task, _call
     )
+    from sdm_client._rust import inputs
+
+    if (
+        isinstance(context, pd.DataFrame)
+        and isinstance(predict, pd.DataFrame)
+        and isinstance(entity_table, str)
+        and all(isinstance(c, str) for c in context.columns)
+        and all(isinstance(c, str) for c in predict.columns)
+    ):
+        inputs.check_direct(context, predict, schema, entity_table)
     direct_admission.population(context, predict, target, _call)
     # Custom producers enter the ordered path without a header or dtype probe.
     native = (

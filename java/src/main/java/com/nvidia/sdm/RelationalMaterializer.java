@@ -62,7 +62,7 @@ public final class RelationalMaterializer implements AutoCloseable {
       MaterializedRequest retained = new MaterializedRequest(state, finished);
       return new Request(schema, retained, query.text(), gathered.query(),
           PredictiveQuery.inferenceAsked(options.options().get("inference_config"))).withSanitizationReport(sanitizationReport)
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+          .withReports(finished.result().get("context"));
     }
   }
 
@@ -71,8 +71,6 @@ public final class RelationalMaterializer implements AutoCloseable {
     if (closed) throw new StructuredDataException("this materializer was closed", "INVALID_CONFIGURATION", Map.of(), null);
     if (options.model() != null && !SdmClient.KUMO_RELATIONAL.equals(options.model()))
       throw new StructuredDataException("a Relational materializer needs kumo-relational", "INVALID_REQUEST", Map.of(), null);
-    if (options.indices() == null) throw new StructuredDataException(
-        "materialize() needs indices naming the rows to score", "INVALID_REQUEST", Map.of(), null);
     Map<String, Object> input = new LinkedHashMap<>();
     input.put("query", query.question());
     input.put("candidates", PredictiveQuery.candidates(options.candidates()));
@@ -81,12 +79,15 @@ public final class RelationalMaterializer implements AutoCloseable {
     input.put("seed", PredictiveQuery.seed(options.options().get("random_seed")));
     input.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
     input.put("options", List.of());
-    Map<String, Object> op = new LinkedHashMap<>(Map.of("op", "materialize_frames", "graph", 1, "input", 2, "indices", 3, "values", 4));
+    Map<String, Object> op = new LinkedHashMap<>(Map.of("op", "materialize_frames", "graph", 1, "input", 2, "values", 4));
     Map<Integer, Object> attached = new LinkedHashMap<>();
     attached.put(1, graph());
     if (scoring != null) input.put("candidate_prediction", scoring);
     attached.put(2, Host.attachment(input));
-    attached.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    if (options.indices() != null) {
+      op.put("indices", 3);
+      attached.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    }
     attached.put(4, Host.optionAttachment(PredictiveQuery.values(options)));
     if (options.contextIndices() != null) {
       op.put("context_indices", 5);

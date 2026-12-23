@@ -15,17 +15,28 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::data::{EXACT_NUMBER_MARKED, EXACT_NUMBER_MARKER, Relation};
 use sdm_contract::ops::{Dtype, ExactNumber, SourceFacts, Stype};
-use sdm_contract::{ColumnType, CoreError, Detail, Scalar, Sentence, Unit};
+use sdm_contract::{ColumnType, CoreError, CoreWarning, Detail, Scalar, Sentence, Unit};
 
 use crate::names;
 use crate::not_yet;
-pub use crate::values::Floats;
 use crate::values::{self, Value};
+pub use crate::values::{Floats, NumericCount};
 use sdm_contract::catalog::{CatalogColumn, CatalogKey, KeyKind};
 
 /// The rows a preview reads: a preview that returns this many may have left
 /// rows unread, which the reference then reads the whole table for.
 pub const PREVIEW_ROWS: u64 = 1_000;
+
+pub fn observation(reason: String) -> CoreWarning {
+    CoreWarning::new(Sentence::SchemaObservation, &reason)
+        .with_field("reason", Detail::text(reason))
+}
+
+pub fn empty_column(table: &str, name: &str) -> CoreWarning {
+    observation(format!(
+        "{table}.{name} is empty. The column was kept. Set its type before using it if the source does not declare one."
+    ))
+}
 
 /// How inference reads text as times, by the core's list of formats
 /// (`date-rules.md`, "The core's text formats"): each value's instant in
@@ -383,6 +394,7 @@ pub fn table(
 #[derive(Debug, Clone)]
 pub struct Previewed {
     table: InferredTable,
+    known_numbers: BTreeSet<String>,
     rows: usize,
     instants: Vec<Result<Vec<Option<i128>>, TextUnread>>,
     presence: Vec<Vec<Option<Value>>>,
@@ -394,6 +406,40 @@ impl Previewed {
     /// said of its values, with no time column.
     pub fn table(&self) -> &InferredTable {
         &self.table
+    }
+
+    /// Numeric measures established by name or a full preview of distinct
+    /// numbers do not need to be streamed again for type inference.
+    pub fn known_number(&self, name: &str) -> bool {
+        self.known_numbers.contains(name)
+    }
+
+    /// The same evidence counts whether the distinct numbers were in the
+    /// preview or spread across pages outside the shared sample.
+    pub fn apply_numeric_counts(&mut self, numbers: &BTreeSet<String>) {
+        for c in &mut self.table.columns {
+            if c.stype == Stype::Categorical && is_numeric(c.dtype) && numbers.contains(&c.name) {
+                c.stype = Stype::Numerical;
+            }
+        }
+    }
+
+    /// No second read for a table whose declarations, counts and names
+    /// already determine every meaning (for example a key and a clock).
+    pub fn needs_sample(
+        &self,
+        key: &[String],
+        empty: &std::collections::BTreeMap<String, bool>,
+        reuse_numbers: bool,
+    ) -> bool {
+        self.table.columns.iter().any(|c| {
+            !key.contains(&c.name)
+                && !(reuse_numbers && self.known_number(&c.name))
+                && !empty.get(&c.name).copied().unwrap_or(false)
+                && !names::says_id(&c.name)
+                && (c.dtype == Dtype::String
+                    || (is_numeric(c.dtype) && !names::says_measure(&c.name)))
+        })
     }
 
     /// The columns the time column's choice reads over every row of the
@@ -524,6 +570,7 @@ fn choose(
         instants,
         presence,
         firsts,
+        ..
     } = previewed;
     let time = choose_time_column(
         &table.columns,
@@ -573,6 +620,7 @@ pub fn preview(
         times,
         floats,
         false,
+        None,
     )
 }
 
@@ -665,6 +713,9 @@ impl Keyed {
                 return Err(column_type(relation, &declared.name, &named));
             }
             Some(declared) => declared,
+            // String is the wire placeholder used by untyped frame columns.
+            // Retain the actual Null storage in SourceFacts until a type is declared.
+            None if field.data_type() == &DataType::Null => Dtype::String,
             None => dtype_of(field.data_type()).ok_or_else(|| {
                 column_type(relation, &declared.name, &field.data_type().to_string())
             })?,
@@ -718,6 +769,7 @@ pub fn source_facts(
 /// would take then never decides anything, so one of a type no key takes is
 /// left unset rather than refused, and the caller's key is
 /// applied after, as the reference applies a named key over any it read.
+/// A projected scan can omit numerical columns already resolved in `prior`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the table, its catalog, its preview and the source's two readings"
@@ -732,6 +784,7 @@ pub fn preview_keyed(
     times: &dyn TextTimes,
     floats: Floats,
     key_stated: bool,
+    prior: Option<&Previewed>,
 ) -> Result<Previewed, CoreError> {
     preview_with(
         name,
@@ -743,6 +796,7 @@ pub fn preview_keyed(
         times,
         floats,
         Keying::Inferred { stated: key_stated },
+        prior,
     )
 }
 
@@ -787,6 +841,7 @@ pub fn view_table(
         times,
         floats,
         Keying::Never,
+        None,
     )
 }
 
@@ -804,6 +859,7 @@ fn preview_with(
     times: &dyn TextTimes,
     floats: Floats,
     keying: Keying,
+    prior: Option<&Previewed>,
 ) -> Result<Previewed, CoreError> {
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if rows == 0 {
@@ -827,8 +883,32 @@ fn preview_with(
     let mut left_out = Vec::new();
     let mut unread_times = Vec::new();
     let mut day_first = Vec::new();
-    for (index, declared) in catalog.iter().enumerate() {
-        let field = schema.field(index);
+    let mut known_numbers = BTreeSet::new();
+    let mut fields = schema.fields().iter().enumerate().peekable();
+    for declared in catalog {
+        if let Some(prior) = prior
+            && prior.known_number(&declared.name)
+            && fields
+                .peek()
+                .is_none_or(|(_, f)| f.name() != &declared.name)
+        {
+            // Keep the column's metadata, never join values from different rows.
+            let column = prior
+                .table
+                .columns
+                .get(columns.len())
+                .filter(|c| c.name == declared.name)
+                .ok_or_else(|| CoreError::new(Sentence::Internal, "a preview column is missing"))?;
+            columns.push(column.clone());
+            samples.push(Vec::new());
+            instants.push(Ok(Vec::new()));
+            presence.push(Vec::new());
+            firsts.push(None);
+            continue;
+        }
+        let (index, field) = fields
+            .next()
+            .ok_or_else(|| CoreError::new(Sentence::Internal, "a sample column is missing"))?;
         let facts = keyed.facts(source, declared, field, constraints)?;
         let dtype = facts.dtype;
         if matches!(
@@ -864,7 +944,14 @@ fn preview_with(
             }
         }
         let mut guessed = None;
-        let stype = stype_of(&declared.name, dtype, &sample, times, &mut guessed)?;
+        let stype = stype_of(
+            &declared.name,
+            dtype,
+            &sample,
+            times,
+            &mut guessed,
+            &mut known_numbers,
+        )?;
         if let Some(format) = guessed {
             day_first.push((declared.name.clone(), format));
         }
@@ -984,6 +1071,7 @@ fn preview_with(
     let key_inferred = !key.is_empty() && key != primary;
 
     Ok(Previewed {
+        known_numbers,
         table: InferredTable {
             name: name.to_owned(),
             source: source.clone(),
@@ -1055,14 +1143,15 @@ fn is_numeric(dtype: Dtype) -> bool {
 }
 
 /// The semantic type: an identifier by its name, a timestamp by its type,
-/// then a category by its name and how many distinct values the first
-/// 1,000 rows hold, else the type's default.
+/// then a category by its name and how many distinct values the
+/// sample holds, else the type's default.
 fn stype_of(
     name: &str,
     dtype: Dtype,
     sample: &[Option<Value>],
     times: &dyn TextTimes,
     day_first: &mut Option<String>,
+    known_numbers: &mut BTreeSet<String>,
 ) -> Result<Stype, CoreError> {
     if matches!(dtype, Dtype::Int | Dtype::Float | Dtype::String) && names::says_id(name) {
         return Ok(Stype::Id);
@@ -1083,10 +1172,18 @@ fn stype_of(
         return Ok(Stype::Categorical);
     }
     let measured = is_numeric(dtype) && names::says_measure(name);
+    if measured && sample.iter().any(Option::is_some) {
+        known_numbers.insert(name.to_owned());
+    }
     if !measured {
-        let first: Vec<Option<Value>> = sample.iter().take(1_000).cloned().collect();
-        let held = first.iter().flatten().count();
-        let distinct = values::distinct(&first);
+        let held = sample.iter().flatten().count();
+        if held == 0 && is_numeric(dtype) {
+            return Ok(Stype::Numerical);
+        }
+        let distinct = values::distinct(sample);
+        if is_numeric(dtype) && distinct as u64 == PREVIEW_ROWS {
+            known_numbers.insert(name.to_owned());
+        }
         let share = |limit: f64| held > 0 && (distinct as f64 / held as f64) <= limit;
         let categorical = distinct < 20
             || if dtype == Dtype::String {
@@ -1117,7 +1214,7 @@ pub struct TextShare {
 }
 
 /// Text is a timestamp by the reference's score (`contains_timestamp`)
-/// over the values the core's list reads (`times`): its first 100 values
+/// over the values the core's list reads (`times`): its sampled values
 /// hold one, and a name that says time is worth 0.3 and the share of those
 /// values read as times the rest, scoring 1.0 or more, summed as the
 /// reference sums them in floating point. The share is counted at fewest
@@ -1139,7 +1236,6 @@ fn text_holds_dates(
 ) -> Result<bool, CoreError> {
     let first: Vec<Option<&str>> = sample
         .iter()
-        .take(100)
         .flatten()
         .filter_map(|v| match v {
             Value::Text(text) if !text.is_empty() => Some(Some(text.as_str())),
@@ -1172,12 +1268,12 @@ fn text_holds_dates(
     }
 }
 
-/// The most categories a multi-category column holds in its first 500
+/// The most categories a multi-category column holds in its sampled
 /// values (the reference's `MAX_CAT`).
 const MOST_CATEGORIES: usize = 100;
 
 /// Text holds several categories per value, as the reference reads it
-/// (`contains_multicategorical`): over its first 500 values, nulls left
+/// (`contains_multicategorical`): over its sampled values, nulls left
 /// out, the separator is whichever of `;`, `:`, `|` and a tab occurs most
 /// often, the first met on a tie (none of them, no categories); split by
 /// it, the values hold at most 100 distinct parts, and the values
@@ -1186,7 +1282,6 @@ const MOST_CATEGORIES: usize = 100;
 fn text_holds_categories(sample: &[Option<Value>]) -> bool {
     let first: Vec<&str> = sample
         .iter()
-        .take(500)
         .flatten()
         .filter_map(|v| match v {
             Value::Text(text) => Some(text.as_str()),
@@ -1283,6 +1378,9 @@ fn guess_key(table: &str, columns: &[InferredColumn], samples: &[Vec<Option<Valu
             score += variants.iter().map(|v| named(v)).sum::<u32>();
         }
         let sample = &samples[i];
+        if sample.is_empty() {
+            continue;
+        }
         let share = values::distinct(sample) as f64 / sample.len() as f64;
         scores.push((i, f64::from(score) + 3.0 * share));
     }

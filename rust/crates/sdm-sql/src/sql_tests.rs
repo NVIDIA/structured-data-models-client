@@ -192,6 +192,7 @@ impl SqlDialect for Plain {
             group_member_paths: false,
             grouped_parts: false,
             derived_times: false,
+            stable_inference: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
@@ -379,6 +380,7 @@ fn a_new_dialect_gets_every_shared_shape_by_implementing_the_trait() {
     );
     assert_eq!(
         one(DataRequest::SampleEntities {
+            inference: false,
             rows: None,
             table: t(),
             key: names(&["a"]),
@@ -543,6 +545,7 @@ fn the_shared_builder_refuses_for_every_dialect_alike() {
     assert_eq!(field_of(empty, "field"), Some(Detail::text("columns")));
     // A sample's key outside its columns, before its seed is read.
     let key = plain(&DataRequest::SampleEntities {
+        inference: false,
         rows: None,
         table: relation(&["t"]),
         key: names(&["k"]),
@@ -705,6 +708,7 @@ fn every_dialect_builds_and_draws_a_table_of_combinations_in_one_statement() {
         let sample = DataRequest::SampleEntities {
             table: grouped_city_and_tier(parts),
             key: names(&["city", "tier"]),
+            inference: false,
             n: 4,
             seed: Scalar::Int64(11),
             columns: names(&["city", "tier"]),
@@ -731,6 +735,7 @@ fn every_dialect_builds_and_draws_a_table_of_values_in_one_statement() {
         };
         assert!(d.capabilities().grouped_relations, "{name}");
         let sample = DataRequest::SampleEntities {
+            inference: false,
             table: grouped_city(parts, None),
             key: names(&["city"]),
             n: 4,

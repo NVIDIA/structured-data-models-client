@@ -333,7 +333,7 @@ pub fn template(sentence: Sentence) -> Template {
         S::DirectSchemaColumns => said(r#"schema does not describe context column(s) {columns!r}"#),
         S::DirectSchemaMissing => said(r#"{name}"#),
         S::DirectScored => said(
-            r#"the rows being scored hold {arriving!r} in column {column!r}, and the schema declares it {dtype!r} meaning {stype!r}, which {arriving!r} cannot mean. Sent, the column would be described as both at once and answered with numbers that are wrong without saying so. Convert it before scoring: predict[{column!r}] = pd.to_numeric(predict[{column!r}]) or say what the column really is with schema[{table!r}][{column!r}].stype = ..."#,
+            r#"Scoring column {column!r} expects {dtype!r} ({stype!r}) but received {arriving!r}. {hint}"#,
         ),
         S::DirectTargetMissing => {
             said(r#"context has no target column {target!r}; it has {columns!r}"#)
@@ -580,7 +580,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{source_table}.{source_column} -> {target_table}.{target_column} points at one column of the primary key of {target_table!r}, which is {key!r}. One column of a key of several columns cannot be the target of a relationship. To link the key, give the relationship as pairs, each referring column with the key column it refers to, or declare the foreign key in the source; to link that one column, declare that column unique"#,
         ),
         S::LinkTypes => said(
-            r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value"#,
+            r#"{source_table}.{source_column} -> {target_table}.{target_column} joins {source_dtype!r} to {target_dtype!r}, which cannot match. Give both columns the same kind of value. If an ID lost leading zeros, reload the original data with both key columns as text."#,
         ),
         S::LinkSeveralNotTheKey => said(
             r#"{link} does not join: it points at {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns points at the whole primary key of its target, so name the key's columns or remove the relationship"#,
@@ -755,7 +755,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"The source declares {source_table}.{source_column} -> {target_table}.{target_column}. It points at one column of the primary key of {target_table!r}, which is {key!l}. One column of a key of several columns cannot be the target of a relationship, so no relationship was made from it. To link the key, give the relationship as pairs, each referring column with the key column it refers to; to link that one column, declare that column unique."#,
         ),
         S::LinkCannotJoinTypes => said(
-            r#"{source_table}.{source_column} names the key of {target_table!r} and holds {source_dtype!r} where that key holds {target_dtype!r}, which cannot match, so no relationship was made from it. Store the two as one type if they are the same identifier."#,
+            r#"{source_table}.{source_column} names the key of {target_table!r} and holds {source_dtype!r} where that key holds {target_dtype!r}, which cannot match, so no relationship was made from it. Store the two as one type if they are the same identifier. If an ID lost leading zeros, reload the original data with both key columns as text."#,
         ),
         S::TablesNameEachOther => said(
             r#"{source_table!r} and {target_table!r} name each other, and a relationship is crossed in both directions, so this is two ways over one pair and an aggregation between them is refused for not having a single one. Declare whichever of the two a question is about and leave the other out."#,
@@ -1021,7 +1021,7 @@ pub fn template(sentence: Sentence) -> Template {
         ),
         S::OutputsNone => said(r#"outputs must name at least one field"#),
         S::NotFinite => said(
-            r#"encountered a non-finite value ({value}); NIM requests must contain finite numbers or nulls"#,
+            r#"{location} has {count} non-finite {unit} in this batch (first is {value}). Check the calculation or replace infinite inputs with missing values before use."#,
         ),
         S::PastInt64 => said(
             r#"Column '{table}.{column}' row {row}: a value is outside the range {dtype} represents (-9223372036854775808 to 9223372036854775807); send the column as strings"#,
@@ -1196,7 +1196,7 @@ pub fn template(sentence: Sentence) -> Template {
         S::ReservedNames => said(
             r#"{reserved!c} use names reserved by the SQL backends: a column may not start with {prefix!r}, because the generated joins already select columns of that name and the reference would be ambiguous. Rename the column, or project it under another name."#,
         ),
-        S::SchemaRefinement => said("{reason}"),
+        S::SchemaObservation | S::InputExcluded | S::SchemaRefinement => said("{reason}"),
         S::RelationshipTargetRepeated => said(
             "{target} assigns the same non-missing key to more than one row ({duplicates:,} extra rows). A unique relationship requires one target row per key.",
         ),
@@ -1254,7 +1254,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"{reserved!a} use names this client needs for the request it builds, so they cannot also be columns of the data. Rename them, for instance {columns:to(renamed)}."#,
         ),
         S::IndicesAbsent => said(
-            r#"materialize names the entities to predict for with indices, and none were given"#,
+            r#"materialize() needs the rows to score. Pass indices for FOR EACH or name the IDs in the query."#,
         ),
         S::IndicesNotOneColumn => said(
             r#"indices holds the entities to predict for as one column, and the one given is not"#,
@@ -1305,6 +1305,12 @@ pub fn template(sentence: Sentence) -> Template {
         S::SampledContextChanged => said(
             "A sampled context row from table '{table}' disappeared before lookup. Materialize again from a consistent source snapshot.",
         ),
+        S::UnknownFilterValue => said(
+            "Unknown value {shown!r} for {table}.{column}. Use an existing value from this column.",
+        ),
+        S::UnknownFilterValueWithMatches => {
+            said("Unknown value {shown!r} for {table}.{column}. Did you mean {suggestions!r}?")
+        }
         S::NotInTable => said(
             r#""The primary keys {shown!r}{more} do not exist in the '{table}' table. Replace or remove these keys from {field}.""#,
         ),
@@ -1337,7 +1343,7 @@ pub fn template(sentence: Sentence) -> Template {
             r#"Read {links!a} as link(s) between keys of several columns. A query follows each through all of its columns together."#,
         ),
         S::CompositeLinkTypes => said(
-            r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier."#,
+            r#"{link} is left out: {source_table}.{source_column} holds {source_dtype!r} where {target_table}.{target_column} holds {target_dtype!r}, which cannot match. Store the two as one type if they are the same identifier. If an ID lost leading zeros, reload the original data with both key columns as text."#,
         ),
         S::CompositeLinkNotTheKey => said(
             r#"{link} is left out: it refers to {columns!l} of {target_table!r}, and the primary key of {target_table!r} is {key!l}. A link of several columns joins to the whole primary key; make those columns the primary key of {target_table!r} to keep it."#,
@@ -1435,6 +1441,15 @@ pub fn template(sentence: Sentence) -> Template {
         S::ContextBeforeDataUntimed => said(
             r#"Context anchor timestamp is too early or aggregation time range is too large: the context reaches back further than a time can be held."#,
         ),
+        S::PredictionInPast => said(
+            "The latest time in {source} is {anchor!t} UTC. The entire forecast is in the past, ending at {end!t} UTC. Check the data or set anchor_time explicitly.",
+        ),
+        S::PredictionInFuture => said(
+            "The latest time in {source} sets the prediction date to {anchor!t} UTC, which is in the future. Check the data or set anchor_time explicitly.",
+        ),
+        S::ExplicitPredictionInFuture => {
+            said("The supplied prediction date {anchor!t} UTC is in the future. Check anchor_time.")
+        }
         S::AnchorAfterData => said(
             r#"Anchor timestamp '{anchor!t}' is after the latest timestamp '{latest!t}' in the data. Please make sure this is intended."#,
         ),
@@ -1537,9 +1552,7 @@ pub fn template(sentence: Sentence) -> Template {
             Owner::HostDates,
         ),
         S::InvalidStringEscape => said("invalid escape sequence '{escape}'"),
-        S::EntityUncast => said(
-            r#"the entity at position {position} of indices cannot name a row of a key of {key_type}"#,
-        ),
+        S::EntityUncast => said(r#"Invalid ID in {field}. {hint}"#),
         S::TimePastNanoseconds => said(
             r#"{field} reaches a time past what nanoseconds since the epoch hold, the years 1677 to 2262"#,
         ),

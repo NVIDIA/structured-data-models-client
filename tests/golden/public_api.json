@@ -137,8 +137,10 @@
       "Model",
       "ModelCapabilities",
       "NimRequestError",
+      "NumericConversion",
       "PostgresSource",
       "PredictionResult",
+      "PredictionWindow",
       "PredictiveQuery",
       "QueryColumn",
       "QueryEntity",
@@ -168,7 +170,8 @@
       "UnknownModelError",
       "UnsupportedRequestError",
       "__version__",
-      "build_timeseries"
+      "build_timeseries",
+      "replace_infinities"
     ],
     "members": {
       "AccuracyReport": {
@@ -245,6 +248,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure'",
           "semantic_model": "(self, name: 'str', *, trust_expressions: 'bool' = False) -> 'DatabricksSource'"
         },
@@ -262,6 +266,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure'"
         },
         "signature": "(connection: 'DuckDBConnection') -> 'None'"
@@ -467,6 +472,19 @@
         "public_methods": {},
         "signature": "(status_code: 'int', *, code: 'str | None', message: 'str', details: 'dict[str, Any] | None' = None) -> 'None'"
       },
+      "NumericConversion": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [
+          "rejected",
+          "rounded"
+        ],
+        "public_methods": {
+          "accept": "(self, *, allow_missing: 'bool' = False, allow_rounding: 'bool' = False) -> 'pd.Series'",
+          "preview": "(self) -> 'str'"
+        },
+        "signature": "(column: 'pd.Series') -> 'None'"
+      },
       "PostgresSource": {
         "bases": [
           "sdm_client.sources._BuiltInSource"
@@ -479,6 +497,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure'"
         },
         "signature": "(connection: 'PostgresConnection', *, schema: 'str | None' = None) -> 'None'"
@@ -497,6 +516,13 @@
           "to_pandas": "(self) -> 'pd.DataFrame'"
         },
         "signature": "(*, model: 'str', request_id: 'str', items: 'Sequence[PredictionItem]', metadata: 'dict[str, Any] | None' = None, explanation: 'dict[str, Any] | None' = None, explanations: 'Explanations | Mapping[Any, dict[str, Any]] | None' = None, outputs: 'Sequence[str]' = (), unscored_candidates: 'Sequence[Any]' = ()) -> 'None'"
+      },
+      "PredictionWindow": {
+        "bases": [],
+        "kind": "class",
+        "public_attributes": [],
+        "public_methods": {},
+        "signature": "(anchor_time: 'pd.Timestamp', start_exclusive: 'pd.Timestamp | None', end_inclusive: 'pd.Timestamp | None', inferred_from: str | None) -> None"
       },
       "PredictiveQuery": {
         "bases": [],
@@ -600,6 +626,7 @@
           "payloads",
           "predict",
           "predict_rows",
+          "prediction_windows",
           "query",
           "sanitization_report",
           "target_moves_with_time"
@@ -649,6 +676,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure'"
         },
         "signature": "(connection: 'SQLiteConnection') -> 'None'"
@@ -674,9 +702,9 @@
         ],
         "public_methods": {
           "check_consistent": "(self) -> 'None'",
-          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | tuple[str, ...] | None] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None) -> 'Schema'",
+          "from_data": "(tables: 'Mapping[str, pd.DataFrame]', *, primary_keys: 'Mapping[str, str | tuple[str, ...] | None] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, column_permissions: 'Mapping[str, Mapping[str, str | Mapping[str, str]]] | None' = None) -> 'Schema'",
           "from_relbench": "(name: 'str', *, cache_dir: 'str | Path | None' = None, offline: 'bool' = False) -> 'Schema'",
-          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | tuple[str, ...] | None] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True) -> 'Schema'",
+          "from_source": "(source: 'Source', tables: 'Mapping[str, str] | None' = None, *, primary_keys: 'Mapping[str, str | tuple[str, ...] | None] | None' = None, time_columns: 'Mapping[str, str | Sequence[str] | None] | None' = None, unique_columns: 'Mapping[str, Sequence[str]] | None' = None, timestamp_formats: 'Mapping[str, Mapping[str, str]] | None' = None, relationships: 'Sequence[Relationship] | None' = None, check_keys: 'bool' = True, column_permissions: 'Mapping[str, Mapping[str, str | Mapping[str, str]]] | None' = None) -> 'Schema'",
           "infer_links": "(self) -> 'Schema'",
           "infer_metadata": "(self) -> 'Schema'",
           "link_report": "(self) -> 'LinkReport'",
@@ -710,6 +738,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure'",
           "semantic_model": "(self, name: 'str', *, trust_expressions: 'bool' = False) -> 'SnowflakeSource'"
         },
@@ -724,6 +753,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure | None'"
         },
         "signature": "()"
@@ -862,6 +892,10 @@
       "build_timeseries": {
         "kind": "callable",
         "signature": "(frame: 'pd.DataFrame | pa.Table', timeseries_col: 'str', *, timestamps_col: 'str | None' = None, time_delta: 'pd.Timedelta | None' = None, anchor_time: 'pd.Timestamp | None' = None, entity_col: 'str | None' = None, num_timeframes: 'int' = 1) -> 'ForecastInput'"
+      },
+      "replace_infinities": {
+        "kind": "callable",
+        "signature": "(column: 'pd.Series') -> 'tuple[pd.Series, pd.Series]'"
       }
     }
   },
@@ -1641,6 +1675,7 @@
         "public_methods": {
           "answer": "(self, request: 'DataRequest', expected: 'pa.Schema | None') -> 'ArrowStream'",
           "capabilities": "(self) -> 'Capabilities'",
+          "column_sensitivity": "(self) -> 'Mapping[str, Mapping[str, str]]'",
           "failure": "(self, error: 'Exception') -> 'ProviderFailure | None'"
         },
         "signature": "()"
@@ -1811,7 +1846,7 @@
       },
       "read": {
         "kind": "callable",
-        "signature": "(path: 'str | os.PathLike[str]', *, format: 'str | None' = None, storage_options: 'dict[str, Any] | None' = None) -> 'pd.DataFrame'"
+        "signature": "(path: 'str | os.PathLike[str]', *, format: 'str | None' = None, storage_options: 'dict[str, Any] | None' = None, csv_text_columns: 'Sequence[str]' = (), csv_missing_values: 'Mapping[str, Sequence[str]] | None' = None) -> 'pd.DataFrame'"
       },
       "read_table": {
         "kind": "callable",

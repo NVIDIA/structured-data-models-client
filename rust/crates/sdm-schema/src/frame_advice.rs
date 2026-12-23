@@ -32,6 +32,16 @@ pub fn advice(
 ) -> Vec<CoreWarning> {
     let tables = &description.tables;
     let mut warnings = Vec::new();
+    for table in tables {
+        if let Some(facts) = observed.get(&table.name) {
+            warnings.extend(
+                facts
+                    .empty
+                    .iter()
+                    .map(|name| crate::infer::empty_column(&table.name, name)),
+            );
+        }
+    }
     let dates = dates_as_text(tables, observed, &mut warnings);
     if links_given {
         return warnings;

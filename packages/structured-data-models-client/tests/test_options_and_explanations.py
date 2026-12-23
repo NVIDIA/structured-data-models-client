@@ -57,7 +57,7 @@ def graph(*, null_times: int = 0, duplicate_keys: int = 0) -> Schema:
             'eid': range(600),
             'uid': RNG.integers(0, 600 - duplicate_keys, 600),
             'amt': RNG.gamma(2.0, 10.0, 600),
-            'secret': RNG.normal(0, 1, 600),
+            'noise': RNG.normal(0, 1, 600),
             'ts': pd.to_datetime('2023-01-01')
             + pd.to_timedelta(RNG.integers(0, 200, 600), 'D'),
         }
@@ -92,10 +92,10 @@ def test_a_column_the_caller_excluded_does_not_reach_the_model():
     the query's own answer was sent in its place."""
 
     schema = graph()
-    request = gather(schema, exclude_cols_dict={'events': ['secret']})
+    request = gather(schema, exclude_cols_dict={'events': ['noise']})
 
     columns = wire_columns(request)
-    assert 'secret' not in columns
+    assert 'noise' not in columns
     assert 'amt' in columns
 
 
@@ -112,12 +112,12 @@ def test_a_text_column_does_not_reach_the_model():
 
 def test_a_column_nobody_excluded_still_reaches_the_model():
 
-    assert 'secret' in wire_columns(gather(graph()))
+    assert 'noise' in wire_columns(gather(graph()))
 
 
 def test_excluding_one_column_keeps_the_rest():
 
-    request = gather(graph(), exclude_cols_dict={'events': ['secret']})
+    request = gather(graph(), exclude_cols_dict={'events': ['noise']})
     assert {'amt', 'ts'} <= set(wire_columns(request))
 
 
@@ -130,11 +130,11 @@ def test_the_caller_and_the_query_are_both_honoured():
     ).materialize(
         indices=[1, 2],
         model=KumoRelational(),
-        exclude_cols_dict={'events': ['secret'], 'users': ['private']},
+        exclude_cols_dict={'events': ['noise'], 'users': ['private']},
     )
     assert 'private' not in wire_columns(request, 'users')
     assert 'retained' in wire_columns(request, 'users')
-    assert 'secret' not in wire_columns(request, 'events')
+    assert 'noise' not in wire_columns(request, 'events')
     assert 'seg' not in wire_columns(request, 'users')
 
 
@@ -146,7 +146,7 @@ def test_no_exclusions_at_all_is_still_the_query_s_own():
         model=KumoRelational(),
     )
     assert 'seg' not in wire_columns(request, 'users')
-    assert 'secret' in wire_columns(request, 'events')
+    assert 'noise' in wire_columns(request, 'events')
 
 
 # --- what the graph was built without --------------------------------------
@@ -786,7 +786,7 @@ def test_no_override_leaves_the_query_s_own():
     [
         ['events'],
         'events',
-        {'events': 'secret'},
+        {'events': 'noise'},
         {'events': 3},
         [],
         '',
@@ -823,7 +823,7 @@ def test_nothing_to_exclude_is_allowed(given):
         exclude_cols_dict=given,
     )
     assert 'seg' not in wire_columns(request, 'users')
-    assert 'secret' in wire_columns(request, 'events')
+    assert 'noise' in wire_columns(request, 'events')
 
 
 def test_the_refusal_names_a_target_and_not_the_first_text_column():

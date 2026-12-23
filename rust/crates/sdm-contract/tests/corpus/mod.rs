@@ -271,6 +271,7 @@ pub fn messages() -> Vec<ControlMessage> {
                 FetchStep {
                     id: ReplyId(4),
                     request: DataRequest::SampleEntities {
+                        inference: false,
                         rows: None,
                         table: "users".into(),
                         key: vec!["user_id".into()],
@@ -440,10 +441,17 @@ pub fn messages() -> Vec<ControlMessage> {
         }),
         ControlMessage::Step(Step::Done {
             result: OperationResult::Materialize(Materialized {
+                selected: None,
                 examples: None,
                 state,
                 query: None,
                 context: vec![sdm_contract::ops::ContextReport {
+                    prediction_window: Some(Box::new(sdm_contract::ops::PredictionWindow {
+                        anchor_ns: 0,
+                        start_exclusive_ns: Some(0),
+                        end_inclusive_ns: Some(86_400_000_000_000),
+                        inferred_from: Some("orders.time".into()),
+                    })),
                     draws: 2,
                     rows_drawn: 12_000,
                     candidates: 11_000,
@@ -512,6 +520,7 @@ pub fn host() -> ProviderChoice {
         group_member_paths: false,
         grouped_parts: false,
         derived_times: false,
+        stable_inference: false,
         join_paths: false,
         neighbor_lookback: false,
         keys_optional: false,

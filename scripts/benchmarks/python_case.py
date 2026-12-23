@@ -334,6 +334,13 @@ def run(args):
     )
 
 
+def peak_rss_bytes():
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if platform.system() == 'Darwin' else peak * 1024
+
+
 def scale(args):
     """One label read of a cost-at-scale shape (`tests/scale_shapes.py`)
     over the DuckDB file `args.data`, timed, with each label's digest and,
@@ -341,6 +348,8 @@ def scale(args):
     import struct
     import sys
     import warnings
+    from contextlib import ExitStack
+    from unittest.mock import patch
 
     import duckdb
     import pandas as pd
@@ -355,23 +364,13 @@ def scale(args):
     sys.path.insert(0, str(Path(args.tests)))
     import scale_shapes
 
-    if args.steps:
-        # The built-in kit's join path reads withheld, so the core reads
-        # each route a step at a time, as a source of one's own is read.
-        from sdm_client._rust.sql_kit import KitRun
-
-        declared = KitRun._cores_capabilities
-        KitRun._cores_capabilities = lambda self: {
-            name: value
-            for name, value in declared(self).items()
-            if name != 'join_paths'
-        }
     held = scale_shapes.SHAPES[args.shape]
     connection = duckdb.connect(args.data, read_only=True)
     if args.threads:
         # One thread reads the rows in one order on every run, so a float
         # sum, added in the order the rows arrive, is the same bit for bit.
         connection.execute(f'SET threads = {args.threads}')
+    reads = returned = totals = 0
     if args.custom:
         # A source of one's own that answers only describe and scan, over
         # the same tables held in memory; loading them is not timed.
@@ -387,6 +386,14 @@ def scale(args):
                     fallback=Fallback(max_rows=2**40, max_bytes=2**40),
                 )
 
+            def answer(self, request, expected):
+                nonlocal reads, returned
+                result = super().answer(request, expected)
+                if request.name == 'scan':
+                    reads += 1
+                    returned += result.num_rows
+                return result
+
         source = ScanOnly(
             {
                 name: connection.execute(
@@ -397,15 +404,40 @@ def scale(args):
         )
     else:
         source = DuckDBSource(connection)
-    started = time.perf_counter()
-    with warnings.catch_warnings():
+    with ExitStack() as hooks, warnings.catch_warnings():
         warnings.simplefilter('ignore')
+        if not args.custom:
+            from sdm_client._rust.sql_kit import KitRun
+
+            execute = KitRun._run
+
+            def measured(kit, plan, request, binds):
+                nonlocal reads, returned, totals
+                result = execute(kit, plan, request, binds)
+                reads += 1
+                returned += result.num_rows
+                totals += json.loads(request)['request'] == 'path_totals'
+                return result
+
+            hooks.enter_context(patch.object(KitRun, '_run', measured))
+            if args.steps:
+                declared = KitRun._cores_capabilities
+
+                def steps(kit):
+                    # Override the public flag when wire capabilities merge.
+                    return {**declared(kit), 'join_paths': False}
+
+                hooks.enter_context(
+                    patch.object(KitRun, '_cores_capabilities', steps)
+                )
+        started = time.perf_counter()
         schema = Schema.from_source(
             source,
             primary_keys=held['keys'],
             time_columns={'facts': 'ts'},
             relationships=[Relationship(*link) for link in held['links']],
         )
+        reads = returned = totals = 0
         described = time.perf_counter()
         request = PredictiveQuery(
             scale_shapes.query(args.shape, args.target, args.open), schema
@@ -415,7 +447,10 @@ def scale(args):
             anchor_time=pd.Timestamp(args.predict_at),
             num_context_samples=args.context,
         )
-    finished = time.perf_counter()
+        finished = time.perf_counter()
+        peak = peak_rss_bytes()
+    if args.steps and totals:
+        raise RuntimeError('The step-by-step run used source totals')
     table = request.payloads[0]['context']['instance_table']
     rows = pd.DataFrame(table['rows'], columns=table['columns'])
     anchors = pd.to_datetime(rows['__kumo_anchor_time'])
@@ -442,8 +477,6 @@ def scale(args):
                 got['label'], want, strict=True
             )
         )
-    import resource
-
     print(
         json.dumps(
             {
@@ -457,10 +490,10 @@ def scale(args):
                 'examples': len(got),
                 'labels_sha256': digest.hexdigest(),
                 'disagreeing': disagreeing,
-                'process_highwater_rss_bytes': resource.getrusage(
-                    resource.RUSAGE_SELF
-                ).ru_maxrss
-                * 1024,
+                'materialize_reads': reads,
+                'path_totals_reads': totals,
+                'materialize_rows_returned': returned,
+                'process_highwater_rss_bytes': peak,
             }
         )
     )

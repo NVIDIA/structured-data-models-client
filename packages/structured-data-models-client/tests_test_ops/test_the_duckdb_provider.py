@@ -110,9 +110,10 @@ def test_an_empty_fetch_keeps_its_schema() -> None:
 
 def _bounds(zone: str | None) -> list[list[int]]:
     data, _ = _admitted(_database(zone), VECTORS['time_bounds']['request'])
-    # UTC instants returned without a zone, as counts of microseconds.
-    assert data.schema.field('min_date').type == pa.timestamp('us')
-    as_counts = data.cast(
+    # UTC instants returned without a zone, as counts of nanoseconds.
+    assert data.schema.field('min_date').type == pa.timestamp('ns')
+    assert not any(data['__kumo_time_overflow__'].to_pylist())
+    as_counts = data.select(['table_index', 'min_date', 'max_date']).cast(
         pa.schema(
             [
                 ('table_index', pa.int32()),

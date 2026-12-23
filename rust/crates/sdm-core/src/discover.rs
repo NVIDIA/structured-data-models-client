@@ -34,10 +34,31 @@ use crate::describe::{another_part, ask, attempt, describe, table_names};
 use crate::run::{ArrowData, Asker, FetchResult, Reply, schema_mismatch};
 use crate::{big_integer, exact_number};
 
+/// Require a change of numeric storage to preserve every value and null.
+pub(crate) fn cast_number(
+    name: &str,
+    array: &arrow_array::ArrayRef,
+    target: &arrow_schema::DataType,
+) -> Result<arrow_array::ArrayRef, CoreError> {
+    let invalid = || {
+        sdm_schema::inputs::invalid(format!(
+            "Column {name} cannot be converted to {} without losing values. Check its declared type and describe the table again.",
+            target.to_string().to_lowercase()
+        ))
+    };
+    let converted = arrow_cast::cast(array, target).map_err(|_| invalid())?;
+    let restored = arrow_cast::cast(&converted, array.data_type()).map_err(|_| invalid())?;
+    if restored.to_data() != array.to_data() {
+        return Err(invalid());
+    }
+    Ok(converted)
+}
+
 /// What [`table`] read of one table.
 pub(crate) struct Discovered {
     /// Physical catalog names before applying a derived projection.
     pub physical_names: Vec<String>,
+    pub empty: BTreeMap<String, bool>,
     /// The catalog's columns read, in its order, as the preview holds them.
     pub declared: Vec<CatalogColumn>,
     /// The table's keys over the columns the schema keeps, each index's
@@ -142,6 +163,22 @@ pub(crate) async fn table(
     caller_named: bool,
     previewed: Option<&[String]>,
 ) -> Result<Discovered, CoreError> {
+    let catalog = inspect(asker, table, caller_named).await?;
+    read(asker, table, catalog, previewed).await
+}
+
+pub(crate) struct TableCatalog {
+    pub declared: Vec<CatalogColumn>,
+    pub keys: Vec<CatalogKey>,
+    physical_names: Vec<String>,
+    source: Relation,
+}
+
+pub(crate) async fn inspect(
+    asker: &Asker,
+    table: &NamedTable,
+    caller_named: bool,
+) -> Result<TableCatalog, CoreError> {
     // Catalog facts belong to physical columns; computed fields come from the
     // projection's Arrow preview. Never send SQL expressions to catalog readers.
     let mut catalog_source = table.source.clone();
@@ -275,6 +312,26 @@ pub(crate) async fn table(
             .collect();
     }
 
+    Ok(TableCatalog {
+        declared,
+        keys,
+        physical_names,
+        source: catalog_source,
+    })
+}
+
+pub(crate) async fn read(
+    asker: &Asker,
+    table: &NamedTable,
+    catalog: TableCatalog,
+    previewed: Option<&[String]>,
+) -> Result<Discovered, CoreError> {
+    let TableCatalog {
+        mut declared,
+        mut keys,
+        physical_names,
+        source: catalog_source,
+    } = catalog;
     if let Some(kept) = &table.columns {
         // Only the columns the schema keeps are read, and only the keys
         // over them, so a column it leaves out is never inferred, as the
@@ -309,6 +366,7 @@ pub(crate) async fn table(
         // the caller says which it lacks (plan B's read of a table as it
         // stands, `describe::as_it_stands`, refuses the first by name).
         return Ok(Discovered {
+            empty: BTreeMap::new(),
             physical_names,
             declared,
             constraints,
@@ -323,6 +381,7 @@ pub(crate) async fn table(
         if declared.is_empty() {
             // None of them is the source's: nothing to preview.
             return Ok(Discovered {
+                empty: BTreeMap::new(),
                 physical_names,
                 declared,
                 constraints,
@@ -352,12 +411,14 @@ pub(crate) async fn table(
         ));
     }
     // A big integer's tier, the whole column's (P1B-43).
-    let preview = whole_column_tiers(asker, &table.source, preview).await?;
+    let mut empty = BTreeMap::new();
+    let preview = whole_column_tiers(asker, &table.source, preview, &mut empty).await?;
     // A column of numbers handed over as their text, by its role: a
     // key's text, any other's doubles (crate::exact_number).
     let preview = exact_number::settle(preview, &constraints)?;
     let source_types = retained_source_types(&preview, &declared);
     Ok(Discovered {
+        empty,
         physical_names,
         declared,
         constraints,
@@ -426,6 +487,7 @@ pub(crate) async fn columns(
     if declared.is_empty() {
         return Ok(Ok(None));
     }
+    sdm_schema::inputs::check_view(&source.dotted(), declared.iter().map(|c| c.name.as_str()))?;
     asker.guard(source, declared.iter().map(|c| c.name.clone()).collect());
     key_columns(asker, source, declared_keys(keys)?).await?;
     Ok(Ok(Some(Catalog { columns: declared })))
@@ -496,26 +558,12 @@ async fn spelled<const N: usize>(
     ))
 }
 
-/// Whether the time column's choice falls back to the preview on
-/// `failed`, the error asking `column_ranges` gave: the provider's own
-/// failure (`PROVIDER_ERROR`), as the reference falls back on whatever its
-/// fetch raises, or the request refused as one the provider does not
-/// declare (`UNSUPPORTED_REQUEST` naming it), as a table that cannot ask
-/// its source falls back there. Anything else is the core's error.
-///
-/// The second test reads only the code and the `request` field: any
-/// `UNSUPPORTED_REQUEST` naming `column_ranges` falls back, whatever
-/// raised it. Today only [`crate::compose::undeclared`] raises one; a
-/// refusal of another kind that came to carry that field would fall back
-/// too.
+/// Only provider failures and undeclared range reads allow a preview.
+/// An incomplete scan that hit a fallback limit must report that limit.
 pub(crate) fn falls_back(failed: &CoreError) -> bool {
-    match failed.code {
-        ErrorCode::ProviderError => true,
-        ErrorCode::UnsupportedRequest => {
-            failed.fields.get("request") == Some(&Detail::text("column_ranges"))
-        }
-        _ => false,
-    }
+    failed.code == ErrorCode::ProviderError
+        || (failed.sentence == Sentence::Undeclared
+            && failed.fields.get("request") == Some(&Detail::text("column_ranges")))
 }
 
 /// The catalog declaration of each numeric, marked big-integer and temporal
@@ -524,7 +572,10 @@ pub(crate) fn falls_back(failed: &CoreError) -> bool {
 /// without losing exact integer identity or the destination float's rounding,
 /// and to distinguish zoned instants from wall clocks in time windows.
 /// No additional catalog statement is needed.
-fn retained_source_types(preview: &ArrowData, declared: &[CatalogColumn]) -> Vec<(String, String)> {
+pub(crate) fn retained_source_types(
+    preview: &ArrowData,
+    declared: &[CatalogColumn],
+) -> Vec<(String, String)> {
     preview
         .schema
         .fields()
@@ -571,6 +622,7 @@ async fn whole_column_tiers(
     asker: &Asker,
     source: &Relation,
     preview: ArrowData,
+    empty: &mut BTreeMap<String, bool>,
 ) -> Result<ArrowData, CoreError> {
     let big: Vec<(String, arrow_schema::DataType)> = preview
         .schema
@@ -608,6 +660,15 @@ async fn whole_column_tiers(
     }
     let mut tiers = Vec::new();
     for (at, (name, previewed)) in big.iter().enumerate() {
+        if let Some(batch) = read.batches.iter().find(|batch| batch.num_rows() == 1)
+            && let Some(count) = batch
+                .column(3 + 3 * at)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+            && let Some(value) = count.iter().next().flatten()
+        {
+            empty.insert(name.clone(), value == 0);
+        }
         let mut tier = previewed.clone();
         for index in [1 + 3 * at, 2 + 3 * at] {
             tier = big_integer::tier(&fields[index])

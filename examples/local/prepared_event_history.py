@@ -143,3 +143,127 @@ def expand_item_lists(
         }
     )
     return snapshots, items
+
+
+def _event_keys(values: pd.Series) -> pd.Index:
+    if values.hasnans:
+        raise ValueError(f'Supply a non-missing {values.name} for every row.')
+    if pd.api.types.is_integer_dtype(values):
+        if len(values) and int(values.max()) > np.iinfo(np.int64).max:
+            raise ValueError(
+                f'Use text for {values.name} beyond signed 64 bits.'
+            )
+        return pd.Index(values.to_numpy(dtype='int64'))
+    if not values.empty and pd.api.types.infer_dtype(values) != 'string':
+        raise ValueError(f'Use integer or text values for {values.name}.')
+    if values.eq('').any():
+        raise ValueError(f'Supply a non-empty {values.name} for every row.')
+    return pd.Index(values)
+
+
+def _event_day(values: pd.Series) -> pd.Series:
+    if not pd.api.types.is_datetime64_any_dtype(values) or values.hasnans:
+        raise ValueError(f'Supply a parsed {values.name} for every event.')
+    if values.dt.tz is not None:
+        return values.dt.tz_convert(None)
+    return values
+
+
+def _event_amounts(values: pd.Series) -> np.ndarray:
+    if values.hasnans:
+        raise ValueError('Supply a known amount for every event.')
+    if pd.api.types.is_integer_dtype(values):
+        if len(values) and int(values.max()) > np.iinfo(np.int64).max:
+            raise ValueError('Use amounts within the signed 64-bit range.')
+        amounts = values.to_numpy(dtype='int64')
+    elif pd.api.types.is_float_dtype(values):
+        amounts = values.to_numpy(dtype='float64')
+    else:
+        raise ValueError('Supply numeric amounts in one unit.')
+    if not np.isfinite(amounts).all() or (amounts < 0).any():
+        raise ValueError(
+            'Supply finite, nonnegative amounts before signing refunds.'
+        )
+    return amounts
+
+
+def net_sales_events(
+    customers: pd.DataFrame,
+    sales: pd.DataFrame,
+    refunds: pd.DataFrame,
+    *,
+    refund_date: str,
+    currency: str,
+    unit: str,
+) -> pd.DataFrame:
+    """Combine each sale and refund once, using the confirmed reporting dates."""
+    for frame, fields in [
+        (customers, ['CustomerKey']),
+        (sales, ['SaleID', 'CustomerKey', 'Day', 'Amount', 'Currency', 'Unit']),
+        (
+            refunds,
+            ['RefundID', 'SaleID', refund_date, 'Amount', 'Currency', 'Unit'],
+        ),
+    ]:
+        if not frame.columns.is_unique:
+            raise ValueError(
+                'Resolve duplicate column names before preparing events.'
+            )
+        for field in fields:
+            if field not in frame:
+                raise ValueError(f'Missing required column {field}.')
+    for field, expected in [('Currency', currency), ('Unit', unit)]:
+        for table in (sales, refunds):
+            if (
+                not isinstance(expected, str)
+                or not expected.strip()
+                or not table[field].eq(expected).fillna(False).all()
+            ):
+                raise ValueError(
+                    f'Confirm a single {field.lower()} for sales and refunds.'
+                )
+
+    customer_ids = _event_keys(customers.CustomerKey)
+    buyers = _event_keys(sales.CustomerKey)
+    if not customer_ids.is_unique or not buyers.isin(customer_ids).all():
+        raise ValueError('Match each CustomerKey to one customer.')
+    sale_ids = _event_keys(sales.SaleID)
+    if not sale_ids.is_unique:
+        raise ValueError('Each SaleID must identify one sale.')
+    links = sale_ids.get_indexer(_event_keys(refunds.SaleID))
+    if (links < 0).any():
+        raise ValueError('Every refund needs a known SaleID.')
+    owners = buyers.take(links)
+    if 'CustomerKey' in refunds and not np.array_equal(
+        owners, _event_keys(refunds.CustomerKey)
+    ):
+        raise ValueError('Refund CustomerKey must match the original sale.')
+
+    ids = sale_ids.append(_event_keys(refunds.RefundID))
+    if not ids.is_unique or (
+        len(ids) and ids.inferred_type not in ('integer', 'string')
+    ):
+        raise ValueError(
+            'Use unique event IDs of one type across sales and refunds.'
+        )
+    sold = _event_day(sales.Day)
+    issued = _event_day(refunds[refund_date])
+    if (issued.array < sold.array.take(links)).any():
+        raise ValueError('A refund cannot come before its sale.')
+
+    gross = _event_amounts(sales.Amount)
+    returned = _event_amounts(refunds.Amount)
+    if gross.dtype != returned.dtype:
+        integers = gross if gross.dtype.kind == 'i' else returned
+        if (integers > 2**53).any():
+            raise ValueError(
+                'Use one integer unit to preserve amount precision.'
+            )
+    return pd.DataFrame(
+        {
+            'EventID': ids,
+            'CustomerKey': buyers.append(owners),
+            'Day': pd.concat([sold, issued], ignore_index=True),
+            'Amount': np.concatenate([gross, -returned]),
+        }
+    )

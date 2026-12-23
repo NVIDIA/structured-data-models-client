@@ -188,6 +188,7 @@ def _names_the_cores(wire: Any) -> bool:
             or 'mask' in wire
             or 'derived_time' in wire
             or 'membership' in wire
+            or wire.get('inference') is True
         ):
             return True
         return any(_names_the_cores(value) for value in wire.values())

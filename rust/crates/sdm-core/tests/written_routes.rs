@@ -731,7 +731,7 @@ fn materialized_of(
         Operation::MaterializeFrames(MaterializeFrames {
             graph: AttachmentId(1),
             input: AttachmentId(2),
-            indices: AttachmentId(3),
+            indices: Some(AttachmentId(3)),
             context_indices: None,
             values: None,
         }),
@@ -1432,7 +1432,7 @@ fn ranked(graph: Attachment, query: &str, candidates: &[&str]) -> Vec<(String, L
         Operation::MaterializeFrames(MaterializeFrames {
             graph: AttachmentId(1),
             input: AttachmentId(2),
-            indices: AttachmentId(3),
+            indices: Some(AttachmentId(3)),
             context_indices: None,
             values: None,
         }),
@@ -1653,7 +1653,7 @@ fn a_row_whose_linked_date_is_missing_is_left_out_and_reported() {
         Operation::MaterializeFrames(MaterializeFrames {
             graph: AttachmentId(1),
             input: AttachmentId(2),
-            indices: AttachmentId(3),
+            indices: Some(AttachmentId(3)),
             context_indices: None,
             values: None,
         }),

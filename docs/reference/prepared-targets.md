@@ -6,7 +6,7 @@
 
 Some targets need a data-preparation step before schema creation. The runnable
 [examples](../../examples/local/prepared_targets.py) leave the SDK's numeric and
-relationship rules unchanged.
+relationship rules unchanged. Run them from the repository root.
 
 For stable row IDs, historical regions, shipment dates and list expansion,
 see [Prepare event history](prepared-event-history.md).
@@ -26,6 +26,56 @@ Parse numeric input with its known unit, for example
 the values' size. Missing values remain missing, and negative or fractional
 durations remain signed numbers. A calendar month has no fixed number of
 seconds. Choose a reference date and a calendar rule before converting it.
+
+## Keep future answers out of training
+
+For a March 1, 2024 prediction, a February 20 example asking for the next
+30 days includes March 8. Its answer cannot be known until March 21 at the
+earliest. An older example whose window closed in January but whose answer
+arrived March 2 is also unavailable on March 1.
+
+For a PQL target such as `SUM(Orders.Amount, 0, 30, days)`, keep Orders
+and set its time column to the order timestamp if orders were known then.
+The same table supplies earlier history and later training answers. Keep
+evaluation results, split flags and copies of the answer out of model
+features, including on linked tables. For a column target, pass all scoring
+IDs in `indices` and choose training IDs with `context_indices` before batching.
+
+For answers you supply yourself, `schema.materialize_examples` uses the
+training rows you give it. It cannot infer when a supplied target became
+known. Run the [preparation helper](../../examples/local/prepared_targets.py)
+on the entire scoring list before making requests.
+
+- Use matching integer or text `ENTITY` keys and parsed `ANCHOR_TIMESTAMP`
+  values in both tables. Use UTC or timezone-aware timestamps.
+- In the training table, supply one row for each published version of an
+  answer. `WINDOW_END` is the actual end of the future outcome period.
+  `KNOWN_AT` is when that version of the complete answer first became available.
+- Each prediction date uses the latest version known by then. A version with a
+  missing `TARGET` withdraws the earlier answer at `KNOWN_AT`, even when
+  the withdrawal has no `WINDOW_END`. Two versions of one answer with the
+  same `KNOWN_AT` are refused.
+- Keep only complete rows with `ANCHOR_TIMESTAMP < WINDOW_END <= KNOWN_AT`.
+  For each prediction date, the helper uses answers known by that instant,
+  including an answer published exactly then. A missing answer stays out.
+  Zero is a valid answer.
+
+```python
+from examples.local.prepared_targets import examples_by_cutoff
+from sdm_client import RelationalTask
+
+task = RelationalTask('regression', 'Customers')
+features = schema.without_table('Results')
+for training, scoring in examples_by_cutoff(answers, requested):
+    request = features.materialize_examples(task, training, scoring)
+    # Use scoring.index to put results back in the original request order.
+```
+
+Here Results holds evaluation data. Prefer leaving it out when building
+the schema. The helper excludes every requested entity and date pair from
+all training batches, even for a later prediction. Other dates for that
+entity remain eligible. Predictions contain only IDs and dates. If any
+cutoff has no usable answers, preparation stops before yielding any requests.
 
 ## Totals for promotions
 

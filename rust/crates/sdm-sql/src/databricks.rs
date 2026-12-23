@@ -56,10 +56,11 @@ use arrow_schema::SchemaRef;
 use sdm_contract::catalog::{CatalogAnswer, CatalogColumn, CatalogForeignKey, CatalogKey, KeyKind};
 use sdm_contract::data::{
     DataRequest, DescribePart, Determinism, ExpectedSchema, MARKED, MATCHES_COLUMN, NullOrder,
-    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_UNIQUE,
-    TextTimes, TieTerm, refused, seed_integer, views_unread,
+    ProviderCapabilities, Relation, SEED_BATCH, SEED_COUNT_UNREAD, SEED_KEY, SEED_KEY_TYPE,
+    SEED_KEY_UNIQUE, TextTimes, TieTerm, refused, seed_integer, views_unread,
 };
 use sdm_contract::ops::Dtype;
+#[cfg(test)]
 use sdm_contract::types::ColumnType;
 use sdm_contract::{CoreError, Detail, Scalar, Sentence};
 use std::collections::BTreeMap;
@@ -170,9 +171,11 @@ impl SqlDialect for Databricks {
             group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
+            stable_inference: true,
             join_paths: true,
             sample_rows: true,
-            neighbor_lookback: true,
+            // Rank all eligible rows per seed. A table-wide rate misses sparse keys.
+            neighbor_lookback: false,
             // The reference carries on without keys its catalog fails to
             // read (`DatabricksTable`'s key reads).
             keys_optional: true,
@@ -358,6 +361,10 @@ impl SqlDialect for Databricks {
     /// The reference's `_get_num_rows`, as it writes it.
     fn count_rows(&self, table: &str, filtered: &str) -> String {
         format!("SELECT COUNT(*) FROM {table}{filtered}")
+    }
+
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        format!("xxhash64({seed}, {keys}), {keys}")
     }
 
     fn sample_seed(&self, request: &DataRequest, seed: &Scalar) -> Result<i128, CoreError> {
@@ -714,101 +721,8 @@ fn describe(
     })
 }
 
-/// The unpacked key set, `TMP`, as the reference unpacks it: `pos` the
-/// batch, the key read as `element_type` reads it, and each seed time a
-/// bound of the window names, as text, under the seed column's own name,
-/// so the shared join reads them as it reads any dialect's seeds.
+/// Databricks reads a lone key as a scalar and a multi-field seed as a JSON object.
 fn seed_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
-    if read.key.len() > 1 {
-        return several_seeds_cte(d, read);
-    }
-    let Some(key) = read.seeds.columns.iter().find(|c| c.name == SEED_KEY) else {
-        return Err(refused(
-            read.request,
-            "seeds",
-            "the seeds lack a key column",
-        ));
-    };
-    let element = element_type(&key.column_type);
-    let times: Vec<&str> = read
-        .seeds
-        .columns
-        .iter()
-        .filter(|c| c.name != SEED_KEY && c.name != SEED_BATCH)
-        .map(|c| c.name.as_str())
-        .collect();
-    for time in &times {
-        let named = read.window.is_some_and(|w| {
-            [&w.lower, &w.upper]
-                .into_iter()
-                .flatten()
-                .any(|b| b.seed_column == *time)
-        });
-        if !named {
-            return Err(not_taken(
-                read.request,
-                "seeds",
-                "a seed column past the key, the batch and the window's bounds",
-            ));
-        }
-    }
-    // The fields as the old client names them (`id`, `e`, `s`), unquoted
-    // as it writes them, each read under its seed column's own name.
-    let batch = batch_select(read.offset);
-    let (schema, selects) = if times.is_empty() {
-        (
-            format!("array<{element}>"),
-            format!("{batch}, col AS {}", d.identifier(SEED_KEY)),
-        )
-    } else {
-        let named = key_text::fields(
-            std::iter::once(SEED_KEY).chain(times.iter().copied()),
-            read.request,
-        );
-        let mut fields = Vec::new();
-        let mut selects = vec![batch];
-        for (column, field) in &named {
-            let kind = if *column == SEED_KEY {
-                element
-            } else {
-                "string"
-            };
-            fields.push(format!("{field}:{kind}"));
-            let value = if *column == SEED_KEY {
-                format!("col.{field}")
-            } else {
-                match read
-                    .window
-                    .and_then(|w| w.source_type.as_deref())
-                    .map(|t| t.trim().to_uppercase())
-                {
-                    Some(kind) if kind.starts_with("TIMESTAMP_NTZ") || kind == "DATE" => {
-                        format!("CAST(col.{field} AS TIMESTAMP_NTZ)")
-                    }
-                    Some(kind) if kind.starts_with("TIMESTAMP") => {
-                        format!("CAST(CONCAT(col.{field}, 'Z') AS TIMESTAMP)")
-                    }
-                    _ => format!("col.{field}"),
-                }
-            };
-            selects.push(format!("{value} AS {}", d.identifier(column)));
-        }
-        (
-            format!("array<struct<{}>>", fields.join(",")),
-            selects.join(", "),
-        )
-    };
-    Ok(format!(
-        "WITH {TMP} AS (\n  SELECT {selects}\n  FROM posexplode(from_json(?, '{schema}'))\n)\n"
-    ))
-}
-
-/// The unpacked key set of a key of several columns
-/// (`composite-keys.md`, point 5): each seed a JSON object, each part read
-/// by its own exact type ([`key_text::PartBinding`]) under its seed
-/// column's name (`key_1`, ...), and each seed time a bound as for a key
-/// of one column.
-fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, CoreError> {
     let parts = sdm_contract::data::seed_key_columns(read.key.len());
     let mut bound = Vec::new();
     for part in &parts {
@@ -819,10 +733,19 @@ fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, Core
                 "the seeds lack a key column",
             ));
         };
-        bound.push((
-            part.as_str(),
-            key_text::part_binding_of(&column.column_type),
-        ));
+        let mut binding = if parts.len() == 1 {
+            key_text::key_type(&column.column_type)
+        } else {
+            key_text::part_binding_of(&column.column_type)
+        };
+        // A driver may return an instant as UTC without its zone.
+        if let key_text::PartBinding::Timestamp { zoned } = &mut binding {
+            *zoned |= column
+                .metadata
+                .get(SEED_KEY_TYPE)
+                .is_some_and(|declared| instant_type(declared));
+        }
+        bound.push((part.as_str(), binding));
     }
     let times: Vec<&str> = read
         .seeds
@@ -846,6 +769,16 @@ fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, Core
             ));
         }
     }
+    if times.is_empty()
+        && let [(key, binding)] = bound.as_slice()
+    {
+        let (kind, value) = part_select(*binding, "col");
+        let batch = batch_select(read.offset);
+        let key = d.identifier(key);
+        return Ok(format!(
+            "WITH {TMP} AS (\n  SELECT {batch}, {value} AS {key}\n  FROM posexplode(from_json(?, 'array<{kind}>'))\n)\n"
+        ));
+    }
     let named = key_text::fields(
         parts
             .iter()
@@ -857,7 +790,7 @@ fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, Core
     let mut selects = vec![batch_select(read.offset)];
     for (column, field) in &named {
         let (kind, value) = match bound.iter().find(|(part, _)| part == column) {
-            Some((_, binding)) => part_select(*binding, field),
+            Some((_, binding)) => part_select(*binding, &format!("col.{field}")),
             None => (
                 "string",
                 match read
@@ -885,25 +818,30 @@ fn several_seeds_cte(d: &Databricks, read: &SeedRead<'_>) -> Result<String, Core
     ))
 }
 
+/// Whether the declared type `name` holds instants rather than wall clocks.
+fn instant_type(name: &str) -> bool {
+    let kind = name.trim().to_uppercase();
+    kind.starts_with("TIMESTAMP") && !kind.starts_with("TIMESTAMP_NTZ")
+}
+
 /// The JSON type a key part of `binding` is read from, and the expression
-/// reading it from field `field` as its own type.
-fn part_select(binding: key_text::PartBinding, field: &str) -> (&'static str, String) {
+/// reading it from `value` as its own type.
+fn part_select(binding: key_text::PartBinding, value: &str) -> (&'static str, String) {
     use key_text::PartBinding as B;
     match binding {
-        B::Integer => ("bigint", format!("col.{field}")),
-        B::Double => ("double", format!("col.{field}")),
-        B::Text => ("string", format!("col.{field}")),
+        B::Integer => ("bigint", value.to_owned()),
+        B::Double => ("double", value.to_owned()),
+        B::Text => ("string", value.to_owned()),
         B::Decimal { precision, scale } => (
             "string",
-            format!("CAST(col.{field} AS DECIMAL({precision}, {scale}))"),
+            format!("CAST({value} AS DECIMAL({precision}, {scale}))"),
         ),
-        B::Date => ("string", format!("CAST(col.{field} AS DATE)")),
-        B::Timestamp { zoned: true } => (
-            "string",
-            format!("CAST(CONCAT(col.{field}, 'Z') AS TIMESTAMP)"),
-        ),
-        B::Timestamp { zoned: false } => ("string", format!("CAST(col.{field} AS TIMESTAMP_NTZ)")),
-        B::Bool => ("string", format!("CAST(col.{field} AS BOOLEAN)")),
+        B::Date => ("string", format!("CAST({value} AS DATE)")),
+        B::Timestamp { zoned: true } => {
+            ("string", format!("CAST(CONCAT({value}, 'Z') AS TIMESTAMP)"))
+        }
+        B::Timestamp { zoned: false } => ("string", format!("CAST({value} AS TIMESTAMP_NTZ)")),
+        B::Bool => ("string", format!("CAST({value} AS BOOLEAN)")),
     }
 }
 
@@ -1380,18 +1318,6 @@ pub(crate) fn percent_text(x: f64) -> String {
         format!("{}.{}", &digits[..at], &digits[at..])
     };
     format!("{sign}{text}")
-}
-
-/// The Databricks type a seed key of `column_type` is read from JSON as,
-/// as the reference reads a key by its data type (`_elem_type`): an
-/// integer (or a decimal of scale 0) `bigint`, a float (or a decimal with
-/// a fraction) `double`, any other `string`.
-fn element_type(column_type: &ColumnType) -> &'static str {
-    match key_text::key_type(column_type) {
-        key_text::KeyType::Integer => "bigint",
-        key_text::KeyType::Double => "double",
-        key_text::KeyType::Text => "string",
-    }
 }
 
 /// Each seed of a key set as the JSON this dialect binds it as (the

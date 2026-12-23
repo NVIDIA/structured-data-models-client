@@ -18,6 +18,7 @@ So the key needs its own column, and the real column stays the time.
 - The key goes to the model as a hidden text column built by the shared codec, as a key of several columns does. The real column stays the time column.
 - A link to it is built the same way at both ends, so it matches by the exact value; a date and a midnight timestamp match.
 - When the client asks a source for rows by key, it turns the hidden values back into the real column's type, zone and unit.
+- For a timestamp key with a named time zone, include a UTC offset or Z in text IDs. The two occurrences of 1 AM when clocks go back have different offsets.
 - A link from a column of another kind (text, a number) to a date key is refused by name.
 - Rows after the anchor are hidden as for any time column.
 - Predicting for each row of a date-keyed table (`FOR EACH balances.snapshot`) is answered (B44).

@@ -151,7 +151,7 @@ pub fn exact_number_text(text: &str) -> String {
 /// The metadata key, on a seed key set's [`SEED_KEY`] column, naming the
 /// joined table's key column's declared type as the source spells it (its
 /// catalog's `type`, kept as `DescribedColumn::declared_type`), set by the
-/// core for floating and `decimal128(38, 0)` seed keys.
+/// core for floating, `decimal128(38, 0)` and unfolded timestamp keys.
 /// Only the data layer interprets it: a SQL layer preserves the destination's
 /// floating coercion and exact integer/decimal comparisons (B-43).
 /// A host provider may ignore it.
@@ -1329,6 +1329,9 @@ pub enum DataRequest {
     /// hashes an integer key and the `rowid` otherwise) chooses by it once
     /// for the column. Left out, the dialect decides by itself.
     SampleEntities {
+        /// Request the kit's stable key order for schema inference only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        inference: bool,
         table: Relation,
         key: Vec<String>,
         n: u64,
@@ -1961,6 +1964,10 @@ pub struct ProviderCapabilities {
     /// on the rows it reads.
     #[serde(default, skip_serializing_if = "is_false")]
     pub derived_times: bool,
+    /// The built-in kit can order an inference sample by a seeded hash
+    /// of the key independently of its prediction sampler.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stable_inference: bool,
     /// The provider sizes an entity sample by the table's rows, as the
     /// reference's warehouse samplers do (a sampled percentage of the
     /// rows): the core counts each sampled table's rows first and names
@@ -2432,6 +2439,8 @@ pub mod results {
     pub const BOUNDS_POSITION: &str = "table_index";
     pub const BOUNDS_MIN: &str = "min_date";
     pub const BOUNDS_MAX: &str = "max_date";
+    /// A provider that narrows timestamps can report values outside the supported range.
+    pub const BOUNDS_OVERFLOW: &str = "__kumo_time_overflow__";
 }
 
 /// The columns a provider answers a `describe` with:
@@ -2586,13 +2595,10 @@ impl DataRequest {
     }
 }
 
-/// A `time_bounds` answer with each bound a zone-less microsecond
-/// timestamp: one of the shapes the core reads bounds in (it reads a
-/// bound of any time type, a date or text alike), and the one the
-/// in-memory fallback answers in.
-pub fn microsecond_time_bounds() -> Vec<Field> {
+/// UTC bounds at the precision used by the materializer.
+pub fn nanosecond_time_bounds() -> Vec<Field> {
     let timestamp = || ColumnType::Timestamp {
-        unit: Unit::Us,
+        unit: Unit::Ns,
         zone: None,
     };
     vec![

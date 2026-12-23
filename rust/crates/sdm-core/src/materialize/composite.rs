@@ -232,6 +232,7 @@ pub(super) fn indices(
             .column(part)
             .is_some_and(|c| c.exact_number.is_some());
         let dtype = field.column_type.to_arrow();
+        keys::check_integer_ids(values, &dtype, part)?;
         let typed = arrow_cast::cast(values, &dtype).map_err(|_| refused())?;
         let encode = |array: &ArrayRef| {
             sdm_engine::fold::encode_arrays(

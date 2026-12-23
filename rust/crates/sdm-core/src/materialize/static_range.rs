@@ -634,7 +634,8 @@ async fn run(
         let key = entity_key.value(row);
         let next = products.len();
         let group = *products.entry(key.to_owned()).or_insert(next);
-        group_of.push(Some(group));
+        // Incomplete ranges contribute no target, even with invalid amounts.
+        group_of.push((lo >= observed_start && hi - 1 <= observed_end).then_some(group));
         lower.push(lo);
         upper.push(hi);
         intervals.entry(key.to_owned()).or_default().push((lo, hi));
@@ -677,6 +678,14 @@ async fn run(
         ends: &right,
     };
     let values = label_values(named(&events, &call.amount_column)?)?;
+    check_amounts(
+        &call.event_table,
+        &call.amount_column,
+        &values,
+        &groups,
+        bounds,
+        labels::Kept::Every,
+    )?;
     let total = labels::fold(
         labels::Aggregation::Sum,
         &groups,

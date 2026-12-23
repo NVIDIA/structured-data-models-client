@@ -159,12 +159,12 @@ impl SqlDialect for Snowflake {
             group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
+            stable_inference: true,
             join_paths: true,
             // The sample's size is its own `LIMIT`.
             sample_rows: false,
-            // A neighbor read looks back by the tables' rows and time span
-            // (`SNOW/sampler.py:281-305`).
-            neighbor_lookback: true,
+            // Rank all eligible rows per seed. A table-wide rate misses sparse keys.
+            neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: true,
             database: None,
@@ -303,7 +303,7 @@ impl SqlDialect for Snowflake {
 
     /// The window's column as the reference compares it ([`window_column`]).
     fn path_time(&self, read: &SeedRead<'_>, alias: &str) -> String {
-        format!("{alias}{}", window_column(read))
+        window_column(read, alias)
     }
 
     /// The unpacked key set, `TMP`, as the reference unpacks it
@@ -435,7 +435,10 @@ impl SqlDialect for Snowflake {
         let bounds = bounds(read);
         let mut text = format!("{}\n", joined(read));
         for (name, op, _) in &bounds {
-            text.push_str(&format!(" AND {} {op} TMP.{name}\n", window_column(read)));
+            text.push_str(&format!(
+                " AND {} {op} TMP.{name}\n",
+                window_column(read, "")
+            ));
         }
         if !bounds.is_empty() {
             text.push_str(&format!("WHERE {}\n", global(read, &bounds, "\n  AND ")));
@@ -463,7 +466,10 @@ impl SqlDialect for Snowflake {
         let mut text = joined(read);
         for (at, (name, op, _)) in bounds.iter().enumerate() {
             let lead = if at == 0 { "\n AND" } else { "\nAND" };
-            text.push_str(&format!("{lead} {} {op} TMP.{name}", window_column(read)));
+            text.push_str(&format!(
+                "{lead} {} {op} TMP.{name}",
+                window_column(read, "")
+            ));
         }
         if !bounds.is_empty() {
             text.push_str(&format!("\nWHERE {}", global(read, &bounds, "\nAND ")));
@@ -593,17 +599,6 @@ fn identifier(name: &str) -> String {
     Snowflake.identifier(name)
 }
 
-/// The type a key of `column_type` is cast to from its JSON, as the
-/// reference casts it by the key's data type: `NUMBER` for an integer,
-/// `FLOAT` for a float, `VARCHAR` otherwise.
-fn key_cast(column_type: &ColumnType) -> &'static str {
-    match key_text::key_type(column_type) {
-        key_text::KeyType::Integer => "NUMBER",
-        key_text::KeyType::Double => "FLOAT",
-        key_text::KeyType::Text => "VARCHAR",
-    }
-}
-
 /// The window's bounds a read compares with, as the reference names them
 /// in `TMP`, the upper first: each its name, its comparison and its seed
 /// column.
@@ -623,14 +618,27 @@ fn bounds<'a>(read: &SeedRead<'a>) -> Vec<(&'static str, &'static str, &'a str)>
     found
 }
 
+fn zoned_type(name: &str) -> bool {
+    let kind = name.trim().to_uppercase();
+    kind.starts_with("TIMESTAMP_LTZ") || kind.starts_with("TIMESTAMP_TZ")
+}
+
+// The driver returns zoned timestamps as UTC without their zone.
+fn zoned_key(column: &sdm_contract::types::Field) -> bool {
+    matches!(
+        column.column_type,
+        ColumnType::Timestamp { zone: Some(_), .. }
+    ) || column
+        .metadata
+        .get(sdm_contract::data::SEED_KEY_TYPE)
+        .is_some_and(|t| zoned_type(t))
+}
+
 /// The window's column, quoted.
-fn window_column(read: &SeedRead<'_>) -> String {
+fn window_column(read: &SeedRead<'_>, alias: &str) -> String {
     read.window.map_or_else(String::new, |w| {
-        let column = identifier(&w.column);
-        if w.source_type.as_deref().is_some_and(|t| {
-            let kind = t.trim().to_uppercase();
-            kind.starts_with("TIMESTAMP_LTZ") || kind.starts_with("TIMESTAMP_TZ")
-        }) {
+        let column = format!("{alias}{}", identifier(&w.column));
+        if w.source_type.as_deref().is_some_and(zoned_type) {
             format!("CONVERT_TIMEZONE('UTC', {column})::TIMESTAMP_NTZ")
         } else {
             column
@@ -641,7 +649,7 @@ fn window_column(read: &SeedRead<'_>) -> String {
 /// The window's bounds over every seed, one bound parameter each, joined by
 /// `between`.
 fn global(read: &SeedRead<'_>, bounds: &[(&str, &str, &str)], between: &str) -> String {
-    let column = window_column(read);
+    let column = window_column(read, "");
     bounds
         .iter()
         .map(|(_, op, _)| format!("{column} {op} ?"))
@@ -674,20 +682,22 @@ fn seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
             ));
         }
     }
-    let cast = key_cast(&key.column_type);
     let batch = if read.offset == 0 {
         "f.index".to_owned()
     } else {
         format!("f.index + {}", read.offset)
     };
     let mut lines = vec![format!("{batch} as __KUMO_BATCH__")];
-    if matches!(read.request, DataRequest::Lookup { .. }) {
-        lines.push(format!("f.value::{cast} as __KUMO_ID__"));
+    let lookup = matches!(read.request, DataRequest::Lookup { .. });
+    let raw = if lookup { "f.value" } else { "f.value[0]" };
+    let value = if zoned_key(key) {
+        format!("CONCAT({raw}::VARCHAR, ' +00:00')::TIMESTAMP_TZ")
     } else {
-        lines.push(format!("f.value[0]::{cast} as __KUMO_ID__"));
-        for (at, (name, _, _)) in bounds.iter().enumerate() {
-            lines.push(format!("f.value[{}]::TIMESTAMP_NTZ as {name}", at + 1));
-        }
+        part_value(key_text::key_type(&key.column_type), raw)
+    };
+    lines.push(format!("{value} as __KUMO_ID__"));
+    for (at, (name, _, _)) in bounds.iter().enumerate() {
+        lines.push(format!("f.value[{}]::TIMESTAMP_NTZ as {name}", at + 1));
     }
     Ok(format!(
         "WITH TMP as (\n  SELECT\n    {}\n  FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f\n)\n",
@@ -730,7 +740,10 @@ fn several_seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
         };
         lines.push(format!(
             "{} as __KUMO_ID_{}__",
-            part_value(key_text::part_binding_of(&column.column_type), at),
+            part_value(
+                key_text::part_binding_of(&column.column_type),
+                &format!("f.value[{at}]")
+            ),
             at + 1
         ));
     }
@@ -746,20 +759,19 @@ fn several_seeds_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     ))
 }
 
-/// The expression reading a key part of `binding` from place `at` of a
-/// seed's array, as its own type.
-fn part_value(binding: key_text::PartBinding, at: usize) -> String {
+/// Read a JSON key value as its SQL type.
+fn part_value(binding: key_text::PartBinding, raw: &str) -> String {
     use key_text::PartBinding as B;
     match binding {
-        B::Integer => format!("f.value[{at}]::NUMBER"),
-        B::Double => format!("f.value[{at}]::FLOAT"),
-        B::Text => format!("f.value[{at}]::VARCHAR"),
+        B::Integer => format!("{raw}::NUMBER"),
+        B::Double => format!("{raw}::FLOAT"),
+        B::Text => format!("{raw}::VARCHAR"),
         B::Decimal { precision, scale } => {
-            format!("f.value[{at}]::VARCHAR::NUMBER({precision}, {scale})")
+            format!("{raw}::VARCHAR::NUMBER({precision}, {scale})")
         }
-        B::Date => format!("f.value[{at}]::VARCHAR::DATE"),
-        B::Timestamp { .. } => format!("f.value[{at}]::VARCHAR::TIMESTAMP_NTZ"),
-        B::Bool => format!("f.value[{at}]::VARCHAR::BOOLEAN"),
+        B::Date => format!("{raw}::VARCHAR::DATE"),
+        B::Timestamp { .. } => format!("{raw}::VARCHAR::TIMESTAMP_NTZ"),
+        B::Bool => format!("{raw}::VARCHAR::BOOLEAN"),
     }
 }
 
@@ -781,11 +793,11 @@ fn joined(read: &SeedRead<'_>) -> String {
             .zip(&parts)
             .enumerate()
             .map(|(at, (column, seed))| {
-                let zoned = read.seeds.columns.iter().any(|c| {
-                    &c.name == seed
-                        && key_text::part_binding_of(&c.column_type)
-                            == key_text::PartBinding::Timestamp { zoned: true }
-                });
+                let zoned = read
+                    .seeds
+                    .columns
+                    .iter()
+                    .any(|c| &c.name == seed && zoned_key(c));
                 let column = if zoned {
                     format!(
                         "CONVERT_TIMEZONE('UTC', {})::TIMESTAMP_NTZ",
@@ -1610,6 +1622,7 @@ mod tests {
     #[test]
     fn a_sample_seed_is_the_integer_given() {
         let request = DataRequest::SampleEntities {
+            inference: false,
             rows: None,
             table: Relation::of(vec!["d".into(), "s".into(), "users".into()]),
             key: vec!["user_id".into()],

@@ -716,6 +716,11 @@ pub(crate) async fn describe_source(
     spec: SourceSpec,
     reader: &Reader,
 ) -> Result<OperationResult, CoreError> {
+    if !spec.input_policy.is_empty() {
+        return Err(sdm_schema::inputs::invalid(
+            "Column permissions require physical tables. Use a source restricted to the approved columns for a semantic view.",
+        ));
+    }
     // Validate schema names through the ordinary source boundary before reads.
     let named = crate::describe::named_tables(&spec)?;
     let converted = convert(&asker, reader).await?;

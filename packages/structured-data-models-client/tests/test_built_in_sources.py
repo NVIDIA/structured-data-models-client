@@ -81,6 +81,7 @@ def test_a_built_in_source_is_a_source_over_its_connection(
 
     source = cls(opened, **namespace)
     assert isinstance(source, Source)
+    assert source.column_sensitivity() == {}
     assert source.connection is opened
     assert source.namespace == namespace
     # The namespace outermost first, by the class's order; a part left to

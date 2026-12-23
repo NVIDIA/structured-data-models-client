@@ -23,6 +23,7 @@ pub mod frame_advice;
 pub mod graph;
 pub mod held;
 pub mod infer;
+pub mod inputs;
 pub mod keys;
 mod names;
 mod values;

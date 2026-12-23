@@ -209,6 +209,21 @@ def test_a_row_reached_through_a_far_first_date_is_not_reached(
     assert labels(route, tmp_path, THROUGH) == {1: 1.0, 2: 1.0}
 
 
+def test_duckdb_negative_infinity_excludes_the_order_and_its_lines(
+    tmp_path: Path,
+) -> None:
+    data = shop(True)
+    # DuckDB stores TIMESTAMP '-infinity' as the negative of INT64_MAX.
+    data['orders'].loc[2, 'ordered_at'] = np.datetime64(
+        -np.iinfo(np.int64).max, 'us'
+    )
+    with described('duckdb', data, options(True), tmp_path) as schema:
+        query = PredictiveQuery(THROUGH, schema)
+        with pytest.warns(match=r'\[TIME_VALUES_UNREAD\] orders\.ordered_at'):
+            got = query.labels(100, anchor_time=MARCH)
+    assert dict(zip(got.ENTITY, got.TARGET, strict=True)) == {1: 1.0, 2: 1.0}
+
+
 @ROUTES
 def test_the_model_input_holds_a_far_later_date_as_empty(
     route: str, tmp_path: Path

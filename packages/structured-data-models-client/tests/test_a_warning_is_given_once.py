@@ -93,6 +93,8 @@ def test_a_ranking_says_what_its_candidates_notice_once():
             context_anchor_time=ANCHOR - pd.Timedelta(days=10),
         )
     said = [str(w.message) for w in caught if issubclass(w.category, OWN)]
+    assert any('[CONTEXT_LEAKS]' in text for text in said)
+    assert any('[DATA_COVERAGE_UNKNOWN]' in text for text in said)
     unlinked = [text for text in said if 'notes' in text]
     assert len(unlinked) == 1, said
     assert len(said) == len(set(said)), said

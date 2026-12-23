@@ -32,7 +32,10 @@ def from_source(
     time_columns: Mapping[str, str | Sequence[str] | None] | None,
     relationships: Sequence[Relationship] | None,
     check_keys: bool,
+    reviewed: Any = None,
     columns: Mapping[str, Sequence[str]] | None = None,
+    column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+    | None = None,
     timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
     unique_columns: Mapping[str, Sequence[str] | None] | None = None,
 ) -> Schema:
@@ -70,7 +73,13 @@ def from_source(
             )
     # Each table's source a relation of one part, its name never split on
     # a dot (contract v26, design choice 12).
-    spec = {
+    from sdm_client._rust.inputs import policy
+
+    decisions = policy(column_permissions, source.column_sensitivity())
+    if reviewed:
+        decisions['reviewed'] = reviewed
+    spec: dict[str, Any] = {
+        **({'input_policy': decisions} if decisions else {}),
         **(
             {'timestamp_formats': timestamp_formats}
             if timestamp_formats
@@ -194,7 +203,11 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
                 ('timestamp_format', column.get('timestamp_format')),
                 ('dtype', dtype),
                 ('stype', column['stype']),
-                ('untyped', False),
+                (
+                    'untyped',
+                    column['received']['type'] == 'null'
+                    and not (column.get('catalog') or {}).get('dtype'),
+                ),
                 ('stype_declared', column['name'] in timed),
                 ('_stype_before_key', column['stype_before_key']),
                 ('_source', SourceFacts.of_described(column, table['source'])),

@@ -789,6 +789,8 @@ warning_codes! {
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
+    PredictionInPast = "PREDICTION_IN_PAST",
+    PredictionInFuture = "PREDICTION_IN_FUTURE",
     Float32Overflow = "FLOAT32_OVERFLOW",
     ContextAfterAnchor = "CONTEXT_AFTER_ANCHOR",
     ContextLeaks = "CONTEXT_LEAKS",
@@ -1170,6 +1172,8 @@ sentences! {
     CompositeKeyNameTaken = "composite_key_name_taken", E::InvalidRequest;
     ReservedName = "reserved_name", E::InvalidRequest;
     ReservedNames = "reserved_names", E::InvalidRequest;
+    SchemaObservation = "schema_observation", W::FrameSchema;
+    InputExcluded = "input_excluded", W::FrameSchema;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
     RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
     UnlinkedRowsMissingOne = "unlinked_rows_missing_one", W::UnlinkedRows;
@@ -1208,6 +1212,8 @@ sentences! {
     FrameKeyMissingParts = "frame_key_missing_parts", E::InvalidRequest;
     FrameNoValidRows = "frame_no_valid_rows", E::InvalidRequest;
     SampledContextChanged = "sampled_context_changed", E::InvalidRequest;
+    UnknownFilterValue = "unknown_filter_value", E::InvalidRequest, reason UnknownValue;
+    UnknownFilterValueWithMatches = "unknown_filter_value_with_matches", E::InvalidRequest, reason UnknownValue;
     NotInTable = "not_in_table", E::InvalidRequest, reason UnknownValue;
     Unresolved = "unresolved", E::InvalidRequest;
     AnchorNotATime = "anchor_not_a_time", E::InvalidRequest;
@@ -1262,6 +1268,9 @@ sentences! {
     ContextBeforeDataUntimed = "context_before_data_untimed", W::ContextBeforeData;
     AnchorAfterData = "anchor_after_data", W::AnchorAfterData;
     LabelWindowAfterData = "label_window_after_data", W::AnchorAfterData;
+    PredictionInPast = "prediction_in_past", W::PredictionInPast;
+    PredictionInFuture = "prediction_in_future", W::PredictionInFuture;
+    ExplicitPredictionInFuture = "explicit_prediction_in_future", W::PredictionInFuture;
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;

@@ -80,6 +80,33 @@ def _short(said: list[str]) -> dict[str, int]:
     }
 
 
+@pytest.mark.parametrize('kind', SOURCES)
+def test_short_first_draw_warns_when_few_rows_qualify(kind: str) -> None:
+    with duckdb.connect() as db:
+        db.execute(
+            'CREATE TABLE users AS SELECT i AS id, i * 10.0 AS spend '
+            'FROM range(10) t(i)'
+        )
+        schema = Schema.from_source(
+            _source(kind, db), primary_keys={'users': 'id'}
+        )
+        query = PredictiveQuery(
+            'PREDICT users.spend FOR EACH users.id WHERE users.id < 3', schema
+        )
+        request, said = _said(
+            lambda: query.materialize(indices=[9], num_context_samples=100)
+        )
+        short = _short(said)
+        assert short['kept'] == request.context_rows == 3
+        assert short['asked'] == 100
+        assert not any(s.startswith('[CONTEXT_COVERAGE]') for s in said)
+
+        _, said = _said(
+            lambda: query.materialize(indices=[9], num_context_samples=3)
+        )
+        assert not any(s.startswith('[CONTEXT_SHORT]') for s in said)
+
+
 #: The written route from a card to its account's facts.
 TO_FACTS = (
     'card_accounts.card_id -> card_accounts.account_id -> accounts.id -> '

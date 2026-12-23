@@ -352,7 +352,10 @@ brings PyTorch, on Python 3.11 or later. It covers both `KumoTabular` and
 
 ## Which rows get scored
 
-A query says *what* to predict. It never says *which rows*.
+A relational query can name the rows to score. For example,
+`FOR customers.id IN (1, 2)` scores customers 1 and 2 when you omit
+`indices`. With `indices=[2, 3]`, only customer 2 is scored.
+Use `FOR EACH` with explicit indices to choose the rows at call time.
 
 | You want to score | Schema | Use |
 |---|---|---|

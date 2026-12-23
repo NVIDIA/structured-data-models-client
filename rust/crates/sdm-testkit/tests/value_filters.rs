@@ -204,6 +204,7 @@ fn value_filters_return_the_rows_sql_keeps_on_sqlite() {
 #[test]
 fn a_sample_draws_only_from_the_rows_its_value_filters_keep() {
     let request = DataRequest::SampleEntities {
+        inference: false,
         table: Relation {
             columns: vec![],
             filter: None,

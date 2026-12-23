@@ -598,6 +598,17 @@ def answer(case: Any, *, context_anchor: pd.Timestamp | None = None) -> Answer:
                 continue
             members.setdefault(_plain(value), set()).add(int(row))
     keyed = grown.keys.get(table) == column
+    exact = {
+        'text': ('facts', 'status', 'paid'),
+        'linked-text': ('d0', 'city', 'Paris'),
+        **REFERENCED,
+    }.get(question.filter)
+    if exact is not None:
+        name, field, literal = exact
+        if not tables[name][field].eq(literal).any():
+            raise NoAnswer(
+                'unknown-value', f'{name}.{field} has no {literal!r}'
+            )
     unlabelled: set[Any] = set()
     last = route[-1] if route else None
     if keyed and last is not None and not last.up:

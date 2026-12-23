@@ -77,11 +77,11 @@ fn two_parts_labels() -> Vec<(String, String, f64)> {
 /// declaring the paths served, the one declaring none from its own reads;
 /// and that only the latter read the summed table's rows whole, the table
 /// `summed` keyed by `key`.
-fn served_by_the_custom_source(runs: &[Run], summed: &str, key: &[&str], query: &str) {
+fn served_by_the_custom_source(runs: &[Run], summed: &str, key: &[&str]) {
     let taken: Vec<Route> = runs[1..].iter().map(route).collect();
-    assert_eq!(taken, [Route::Served, Route::OwnReads], "{query}");
-    assert_eq!(whole_scans(&runs[1], summed, key), 0, "{query}");
-    assert!(whole_scans(&runs[2], summed, key) > 0, "{query}");
+    assert_eq!(taken, [Route::Served, Route::OwnReads], "table {summed}");
+    assert_eq!(whole_scans(&runs[1], summed, key), 0, "table {summed}");
+    assert!(whole_scans(&runs[2], summed, key) > 0, "table {summed}");
 }
 
 /// A group of one part over lines keyed by two columns and dated through
@@ -99,7 +99,7 @@ fn one_part_over_keyed_lines_is_served_by_the_custom_source() {
     let asked = Asked::genders(&["F", "M"]);
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -125,7 +125,7 @@ fn two_parts_through_the_join_table_are_served_by_the_custom_source() {
     let asked = Asked::genders_and_promotions(&GROUPS);
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -155,7 +155,7 @@ fn a_forecast_over_keyed_lines_is_served_and_sent_alike_at_every_step() {
         .replace(") FOR EACH", ") FORECAST 3 TIMEFRAMES FOR EACH");
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         let steps: Vec<_> = run
             .payloads()
@@ -199,7 +199,7 @@ fn on_a_later_date_through_the_link_is_served_and_sent_alike() {
     );
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -237,7 +237,7 @@ fn an_entity_filter_over_keyed_lines_is_served_and_sent_alike() {
     );
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -274,7 +274,7 @@ fn no_example_sees_a_line_after_its_date_and_one_on_its_date_is_seen_as_on_frame
         .with_line((Some(16), 1, 256.0));
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         let read = asked.read(&run.payload);
         for half in ["context", "predict"] {
@@ -334,7 +334,7 @@ fn lines_of_no_order_count_for_no_group_and_are_said_as_on_frames() {
         .with_line((None, 2, 0.125));
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -446,7 +446,7 @@ fn a_line_dated_too_far_reads_as_undated_as_before() {
         .with_line((Some(17), 1, 512.0));
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY, &asked.query);
+    served_by_the_custom_source(&runs, "order_lines", &LINE_KEY);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),
@@ -484,7 +484,7 @@ fn a_part_up_a_link_of_two_columns_is_served_by_the_custom_source() {
     let asked = Asked::returned_genders(&["F", "M"]);
     let runs = asked.runs(A_MONTH_LATER, &SOURCES);
 
-    served_by_the_custom_source(&runs, "returns", &["return_id"], &asked.query);
+    served_by_the_custom_source(&runs, "returns", &["return_id"]);
     for run in &runs {
         assert_eq!(
             asked.read(&run.payload).labels(),

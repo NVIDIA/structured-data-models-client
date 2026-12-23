@@ -180,21 +180,7 @@ def test_timestamp_failure_stage_and_code(name: str) -> None:
         )
         assert got['code'] not in (None, 'INTERNAL_ERROR')
         return
-    # A nanosecond infinity is a finite instant when widened to microseconds.
-    # The upper bound in a time column rounds outside the supported ns range.
-    valid = (
-        name.endswith('.finite')
-        or ('TIMESTAMP_NS' in name and not name.startswith('time.'))
-        or name == 'time.TIMESTAMP_NS.-infinity'
-    )
-    if name == 'time.TIMESTAMP_NS.max':
-        valid = int(duckdb.__version__.split('.')[0]) < 2
-        if not valid:
-            with duckdb.connect() as connection:
-                [(us,)] = connection.execute(
-                    "SELECT epoch_us(CAST('2262-04-11 23:47:16.854775806'::TIMESTAMP_NS AS TIMESTAMP))"
-                ).fetchall()
-            assert us * 1000 > 2**63 - 1
+    valid = name.endswith('.finite') or 'TIMESTAMP_NS' in name
     # A date of the time column outside the years 1677 to 2262 is left out
     # of the run and reported (`time_values_far`, ruling 13).
     if valid or (name.startswith('time.') and name not in TIME_BOUNDS):

@@ -217,6 +217,7 @@ fn prepare(
         table,
         &flags(&held, &request.entity_table),
         &arriving,
+        &scoring.batches,
         crate::edit::supports,
     )?;
     let target_dtype = held

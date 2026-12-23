@@ -247,6 +247,30 @@ class PartialSourceJourneyTest {
     return ids;
   }
 
+  @ParameterizedTest @ValueSource(booleans = {false, true})
+  void explicitQueryIdsAndTextValues(boolean partial) throws Exception {
+    try (var fixture = new Fixture(partial, "")) {
+      var options = MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL)
+          .anchorTime(ANCHOR.plusDays(60)).contextAnchorTime(ANCHOR).numContextSamples(12).build();
+      var query = PredictiveQuery.parse("PREDICT SUM(Sales.Amount, 0, 30, days ON "
+          + ORDER_DATE + ") FOR Customers.CustomerKey IN (3, 1) WHERE Customers.Segment = 'Gold'");
+      var request = query.materialize(fixture.schema, options);
+      assertEquals(List.of(3L, 1L), scoredIds(request));
+      assertTrue(request.contextRows() > 0);
+      var error = assertThrows(StructuredDataException.class, () ->
+          PredictiveQuery.parse(SUM + "Customers.CustomerKey WHERE Customers.Segment = ' gold '")
+              .materialize(fixture.schema, MaterializeOptions.builder().indices(3L).build()));
+      assertTrue(error.getMessage().contains("Gold"), error::getMessage);
+      var typo = assertThrows(StructuredDataException.class, () ->
+          PredictiveQuery.parse("PREDICT SUM(Sales.Amount, 0, 30, days ON "
+              + ORDER_DATE + ") FOR Customers.Typo IN (3, 1)").materialize(fixture.schema, options));
+      assertTrue(typo.getMessage().contains("Typo"), typo::getMessage);
+      var missing = assertThrows(StructuredDataException.class, () ->
+          PredictiveQuery.parse(SUM + "Customers.CustomerKey").materialize(fixture.schema, options));
+      assertTrue(missing.getMessage().contains("indices"), missing::getMessage);
+    }
+  }
+
   static Request temporal(Schema schema) {
     return PredictiveQuery.parse(SUM + "Customers.CustomerKey").materialize(schema,
         MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(0L, 1L)

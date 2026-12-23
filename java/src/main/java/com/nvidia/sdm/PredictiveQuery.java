@@ -151,6 +151,28 @@ public final class PredictiveQuery {
     }
   }
 
+  // A numeric key loses its original float width when written as decimal text.
+  private static List<Map<String, Object>> tabularKeys(Schema schema, List<Object> values) {
+    Table table = schema.tables().get(0);
+    Column key = table.primaryKey().size() == 1 ? table.column(table.primaryKey().get(0)) : null;
+    // Large unsigned integers can have a string wire type.
+    boolean integer = key != null && (("int64".equals(key.dtype()) || "int32".equals(key.dtype()))
+        || (key.source() != null && key.source().get("received") instanceof Map<?, ?> received
+            && received.get("type") instanceof String type && type.matches("u?int(8|16|32|64)")));
+    return values.stream().map(value -> {
+      if (integer && (value instanceof Double || value instanceof Float)) {
+        double id = ((Number) value).doubleValue();
+        boolean single = value instanceof Float;
+        if (id != Math.rint(id) || Math.abs(id) >= (single ? 0x1.0p24 : 0x1.0p53)) {
+          throw new StructuredDataException("Column '" + key.name()
+              + "' expects an integer ID but received an unsafe " + (single ? "float32" : "float64")
+              + ". Supply the original integer.", "INVALID_REQUEST", Map.of(), null);
+        }
+      }
+      return com.nvidia.sdm.internal.ArrowTabular.key(value);
+    }).toList();
+  }
+
   /** Materialize one in-memory table using new Arrow rows to score. */
   public Request materialize(Schema schema, org.apache.arrow.vector.table.Table predict) {
     return materialize(schema, predict, MaterializeOptions.builder().build());
@@ -171,7 +193,7 @@ public final class PredictiveQuery {
     input.put("schema", schema.toHeld()); input.put("query", question());
     input.put("indices", List.of()); input.put("num_context_samples", options.numContextSamples());
     if (options.contextIndices() != null)
-      input.put("context_indices", options.contextIndices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+      input.put("context_indices", tabularKeys(schema, options.contextIndices()));
     input.put("task", options.task());
     try (Host.Finished finished = com.nvidia.sdm.internal.ArrowTabular.run("materialize_predict", input,
         Map.of("table", schema.data().values().iterator().next(), "predict",
@@ -200,16 +222,17 @@ public final class PredictiveQuery {
   public Request materialize(Schema schema, MaterializeOptions options) {
     Objects.requireNonNull(schema, "schema");
     Objects.requireNonNull(options, "options");
-    if (options.indices() == null) {
+    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
+        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
+    if (!relational && !schema.data().isEmpty() && options.indices() == null) {
       throw new StructuredDataException(
-          "materialize() needs the rows to score: pass indices naming the entities. There is no"
-              + " all-rows default, because it would silently score an entire table",
+          "materialize() needs the rows to score: pass indices naming the entities, or use"
+              + " SdmClient.KUMO_RELATIONAL to score IDs named by FOR ... = or FOR ... IN."
+              + " There is no all-rows default, because it would silently score an entire table",
           "INVALID_REQUEST",
           Map.of(),
           null);
     }
-    boolean relational = SdmClient.KUMO_RELATIONAL.equals(options.model())
-        || (options.model() == null && (schema.tables().size() > 1 || !schema.relationships().isEmpty()));
     if (!relational && !schema.data().isEmpty() && text.contains(".(")
         && com.nvidia.sdm.internal.QueryValidation.validate(text, schema.toHeld(),
             com.nvidia.sdm.internal.Profile.RELATIONAL).compositeEntity()) {
@@ -230,9 +253,9 @@ public final class PredictiveQuery {
           "Tabular needs one table; choose kumo-relational for related tables", "INVALID_REQUEST", Map.of(), null);
       Map<String, Object> input = new LinkedHashMap<>();
       input.put("schema", schema.toHeld()); input.put("query", question());
-      input.put("indices", options.indices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+      input.put("indices", tabularKeys(schema, options.indices()));
       if (options.contextIndices() != null)
-        input.put("context_indices", options.contextIndices().stream().map(com.nvidia.sdm.internal.ArrowTabular::key).toList());
+        input.put("context_indices", tabularKeys(schema, options.contextIndices()));
       input.put("num_context_samples", options.numContextSamples());
       input.put("task", options.task());
       if (options.candidates() != null || !options.options().isEmpty() || options.anchorTime() != null || options.contextAnchorGiven())
@@ -261,7 +284,7 @@ public final class PredictiveQuery {
           new com.nvidia.sdm.internal.MaterializedRequest(state, finished);
       return new Request(schema, retained, text, gathered.query(),
               inferenceAsked(options.options().get("inference_config")))
-          .withContextReport(ContextReport.reported(finished.result().get("context")));
+          .withReports(finished.result().get("context"));
     }
   }
 
@@ -274,7 +297,6 @@ public final class PredictiveQuery {
     operation.put("provider", chosen.choice());
     operation.put("schema", 1);
     operation.put("query", 2);
-    operation.put("indices", 3);
     operation.put("anchor_time", anchor == MaterializeOptions.EACH_ENTITY ? null : timestamp(anchor));
     operation.put("seed", seed(options.options().get("random_seed")));
     operation.put("unseeded", options.options().containsKey("random_seed") && options.options().get("random_seed") == null);
@@ -284,7 +306,10 @@ public final class PredictiveQuery {
     Map<Integer, Object> attachments = new LinkedHashMap<>();
     attachments.put(1, Host.attachment(schema.toHeld()));
     attachments.put(2, Host.attachment(question()));
-    attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    if (options.indices() != null) {
+      operation.put("indices", 3);
+      attachments.put(3, Indices.column(options.indices(), ArrowData.allocator()));
+    }
     attachments.put(5, Host.optionAttachment(values(options)));
     if (options.contextIndices() != null) {
       operation.put("context_indices", 6);

@@ -22,6 +22,28 @@ these packages. The three Python distributions share one version.
   use bounded fallback reads. `via`, `window_on` and
   `Schema.with_unique_relationship`, added earlier in this release, are removed
   again; see Removed.
+- Python and Java CSV readers keep padded codes such as `007` as text.
+  Empty fields remain missing. Files that use `NA`, `NULL` or another word
+  for missing numbers now need per-column markers. For example, pass
+  `csv_missing_values={'amount': ['NA']}` in Python or
+  `.csvMissingValues(Map.of("amount", Set.of("NA")))` in Java.
+  This leaves `NA` in the country column unchanged. Python `read()` also
+  accepts `csv_text_columns` for columns that must remain text. Java rejects
+  `csvTypes` for Parquet. Entirely blank CSV columns default to text.
+- Exact `=` and `IN` filters on text and categorical columns now reject
+  unknown values. A known value with no matching events in the window
+  still yields zero for a sum. Relational queries with an explicit
+  `FOR customers.id IN (1, 2)` can score those IDs without `indices`.
+- Databricks and Snowflake support date and timestamp keys. For text IDs
+  in a named time zone, include an offset or `Z`. Both providers disable
+  `neighbor_lookback` so older eligible rows remain visible. This can
+  increase reads and change model inputs.
+- Schema discovery now samples across a source table when its first rows
+  could give a misleading type. This can change inferred categories and
+  timestamps and may require additional source reads. Empty columns are
+  retained. A later numeric conversion that would lose values fails.
+  Source limits stop required key and time range checks. If only an
+  optional sample exceeds a limit, inference warns and uses the preview.
 - Context selection is independent of the entities being scored. Explicit
   `context_indices` must be eligible, labelled examples; scored answers are
   excluded when they would leak the target. Historical examples require a
@@ -40,7 +62,7 @@ these packages. The three Python distributions share one version.
   some diagnostic codes change as detailed below. In particular, integer
   overflow and order-dependent float sums are corrected; labels are not
   promised to match 2.0.0 bit for bit.
-- Native host/core contract versions 76–105 are internal matching-build
+- Native host/core contract versions 76–107 are internal matching-build
   versions, not model HTTP API versions. The generated `sdm_api` model types
   are unchanged. Saved request state now retains temporal/composite identity
   metadata locally; matching Python/Java bindings and native builds are
@@ -54,6 +76,21 @@ these packages. The three Python distributions share one version.
   ranking limits and resolved PQL, or validation errors.
   Python callers can import `QueryValidationResult`, `QueryEntity`,
   `QueryExpression`, `QueryColumn` and `QueryWindow` from `sdm_client`.
+
+- Python and Java [`NumericConversion`](docs/reference/data-providers.md#numbers-stored-as-text)
+  preview rejected values and precision loss before converting text to
+  float64. Replacing invalid text with missing values and rounding require
+  separate approval. Imports and original columns stay unchanged.
+- Python `replace_infinities` returns a cleaned pandas Series and the
+  original infinite values with their indices. Java
+  `Readers.replaceInfinitiesInPlace` updates a nullable Arrow vector and
+  returns the replaced values by row. Both require an explicit call.
+- Python `Request.prediction_windows` and Java `Request.predictionWindows()`
+  show the UTC prediction date, the column it came from and the time range
+  for each forecast step or ranking candidate. The SDK warns when the date
+  is in the future or the entire inferred forecast is in the past. It keeps
+  the selected dates and model inputs unchanged.
+  See [Check the prediction dates](docs/reference/date-rules.md#check-the-prediction-dates).
 
 ### Changed
 
@@ -69,6 +106,15 @@ these packages. The three Python distributions share one version.
 - Sources that size sampling by row counts now count generated groups and
   memberships locally once they exist. Previously a Source could be asked
   to count a table that it did not own.
+- New schemas skip tables with recognized credentials and leave out personal
+  identifiers such as email by default. Use Python `column_permissions`
+  or Java `ColumnPermissions` to mark secrets or approve a specific use.
+  This can change model inputs. Direct tabular requests reject unapproved
+  fields. See [sensitive data](docs/reference/data-providers.md#keep-sensitive-data-out-of-predictions).
+
+- Scoring now rejects text in Boolean and timestamp columns and refuses
+  floating-point IDs that could select the wrong integer key. Errors identify
+  the affected input. See [Scoring values](docs/reference/data-providers.md#scoring-values).
 - `SDMClient.predict_candidates` and Java `SdmClient.predictCandidates` stream
   one candidate payload at a time. The default is 200 distinct candidates,
   explicitly adjustable up to 5,000, with a time budget and a one-million-score

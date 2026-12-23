@@ -70,7 +70,7 @@ fn given<'a>(inputs: &'a Inputs, name: &str) -> Option<&'a Value> {
 /// gathers a part.
 pub(crate) async fn materialize(
     asker: Asker,
-    inputs: Inputs,
+    mut inputs: Inputs,
     plan: RankingPlan,
     facts: Option<QueryFacts>,
 ) -> Result<OperationResult, CoreError> {
@@ -200,11 +200,12 @@ pub(crate) async fn materialize(
         )
         .await;
     }
+    let mut selected = None;
     let mut gathered = Vec::with_capacity(questions.len());
     // A ranking's anchor is its first question's.
     let mut first_anchor = None;
     for (at, (position, named, question)) in questions.into_iter().enumerate() {
-        let mut asked = inputs.clone();
+        let mut asked = inputs.next_part();
         // Each candidate's text writes the path and the `ON`.
         asked.query.text = if crate::pql::explained_query(&inputs.query.text).is_some() {
             format!("EXPLAIN {question}")
@@ -232,9 +233,10 @@ pub(crate) async fn materialize(
             Gathered::Done(result) => return Ok(result),
             // A question scores no more rows than one call (refused above),
             // so it is gathered as one call.
-            Gathered::Request(calls, query, report, anchor) => {
+            Gathered::Request(calls, query, report, anchor, ids) => {
                 if gathered.is_empty() {
                     first_anchor = anchor;
+                    selected = ids;
                 }
                 match <[Call; 1]>::try_from(calls) {
                     Ok([(payload, _)]) => gathered.push((position, named, payload, query, report)),
@@ -284,6 +286,7 @@ pub(crate) async fn materialize(
     }
     let first = attached.remove(0);
     Ok(OperationResult::Materialize(Materialized {
+        selected: crate::materialize::attach_selected(&asker, selected)?,
         examples: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,

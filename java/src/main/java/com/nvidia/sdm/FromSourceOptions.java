@@ -36,6 +36,7 @@ public final class FromSourceOptions {
   private final Map<String, Map<String, String>> timestampFormats;
   private final List<Relationship> relationships;
   private final boolean checkKeys;
+  private final Map<String, Map<String, Object>> permissions;
 
   private FromSourceOptions(Builder builder) {
     this.timestampFormats = new LinkedHashMap<>();
@@ -46,6 +47,7 @@ public final class FromSourceOptions {
     this.timeColumns = new LinkedHashMap<>(builder.timeColumns);
     this.relationships = builder.relationships == null ? null : List.copyOf(builder.relationships);
     this.checkKeys = builder.checkKeys;
+    this.permissions = builder.permissions.snapshot();
   }
 
   /** No table named, nothing declared, keys checked. */
@@ -58,13 +60,14 @@ public final class FromSourceOptions {
   }
 
   /** The source as the contract's {@code SourceSpec} JSON value. */
-  Map<String, Object> spec() {
+  Map<String, Object> spec(Source provider, Map<String, List<String>> projection, Map<String, Object> reviewed) {
     List<Object> named = new ArrayList<>();
     tables.forEach(
         (name, source) -> {
           Map<String, Object> table = new LinkedHashMap<>();
           table.put("name", name);
           table.put("source", Map.of("source", List.of(source)));
+          if (projection.containsKey(name)) table.put("columns", projection.get(name));
           named.add(table);
         });
     Map<String, Object> keys = new LinkedHashMap<>();
@@ -73,6 +76,12 @@ public final class FromSourceOptions {
     timeColumns.forEach((table, column) -> times.put(table, given(column)));
     Map<String, Object> spec = new LinkedHashMap<>();
     if (!timestampFormats.isEmpty()) spec.put("timestamp_formats", timestampFormats);
+    var labels = provider.columnSensitivity();
+    Schema.checkSensitivity(labels);
+    if (!permissions.isEmpty() || !labels.isEmpty() || !reviewed.isEmpty()) {
+      spec.put("input_policy", Map.of(
+          "permissions", permissions, "sensitivity", labels, "reviewed", reviewed));
+    }
     spec.put("tables", named);
     spec.put("primary_keys", keys);
     if (!uniqueColumns.isEmpty()) {
@@ -116,6 +125,13 @@ public final class FromSourceOptions {
     private final Map<String, Map<String, String>> timestampFormats = new LinkedHashMap<>();
     private List<Relationship> relationships;
     private boolean checkKeys = true;
+    private ColumnPermissions permissions = new ColumnPermissions();
+
+    /** Apply the column decisions before asking for previews or samples. */
+    public Builder columnPermissions(ColumnPermissions permissions) {
+      this.permissions = Objects.requireNonNull(permissions);
+      return this;
+    }
 
     private Builder() {}
 

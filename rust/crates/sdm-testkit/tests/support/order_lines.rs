@@ -694,10 +694,9 @@ fn sent_as(asked: &Asked, runs: &[Run], view: impl Fn(Value) -> Value) {
     assert_eq!(
         differs(&steps(&runs[2]), &steps(&runs[1]), "steps"),
         None,
-        "{} against {}: {}",
+        "{} against {}",
         runs[2].source,
-        runs[1].source,
-        asked.query
+        runs[1].source
     );
     let alike = |run: &Run| -> Value {
         run.payloads()
@@ -710,9 +709,8 @@ fn sent_as(asked: &Asked, runs: &[Run], view: impl Fn(Value) -> Value) {
         assert_eq!(
             differs(&alike(run), &frames, "steps"),
             None,
-            "{} against frames: {}",
-            run.source,
-            asked.query
+            "{} against frames",
+            run.source
         );
     }
 }

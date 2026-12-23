@@ -230,6 +230,9 @@ def test_scoring_snapshots_takes_their_dates_as_indices(
             Relationship('events', 'snapshot', 'balances', 'snapshot'),
         ],
     }
+    given['column_permissions'] = {
+        'balances': {'snapshot': {'key': 'Match a balance to its date'}}
+    }
     ctx: Any = (
         _partner(data)
         if source == 'partner'

@@ -56,7 +56,7 @@ pub fn source_answer(connection: &Connection, fetch: &Value) -> ArrowData {
         }).collect::<Vec<_>>().join(" UNION ALL "),
         "time_bounds" => r["columns"].as_array().unwrap().iter().enumerate().map(|(i, col)| {
             let c = quoted(&col["column"]);
-            format!("SELECT {i}::INTEGER AS table_index, MIN({c}) AS min_date, MAX({c}) AS max_date FROM {}", table(&col["table"]))
+            format!("SELECT {i}::INTEGER AS table_index, MIN({c})::TIMESTAMP_NS AS min_date, MAX({c})::TIMESTAMP_NS AS max_date, FALSE AS __kumo_time_overflow__ FROM {}", table(&col["table"]))
         }).collect::<Vec<_>>().join(" UNION ALL "),
         _ => {
             let source = table(&r["table"]);

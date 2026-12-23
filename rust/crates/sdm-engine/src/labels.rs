@@ -146,7 +146,7 @@ impl Kept<'_> {
     }
 
     /// Whether `example` takes `row`, once [`Kept::aligned`].
-    pub(crate) fn keeps(self, example: usize, row: usize) -> bool {
+    pub fn keeps(self, example: usize, row: usize) -> bool {
         match self {
             Kept::Every => true,
             Kept::Rows(mask) => mask[row],
@@ -645,16 +645,23 @@ impl Groups {
         Ok(out)
     }
 
+    /// Rows in the window, in time order and without copying or sorting.
+    pub fn window_rows(
+        &self,
+        example: usize,
+        bounds: Bounds<'_>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let start = bounds.starts.map(|starts| starts[example]);
+        self.window(example, start, bounds.ends[example])
+            .iter()
+            .map(|&row| row as usize)
+    }
+
     /// The rows `example`'s window in `bounds` holds, in row order, into
     /// `out`.
     pub fn rows_of(&self, example: usize, bounds: Bounds<'_>, out: &mut Vec<usize>) {
         out.clear();
-        let start = bounds.starts.map(|starts| starts[example]);
-        out.extend(
-            self.window(example, start, bounds.ends[example])
-                .iter()
-                .map(|&row| row as usize),
-        );
+        out.extend(self.window_rows(example, bounds));
         out.sort_unstable();
     }
 
@@ -750,13 +757,10 @@ pub fn fold(
     };
     let mut rows: Vec<usize> = Vec::new();
     for example in 0..examples {
-        let start = bounds.starts.map(|starts| starts[example]);
         rows.clear();
         rows.extend(
             groups
-                .window(example, start, bounds.ends[example])
-                .iter()
-                .map(|&row| row as usize)
+                .window_rows(example, bounds)
                 .filter(|&row| values.present(row) && kept.keeps(example, row)),
         );
         (out.values[example], out.present[example]) = of_rows(aggregation, values, &rows)?;
@@ -1433,6 +1437,11 @@ fn leaf(target: &Target, test: &Test<'_>, top: bool) -> Result<Truth, CoreError>
             "a condition of a condition reached the labels",
         )),
     }
+}
+
+/// Check a category with the same comparison rules used to compute labels.
+pub fn contains_value(column: &Column, value: &Constant) -> Result<bool, CoreError> {
+    Ok(column_compare(column, RelOp::Eq, value)?.contains(&true))
 }
 
 /// Each row's `value op constant`, as `execute_rel_op` makes it: a float

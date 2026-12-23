@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Date32Type, Float32Type, TimestampNanosecondType};
+use arrow_array::types::{Date32Type, Float32Type};
 use arrow_array::{
     ArrayRef, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
     TimestampNanosecondArray,
@@ -569,8 +569,8 @@ fn each_visit_sent_beside_a_day_names_that_day() {
 }
 
 /// The labels route counts each day's visits named by a timestamp of its
-/// date, and gives each day back as the source holds it: a timestamp on
-/// frames, a date on DuckDB, the text on SQLite.
+/// date, and gives each day back as the source holds it: a date on
+/// frames and DuckDB, text on SQLite.
 ///
 /// Assumptions:
 /// - The labels are at 2024-01-10, after the first visit, as the route
@@ -581,7 +581,7 @@ fn each_visit_sent_beside_a_day_names_that_day() {
 #[test]
 fn the_labels_of_each_day_count_its_visits_named_by_a_timestamp() {
     for (source, held) in [
-        ("frames", DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        ("frames", DataType::Date32),
         ("duckdb", DataType::Date32),
         ("sqlite", DataType::Utf8),
     ] {
@@ -590,10 +590,7 @@ fn the_labels_of_each_day_count_its_visits_named_by_a_timestamp() {
         let day = |at: usize| match entity.data_type() {
             DataType::Utf8 => entity.as_string::<i32>().value(at).to_owned(),
             DataType::Date32 => day_text(entity.as_primitive::<Date32Type>().value(at)),
-            _ => {
-                let ns = entity.as_primitive::<TimestampNanosecondType>().value(at);
-                day_text(i32::try_from(ns / DAY).unwrap())
-            }
+            other => panic!("unexpected date key type on {source}: {other}"),
         };
         let target = rows
             .column_by_name("TARGET")

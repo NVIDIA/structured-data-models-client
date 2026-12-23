@@ -147,7 +147,9 @@ public final class MaterializeOptions {
 
     /**
      * The entities to predict for, by their keys' values (a {@code Long}, text, a {@code
-     * BigDecimal}, ...), as Python's {@code indices}; the core casts them to the key's type.
+     * BigDecimal}, ...). Relational queries can omit indices when {@code FOR} names the IDs.
+     * If both are provided, only matching indices are scored in the supplied order.
+     * {@code FOR EACH} requires explicit indices.
      */
     public Builder indices(List<?> indices) {
       this.indices = new ArrayList<>(Objects.requireNonNull(indices, "indices"));

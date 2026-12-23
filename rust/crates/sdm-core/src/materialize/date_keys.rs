@@ -4,13 +4,46 @@
 
 //! Date identities must remain unique and present when a request reads them.
 
-use crate::ArrowData;
-use sdm_contract::CoreError;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, TimestampNanosecondArray};
+use arrow_schema::DataType;
 use sdm_contract::data::{DataRequest, TableKey};
 use sdm_contract::ops::{DescribedTable, SourceDescription};
+use sdm_contract::{CoreError, Detail, Sentence};
 
 use super::frames::FrameGraph;
+use crate::ArrowData;
 use crate::run::{Asker, internal};
+
+/// Named zones can repeat a local hour. Only an explicit offset identifies an instant.
+pub(super) fn offset_instants(values: &ArrayRef, field: &str) -> Result<ArrayRef, CoreError> {
+    let text = arrow_cast::cast(values, &DataType::LargeUtf8)
+        .map_err(|_| internal("timestamp keys could not be read as text"))?;
+    let times = text
+        .as_string::<i64>()
+        .iter()
+        .map(|value| {
+            let instant = value?.parse::<jiff::Timestamp>().ok()?;
+            i64::try_from(instant.as_nanosecond()).ok()
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            super::invalid(
+                Sentence::EntityUncast,
+                "a zoned timestamp key needs an offset",
+                field,
+            )
+            .with_field(
+                "hint",
+                Detail::text("Supply an ISO timestamp with a UTC offset or Z."),
+            )
+        })?;
+    Ok(Arc::new(
+        TimestampNanosecondArray::from(times).with_timezone_utc(),
+    ))
+}
 
 fn column(table: &DescribedTable) -> Option<&str> {
     let [key] = table.primary_key.as_slice() else {

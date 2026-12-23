@@ -51,7 +51,7 @@ fn facts() -> HostFacts {
         now: Scalar::Timestamp {
             unit: Unit::Us,
             zone: Some("UTC".into()),
-            value: 0,
+            value: ANCHOR / 1_000,
         },
         local_zone: None,
         zone_roots: vec![],
@@ -188,6 +188,7 @@ fn host() -> ProviderChoice {
             group_member_paths: false,
             grouped_parts: false,
             derived_times: false,
+            stable_inference: false,
             join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
@@ -2587,6 +2588,29 @@ fn handing_back_changed(
 /// Each request's kind, in order.
 fn kinds(steps: &Steps) -> Vec<&'static str> {
     steps.0.iter().map(|(request, _)| request.name()).collect()
+}
+
+#[test]
+fn inferring_a_future_anchor_warns_without_extra_source_reads() {
+    let mut explicit = materialize(host(), &shop(), QUERY, None).unwrap();
+    let baseline = steps_to_the_result(&mut explicit, &|| indexes(&[]));
+    let (mut operation, attachments) = materialize_start(host(), &shop(), QUERY, None);
+    let Operation::Materialize(request) = &mut operation else {
+        unreachable!()
+    };
+    request.anchor_time = None;
+    let mut inferred = materialize_on(Arc::new(Plain), operation, attachments).unwrap();
+    let actual = steps_to_the_result(&mut inferred, &|| indexes(&[]));
+    assert_eq!(kinds(&actual), kinds(&baseline));
+    assert_eq!(baseline.1, ["MISSING_INDICES", "DATA_COVERAGE_UNKNOWN"]);
+    assert_eq!(
+        actual.1,
+        [
+            "MISSING_INDICES",
+            "DATA_COVERAGE_UNKNOWN",
+            "PREDICTION_IN_FUTURE"
+        ]
+    );
 }
 
 #[test]

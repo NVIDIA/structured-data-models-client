@@ -105,6 +105,93 @@ class TabularTest {
     @Override public void close() { server.stop(0); }
   }
 
+  @Test void textCannotReplaceBooleanTimestampOrAmount() {
+    for (String name : List.of("active", "joined", "amount")) {
+      try (RootAllocator allocator = new RootAllocator();
+          FieldVector feature = switch (name) {
+            case "active" -> new org.apache.arrow.vector.BitVector(name, allocator);
+            case "joined" -> new org.apache.arrow.vector.TimeStampMicroTZVector(name, allocator, "UTC");
+            default -> new BigIntVector(name, allocator);
+          };
+          var y = new Float8Vector("y", allocator);
+          var text = new VarCharVector(name, allocator)) {
+        feature.allocateNew(); y.allocateNew(2); text.allocateNew();
+        for (int i = 0; i < 2; i++) {
+          if (feature instanceof org.apache.arrow.vector.BitVector active) active.setSafe(i, i);
+          else if (feature instanceof BigIntVector amount) amount.setSafe(i, i);
+          else ((org.apache.arrow.vector.TimeStampMicroTZVector) feature).setSafe(i, 1_700_000_000_000_000L + i);
+          y.setSafe(i, i * 1.5);
+        }
+        text.setNull(0);
+        text.setSafe(1, Map.of("active", "false", "joined", "2026-01-04", "amount", "12.50")
+            .get(name).getBytes(StandardCharsets.UTF_8));
+        feature.setValueCount(2); y.setValueCount(2); text.setValueCount(2);
+        try (Table context = new Table(List.of(feature, y)); Table score = new Table(List.of(text))) {
+          var error = assertThrows(StructuredDataException.class,
+              () -> new Request(context, score, "y", "regression"));
+          assertTrue(error.getMessage().contains(name) && error.getMessage().contains("string"), error.getMessage());
+          assertFalse(error.getMessage().contains("pd.to_numeric"), error.getMessage());
+        }
+      }
+    }
+  }
+
+  @Test void floatingIndicesMustIdentifyOneIntegerBeforeLookup() {
+    try (RootAllocator allocator = new RootAllocator();
+        Table data = table(allocator, true, 1, 2, 16777216, 9007199254740992L)) {
+      var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+      var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+      for (Number id : List.of((float) 16777217, (double) 9007199254740993L)) {
+        var error = assertThrows(StructuredDataException.class,
+            () -> query.materialize(schema, MaterializeOptions.builder().indices(id).build()));
+        assertTrue(error.getMessage().contains("integer"), error.getMessage());
+      }
+      for (List<Number> ids : List.of(List.<Number>of((float) 16777217), List.<Number>of(1, (float) 16777217))) {
+        var error = assertThrows(StructuredDataException.class, () -> query.materialize(schema,
+            MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(ids).build()));
+        assertTrue(error.getMessage().contains("float32"), error.getMessage());
+      }
+      assertEquals(1, query.materialize(schema,
+          MaterializeOptions.builder().indices(2.0).build()).predictRows());
+    }
+  }
+
+  @Test void floatingIndicesAreCheckedAgainstUnsignedKeys() {
+    try (RootAllocator allocator = new RootAllocator();
+        var id = new org.apache.arrow.vector.UInt8Vector("id", allocator);
+        var x = new Float8Vector("x", allocator); var y = new Float8Vector("y", allocator)) {
+      for (int row = 0; row < 3; row++) {
+        id.setSafe(row, row == 2 ? Long.MIN_VALUE : row + 1L);
+        x.setSafe(row, row);
+        y.setSafe(row, 2 * row);
+      }
+      id.setValueCount(3); x.setValueCount(3); y.setValueCount(3);
+      try (Table data = new Table(List.of(id, x, y))) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+        assertEquals("string", schema.table("data").column("id").dtype());
+        var error = assertThrows(StructuredDataException.class,
+            () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+                .materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
+        assertTrue(error.getMessage().contains("unsafe float64"), error.getMessage());
+      }
+    }
+  }
+
+  @Test void roundedIdCannotScoreADifferentRow() {
+    try (RootAllocator allocator = new RootAllocator(); Table context = table(allocator, true, 1, 2);
+        var id = new Float8Vector("id", allocator); var x = new Float8Vector("x", allocator)) {
+      id.allocateNew(2); x.allocateNew(2);
+      id.setSafe(0, 3.); id.setSafe(1, (double) 9007199254740993L);
+      x.setSafe(0, 1.5); x.setNull(1);
+      id.setValueCount(2); x.setValueCount(2);
+      try (Table score = new Table(List.of(id, x))) {
+        var error = assertThrows(StructuredDataException.class,
+            () -> new Request(context, score, "y", "regression"));
+        assertTrue(error.getMessage().contains("id") && error.getMessage().contains("float64"), error.getMessage());
+      }
+    }
+  }
+
   @Test void directRequestSurvivesCallerClosureAndRestoresRowOrder() throws Exception {
     Request request;
     try (RootAllocator allocator = new RootAllocator();

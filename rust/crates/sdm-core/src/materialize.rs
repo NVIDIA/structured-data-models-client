@@ -62,6 +62,7 @@ mod coverage;
 mod date_keys;
 pub(crate) mod derived;
 pub(crate) mod examples;
+mod filter_values;
 pub(crate) mod frames;
 mod groups;
 mod identity;
@@ -103,7 +104,7 @@ use sdm_contract::ops::{
     ProfileName, ProfileSpec, QueryFacts, RequestBatch, RequestState, SamplerMemo, Seed,
     SourceDescription,
 };
-use sdm_contract::ops::{ContextReport, ContextStop};
+use sdm_contract::ops::{ContextReport, ContextStop, PredictionWindow};
 use sdm_contract::ops::{Dtype, Stype};
 use sdm_contract::plan::{JoinPath, PathKey, Plan};
 use sdm_contract::pql::{
@@ -180,6 +181,9 @@ pub use sdm_contract::ops::REQUEST_STATE_VERSION;
 /// What a `materialize` start gives its body.
 #[derive(Clone)]
 pub(crate) struct Inputs {
+    // Decomposed requests check the original filters once. A generated
+    // candidate predicate must not reject a valid but unobserved candidate.
+    pub(crate) filters: Option<filter_values::Checks>,
     pub candidate_prediction: Option<sdm_contract::ops::CandidatePrediction>,
     pub frames: Option<frames::FrameGraph>,
     pub description: SourceDescription,
@@ -222,6 +226,14 @@ pub(crate) struct Inputs {
     /// context's labels, before anything of the task's layout is read.
     #[cfg(feature = "test-ops")]
     pub labels_only: bool,
+}
+
+impl Inputs {
+    pub(crate) fn next_part(&mut self) -> Self {
+        let part = self.clone();
+        self.filters = Some(Default::default());
+        part
+    }
 }
 
 /// The fingerprint a sampler memo is made under: FNV-1a, as sixteen hex
@@ -579,14 +591,7 @@ fn column_of(node: &PqlNode) -> Option<&ColumnRef> {
     }
 }
 
-/// The query's shape, or the rule it takes that this build does not port.
-///
-/// `EVALUATE` and `EXPLAIN`, and the entities `FOR t.c = 1` or
-/// `FOR t.c IN (1, 2)` names, gather what the same query without them
-/// gathers, as the reference's engine gathers it: its task table reads
-/// neither prefix, and the entities scored are the call's indices
-/// (`_get_task_table`, a forecast's named entity replaced by the first
-/// index). The query text the payload carries keeps them as written.
+/// The entity's WHERE condition selects context independently of scored IDs.
 fn entity_selection(query: &CheckedQuery) -> Result<(&ColumnRef, Option<&PqlNode>), CoreError> {
     // The entity column, or the column a filter chooses the examples of
     // (`execute_filter` over the entity's row and its aggregations).
@@ -667,6 +672,46 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     })
 }
 
+fn literals(literal: &PqlLiteral) -> Vec<&PqlLiteral> {
+    match literal {
+        PqlLiteral::Array { items } => items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                NodeKind::Constant { literal } => Some(literal),
+                _ => None,
+            })
+            .collect(),
+        one => vec![one],
+    }
+}
+
+/// Leave key conversion to the same exact cast used for caller-supplied IDs.
+/// In particular, a decimal ID must never take a detour through f64.
+fn query_indices(named: Option<&PqlNode>) -> Result<(ArrayRef, bool), CoreError> {
+    let absent = || invalid(Sentence::IndicesAbsent, "no entities to score", "indices");
+    let Some(NodeKind::Condition { value, .. }) = named.map(|n| &n.kind) else {
+        return Err(absent());
+    };
+    let NodeKind::Constant { literal } = &value.kind else {
+        return Err(absent());
+    };
+    let ids = literals(literal);
+    if ids.is_empty() {
+        return Err(absent());
+    }
+    let values = ids.iter().map(|item| match item {
+        PqlLiteral::Int { value } | PqlLiteral::String { value } => Some(value.as_str()),
+        PqlLiteral::Float { text } | PqlLiteral::Time { text, .. } => Some(text.as_str()),
+        PqlLiteral::Bool { value } => Some(if *value { "true" } else { "false" }),
+        _ => None,
+    });
+    let decimal = ids.iter().any(|v| matches!(v, PqlLiteral::Float { .. }));
+    Ok((
+        Arc::new(arrow_array::StringArray::from_iter(values)),
+        decimal,
+    ))
+}
+
 /// `indices` narrowed to the entities `named`, the condition of
 /// `FOR t.c IN (...)` or `FOR t.c = v`, names (D6, owner, 3 Dec): each
 /// compared as the entity key's type `key` reads it, a listed value that
@@ -690,16 +735,7 @@ fn listed_indices(
     let (Some(column), NodeKind::Constant { literal }) = (column_of(target), &value.kind) else {
         return Ok(indices);
     };
-    let listed: Vec<&PqlLiteral> = match literal {
-        PqlLiteral::Array { items } => items
-            .iter()
-            .filter_map(|item| match &item.kind {
-                NodeKind::Constant { literal } => Some(literal),
-                _ => None,
-            })
-            .collect(),
-        one => vec![one],
-    };
+    let listed = literals(literal);
     let written = |literal: &PqlLiteral| match literal {
         PqlLiteral::Null => "NULL".to_owned(),
         PqlLiteral::Bool { value } => value.to_string(),
@@ -793,9 +829,19 @@ fn listed_indices(
         .with_field("given", count(given))
         .with_field("clause", Detail::text(clause)));
     }
-    let dropped: Vec<usize> = (0..given).filter(|at| !keep.contains(at)).collect();
-    // Some of those left out, enough to recognise them.
-    let shown = take(&indices, &dropped[..dropped.len().min(5)])?;
+    let dropped: Vec<usize> = (0..given)
+        .filter(|at| keep.binary_search(at).is_err())
+        .take(5)
+        .collect();
+    let shown = take(&indices, &dropped)?;
+    // Arrow can display fixed offsets without a time zone database.
+    let shown = match shown.data_type() {
+        DataType::Timestamp(unit, Some(zone)) if !zone.starts_with(['+', '-']) => {
+            arrow_cast::cast(&shown, &DataType::Timestamp(*unit, Some("+00:00".into())))
+                .map_err(|_| internal("an index could not be displayed in UTC"))?
+        }
+        _ => shown,
+    };
     let examples = (0..shown.len())
         .map(|at| {
             arrow_cast::display::array_value_to_string(&shown, at)
@@ -811,7 +857,7 @@ fn listed_indices(
         .with_fields([
             ("given", count(given)),
             ("kept", count(keep.len())),
-            ("dropped", count(dropped.len())),
+            ("dropped", count(given - keep.len())),
             ("clause", Detail::text(clause)),
             ("examples", Detail::List(examples)),
         ]),
@@ -2080,8 +2126,7 @@ impl Times {
         batch: RecordBatch,
         order: Option<sdm_engine::time::text::Order>,
     ) -> Result<(RecordBatch, Vec<usize>), CoreError> {
-        // Its big integers in their columns' tiers first (big_integers).
-        let (batch, mut read_any) = big_integers(table, batch)?;
+        let (batch, mut read_any) = conform_batch(table, batch)?;
         let (schema, mut fields) = (batch.schema(), Vec::new());
         let mut columns = Vec::with_capacity(schema.fields().len());
         let mut far = Vec::new();
@@ -2731,6 +2776,19 @@ pub(crate) fn key_set(asker: &Asker, seeds: RecordBatch) -> Result<KeySet, CoreE
 struct Bounds {
     min: i64,
     max: i64,
+    latest: Option<usize>,
+}
+
+impl Bounds {
+    fn include(&mut self, index: usize, min: Option<i64>, max: Option<i64>) {
+        self.min = self.min.min(min.unwrap_or(TIME_MAX));
+        if let Some(value) = max
+            && (value > self.max || self.latest.is_none())
+        {
+            self.max = value;
+            self.latest = Some(index);
+        }
+    }
 }
 
 /// What the run has read of its source, which it leaves the host
@@ -2773,15 +2831,15 @@ async fn time_bounds(
     times: &Times,
     tables: &[&Table],
 ) -> Result<Bounds, CoreError> {
+    let mut bounds = Bounds {
+        min: TIME_MAX,
+        max: TIME_MIN,
+        latest: None,
+    };
     if let Some(frames) = &times.frames {
-        let mut bounds = Bounds {
-            min: TIME_MAX,
-            max: TIME_MIN,
-        };
-        for table in tables {
+        for (index, table) in tables.iter().enumerate() {
             let (min, max) = frames.time_bounds(&table.name)?;
-            bounds.min = bounds.min.min(min.unwrap_or(TIME_MAX));
-            bounds.max = bounds.max.max(max.unwrap_or(TIME_MIN));
+            bounds.include(index, min, max);
         }
         return Ok(bounds);
     }
@@ -2815,17 +2873,12 @@ async fn time_bounds(
         }
         memo.keep();
     }
-    let mut bounds = Bounds {
-        min: TIME_MAX,
-        max: TIME_MIN,
-    };
-    for table in tables {
+    for (index, table) in tables.iter().enumerate() {
         let column = table.time_column.as_deref().unwrap_or_default();
         let Some((min, max)) = kept_bounds(memo, times, &table.name, column) else {
             return Err(internal("a table's time bounds were not kept"));
         };
-        bounds.min = bounds.min.min(min.unwrap_or(TIME_MAX));
-        bounds.max = bounds.max.max(max.unwrap_or(TIME_MIN));
+        bounds.include(index, min, max);
     }
     Ok(bounds)
 }
@@ -2942,7 +2995,7 @@ async fn source_bounds(
             "the time bounds do not hold one row per column",
         ));
     }
-    use sdm_contract::data::results::{BOUNDS_MAX, BOUNDS_MIN, BOUNDS_POSITION};
+    use sdm_contract::data::results::{BOUNDS_MAX, BOUNDS_MIN, BOUNDS_OVERFLOW, BOUNDS_POSITION};
     // A position of either width: DuckDB writes the literal as an `int32`,
     // SQLite's driver reads every integer as an `int64`.
     let positions: Vec<Option<i64>> = {
@@ -2960,6 +3013,12 @@ async fn source_bounds(
         }
     };
     let (mins, maxs) = (aliased(&batch, BOUNDS_MIN)?, aliased(&batch, BOUNDS_MAX)?);
+    let overflow = batch
+        .column_by_name(BOUNDS_OVERFLOW)
+        .and_then(|column| column.as_boolean_opt());
+    let excluded = batch
+        .column_by_name(crate::fallback::FAR_ROWS)
+        .and_then(|column| column.as_primitive_opt::<UInt64Type>());
     let mut out = vec![None; tables.len()];
     for (row, position) in positions.iter().enumerate() {
         let at = position
@@ -2982,13 +3041,20 @@ async fn source_bounds(
         let said = times.said(table, column);
         let read = times.bounds(&pair, &said)?;
         times.far.check(&table.name, column);
-        out[at] = Some(match (read[0], read[1]) {
-            // Bounds held only past the source's limits are refused naming
-            // the column holding the far time.
-            (TimeRead::Far, _) | (_, TimeRead::Far) => in_range_bounds(asker, times, table, column)
+        if let Some(counts) = excluded
+            && counts.value(row) > 0
+        {
+            times.far.counted(table, column, &said, counts.value(row));
+        }
+        // A bound can overflow at the source before either value reaches us.
+        let far = overflow.is_some_and(|flags| flags.is_valid(row) && flags.value(row))
+            || read.contains(&TimeRead::Far);
+        out[at] = Some(if far {
+            in_range_bounds(asker, times, table, column)
                 .await
-                .map_err(|error| sample::out_of_range(&said).caused_by(error))?,
-            (min, max) => (min.at(), max.at()),
+                .map_err(|error| sample::out_of_range(&said).caused_by(error))?
+        } else {
+            (read[0].at(), read[1].at())
         });
     }
     // Said now, the count read, so a run refused later says it too.
@@ -3211,6 +3277,7 @@ async fn drawn(
             &ask(
                 &asker.with_undated(),
                 DataRequest::SampleEntities {
+                    inference: false,
                     table: entity.source.clone(),
                     key: vec![key.to_owned()],
                     n: n as u64,
@@ -3983,7 +4050,13 @@ pub(crate) type Call = (Vec<u8>, u64);
 /// an anchor at each entity's own time); or, for the test-only `labels`
 /// operation, its result.
 pub(crate) enum Gathered {
-    Request(Vec<Call>, String, ContextReport, Option<i64>),
+    Request(
+        Vec<Call>,
+        String,
+        ContextReport,
+        Option<i64>,
+        Option<ArrayRef>,
+    ),
     #[cfg_attr(not(feature = "test-ops"), allow(dead_code))]
     Done(OperationResult),
 }
@@ -4164,9 +4237,26 @@ fn typed_indices(
             let uncast = || {
                 invalid(
                     Sentence::EntityUncast,
-                    "an entity to predict for does not cast to the type of the entity table's key",
+                    "a timestamp cannot name this entity exactly",
                     field,
                 )
+                .with_field(
+                    "hint",
+                    Detail::text("Supply a timestamp that matches the key's precision."),
+                )
+            };
+            let received = frames
+                .and_then(|graph| graph.identity_type(&entity.name, &column))
+                .unwrap_or(&held);
+            let parsed;
+            let indices = if indices.data_type().is_string()
+                && let DataType::Timestamp(_, Some(zone)) = received
+                && !zone.starts_with(['+', '-'])
+            {
+                parsed = date_keys::offset_instants(indices, field)?;
+                &parsed
+            } else {
+                indices
             };
             let mut exact = None;
             let typed = match &held {
@@ -4180,19 +4270,28 @@ fn typed_indices(
                                 DataType::Timestamp(_, zone) => zone.clone(),
                                 _ => None,
                             };
-                            Some(
-                                arrow_cast::cast(
-                                    indices,
-                                    &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
-                                )
-                                .map_err(|_| uncast())?,
+                            let malformed = || {
+                                invalid(
+                                Sentence::EntityUncast, "invalid date or timestamp", field,
+                            ).with_field("hint", Detail::text(
+                                "Supply an ISO date (YYYY-MM-DD) or timestamp within the supported range."
+                            ))
+                            };
+                            let parsed = arrow_cast::cast(
+                                indices,
+                                &DataType::Timestamp(ArrowUnit::Nanosecond, zone),
                             )
+                            .map_err(|_| malformed())?;
+                            if parsed.null_count() > indices.null_count() {
+                                return Err(malformed());
+                            }
+                            Some(parsed)
                         }
                         _ => None,
                     };
                     arrow_cast::cast(indices, &held).map_err(|_| uncast())?
                 }
-                _ => keys::cast(indices, &held)?,
+                _ => keys::cast_named(indices, &held, field)?,
             };
             let encoded =
                 sdm_engine::fold::encode_arrays(&[typed], std::slice::from_ref(&column), &[false])?;
@@ -4205,12 +4304,60 @@ fn typed_indices(
             }
             Arc::new(encoded) as ArrayRef
         }
-        None => keys::cast(indices, held)?,
+        None => keys::cast_named(indices, held, field)?,
     };
     Ok(typed)
 }
 
-pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
+/// Judge a forecast as a whole. Earlier steps may already have elapsed.
+pub(crate) fn warn_prediction(asker: &Asker, now: &Scalar, reports: &[ContextReport]) {
+    let Scalar::Timestamp { unit, value, .. } = now else {
+        return;
+    };
+    let now = i128::from(*value) * if *unit == Unit::Us { 1000 } else { 1 };
+    let Some(window) = reports.last().and_then(|r| r.prediction_window.as_deref()) else {
+        return;
+    };
+    let future = i128::from(window.anchor_ns) > now;
+    let mut warning = match window.inferred_from.as_deref() {
+        Some(source) if future => CoreWarning::new(
+            Sentence::PredictionInFuture,
+            "the inferred prediction date is in the future",
+        )
+        .with_field("source", Detail::text(source)),
+        Some(source)
+            if window
+                .end_inclusive_ns
+                .is_some_and(|end| i128::from(end) < now) =>
+        {
+            CoreWarning::new(
+                Sentence::PredictionInPast,
+                "the inferred forecast is entirely in the past",
+            )
+            .with_field("source", Detail::text(source))
+        }
+        None if future => CoreWarning::new(
+            Sentence::ExplicitPredictionInFuture,
+            "the supplied prediction date is in the future",
+        ),
+        _ => return,
+    };
+    if !future && let Some(end) = window.end_inclusive_ns {
+        warning = warning.with_field("end", coverage::at_detail(end));
+    }
+    asker.warn(warning.with_field("anchor", coverage::at_detail(window.anchor_ns)));
+}
+
+pub(crate) async fn run(asker: Asker, inputs: Inputs) -> Result<OperationResult, CoreError> {
+    let now = inputs.facts.now.clone();
+    let result = gather(asker.clone(), inputs).await?;
+    if let OperationResult::Materialize(request) = &result {
+        warn_prediction(&asker, &now, &request.context);
+    }
+    Ok(result)
+}
+
+async fn gather(asker: Asker, mut inputs: Inputs) -> Result<OperationResult, CoreError> {
     crate::pql::refuse_forecast_assuming(&inputs.query.text, &inputs.facts, &*inputs.zones)?;
     if let Some(scoring) = &inputs.candidate_prediction {
         crate::ranking::check_prediction(scoring, &inputs)?;
@@ -4221,7 +4368,22 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
             &*inputs.zones,
         )?;
     }
-    let (steps, ranked, facts, links) = resolved(&inputs);
+    let Resolved {
+        steps,
+        ranked,
+        facts,
+        links,
+        named,
+        filters,
+    } = resolved(&inputs);
+    inputs.filters = filters;
+    if inputs.indices.is_none() && facts.is_some() && !named {
+        return Err(invalid(
+            Sentence::IndicesAbsent,
+            "no entities to score",
+            "indices",
+        ));
+    }
     // A ranking, asked as one binary question per candidate.
     if let Some(plan) = ranked {
         if crate::pql::explained_query(&inputs.query.text).is_some() {
@@ -4252,7 +4414,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     let Some(steps) = steps else {
         return match one(&asker, inputs, None, Calls::Batched).await? {
             Gathered::Done(result) => Ok(result),
-            Gathered::Request(calls, query, report, anchor) => {
+            Gathered::Request(calls, query, report, anchor, selected) => {
                 // The first call's payload is the state's, and each later
                 // call's a batch of it, in order (`main`'s multi-call
                 // `predict`): `predict` sends them one after another.
@@ -4270,6 +4432,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
                     });
                 }
                 Ok(OperationResult::Materialize(Materialized {
+                    selected: attach_selected(&asker, selected)?,
                     examples: None,
                     state: RequestState {
                         version: REQUEST_STATE_VERSION,
@@ -4330,11 +4493,12 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     });
     // Within the checked bound, a `u32` (the limit's type).
     let bound = u32::try_from(steps.count).map_err(|_| internal("a forecast's steps past u32"))?;
+    let mut selected = None;
     let mut gathered = Vec::with_capacity(bound as usize);
     // A forecast's anchor is its first step's.
     let mut first_anchor = None;
     for step in 1..=bound {
-        let mut asked = inputs.clone();
+        let mut asked = inputs.next_part();
         // Each step's text writes the paths and the `ON`.
         asked.query.text = steps.step(u64::from(step));
         asked.memo = None;
@@ -4355,9 +4519,10 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
             Gathered::Done(result) => return Ok(result),
             // A step scores no more rows than one call (refused above), so
             // it is gathered as one call.
-            Gathered::Request(calls, query, report, anchor) => {
+            Gathered::Request(calls, query, report, anchor, ids) => {
                 if step == 1 {
                     first_anchor = anchor;
+                    selected = ids;
                 }
                 match <[Call; 1]>::try_from(calls) {
                     Ok([(payload, _)]) => gathered.push((step, payload, query, report)),
@@ -4389,6 +4554,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         );
     }
     Ok(OperationResult::Materialize(Materialized {
+        selected: attach_selected(&asker, selected)?,
         examples: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,
@@ -4431,7 +4597,7 @@ impl PartKind {
             parts,
             per_call,
         };
-        if has_entity_list && entities > per_call {
+        if has_entity_list && (inputs.indices.is_none() || entities > per_call) {
             Ok(Some(limit))
         } else {
             limit.check(entities)?;
@@ -4498,6 +4664,22 @@ pub(crate) fn asked_rows_per_call(
     }
 }
 
+pub(crate) fn attach_selected(
+    asker: &Asker,
+    selected: Option<ArrayRef>,
+) -> Result<Option<AttachmentId>, CoreError> {
+    selected
+        .map(|ids| {
+            let batch = RecordBatch::try_from_iter([("indices", ids)])
+                .map_err(|_| internal("selected indices could not be attached"))?;
+            asker.attach(Attachment::Arrow(ArrowData::new(
+                batch.schema(),
+                vec![batch],
+            )))
+        })
+        .transpose()
+}
+
 /// A request's payload and query, attached.
 pub(crate) fn attach_request(
     asker: &Asker,
@@ -4511,26 +4693,22 @@ pub(crate) fn attach_request(
     Ok((payload, query))
 }
 
-/// A forecast's plan ([`crate::pql::resolve`]'s `steps`), when the query
-/// resolves to one, none otherwise, the query then gathered as itself,
-/// which refuses it where it does not resolve as before; the facts of
-/// the query a host reads ([`QueryFacts`]), when it resolves; and whether
-/// its target is a link target ([`Shape::Links`]).
-#[allow(
-    clippy::type_complexity,
-    reason = "plain parts, named where they are taken"
-)]
-fn resolved(
-    inputs: &Inputs,
-) -> (
-    Option<crate::pql::ForecastPlan>,
-    Option<crate::pql::RankingPlan>,
-    Option<QueryFacts>,
-    bool,
-) {
+/// The original query determines the selection and filters for every part.
+/// If it cannot be resolved here, gather it directly for the full diagnostic.
+#[derive(Default)]
+struct Resolved {
+    steps: Option<crate::pql::ForecastPlan>,
+    ranked: Option<crate::pql::RankingPlan>,
+    facts: Option<QueryFacts>,
+    links: bool,
+    named: bool,
+    filters: Option<filter_values::Checks>,
+}
+
+fn resolved(inputs: &Inputs) -> Resolved {
     let mut description = inputs.description.clone();
     if consistent(&mut description, &inputs.types).is_err() {
-        return (None, None, None, false);
+        return Resolved::default();
     }
     // Use the same effective clocks as materialization and labels. A counted
     // table can acquire a clock through a linked table for this query alone.
@@ -4543,7 +4721,7 @@ fn resolved(
     ) {
         Ok(Some(timed)) => description = timed,
         Ok(None) => {}
-        Err(_) => return (None, None, None, false),
+        Err(_) => return Resolved::default(),
     }
     // Resolved as the run resolves it, each key of several columns folded
     // (`composite-keys.md`); a frame graph's description was folded as the
@@ -4563,7 +4741,7 @@ fn resolved(
         capabilities: Default::default(),
     });
     let Ok(mut schema) = sdm_schema::graph::from_description(&description) else {
-        return (None, None, None, false);
+        return Resolved::default();
     };
     schema.folds = folds;
     match crate::pql::resolve(
@@ -4574,6 +4752,10 @@ fn resolved(
         &*inputs.zones,
     ) {
         Ok(validation) => {
+            let filters = validation
+                .query
+                .as_ref()
+                .map(filter_values::Checks::collect);
             let facts = validation.facts(&schema);
             let validation = validation.for_engine(&schema);
             let links = match (&validation.query, &validation.plan, &facts) {
@@ -4583,9 +4765,20 @@ fn resolved(
                 ),
                 _ => false,
             };
-            (validation.steps, validation.ranking, facts, links)
+            let named = validation
+                .query
+                .as_ref()
+                .is_some_and(|q| q.entity_ids.is_some());
+            Resolved {
+                steps: validation.steps,
+                ranked: validation.ranking,
+                facts,
+                links,
+                named,
+                filters,
+            }
         }
-        Err(_) => (None, None, None, false),
+        Err(_) => Resolved::default(),
     }
 }
 
@@ -4680,6 +4873,7 @@ pub(crate) async fn one(
     let inputs_anchor_entity = inputs.anchor_entity;
     let Inputs {
         mut description,
+        filters: query_filters,
         pending,
         query,
         indices,
@@ -4746,22 +4940,7 @@ pub(crate) async fn one(
     let entropy = Entropy::from_hex(seed.magnitude_hex())
         .ok_or_else(|| internal("a seed's digits do not read"))?;
 
-    let indices = indices.ok_or_else(|| {
-        invalid(
-            Sentence::IndicesAbsent,
-            "materialize names the entities to predict for, and none were given",
-            "indices",
-        )
-    })?;
-    let indices = one_batch(&indices)?;
-    if indices.num_columns() != 1 {
-        return Err(invalid(
-            Sentence::IndicesNotOneColumn,
-            "the entities to predict for are one column",
-            "indices",
-        ));
-    }
-    let indices = Arc::clone(indices.column(0));
+    let indices = indices.as_ref().map(one_batch).transpose()?;
     let context_indices = context_indices
         .map(|data| {
             let batch = one_batch(&data)?;
@@ -4775,7 +4954,7 @@ pub(crate) async fn one(
             Ok(Arc::clone(batch.column(0)))
         })
         .transpose()?;
-    if indices.is_empty() {
+    if indices.as_ref().is_some_and(|batch| batch.num_rows() == 0) {
         return Err(invalid(
             Sentence::IndicesEmpty,
             "the entities to predict for are none",
@@ -4946,6 +5125,18 @@ pub(crate) async fn one(
         (validation.query, validation.text, validation.plan)
     else {
         return Err(unresolved(&query.text, &validation.diagnostics));
+    };
+    let has_indices = indices.is_some();
+    let (indices, decimal_literal) = match indices {
+        Some(batch) if batch.num_columns() == 1 => (Arc::clone(batch.column(0)), false),
+        Some(_) => {
+            return Err(invalid(
+                Sentence::IndicesNotOneColumn,
+                "the entities to predict for are one column",
+                "indices",
+            ));
+        }
+        None => query_indices(validated.entity_ids.as_ref())?,
     };
     // A provider reading the core's grouped relations builds each table
     // itself; any other source's rows are read and grouped here.
@@ -5145,24 +5336,31 @@ pub(crate) async fn one(
                     .map(|c| c.received.to_arrow())
                     .ok_or_else(|| internal("the query's entity column is not in the graph"))?,
             };
-            listed_indices(
-                asker,
-                named,
-                indices,
-                &mut original_indices,
-                &key,
-                entity,
-                |input| {
-                    typed_indices(
-                        input,
-                        entity,
-                        &asked.entity_column,
-                        frames.as_ref(),
-                        &key,
-                        "indices",
-                    )
-                },
-            )?
+            if has_indices {
+                listed_indices(
+                    asker,
+                    named,
+                    indices,
+                    &mut original_indices,
+                    &key,
+                    entity,
+                    |input| {
+                        typed_indices(
+                            input,
+                            entity,
+                            &asked.entity_column,
+                            frames.as_ref(),
+                            &key,
+                            "indices",
+                        )
+                    },
+                )?
+            } else if key.is_integer() && decimal_literal {
+                // The same exact integrality check used by listed_indices.
+                keys::cast(&indices, &DataType::Decimal128(20, 0))?
+            } else {
+                indices
+            }
         }
         None => indices,
     };
@@ -5269,6 +5467,10 @@ pub(crate) async fn one(
     read_times.name_routes(&graph);
     derived::register(asker, &graph, &read_times, &derived_times)?;
     derived::warn_unread(asker, &graph, &read_times, frames.is_none()).await?;
+    query_filters
+        .unwrap_or_else(|| filter_values::Checks::collect(&validated))
+        .validate(asker, frames.as_ref(), &graph, &plan)
+        .await?;
     // Each table of values built once, over the rows of the columns linked
     // to it, and the graph read through it from here on.
     let values = if value_tables.is_empty() {
@@ -5331,7 +5533,8 @@ pub(crate) async fn one(
     // context anchored the same way; no time bounds are read or checked
     // for it (`_get_task_table`). Otherwise the anchor and the context's
     // anchor, checked against the data's times.
-    let (anchor, context_anchor, earliest) = if anchor_entity {
+    let inferred = anchor_time.is_none();
+    let (anchor, context_anchor, bounds) = if anchor_entity {
         if span.is_some() {
             return Err(invalid(
                 Sentence::AnchorEntityNotStatic,
@@ -5367,6 +5570,26 @@ pub(crate) async fn one(
         )
         .await?
     };
+    let earliest = bounds.as_ref().map(|b| b.min);
+    let prediction_window = span.map(|(start, end)| {
+        let inferred_from = if inferred {
+            bounds.as_ref().and_then(|b| b.latest).map(|index| {
+                let table = bounded[index];
+                let clock = table.time_column.as_deref().unwrap_or_default();
+                let column = names::derived_time_written(clock);
+                format!("{}.{}", table.name, column.as_deref().unwrap_or(clock))
+            })
+        } else {
+            None
+        };
+        // Diagnostics must never reject a valid request near a timestamp limit.
+        Box::new(PredictionWindow {
+            anchor_ns: anchor,
+            start_exclusive_ns: start.add_to(anchor, "anchor_time").ok(),
+            end_inclusive_ns: end.add_to(anchor, "anchor_time").ok(),
+            inferred_from,
+        })
+    });
     let schedule = span
         .map(|span| {
             coverage::Schedule::new(
@@ -6013,6 +6236,7 @@ pub(crate) async fn one(
             Ok(larger) => draw_size = larger,
             Err(stopped) => {
                 let report = ContextReport {
+                    prediction_window,
                     draws,
                     rows_drawn: drawn_rows,
                     candidates: examples.index.len() as u64,
@@ -6100,9 +6324,9 @@ pub(crate) async fn one(
         )
         .await);
     }
-    // A first draw as large as asked for (the table holds more), which
-    // still gave too few: drawn again or not.
-    if (report.draws > 1 || kept.len() >= draw_size) && gathered < wanted_examples / 2 {
+    let short = gathered < wanted_examples.div_ceil(2);
+    let full_draw = report.draws > 1 || kept.len() >= draw_size;
+    if short && full_draw {
         // The reference warns of it once in a process: given on every run
         // that meets it, and once in a process by the host
         // ([`ONCE_PER_PROCESS`]).
@@ -6117,8 +6341,11 @@ pub(crate) async fn one(
                 "fewer than half the context examples asked for were collected",
             )
         });
-        // Where the last draw's rows were lost, and why no draw followed,
-        // given on every run that meets it.
+    }
+    // A selective filter can exhaust the source on the first draw.
+    // Report an explicit shortfall without suggesting more iterations.
+    let filtered_request = asked_examples.is_some() && validation.entity_filter.is_some();
+    if short && (full_draw || filtered_request) {
         let (sentence, limit) = match report.stopped {
             ContextStop::RowBudget => (Sentence::ContextShortRowBudget, Some(MOST_DRAWN)),
             ContextStop::TimeLimit => (Sentence::ContextShortTimeLimit, None),
@@ -6790,7 +7017,7 @@ pub(crate) async fn one(
     }) {
         // A row left out for a date too far to hold is said.
         read_times.warn_far_counted(asker).await;
-        return Err(error);
+        return Err(filter_values::missing_id(asker, frames.as_ref(), entity, &key, error).await);
     }
     // The rows each link of the routes leaves unlinked, said once the run
     // has its answer.
@@ -6819,7 +7046,18 @@ pub(crate) async fn one(
     read_times.warn_far_counted(asker).await;
     // No time, or each entity's own: no one anchor to say.
     let anchor = (!anchor_entity && anchor != TIME_MIN).then_some(anchor);
-    Ok(Gathered::Request(gathered, source_query, report, anchor))
+    let selected = if validated.entity_ids.is_some() && composite_parts.is_empty() {
+        Some(identity::visible(&indices, entity, frames.as_ref(), &key)?)
+    } else {
+        None
+    };
+    Ok(Gathered::Request(
+        gathered,
+        source_query,
+        report,
+        anchor,
+        selected,
+    ))
 }
 
 /// Whether a table of values reads a table whose rows the run leaves out
@@ -6970,7 +7208,7 @@ async fn anchors_checked(
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
     confirmed_coverage: bool,
-) -> Result<(i64, i64, Option<i64>), CoreError> {
+) -> Result<(i64, i64, Option<Bounds>), CoreError> {
     let mut bounds: Option<Bounds> = None;
     let anchor = match anchor_time {
         None if bounded.is_empty() => TIME_MIN,
@@ -7135,7 +7373,7 @@ async fn anchors_checked(
             );
         }
     }
-    Ok((anchor, context_anchor, bounds.map(|b| b.min)))
+    Ok((anchor, context_anchor, bounds))
 }
 
 /// The feature columns of `graph` typed text that `excluded` does not
@@ -8612,10 +8850,9 @@ async fn chunk_rows(
         bounds,
     )?;
     let kept: Vec<usize> = timed
-        .iter()
-        .zip(&used)
-        .filter(|(_, used)| **used)
-        .map(|(&row, _)| row)
+        .into_iter()
+        .zip(used)
+        .filter_map(|(row, keep)| keep.then_some(row))
         .collect();
     let kept_seeds = seeds_of(&kept);
     // A target row can belong to many route groups. Its sorted row index
@@ -8640,8 +8877,16 @@ async fn chunk_rows(
         &group_of_example,
         walked.groups,
     )?;
-    let rows = take_batch(&read.rows, &kept)?;
-    drop(read);
+    drop((read.seed, read.times, kept_seeds));
+    // Filtering 0..num_rows preserves order, so a full selection is the original batch.
+    let rows = if kept.len() == read.rows.num_rows() {
+        read.rows
+    } else {
+        let selected = take_batch(&read.rows, &kept)?;
+        drop(read.rows);
+        selected
+    };
+    drop(kept);
     Ok(Some(Fetched {
         rows: extended(asker, times, &fetch.references, rows).await?,
         groups,
@@ -9232,7 +9477,7 @@ async fn windowed_rows(
     }))
 }
 
-/// How many times a label read holds its rows' Arrow data: as read, and
+/// At most two copies of a label read's Arrow data: as read, and
 /// once more as the rows some window holds are kept ([`chunk_rows`]),
 /// before the read is dropped.
 const HELD_COPIES: u64 = 2;
@@ -9391,16 +9636,27 @@ fn aggregate(
             "an aggregation's rows were read for other examples",
         ));
     }
+    let bounds = labels::Bounds {
+        starts: starts.as_deref(),
+        ends: &ends,
+    };
+    if let Some(column) = &windowed.column {
+        check_amounts(
+            &windowed.table,
+            column,
+            &values,
+            &fetched.groups,
+            bounds,
+            filtered.kept(),
+        )?;
+    }
     let mut aggregated = labels::fold(
         windowed
             .aggregation
             .ok_or_else(|| internal("a link target reached scalar aggregation"))?,
         &fetched.groups,
         &values,
-        labels::Bounds {
-            starts: starts.as_deref(),
-            ends: &ends,
-        },
+        bounds,
         filtered.kept(),
     )?;
     // An entity that reaches no row of the shared parent has no label, not
@@ -9409,6 +9665,39 @@ fn aggregate(
         aggregated.present[example] = false;
     }
     Ok(aggregated)
+}
+
+/// A value outside the window or discarded by WHERE cannot affect the result.
+/// Only build a selection mask on the exceptional path. Overlapping windows
+/// can share a row, which counts once per fetched batch.
+fn check_amounts(
+    table: &str,
+    column: &str,
+    values: &labels::Values,
+    groups: &labels::Groups,
+    bounds: labels::Bounds<'_>,
+    kept: labels::Kept<'_>,
+) -> Result<(), CoreError> {
+    let labels::Values::Float(floats) = values else {
+        return Ok(());
+    };
+    if !floats.iter().flatten().any(|v| v.is_infinite()) {
+        return Ok(());
+    }
+    let mut used = vec![false; floats.len()];
+    for example in 0..groups.examples() {
+        for row in groups.window_rows(example, bounds) {
+            used[row] |= kept.keeps(example, row);
+        }
+    }
+    payload::check_infinities(
+        table,
+        column,
+        floats
+            .iter()
+            .zip(used)
+            .map(|(v, keep)| v.filter(|_| keep).map(f64::from)),
+    )
 }
 
 /// `windowed`, a `FIRST` or `LAST`, over each example's rows of its table in
@@ -9670,29 +9959,15 @@ pub(crate) fn text_unread(unread: Unread) -> CoreError {
     }
 }
 
-/// `batch`, fetched from `table`, with each big-integer column in the tier
-/// its column was described in, or refused by name (B-43,
-/// [`crate::big_integer::conform`]), each column of numbers handed over
-/// as their text in the type it was described as
-/// ([`crate::exact_number::conform`]), and each boolean column a source
-/// stores as integers ([`stored_booleans`]); and whether any column changed.
-fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool), CoreError> {
+/// Apply the saved types before timestamp parsing and payload construction.
+fn conform_batch(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool), CoreError> {
     let schema = batch.schema();
     let mut fields = Vec::with_capacity(schema.fields().len());
     let mut columns = Vec::with_capacity(schema.fields().len());
     let mut changed = false;
     for (field, array) in schema.fields().iter().zip(batch.columns()) {
         let conformed = match table.column(field.name()) {
-            Some(described) => match stored_booleans(field, array, described.dtype)? {
-                Some(conformed) => Some(conformed),
-                None => {
-                    let described = described.received.to_arrow();
-                    match crate::big_integer::conform(field, array, &described)? {
-                        Some(conformed) => Some(conformed),
-                        None => crate::exact_number::conform(field, array, &described)?,
-                    }
-                }
-            },
+            Some(column) => conform_storage(field, array, column)?,
             None => None,
         };
         match conformed {
@@ -9713,7 +9988,59 @@ fn big_integers(table: &Table, batch: RecordBatch) -> Result<(RecordBatch, bool)
     let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
     RecordBatch::try_new(Arc::new(schema), columns)
         .map(|batch| (batch, true))
-        .map_err(|_| internal("a fetch's big integers do not read back into its rows"))
+        .map_err(|_| internal("the converted columns do not fit the fetched batch"))
+}
+
+fn conform_storage(
+    field: &arrow_schema::Field,
+    array: &ArrayRef,
+    column: &sdm_contract::ops::DescribedColumn,
+) -> Result<Option<(arrow_schema::Field, ArrayRef)>, CoreError> {
+    use DataType as T;
+    if let Some(converted) = stored_booleans(field, array, column.dtype)? {
+        return Ok(Some(converted));
+    }
+    let saved = column.received.to_arrow();
+    if let Some(converted) = crate::big_integer::conform(field, array, &saved)? {
+        return Ok(Some(converted));
+    }
+    if let Some(converted) = crate::exact_number::conform(field, array, &saved)? {
+        return Ok(Some(converted));
+    }
+    if array.data_type() == &T::Null {
+        let dtype = match column.dtype {
+            Dtype::Bool => T::Boolean,
+            Dtype::Int | Dtype::Int64 => T::Int64,
+            Dtype::Byte | Dtype::Int16 | Dtype::Int32 => T::Int32,
+            Dtype::Float32 => T::Float32,
+            Dtype::Float | Dtype::Float64 => T::Float64,
+            Dtype::Date | Dtype::Time => T::Timestamp(ArrowUnit::Microsecond, None),
+            _ => T::Utf8,
+        };
+        return Ok(Some((
+            field.clone().with_data_type(dtype.clone()),
+            arrow_array::new_null_array(&dtype, array.len()),
+        )));
+    }
+    if saved == T::Null
+        && column.catalog.as_ref().is_some_and(|c| c.dtype.is_none())
+        && array.logical_null_count() != array.len()
+    {
+        return Err(sdm_schema::inputs::invalid(format!(
+            "Column {} was untyped and now has values. Describe the table again before using it.",
+            field.name()
+        )));
+    }
+    // SQLite can supply an integer array for a REAL column holding only nulls.
+    let target = match column.dtype {
+        Dtype::Float if saved.is_integer() => T::Float64,
+        _ => saved,
+    };
+    if array.data_type() == &target || !target.is_numeric() || !array.data_type().is_numeric() {
+        return Ok(None);
+    }
+    let converted = crate::discover::cast_number(field.name(), array, &target)?;
+    Ok(Some((field.clone().with_data_type(target), converted)))
 }
 
 /// `array`, a column described as a boolean that its source stores as
@@ -9845,6 +10172,33 @@ fn label_examples(
             losses.unreached += 1;
         } else {
             losses.unanswered += 1;
+        }
+    }
+    if let (Shape::Links(window), PreparedLabels::Links(lists)) = (&asked.target, &labelled.labels)
+    {
+        payload::check_infinities(
+            &window.table,
+            window.column.as_deref().unwrap_or("*"),
+            lists.iter().flatten().map(|value| match value {
+                sdm_engine::frame_labels::LinkValue::Float(value) => Some(*value),
+                _ => None,
+            }),
+        )?;
+    }
+    if let PreparedLabels::Scalar(values) = &labelled.labels {
+        let (table, column) = match &asked.target {
+            Shape::Column(column) => (&asked.entity_table, column.as_str()),
+            Shape::Aggregated(window) => (&window.table, window.column.as_deref().unwrap_or("*")),
+            _ => return Ok(labelled),
+        };
+        match values {
+            labels::Labels::Float(v) => {
+                payload::check_infinities(table, column, v.iter().map(|&x| Some(f64::from(x))))?
+            }
+            labels::Labels::Float64(v) => {
+                payload::check_infinities(table, column, v.iter().copied().map(Some))?
+            }
+            _ => {}
         }
     }
     Ok(labelled)

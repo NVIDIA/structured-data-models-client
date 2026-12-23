@@ -307,8 +307,8 @@ async fn run(
             .received
             .to_arrow()
     };
-    let train_keys = keys::cast(named(&context, "ENTITY")?, &key_type)?;
-    let test_keys = keys::cast(named(&predict, "ENTITY")?, &key_type)?;
+    let train_keys = keys::cast_named(named(&context, "ENTITY")?, &key_type, "context.ENTITY")?;
+    let test_keys = keys::cast_named(named(&predict, "ENTITY")?, &key_type, "predict.ENTITY")?;
     if keys::read(&train_keys)?
         .iter()
         .chain(keys::read(&test_keys)?.iter())
@@ -524,6 +524,7 @@ async fn run(
         })
         .collect::<Result<Vec<_>, CoreError>>()?;
     Ok(OperationResult::Materialize(Materialized {
+        selected: None,
         state: RequestState {
             version: REQUEST_STATE_VERSION,
             payload,
@@ -535,12 +536,12 @@ async fn run(
         query: None,
         // The caller's own examples: nothing was drawn.
         context: Vec::new(),
-        examples: Some(sdm_contract::examples::ExampleFacts {
+        examples: Some(Box::new(sdm_contract::examples::ExampleFacts {
             entity_table: entity.name.clone(),
             kind: call.task.kind,
             windowed: temporal,
             num_forecasts: forecast.map_or(1, |(_, count)| count),
-        }),
+        })),
     }))
 }
 
@@ -573,7 +574,7 @@ fn link_labels(
                 ));
             }
         };
-        let values = keys::cast(&values, &dtype)?;
+        let values = keys::cast_named(&values, &dtype, "context.TARGET")?;
         let values = sdm_engine::frame_labels::identifier_values(&values)?
             .into_iter()
             .collect::<Option<Vec<_>>>()
@@ -629,7 +630,7 @@ async fn validate_link_references(
         },
         |f| f.column_type(&table.name, key),
     )?;
-    let values = keys::cast(&values, &dtype)?;
+    let values = keys::cast_named(&values, &dtype, "context.TARGET")?;
     let columns = vec![key.clone()];
     let rows = if let Some(f) = frames {
         f.lookup(table, &values, &columns)?

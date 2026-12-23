@@ -333,12 +333,6 @@ pub(crate) trait SqlDialect: Sync {
         value.to_owned()
     }
 
-    /// A time-bounds value, in the representation declared by the dialect's
-    /// expected schema. It can differ from exact window and ordering comparisons.
-    fn time_bounds_value(&self, value: &str) -> String {
-        self.as_time(value)
-    }
-
     // --- derived times (`Relation::derived_time`) -------------------------------
 
     /// `a` divided by `b`, both whole numbers of no sign, as a whole number.
@@ -399,9 +393,9 @@ pub(crate) trait SqlDialect: Sync {
         )
     }
 
-    /// One `SELECT` of the time bounds: the column `time` (rendered and
-    /// cast) of `table`, labelled by its `position`.
+    /// One `SELECT` of the time bounds: the quoted column `time` of `table`, labelled by its `position`.
     fn time_bounds_select(&self, position: usize, time: &str, table: &str) -> String {
+        let time = self.as_time(time);
         format!(
             "SELECT\n  {position} as table_index,\n  MIN({time}) as min_date,\n  MAX({time}) as max_date\nFROM {table}"
         )
@@ -432,6 +426,11 @@ pub(crate) trait SqlDialect: Sync {
 
     /// The seeded sample's statements, the sample last.
     fn sample(&self, sample: &Sample<'_>) -> Vec<String>;
+
+    /// A total order independent of storage order. The original keys break hash ties.
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        format!("HASH({seed}, {keys}), {keys}")
+    }
 
     /// Whether an accepted negative LIMIT leaves the row count unbounded.
     /// Its validity is still checked by the database executing the read.
@@ -1432,6 +1431,7 @@ pub(crate) fn plan_projected(
             )
         }
         DataRequest::SampleEntities {
+            inference,
             table,
             key,
             n,
@@ -1478,21 +1478,35 @@ pub(crate) fn plan_projected(
                     "a sample's key is not among the columns it projects",
                 ));
             }
-            let seed = d.sample_seed(request, seed)?;
-            let mut statements = d.sample(&Sample {
-                relation: table,
-                table: rendered,
-                key,
-                n: *n,
-                seed,
-                projected: transferred_columns(d, columns, conversions),
-                filtered: conditions(d, request, filters, "\n")?,
-                key_dtype: *key_dtype,
-                rows: *rows,
-            });
-            let sample = statements.pop().unwrap_or_default();
-            before = statements;
-            sample
+            if *inference {
+                let seed = sdm_contract::data::seed_integer(seed)
+                    .and_then(|s| u64::try_from(s).ok())
+                    .ok_or_else(|| {
+                        refused(request, "seed", "expected a nonnegative sample seed")
+                    })?;
+                let order = d.inference_order(&identifiers(d, key), seed);
+                format!(
+                    "SELECT {} FROM {rendered}{} ORDER BY {order} LIMIT {n}",
+                    transferred_columns(d, columns, conversions),
+                    conditions(d, request, filters, "\n")?,
+                )
+            } else {
+                let seed = d.sample_seed(request, seed)?;
+                let mut statements = d.sample(&Sample {
+                    relation: table,
+                    table: rendered,
+                    key,
+                    n: *n,
+                    seed,
+                    projected: transferred_columns(d, columns, conversions),
+                    filtered: conditions(d, request, filters, "\n")?,
+                    key_dtype: *key_dtype,
+                    rows: *rows,
+                });
+                let sample = statements.pop().unwrap_or_default();
+                before = statements;
+                sample
+            }
         }
         DataRequest::Neighbors {
             table,
@@ -1926,7 +1940,7 @@ fn time_bounds(
     let mut selects = Vec::with_capacity(columns.len());
     for (position, at) in columns.iter().enumerate() {
         let table = from(d, request, "columns", &at.table)?;
-        let time = d.time_bounds_value(&d.identifier(&at.column));
+        let time = d.identifier(&at.column);
         selects.push(d.time_bounds_select(position, &time, &table));
     }
     Ok(selects.join("\nUNION ALL\n"))

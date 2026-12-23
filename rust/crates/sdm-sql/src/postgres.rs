@@ -184,6 +184,7 @@ impl SqlDialect for Postgres {
             group_member_paths: false,
             grouped_parts: true,
             derived_times: true,
+            stable_inference: true,
             join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
@@ -269,6 +270,10 @@ impl SqlDialect for Postgres {
         format!(
             "SELECT {position} AS table_index, MIN({time}) AS min_date, MAX({time}) AS max_date\nFROM {table}"
         )
+    }
+
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        format!("hashtextextended(ROW({keys})::text, {seed}), {keys}")
     }
 
     /// Any integer: the reference hashes its text (`_postgres_seed`).

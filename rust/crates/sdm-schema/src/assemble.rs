@@ -452,6 +452,7 @@ fn assemble_described(
     warnings.extend(fold::read(&unsaid));
 
     let inference = ops::SchemaInference {
+        input_roles: Default::default(),
         folded_key_parts: Vec::new(),
         unknown_tables: BTreeSet::new(),
         key_declared: BTreeSet::new(),

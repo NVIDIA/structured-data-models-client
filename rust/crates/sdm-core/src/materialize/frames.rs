@@ -113,6 +113,10 @@ impl FrameGraph {
         self.0.snapshot.admitted(table)
     }
 
+    pub(super) fn admitted_indices(&self, table: &str) -> Result<&[usize], CoreError> {
+        self.0.snapshot.admitted_indices(table)
+    }
+
     pub(super) fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
         self.0.snapshot.column(table, column)
     }
@@ -708,16 +712,12 @@ pub(crate) async fn materialize(
     let _lease = owner.lease()?;
     let call: sdm_contract::frames::FrameCall =
         crate::attached::take_json(&mut attachments, request.input)?;
-    let Some(Attachment::Arrow(indices)) = attachments.remove(&request.indices) else {
-        return Err(internal("frame indices are absent"));
+    let mut keys = |id| match attachments.remove(&id) {
+        Some(Attachment::Arrow(data)) => Ok(data),
+        _ => Err(internal("frame keys are absent")),
     };
-    let context_indices = match request.context_indices {
-        Some(id) => match attachments.remove(&id) {
-            Some(Attachment::Arrow(data)) => Some(data),
-            _ => return Err(internal("frame context indices are absent")),
-        },
-        None => None,
-    };
+    let indices = request.indices.map(&mut keys).transpose()?;
+    let context_indices = request.context_indices.map(keys).transpose()?;
     let values = match request.values {
         Some(id) => {
             let Some(Attachment::Bytes(bytes)) = attachments.remove(&id) else {
@@ -731,10 +731,11 @@ pub(crate) async fn materialize(
         None => None,
     };
     let inputs = Inputs {
+        filters: None,
         candidate_prediction: call.candidate_prediction,
         description: owner.0.description.clone(),
         query: call.query,
-        indices: Some(indices),
+        indices,
         context_indices,
         candidates: call.candidates,
         anchor_time: call.anchor_time,

@@ -410,3 +410,48 @@ def test_session_missing_identifier_is_refused(client, monkeypatch):
             model=KumoTabular(),
         )
     assert refused.value.code == 'INVALID_RESPONSE'
+
+
+@pytest.mark.parametrize(
+    'name, value', [('active', 'false'), ('id', float(2**53))]
+)
+def test_fitted_session_rechecks_edited_scoring_values(client, name, value):
+    client, endpoint = client
+    context = frame().assign(active=[True, False, True])
+    rows = request(
+        context, pd.DataFrame({'id': [4.0], 'x': [4.0], 'active': [False]})
+    )
+    fitted = client.fit(rows, model=KumoTabular())
+    rows.predict.instance_table[name] = [value]
+    with pytest.raises(StructuredDataError, match=name):
+        fitted.predict(rows)
+    assert endpoint.scored == []
+
+
+def test_fitted_session_reuses_verified_feature_types(client, monkeypatch):
+    from sdm_client._rust import direct
+
+    client, endpoint = client
+    context = frame().assign(x=[1, 2, 3])
+    rows = request(
+        context,
+        pd.DataFrame({'id': [4], 'x': pd.Series([4.5], dtype='Float64')}),
+    )
+    fitted = client.fit(rows, model=KumoTabular())
+    checks = []
+    original = direct._run
+
+    def observe(operation, *args, **kwargs):
+        if (
+            operation == 'check_direct_preparation'
+            and args[0].get('kind') == 'scored_column'
+        ):
+            checks.append(args[0]['name'])
+        return original(operation, *args, **kwargs)
+
+    monkeypatch.setattr(direct, '_run', observe)
+    fitted.predict(rows)
+    assert checks == []
+    assert endpoint.scored[0][1]['predict']['instance_table']['rows'] == [
+        [4, 4.5]
+    ]

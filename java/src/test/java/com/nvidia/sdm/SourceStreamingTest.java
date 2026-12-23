@@ -28,7 +28,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** Lazy representative custom Source readers; no external Pyramid integration is available. */
 class SourceStreamingTest {
-  static final class GeneratedSource implements Source {
+  static final class GeneratedSource implements Source, AutoCloseable {
+    private BufferAllocator buffers;
+    private final long libraryBytes =
+        com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
     final boolean partial;
     final boolean fail;
     final long maxBytes;
@@ -51,6 +54,9 @@ class SourceStreamingTest {
     @Override public ArrowReader answer(DataRequest request,
         Optional<org.apache.arrow.vector.types.pojo.Schema> expected,
         BufferAllocator allocator) throws Exception {
+      if (buffers == null) {
+        buffers = allocator.newChildAllocator("generated-source", 0, Long.MAX_VALUE);
+      }
       if (request instanceof DataRequest.Describe describe) {
         List<List<Object>> rows = new ArrayList<>();
         switch (describe.part()) {
@@ -61,7 +67,7 @@ class SourceStreamingTest {
           }
           default -> { }
         }
-        return InMemoryProviderExampleTest.arrow(expected.orElseThrow(), rows, allocator);
+        return InMemoryProviderExampleTest.arrow(expected.orElseThrow(), rows, buffers);
       }
       List<String> columns;
       int count;
@@ -77,7 +83,7 @@ class SourceStreamingTest {
               ? new ArrowType.Int(64, true)
               : new ArrowType.Timestamp(TimeUnit.MICROSECOND, null)), null)).toList());
       opened++;
-      return new ArrowReader(allocator) {
+      return new ArrowReader(buffers) {
         private int next;
 
         @Override public boolean loadNextBatch() throws IOException {
@@ -105,6 +111,14 @@ class SourceStreamingTest {
         @Override protected org.apache.arrow.vector.types.pojo.Schema readSchema() { return schema; }
       };
     }
+
+    @Override public void close() {
+      try (var owned = buffers) {
+        assertEquals(0, owned.getAllocatedMemory(), "the Source must release all its buffers");
+      }
+      assertEquals(libraryBytes, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory(),
+          "the library must release the buffers it allocated for the read");
+    }
   }
 
   static Schema describe(GeneratedSource source) {
@@ -114,49 +128,47 @@ class SourceStreamingTest {
 
   @ParameterizedTest @ValueSource(booleans = {false, true})
   void sparseClockChecksEveryPageWithoutCollectingTheWholeTable(boolean partial) {
-    var source = new GeneratedSource(partial, false, 48_000);
-    var schema = describe(source);
-    assertEquals(21_000, source.generated);
-    assertEquals(2, source.opened, "continuations must reuse the original source reader");
-    assertEquals(source.opened, source.closed);
-    assertTrue(schema.table("events").timeColumn().isEmpty());
+    try (var source = new GeneratedSource(partial, false, 48_000)) {
+      var schema = describe(source);
+      assertEquals(21_000, source.generated);
+      assertEquals(2, source.opened, "continuations must reuse the original source reader");
+      assertEquals(source.opened, source.closed);
+      assertTrue(schema.table("events").timeColumn().isEmpty());
+    }
   }
 
   @Test void byteRefusalStopsBeforeReadingTheNextBatchAndClosesTheReader() {
-    long before = com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
-    var source = new GeneratedSource(false, false, 100);
-    var error = assertThrows(StructuredDataException.class, () -> describe(source));
-    assertEquals("UNSUPPORTED_REQUEST", error.code());
-    assertEquals(64, source.generated);
-    assertEquals(1, source.closed);
-    assertEquals(before, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory());
+    try (var source = new GeneratedSource(false, false, 100)) {
+      var error = assertThrows(StructuredDataException.class, () -> describe(source));
+      assertEquals("UNSUPPORTED_REQUEST", error.code());
+      assertEquals(64, source.generated);
+      assertEquals(1, source.closed);
+    }
   }
 
   @Test void delayedReaderFailureIsReportedAndClosesTheReader() {
-    long before = com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
-    var source = new GeneratedSource(false, true, 48_000);
-    var error = assertThrows(StructuredDataException.class, () -> describe(source));
-    assertEquals("PROVIDER_ERROR", error.code());
-    assertEquals(64, source.generated);
-    assertEquals(1, source.closed);
-    assertEquals(before, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory());
+    try (var source = new GeneratedSource(false, true, 48_000)) {
+      var error = assertThrows(StructuredDataException.class, () -> describe(source));
+      assertEquals("PROVIDER_ERROR", error.code());
+      assertEquals(64, source.generated);
+      assertEquals(1, source.closed);
+    }
   }
 
   @Test void hostCancellationClosesAnUnfinishedSourceStream() {
-    long before = com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
-    var source = new GeneratedSource(false, false, 48_000);
-    com.nvidia.sdm.internal.Trace previous = com.nvidia.sdm.internal.Trace.installed();
-    com.nvidia.sdm.internal.Trace.install(new com.nvidia.sdm.internal.Trace() {
-      @Override public void stepped(java.util.Map<String, Object> step) {
-        if (source.generated > 0) throw new IllegalStateException("cancelled by host");
-      }
-    });
-    try {
-      assertThrows(IllegalStateException.class, () -> describe(source));
-      assertEquals(64, source.generated);
-      assertEquals(1, source.closed);
-      assertEquals(before, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory());
-    } finally { com.nvidia.sdm.internal.Trace.install(previous); }
+    try (var source = new GeneratedSource(false, false, 48_000)) {
+      com.nvidia.sdm.internal.Trace previous = com.nvidia.sdm.internal.Trace.installed();
+      com.nvidia.sdm.internal.Trace.install(new com.nvidia.sdm.internal.Trace() {
+        @Override public void stepped(java.util.Map<String, Object> step) {
+          if (source.generated > 0) throw new IllegalStateException("cancelled by host");
+        }
+      });
+      try {
+        assertThrows(IllegalStateException.class, () -> describe(source));
+        assertEquals(64, source.generated);
+        assertEquals(1, source.closed);
+      } finally { com.nvidia.sdm.internal.Trace.install(previous); }
+    }
   }
 
   @Test void lazySourceCanRereadItsKeysOnEveryContinuation() {

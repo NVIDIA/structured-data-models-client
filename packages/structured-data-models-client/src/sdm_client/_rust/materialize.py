@@ -16,13 +16,14 @@ import datetime
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import codec, errors, host_providers, results
 from sdm_client._rust.results import CoreQuery, CoreRequest, QueryFacts
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
-from sdm_client.context_report import ContextReport
+from sdm_client.context_report import ContextReport, PredictionWindow
 from sdm_client.errors import StructuredDataError
 
 if TYPE_CHECKING:
@@ -252,7 +253,22 @@ def _index_column(values: Sequence[Any], *, tuple_part: bool = False) -> Any:
                 [None if _missing(value) else _text(value) for value in values],
                 pa.string(),
             )
+    if pa.types.is_float64(column.type) or pa.types.is_string(column.type):
+        check_mixed_ids('indices', values)
     return column
+
+
+def check_mixed_ids(name: str, values: Sequence[Any]) -> None:
+    """Do not widen a potentially rounded single into a plausible double or text."""
+    import numpy as np
+
+    for value in values:
+        if isinstance(value, np.float32) and abs(float(value)) >= 2**24:
+            raise StructuredDataError(
+                f'Mixed values in {name} contain an ambiguous integer ID in float32. '
+                'Supply original integers.',
+                code='INVALID_REQUEST',
+            )
 
 
 def _candidates(candidates: Sequence[Any]) -> list[Any]:
@@ -378,15 +394,25 @@ def _missing(value: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class MaterializedQuery:
+    payloads: tuple[dict[str, Any], ...]
+    facts: QueryFacts
+    state: CoreRequest
+    context: ContextReport
+    prediction_windows: tuple[PredictionWindow, ...]
+    selected: list[Any] | None
+
+
 def gather(
     materializer: RelationalMaterializer,
     query: CoreQuery,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
     context_indices: Sequence[Any] | None = None,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+) -> MaterializedQuery:
     return unpack(
         gather_run(
             materializer,
@@ -403,7 +429,7 @@ def gather(
 def gather_run(
     materializer: RelationalMaterializer,
     query: CoreQuery,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
@@ -453,7 +479,6 @@ def gather_run(
         'provider': choice,
         'schema': 1,
         'query': 2,
-        'indices': 3,
         'anchor_time': _anchor(options.get('anchor_time')),
         # The seed given, as its field, beside the call's values, which name
         # a seed of another type or none (an unseeded sample) for the core.
@@ -474,7 +499,6 @@ def gather_run(
     attachments = {
         1: codec.attachment(held_schema(schema)),
         2: codec.attachment(query.question()),
-        3: _indices(indices),
         # Values retain their types, including nonfinite numeric tokens in
         # this option attachment only; the core owns their admission.
         5: codec.attachment(
@@ -495,6 +519,9 @@ def gather_run(
     if candidates is not None:
         operation['candidates'] = 6
         attachments[6] = codec.attachment(_candidates(candidates))
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
     if context_indices is not None:
         operation['context_indices'] = 7
         attachments[7] = _indices(context_indices)
@@ -521,7 +548,7 @@ def gather_run(
 
 def unpack(
     finished: Any,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+) -> MaterializedQuery:
     """Present an existing core materialization result, for either data
     source, with how its context was drawn."""
     gathered = results.expect(finished.result, results.Gathered)
@@ -537,7 +564,21 @@ def unpack(
         if gathered.context
         else ContextReport('unavailable')
     )
-    return payloads, gathered.query, retained, report
+    selected = None
+    if gathered.selected is not None:
+        from sdm_client._rust.predict import _table
+
+        selected = (
+            _table(finished.take(gathered.selected)).column(0).to_pylist()
+        )
+    return MaterializedQuery(
+        payloads,
+        gathered.query,
+        retained,
+        report,
+        gathered.prediction_windows,
+        selected,
+    )
 
 
 def unpack_state(

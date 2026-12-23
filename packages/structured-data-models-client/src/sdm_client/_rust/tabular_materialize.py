@@ -17,6 +17,7 @@ import pandas as pd
 
 from sdm_client._rust import NativeBoundaryError
 from sdm_client._rust.direct import _call
+from sdm_client._rust.direct_dtypes import check_integer_ids
 from sdm_client.core.warnings import SDMWarning, caller_stacklevel
 from sdm_client.errors import StructuredDataError
 from sdm_client.materializers.tabular import _asking, _is_whole, _rows
@@ -28,6 +29,8 @@ def _integer(value: int) -> dict[str, Any]:
 
 
 def _expand(source: pd.Series, indices: list[Any], entity: str) -> list[int]:
+    if pd.api.types.is_integer_dtype(source.dtype):
+        check_integer_ids(entity, indices)
     # Dictionary equality and hashing consume the actual native key owners.
     # Its integer group identities are observations, not sampled positions.
     groups: dict[Any, int] = {}

@@ -104,7 +104,7 @@ impl<'a> Routes<'a> {
     /// Asserts every source run sends, at every step, exactly the payload
     /// the served DuckDB run sends.
     fn sent_alike(&self) {
-        sent_alike(&self.sources, &self.asked.query);
+        sent_alike(&self.sources);
     }
 
     /// Asserts each served run sends, at every step, what frames send, as
@@ -121,9 +121,8 @@ impl<'a> Routes<'a> {
             assert_eq!(
                 differs(&alike(run), &frames, "steps"),
                 None,
-                "{} against frames: {}",
-                run.source,
-                self.asked.query
+                "{} against frames",
+                run.source
             );
         }
     }
@@ -140,13 +139,13 @@ impl<'a> Routes<'a> {
 
 /// Asserts each of `runs` sends, at every step, exactly the payload the
 /// first sends.
-fn sent_alike(runs: &[Run], query: &str) {
+fn sent_alike(runs: &[Run]) {
     let steps = |run: &Run| -> Value { run.payloads().into_iter().cloned().collect() };
     for run in &runs[1..] {
         assert_eq!(
             differs(&steps(run), &steps(&runs[0]), "steps"),
             None,
-            "{} against {}: {query}",
+            "{} against {}",
             run.source,
             runs[0].source
         );
@@ -249,13 +248,8 @@ fn two_parts_are_sent_alike_on_every_route() {
     for (asked, labels) in &shops {
         let routes = Routes::of(asked, A_MONTH_LATER);
 
-        assert_eq!(routes.taken(), served_routes(), "{}", asked.query);
-        assert_eq!(
-            routes.labels(),
-            std::slice::from_ref(labels),
-            "{}",
-            asked.query
-        );
+        assert_eq!(routes.taken(), served_routes());
+        assert_eq!(routes.labels(), std::slice::from_ref(labels));
         routes.sent_alike();
         routes.as_on_frames();
     }
@@ -719,13 +713,8 @@ fn more_queries_are_sent_alike_on_every_route() {
     for (asked, taken, labels) in &queries {
         let routes = Routes::of(asked, A_MONTH_LATER);
 
-        assert_eq!(&routes.taken(), taken, "{}", asked.query);
-        assert_eq!(
-            routes.labels(),
-            std::slice::from_ref(labels),
-            "{}",
-            asked.query
-        );
+        assert_eq!(&routes.taken(), taken);
+        assert_eq!(routes.labels(), std::slice::from_ref(labels));
         routes.sent_alike();
         routes.as_on_frames();
     }
@@ -746,7 +735,7 @@ fn a_day_sold_stored_as_text_is_sent_alike_on_every_source_route() {
 
     assert_eq!(routes, served_routes());
     assert_eq!(asked.read(&sources[0].payload).labels(), base_labels());
-    sent_alike(&sources, &asked.query);
+    sent_alike(&sources);
 }
 
 /// A negative neighbor bound, `num_neighbors=[-1]`, is refused alike on

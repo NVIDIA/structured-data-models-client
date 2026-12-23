@@ -608,21 +608,8 @@ fn asked_line(fetch: &Value) -> String {
     }
 }
 
-/// On a source that counts no rows with no date, the run asks what it
-/// asked before such rows were left out: no time column is added to any
-/// read, the report of a link's unlinked rows reading the link's columns
-/// alone.
-///
-/// Assumptions:
-/// - [`sold_with_an_unlinked_undated_sale`] on a source answering only
-///   previews and time bounds ([`previews_and_bounds`]), every other read
-///   the core's fallback's, of its scans.
-/// - The list is the one the run made before rows with no date were left
-///   out (commit e736885d5): the description's reads; the products' keys
-///   and the sales' keys counted, and the products' unique codes; the
-///   sales' dates bounded; the products drawn; the sales read for the
-///   labels and for the model input with their dates, as each window
-///   reads them; and last the report of the link, its two columns whole.
+/// With no missing dates the fallback needs no extra reads for the
+/// diagnostic. It checks the link using only the two link columns.
 #[test]
 fn a_source_counting_no_rows_with_no_date_is_asked_what_it_was_asked_before() {
     let observed = host::run_declaring(
@@ -651,7 +638,6 @@ fn a_source_counting_no_rows_with_no_date_is_asked_what_it_was_asked_before() {
             "describe",
             "scan products product_code",
             "time_bounds sold_at",
-            "scan products product_key not_null",
             "scan products product_key not_null",
             "scan products product_key not_null",
             "scan products product_key,product_code",

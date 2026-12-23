@@ -357,6 +357,14 @@ impl Snapshot {
             .clone())
     }
 
+    /// Row indices that survive key and time checks, in input order.
+    pub fn admitted_indices(&self, table: &str) -> Result<&[usize], CoreError> {
+        self.tables
+            .get(table)
+            .map(|t| t.valid.as_slice())
+            .ok_or_else(|| invalid("unknown table"))
+    }
+
     /// Shared column storage before invalid rows are removed from sampling.
     pub fn column(&self, table: &str, column: &str) -> Result<ArrayRef, CoreError> {
         let rows = &self

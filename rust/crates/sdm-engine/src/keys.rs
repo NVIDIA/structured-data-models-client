@@ -348,9 +348,8 @@ enum Entity<'a> {
     /// A time, as its nanoseconds since the epoch, its zone aside.
     Time(i128),
     Int(i128),
-    /// A float, with its text as the reference writes it ([`float_text`]):
-    /// `1e16` is `1e+16`.
-    Float(f64, String),
+    /// Value and original width. Format only when casting to text or decimal.
+    Float(f64, bool),
     Bool(bool),
     Text(&'a str),
     /// Its unscaled `digits` (signed) ten-to-the-`scale`ths, of any width
@@ -385,11 +384,11 @@ fn entity(entities: &ArrayRef, row: usize) -> Entity<'_> {
         DataType::UInt64 => int!(UInt64Type),
         DataType::Float32 => {
             let value = f64::from(entities.as_primitive::<Float32Type>().value(row));
-            Entity::Float(value, float_text(value, true))
+            Entity::Float(value, true)
         }
         DataType::Float64 => {
             let value = entities.as_primitive::<Float64Type>().value(row);
-            Entity::Float(value, float_text(value, false))
+            Entity::Float(value, false)
         }
         DataType::Boolean => Entity::Bool(entities.as_boolean().value(row)),
         DataType::Timestamp(unit, _) => {
@@ -507,7 +506,7 @@ enum Cast {
 /// |---|---|---|---|
 /// | null | null | null | null |
 /// | integer | itself, in the key's range | its digits | exact at scale s, in p digits |
-/// | float | finite and whole, in range | its text as the reference writes it ([`float_text`]), an infinity `inf` or `-inf` | finite: that text, read as a decimal |
+/// | float | unambiguous whole number, in range | its text as the reference writes it ([`float_text`]), an infinity `inf` or `-inf` | finite: that text, read as a decimal |
 /// | boolean | 1 or 0 | `true` or `false` | 1 or 0 |
 /// | text | `-?[0-9]+`, in range | itself | `[+-]?` digits, `.`, digits, exponent, exact at scale s, in p digits |
 /// | decimal | whole, in range | its digits at its own scale | exact at scale s, in p digits |
@@ -548,20 +547,20 @@ fn cast_one(entity: Entity<'_>, target: Target) -> Result<Cast, Uncast> {
             Err(Uncast::Type)
         }
         // An infinity is text (`inf`, `-inf`), as the reference casts it.
-        (Entity::Float(_, text), Target::Text) => Ok(Cast::Text(text)),
+        (Entity::Float(value, single), Target::Text) => Ok(Cast::Text(float_text(value, single))),
         (Entity::Float(value, _), _) if !value.is_finite() => Err(Uncast::NotFinite),
 
         (Entity::Int(value), Target::Int { min, max }) => in_range(value, min, max),
-        (Entity::Float(value, _), Target::Int { min, max }) => {
-            if value.fract() != 0.0 {
-                return Err(Uncast::Inexact);
-            }
-            // A whole double past 2**127 is past every integer key too.
-            if value.abs() >= 2f64.powi(127) {
-                return Err(Uncast::OutOfRange);
-            }
-            in_range(value as i128, min, max)
+        (Entity::Float(value, single), Target::Int { min, max }) => {
+            in_range(integer_id(value, single)?, min, max)
         }
+        (
+            Entity::Float(value, single),
+            Target::Decimal {
+                precision,
+                scale: 0,
+            },
+        ) => within(integer_id(value, single)?, precision),
         (Entity::Bool(value), Target::Int { .. }) => Ok(Cast::Int(i128::from(value))),
         (Entity::Text(text), Target::Int { min, max }) => in_range(read_integer(text)?, min, max),
         // A decimal of any width (a decimal256's past 128 bits among them)
@@ -580,8 +579,8 @@ fn cast_one(entity: Entity<'_>, target: Target) -> Result<Cast, Uncast> {
         (Entity::Int(value), Target::Decimal { precision, scale }) => {
             within(rescale(value, 0, i64::from(scale))?, precision)
         }
-        (Entity::Float(_, text), Target::Decimal { precision, scale }) => {
-            within(read_decimal(&text, scale)?, precision)
+        (Entity::Float(value, single), Target::Decimal { precision, scale }) => {
+            within(read_decimal(&float_text(value, single), scale)?, precision)
         }
         (Entity::Bool(value), Target::Decimal { precision, scale }) => {
             within(rescale(i128::from(value), 0, i64::from(scale))?, precision)
@@ -811,21 +810,75 @@ pub fn missing(entities: &ArrayRef) -> bool {
 }
 
 /// The refusal of the entity at `position`, which does not cast to `key`.
-fn uncast(position: usize, key: &DataType, why: Uncast) -> CoreError {
+fn uncast(
+    position: usize,
+    key: &DataType,
+    why: Uncast,
+    field: &str,
+    source: &DataType,
+) -> CoreError {
     let key_type = ColumnType::from_arrow("key", key)
         .map(|t| t.cell_type())
         .unwrap_or("unknown");
+    let hint = if source.is_floating()
+        && (key.is_integer()
+            || matches!(key, DataType::Decimal128(_, 0) | DataType::Decimal256(_, 0)))
+    {
+        let arriving = if *source == DataType::Float32 {
+            "float32"
+        } else {
+            "float64"
+        };
+        format!(
+            "Expected an integer ID at position {position} but received an unsafe {arriving}. Supply the original integer."
+        )
+    } else {
+        format!("Supply a value at position {position} that can be represented as {key_type}.")
+    };
     CoreError::new(
         Sentence::EntityUncast,
-        "an entity to predict for does not cast to the type of the entity table's key",
+        "an entity does not cast to the type of the entity table's key",
     )
-    .with_field("field", Detail::text("indices"))
+    .with_field("field", Detail::text(field))
     .with_field(
         "position",
         Detail::Scalar(Scalar::UInt64(u64::try_from(position).unwrap_or(u64::MAX))),
     )
     .with_field("reason", Detail::text(why.name()))
     .with_field("key_type", Detail::text(key_type))
+    .with_field("hint", Detail::text(hint))
+}
+
+/// At 2^p the next integer can round to this very value.
+fn integer_id(value: f64, single: bool) -> Result<i128, Uncast> {
+    let digits = if single {
+        f32::MANTISSA_DIGITS
+    } else {
+        f64::MANTISSA_DIGITS
+    };
+    if !value.is_finite() {
+        return Err(Uncast::NotFinite);
+    }
+    if value.abs() >= (1_u64 << digits) as f64 || value.fract() != 0. {
+        return Err(Uncast::Inexact);
+    }
+    Ok(value as i128)
+}
+
+/// Validate without allocating a cast column for a direct or composite key.
+pub fn check_integer_ids(values: &ArrayRef, key: &DataType, field: &str) -> Result<(), CoreError> {
+    if values.data_type().is_floating()
+        && (key.is_integer()
+            || matches!(key, DataType::Decimal128(_, 0) | DataType::Decimal256(_, 0)))
+    {
+        for row in 0..values.len() {
+            if let Entity::Float(v, single) = entity(values, row) {
+                integer_id(v, single)
+                    .map_err(|why| uncast(row, key, why, field, values.data_type()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The entities to predict for, `entities`, cast to the key's type `key`
@@ -836,10 +889,17 @@ fn uncast(position: usize, key: &DataType, why: Uncast) -> CoreError {
 ///. A key of a type no rule casts to is not sampled
 /// (`key_type`).
 pub fn cast(entities: &ArrayRef, key: &DataType) -> Result<ArrayRef, CoreError> {
+    cast_named(entities, key, "indices")
+}
+
+pub fn cast_named(entities: &ArrayRef, key: &DataType, field: &str) -> Result<ArrayRef, CoreError> {
     let target = Target::of(key).ok_or_else(|| not_yet("key_type"))?;
     let mut cast = Vec::with_capacity(entities.len());
     for row in 0..entities.len() {
-        cast.push(cast_one(entity(entities, row), target).map_err(|why| uncast(row, key, why))?);
+        cast.push(
+            cast_one(entity(entities, row), target)
+                .map_err(|why| uncast(row, key, why, field, entities.data_type()))?,
+        );
     }
     macro_rules! ints {
         ($builder:ty, $t:ty) => {{
@@ -1119,6 +1179,27 @@ mod tests {
             cast_to(big, &DataType::Int64).unwrap_err().0,
             "out_of_range"
         );
+    }
+
+    #[test]
+    fn rounded_neighbors_cannot_name_an_integer_key() {
+        for sign in [-1., 1.] {
+            let single = sign * 16_777_216.;
+            let double = sign * 9_007_199_254_740_992.;
+            let singles: ArrayRef = Arc::new(Float32Array::from(vec![
+                single as f32 - sign as f32,
+                single as f32,
+            ]));
+            let doubles: ArrayRef = Arc::new(Float64Array::from(vec![double - sign, double]));
+            for key in [DataType::Int64, DataType::Decimal128(20, 0)] {
+                for ids in [&singles, &doubles] {
+                    assert_eq!(
+                        cast_to(Arc::clone(ids), &key).unwrap_err(),
+                        ("inexact".into(), 1)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

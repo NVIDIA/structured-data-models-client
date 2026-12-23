@@ -62,6 +62,7 @@ class KitRun(p.Source):
                 'grouped_parts',
                 'derived_times',
                 'join_paths',
+                'stable_inference',
             )
             if declared.get(name) is True
         }

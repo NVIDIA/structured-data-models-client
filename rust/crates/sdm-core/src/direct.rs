@@ -241,6 +241,7 @@ pub(crate) fn prepare(
         table,
         &input.flags,
         &arriving,
+        &scoring.batches,
         crate::edit::supports,
     )?;
     let task = input
@@ -309,6 +310,39 @@ pub(crate) fn check_preparation(
 ) -> Result<OperationResult, CoreError> {
     use sdm_contract::direct::schema::PreparationObservation as P;
     match input {
+        P::InputColumns { tables, policy } => {
+            sdm_schema::inputs::check_tables(&policy, tables.keys().map(String::as_str))?;
+            let mut roles = sdm_schema::inputs::roles(&policy);
+            let mut excluded = BTreeMap::new();
+            for (name, columns) in &tables {
+                let removed = sdm_schema::inputs::exclusions(
+                    &policy,
+                    name,
+                    name,
+                    columns.iter().map(String::as_str),
+                    |w| asker.warn(w),
+                )?;
+                if let Some(blocked) = &removed {
+                    sdm_schema::inputs::record_exclusions(&mut roles, name, blocked);
+                } else {
+                    roles.remove(name);
+                }
+                if removed.as_ref().is_none_or(|values| !values.is_empty()) {
+                    excluded.insert(name, removed);
+                }
+            }
+            if !tables.is_empty()
+                && excluded.values().filter(|v| v.is_none()).count() == tables.len()
+            {
+                return Err(crate::describe::all_excluded(tables.keys()));
+            }
+            #[derive(serde::Serialize)]
+            struct Projection<'a> {
+                excluded: BTreeMap<&'a String, Option<std::collections::BTreeSet<String>>>,
+                roles: sdm_contract::ops::InputRoles,
+            }
+            return value(asker, &Projection { excluded, roles });
+        }
         P::TabularMeaning {
             inferred,
             different,

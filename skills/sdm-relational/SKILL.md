@@ -186,6 +186,19 @@ first says when a row is known, and a window then names its date with `ON`
 ([`pql.md`](pql.md)). `schema.print_metadata()` says which types and keys were
 inferred and which you declared.
 
+Keep current totals, scores and mutable status off static entity rows. Prepare
+dated values outside PQL for every training and scoring date. Use only records
+available by that date. Count a sale once even if a report repeats it. Leave
+missing history unknown. Include a prior score only when requested and its
+model, training cutoff, inputs, publication date and independence from the
+answer are verified.
+
+Before calling `schema.materialize_examples`, hold out every entity and date
+pair being scored across all batches. Group predictions by date. For each
+date, use only training answers whose outcome window had closed and whose
+final value was already available. Keep answers and split flags off linked
+feature tables too.
+
 For tables that stay in a warehouse, `Schema.from_source` describes them in
 place and `materialize()` samples them with SQL, so what leaves is bounded
 rather than the table: up to a thousand rows of each for reading its columns --

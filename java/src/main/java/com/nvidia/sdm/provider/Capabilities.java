@@ -578,8 +578,8 @@ public final class Capabilities {
     }
 
     /**
-     * Whether neighbor reads by a foreign key over a table with a time column look back from each
-     * seed only as far as the table's rate of rows says, as warehouse samplers do.
+     * Whether to limit neighbor history using the table's average event rate. Leave this disabled
+     * to keep older eligible rows for infrequent keys.
      */
     public Builder neighborLookback(boolean value) {
       neighborLookback = value;

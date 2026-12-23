@@ -280,9 +280,8 @@ class OptimizedSource(InMemorySource):
         else:
             return super().answer(request, expected)
         self.rows += table.num_rows
-        return table.take(list(reversed(range(table.num_rows)))).to_reader(
-            max_chunksize=3
-        )
+        indices = pa.array(range(table.num_rows - 1, -1, -1), type=pa.int64())
+        return table.take(indices).to_reader(max_chunksize=3)
 
 
 def fixture(joined=False, **capabilities):
@@ -441,6 +440,37 @@ def test_a_source_building_the_table_of_groups_counts_each_group_s_members(
         assert group.columns == columns
         assert [(s.columns, s.members) for s in group.sides] == [(side, True)]
         assert (group.cutoff, group.stored, relation.mask) == (None, None, None)
+
+
+def test_float_sum_checks_opposite_infinities_before_they_can_cancel():
+    events = pa.table(
+        {
+            'eid': [0, 1, 2, 3],
+            'uid': [0] * 4,
+            'day': [ANCHOR + pd.Timedelta(days=d) for d in (-1, 1, 2, 31)],
+            'amount': [0.0, float('inf'), float('-inf'), 0.0],
+        }
+    )
+    source = OptimizedSource(
+        {'users': pa.table({'uid': [0]}), 'events': events},
+        paths=True,
+        extra=True,
+    )
+    schema = Schema.from_source(
+        source,
+        primary_keys={'users': 'uid', 'events': 'eid'},
+        time_columns={'events': 'day', 'users': None},
+        relationships=[Relationship('events', 'uid', 'users', 'uid')],
+    )
+    source.requests.clear()
+    query = PredictiveQuery(
+        'PREDICT SUM(events.amount, 0, 30, days) FOR EACH users.uid', schema
+    )
+    with pytest.raises(StructuredDataError) as caught:
+        query.labels(1, anchor_time=ANCHOR)
+    assert caught.value.details['reason'] == 'not_finite'
+    assert caught.value.details['count'] == 2
+    assert not any(isinstance(r, p.PathTotals) for r in source.requests)
 
 
 def test_filtered_aggregate_does_not_use_path_totals_and_limits_still_apply():

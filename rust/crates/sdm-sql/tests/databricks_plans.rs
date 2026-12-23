@@ -75,6 +75,7 @@ fn sampling_oversamples_then_caps_the_percentage_and_preserves_seed() {
         (100, 10, "100.0", 2147483648),
     ] {
         let request = DataRequest::SampleEntities {
+            inference: false,
             rows: Some(rows),
             table: relation(&["main", "shop", "users"]),
             key: vec!["id".into()],

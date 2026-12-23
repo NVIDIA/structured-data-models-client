@@ -944,6 +944,121 @@ fn several_parts(parts: &str) -> (DataRequest, KeyData) {
 }
 
 #[test]
+fn single_temporal_keys_keep_their_type_and_fraction_on_warehouses() {
+    let date: ArrayRef = Arc::new(arrow_array::Date32Array::from(vec![1]));
+    let clock = TimestampNanosecondArray::from(vec![-1]);
+    let instant = clock.clone().with_timezone("America/New_York");
+    for (dialect, table) in [
+        ("databricks", DATABRICKS_USERS),
+        ("snowflake", r#""DB","SHOP","USERS""#),
+    ] {
+        let check = |kind: &str, keys: ArrayRef, value: &str, cast: &str| {
+            let (plan, bound) = bind_on(dialect, &lookup(kind, table), seeds(keys));
+            assert_eq!(texts(&bound), [format!(r#"["{value}"]"#)]);
+            let sql = &statements(&plan).last().unwrap().text;
+            assert!(sql.contains(cast), "{sql}");
+        };
+        check(r#"{"type":"date32"}"#, date.clone(), "1970-01-02", "DATE");
+        check(
+            r#"{"type":"timestamp","unit":"ns","zone":null}"#,
+            Arc::new(clock.clone()),
+            "1969-12-31 23:59:59.999999999",
+            "TIMESTAMP_NTZ",
+        );
+        if dialect == "databricks" {
+            check(
+                r#"{"type":"timestamp","unit":"ns","zone":"America/New_York"}"#,
+                Arc::new(instant.clone()),
+                "1969-12-31 23:59:59.999999999",
+                "CONCAT(col, 'Z')",
+            );
+        }
+    }
+}
+
+#[test]
+fn temporal_keys_past_the_nanosecond_range_are_written_exactly_on_warehouses() {
+    use arrow_array::{Date32Array, TimestampMicrosecondArray};
+    let cases: [(&str, ArrayRef, [&str; 2]); 2] = [
+        (
+            r#"{"type":"date32"}"#,
+            Arc::new(Date32Array::from(vec![2_932_896, -719_162])),
+            ["9999-12-31", "0001-01-01"],
+        ),
+        (
+            r#"{"type":"timestamp","unit":"us","zone":null}"#,
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                253_402_300_799_999_999,
+                -1,
+            ])),
+            ["9999-12-31 23:59:59.999999", "1969-12-31 23:59:59.999999"],
+        ),
+    ];
+    for (dialect, table) in [
+        ("databricks", DATABRICKS_USERS),
+        ("snowflake", r#""DB","SHOP","USERS""#),
+    ] {
+        for (kind, keys, expected) in &cases {
+            let (_, bound) = bind_on(dialect, &lookup(kind, table), seeds(Arc::clone(keys)));
+            let sent: Vec<String> = serde_json::from_str(&texts(&bound)[0]).unwrap();
+            assert_eq!(sent, expected, "{dialect}: {kind}");
+        }
+    }
+}
+
+#[test]
+fn databricks_reads_a_zoneless_timestamp_key_by_its_declared_type() {
+    let single = lookup(
+        r#"{"type":"timestamp","unit":"us","zone":null}"#,
+        DATABRICKS_USERS,
+    );
+    let (several, _) = several_parts(DATABRICKS_USERS);
+    for (request, at, value) in [(single, 0, "col"), (several, 3, "col.key_4")] {
+        for (declared, instant) in [
+            ("timestamp", true),
+            ("TIMESTAMP_LTZ", true),
+            ("timestamp_ntz", false),
+        ] {
+            let mut request = request.clone();
+            let DataRequest::Lookup { seeds, .. } = &mut request else {
+                unreachable!()
+            };
+            seeds.columns[at]
+                .metadata
+                .insert(sdm_contract::data::SEED_KEY_TYPE.into(), declared.into());
+            let plan = Sql::new().plan(&request, &choice("databricks")).unwrap();
+            let sql = &statements(&plan).last().unwrap().text;
+            let cast = if instant {
+                format!("CAST(CONCAT({value}, 'Z') AS TIMESTAMP) AS")
+            } else {
+                format!("CAST({value} AS TIMESTAMP_NTZ) AS")
+            };
+            assert!(sql.contains(&cast), "{declared}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn snowflake_reconstructs_utc_instants_after_the_driver_drops_the_zone() {
+    let mut request = lookup(
+        r#"{"type":"timestamp","unit":"us","zone":null}"#,
+        r#""DB","SHOP","USERS""#,
+    );
+    let DataRequest::Lookup { seeds: keys, .. } = &mut request else {
+        unreachable!()
+    };
+    keys.columns[0].metadata.insert(
+        sdm_contract::data::SEED_KEY_TYPE.into(),
+        "TIMESTAMP_LTZ(6)".into(),
+    );
+    let ids = arrow_array::TimestampMicrosecondArray::from(vec![1_730_613_600_123_456]);
+    let (plan, bound) = bind_on("snowflake", &request, seeds(Arc::new(ids)));
+    assert_eq!(texts(&bound), [r#"["2024-11-03 06:00:00.123456"]"#]);
+    let sql = &statements(&plan).last().unwrap().text;
+    assert!(sql.contains("' +00:00')::TIMESTAMP_TZ"), "{sql}");
+}
+
+#[test]
 fn each_part_of_a_key_of_several_columns_is_bound_exactly_on_databricks() {
     let (request, keys) = several_parts(DATABRICKS_USERS);
     let (_, bound) = bind_on("databricks", &request, keys);
