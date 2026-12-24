@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- A Snowflake `TIME` column is now read as ISO text (`HH:MM:SS`, with the
+  fraction of a second where there is one) instead of as a timestamp, which
+  dropped every value of the column (#88).
 - **Snowflake samples ignored `random_seed`.**
   The draw now orders by a hash of the key and the seed (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`) instead of `SAMPLE ROW`, which takes no seed, so the same seed gives the same rows on Snowflake as on the other sources, and the `SEED_IGNORED` warning is no longer raised for Snowflake sources.
   The not-null filters on the key/time column now apply before the draw, so a table with nulls in that column returns the requested number of rows instead of fewer.
