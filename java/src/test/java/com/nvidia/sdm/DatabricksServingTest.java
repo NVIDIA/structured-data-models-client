@@ -46,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.junit.jupiter.api.Test;
@@ -192,6 +194,29 @@ class DatabricksServingTest {
         assertTrue(agent.contains("databricks-sdk-java/"), agent);
       }
     }
+  }
+
+  @Test
+  void theUserAgentNamesTheSamePartnerProductAsThePythonClient() throws Exception {
+    String python = Files.readString(Path.of(
+        "../packages/structured-data-models-client/src/sdm_client/core/databricks_user_agent.py"));
+    String identifier = pythonConstant(python, "DATABRICKS_PARTNER") + "_"
+        + pythonConstant(python, "DATABRICKS_PRODUCT") + "/";
+    try (Workspace workspace = new Workspace(body -> Answer.of(200, "{}"))) {
+      DatabricksConfig config = new DatabricksConfig().setHost(workspace.host())
+          .setCredentialsProvider(CredentialsProvider.from("sdm-test", ignored -> () -> Map.of(
+              "Authorization", "Bearer sdk")));
+      DatabricksServing.of(new WorkspaceClient(config), ENDPOINT)
+          .timeout(Duration.ofSeconds(2)).post("{}".getBytes(StandardCharsets.UTF_8));
+      String agent = workspace.userAgents.get(0);
+      assertTrue(agent.startsWith(identifier), agent);
+    }
+  }
+
+  private static String pythonConstant(String source, String name) {
+    Matcher match = Pattern.compile("(?m)^" + name + " = '([^']+)'$").matcher(source);
+    assertTrue(match.find(), name);
+    return match.group(1);
   }
 
   @Test

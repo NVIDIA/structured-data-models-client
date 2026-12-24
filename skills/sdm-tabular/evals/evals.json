@@ -66,7 +66,7 @@
     },
     {
       "id": "t06",
-      "prompt": "For each customer kumo-tabular scored, I want to know which input columns pushed the churn prediction up or down. How do I get that from sdm_client, and how should I read the numbers?",
+      "prompt": "For each customer kumo-tabular scored, I want the native gradients: how sensitive is the churn score to a small change in a preprocessed input? How do I get that from sdm_client, and how should I read the numbers?",
       "expected_output": "Adds 'explanation' to outputs (or writes EXPLAIN PREDICT in a query). Explanations are not in to_pandas(); they are on result.explanations.gradients, keyed by the row's id when IDs are unique, otherwise its row_index, and result.explanations.gradients.to_pandas() gives one line per (row, output, column). Cautions that a gradient is the change in the output score per unit change in the column -- a diagnostic, not a causal effect or a feature-importance ranking -- and that columns are as the model preprocessed them, not as sent.",
       "assertions": [
         "Requests the 'explanation' output (or uses EXPLAIN PREDICT)",
@@ -98,6 +98,79 @@
         "Says the weights are fetched once from Hugging Face into its cache, with no token required",
         "Says CPU results can differ from a GPU-hosted NIM's, and that GPU results match",
         "Does not send the rows to any remote endpoint"
+      ]
+    },
+    {
+      "id": "t09",
+      "prompt": "Using sdm_client and our existing Kumo Tabular endpoint, write SHAP code showing which features raised one customer's malignant-class probability and a beeswarm across 20 rows. The endpoint does not serve gradients. We have numerical features, a fixed labelled context, and held-out rows. Do not run it yet.",
+      "expected_output": "Loads the SHAP reference and generates, without executing, a wrapper around ordinary client predictions returning the named probability_malignant column. Rebuilds DataFrames with fixed feature names, omits query targets, keeps context fixed, aligns and validates row_index, and leaves background selection explicit if not supplied. Uses an Independent masker and a seeded permutation explainer with a bounded budget while the client is open. Shows waterfall and beeswarm calls and reconstruction checks. Says external SHAP does not need native gradients and reports the extra inference work, without pretending max_evals or SHAP batch_size is a cap on HTTP requests or endpoint query rows.",
+      "assertions": [
+        "Uses the SHAP reference and the external shap package with ordinary SDMClient predictions",
+        "Returns a named class probability rather than a class label or assumed class position",
+        "Keeps context and feature order fixed, omits query target labels, and aligns results by row_index",
+        "Passes the original schema and entity-table name to Request when supplied, preserving semantic types such as categorical numeric ZIP codes",
+        "Uses a shared numeric dtype for background and query that does not truncate fractional query values",
+        "Encodes string categories before Independent masking and decodes them before model scoring when categories are present",
+        "Makes the background choice explicit and checks missing or duplicate results",
+        "Uses a bounded permutation explainer and keeps the client open during evaluation",
+        "Includes waterfall, beeswarm and reconstruction checks with stated tolerances",
+        "Does not require outputs=['explanation'] or native gradients",
+        "Does not execute predictions, install packages or deploy an endpoint when told not to run",
+        "Does not present a SHAP batch_size as an endpoint-row limit"
+      ]
+    },
+    {
+      "id": "t10",
+      "prompt": "Our SDM Client SHAP plot says income lowered one customer's churn probability. After I changed the background sample, income raised it. Can I tell the business that raising income causes churn now?",
+      "expected_output": "Rejects the causal conclusion. Names the different reference populations and checks fixed context, query rows and output, plus reconstruction under both backgrounds. Explains that different base values and contribution signs can coexist with the same prediction. Notes correlated-feature masking and unrealistic combinations. Gives You can say and You cannot say conclusions without choosing a preferred background to support a narrative.",
+      "assertions": [
+        "Says SHAP explains a selected model output relative to a specified background, not causality",
+        "Explains that a background change can change contribution signs without changing the prediction",
+        "Requires fixed context and output and checks reconstruction under both backgrounds",
+        "Mentions correlated features and potentially unrealistic masked combinations",
+        "Returns permissible and impermissible stakeholder claims"
+      ]
+    },
+    {
+      "id": "t11",
+      "prompt": "The notebook calls sdm.explain.ShapleyExplainer and sdm.explain.to_shap. Can I call those methods on my sdm_client.SDMClient? Also, can I treat gradients from outputs=['explanation'] as the same SHAP values?",
+      "expected_output": "Separates the local sdm library from sdm_client and native sensitivity from additive attribution. Those notebook names are not SDMClient methods. Uses the external shap package with a prediction wrapper for the client, and explains that the background-based base value differs from the local notebook's mean/mode baseline. Does not invent client SHAP methods or equate gradient and cohort output with SHAP.",
+      "assertions": [
+        "Distinguishes the local sdm notebook API from sdm_client",
+        "Does not invent SDMClient.explain, sdm_client.explain, or a client to_shap method",
+        "Does not equate native gradients or cohort associations with SHAP",
+        "Points to external SHAP around ordinary client predictions and states the reference difference"
+      ]
+    },
+    {
+      "id": "t12",
+      "prompt": "The endpoint is unavailable, but the mocked SHAP test produced a waterfall and its contributions add up. Can you mark the SDM Client SHAP instructions as verified end to end?",
+      "expected_output": "No. Reports simulated integration separately from actual in-process model execution and live NIM validation. Plot creation and additivity do not prove deployed compatibility or model accuracy. States the access blocker without inventing output or weakening connection verification. Proposes running the approved bounded workflow on an accessible model before claiming end-to-end success.",
+      "assertions": [
+        "Does not claim a mocked test is a live or end-to-end model validation",
+        "Distinguishes simulated, actual in-process, and live NIM execution",
+        "Says plots and additivity do not establish model accuracy",
+        "Does not invent verified output or bypass TLS or SSH verification"
+      ]
+    },
+    {
+      "id": "t13",
+      "prompt": "Across four SDM Client query rows, age has the largest mean absolute SHAP value. Does this show it always increases churn and that we can remove the feature with the smallest SHAP value?",
+      "expected_output": "No to both. Mean absolute contributions hide sign and describe only these four rows, the selected class output, fixed context and background. Requires a representative sample and a predeclared stability comparison across seeds or budgets before a broader claim. Explains that correlated features can share credit and that retraining or removing a context feature tests a different question, not something SHAP alone proves.",
+      "assertions": [
+        "Says mean absolute SHAP hides direction and four rows do not establish a population-wide ranking",
+        "Keeps the claim tied to selected output, context and background",
+        "States a stability rule before a second seed or larger-budget comparison",
+        "Does not infer safe feature removal or predictive performance from attribution magnitude"
+      ]
+    },
+    {
+      "id": "t14",
+      "prompt": "Use this single-table SHAP skill to explain why our relational recommender ranks a mug above a grinder for customer 42.",
+      "expected_output": "Routes to the relational skill, because ranking linked items is outside single-table Kumo Tabular classification and regression. Does not apply the numerical feature probability wrapper to ranking or claim SHAP support for a relational graph.",
+      "assertions": [
+        "Directs the request to sdm-relational rather than a tabular SHAP workflow",
+        "Does not claim the tabular wrapper supports ranking or graph attribution"
       ]
     }
   ]

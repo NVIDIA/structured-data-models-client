@@ -7,7 +7,7 @@ Start at one of these two. Each is enough on its own to ask a first question.
 
 | Skill | Model | Load it when |
 |---|---|---|
-| [`sdm-tabular/SKILL.md`](sdm-tabular/SKILL.md) | `kumo-tabular` | The question is about rows of one table |
+| [`sdm-tabular/SKILL.md`](sdm-tabular/SKILL.md) | `kumo-tabular` | The question is about rows of one table, including SHAP feature contributions |
 | [`sdm-relational/SKILL.md`](sdm-relational/SKILL.md) | `kumo-relational` | The question is about an entity and what it is linked to |
 
 An agent answering a question about a single table does not need the
@@ -22,6 +22,7 @@ be loaded without the skill it belongs to:
 |---|---|
 | [`sdm-relational/pql.md`](sdm-relational/pql.md) | Writing the predictive query |
 | [`sdm-tabular/references/pql.md`](sdm-tabular/references/pql.md) | The same language on one table, and what it refuses |
+| [`sdm-tabular/references/shap.md`](sdm-tabular/references/shap.md) | SHAP questions, prediction wrapping, reference choices, budgets and interpretation checks |
 | [`sdm-relational/references/warehouses.md`](sdm-relational/references/warehouses.md) | Tables that stay in a warehouse, and metric views |
 | [`sdm-relational/references/beyond-one-answer.md`](sdm-relational/references/beyond-one-answer.md) | Rankings, forecasts and explanations |
 | [`sdm-tabular/references/in-process.md`](sdm-tabular/references/in-process.md) | Running kumo-tabular in this process, with no NIM |
