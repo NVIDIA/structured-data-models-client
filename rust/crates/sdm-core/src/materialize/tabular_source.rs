@@ -839,7 +839,10 @@ async fn gather(
             };
             return Ok(TabularSourceRows::Repeated { positions });
         }
-        let found = crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?;
+        let found = match looked.rows.num_rows() {
+            0 => Vec::new(),
+            _ => crate::subgraph::key_values(&table, &key, named(&looked.rows, &key)?)?,
+        };
         let known = labels(named(&looked.rows, &target)?);
         let mut seen = BTreeSet::new();
         for (row, found) in found.into_iter().enumerate() {

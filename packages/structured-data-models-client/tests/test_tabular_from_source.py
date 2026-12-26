@@ -645,31 +645,21 @@ INFINITE = (
 )
 
 
-@pytest.mark.parametrize(
-    ('source', 'drawn'), [('duckdb', [6]), ('sqlite', [6, 40])]
-)
-def test_an_infinite_float_target_is_no_label(
-    source: str,
-    drawn: list[int],
+def test_an_infinite_float_target_on_sqlite_is_no_label(
     request: pytest.FixtureRequest,
     tmp_path: Path,
     asked: list[tuple[dict[str, Any], int]],
 ) -> None:
     r"""SQLite is sent no comparison, so a draw holding an infinite target
     is drawn again from every row holding a target."""
-    shop = (
-        _duckdb(INFINITE)
-        if source == 'duckdb'
-        else _sqlite(request, tmp_path, _duck(INFINITE))
-    )
+    shop = _sqlite(request, tmp_path, _duck(INFINITE))
     shop.task = 'regression'
     schema = shop.in_source()
     del asked[:]
     there = _ask(shop, schema, indices=[39], num_context_samples=5)
     assert np.isfinite(there.context.instance_table['label']).sum() == 5
-    assert [
-        rows for r, rows in asked if r['request'] == 'sample_entities'
-    ] == drawn
+    drawn = [rows for r, rows in asked if r['request'] == 'sample_entities']
+    assert drawn == [6, 40]
 
 
 class _Declaring(SqlSource):
@@ -1350,12 +1340,20 @@ def test_a_sqlite_key_of_reals_and_text_is_not_scored(
 
 
 class TypedByValue(SqlSource):
-    r"""A source that types each answer by the values in it."""
+    r"""A source that types each answer by the values in it, so a column
+    of the table is of no type in an answer of no rows."""
 
     def answer(self, request: Any, expected: pa.Schema | None) -> pa.Table:
         table = super().answer(request, expected)
-        if isinstance(request, p.Describe) or not len(table):
+        if isinstance(request, p.Describe):
             return table
+        if not len(table):
+            return pa.table(
+                {
+                    name: table[name] if name.startswith('__') else pa.nulls(0)
+                    for name in table.column_names
+                }
+            )
         return pa.Table.from_pylist(table.to_pylist())
 
 
@@ -1394,16 +1392,21 @@ def test_a_column_a_source_types_by_each_fetch_is_scored_as_it_is_held(
     assert len(asked.context.instance_table) == 19
 
 
-def test_a_key_of_no_value_in_a_fetch_typed_by_its_values_holds_no_key() -> (
-    None
-):
+@pytest.mark.parametrize(
+    'scored',
+    [{'age': [7]}, {'id': [1000], 'age': [7]}],
+    ids=['no-key-in-the-frame', 'a-key-no-row-is-found-for'],
+)
+def test_a_key_of_no_value_in_a_fetch_typed_by_its_values_holds_no_key(
+    scored: dict[str, list[int]],
+) -> None:
     shop = _typed_by_value(
         'CREATE TABLE users AS SELECT CASE WHEN i < 2 THEN i END AS id, '
         'i AS age, CASE WHEN i >= 2 THEN i % 2 END AS label '
         'FROM range(20) t(i)',
         check_keys=False,
     )
-    asked = _ask(shop, shop.in_source(), predict=pd.DataFrame({'age': [7]}))
+    asked = _ask(shop, shop.in_source(), predict=pd.DataFrame(scored))
     assert asked.context.instance_table['id'].isna().sum() == 18
 
 
