@@ -502,3 +502,76 @@ copy the later list metadata onto the earlier order row.
 The example assumes the saved list and its positions
 describe a fixed snapshot. Changing lists need their own item identities and
 recorded availability history.
+
+## Decide whether to keep a lookup
+
+To predict sales by category, keep the path from Sales through Products
+to Categories. A separate Brands table may repeat the code and name on
+Products. Even then, removing that link can change which neighbors the model
+sees. Keep all tables by default.
+
+The [lookup example](../../examples/local/prepared_lookups.py) checks one
+fixed snapshot. Supply the complete keys and relationships, and list every
+table the task requires. This example compares a candidate with the original
+graph. Only propose an omission after confirming what the lookup means.
+
+```python
+import pandas as pd
+from examples.local.prepared_lookups import LookupSelection
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+choice = LookupSelection(
+    tables,
+    primary_keys={'Sales': 'ID', 'Products': 'ID', 'Categories': 'ID', 'Brands': 'Code'},
+    relationships=[
+        Relationship('Sales', 'ProductID', 'Products', 'ID'),
+        Relationship('Products', 'CategoryID', 'Categories', 'ID'),
+        Relationship('Products', 'BrandCode', 'Brands', 'Code'),
+    ],
+    required=['Sales', 'Products', 'Categories'],
+    omit={'Brands': ('BrandName', 'Name')},
+)
+print(choice.omitted)
+schema = Schema.from_data(choice.tables, **choice.graph, time_columns={'Sales': 'Sold'})
+choice.apply_categories(schema)
+```
+
+The helper checks links and columns first. It compares each distinct
+`Products.BrandCode` and `Products.BrandName` pair with `Brands.Code` and
+`Brands.Name`. Two products can share a brand. Two names for the same code,
+a duplicate lookup key, a missing value or an unmatched code stop preparation.
+Use aligned integer or text types. Keep codes such as `01` as text.
+
+Only a static, single-link lookup with just a code and a name can be
+omitted here. Keep extra fields such as region, shared relationships and
+time-dependent mappings for separate review. Reuse the selection for the
+same data and task. For large remote tables, compare projected pairs at the
+source and check for duplicate lookup keys before deduplicating anything.
+
+```python
+query = PredictiveQuery(
+    'PREDICT SUM(Sales.Amount, 0, 1, days) FOR EACH Categories.ID', schema
+)
+request = query.materialize(
+    indices=[2, 1], anchor_time=pd.Timestamp('2024-03-01'),
+    context_anchor_time=pd.Timestamp('2024-02-29'), num_context_samples=2,
+    num_neighbors=[12, 12], random_seed=42,
+    data_coverage={'Sales': [['2024-02-27', '2024-03-03']]},
+)
+choice.check_request(request)
+```
+
+For date-only sales, $20 and $30 of shoes give category 1 a $50 label.
+A $10 bag gives category 2 a $10 label. The scoring order stays 2 then 1.
+Both the brand code and name remain categorical features.
+
+The check inspects every materialized batch. If the deployment specifies
+a table limit, pass it as `max_tables`. The check counts declared related
+tables, including generated ones, and counts the instance table when it
+is an entity. This can overestimate the number reachable at the endpoint.
+Exceeding the limit stops the check without dropping tables.
+
+Repeat with `omit={}` on the same historical cutoffs. Match the scoring
+IDs, labels, sampling settings and model. Compare predictions with held-out
+sales for each group. Equal labels alone cannot establish equal accuracy.
+Keep the original graph if the change hurts a group that matters.
