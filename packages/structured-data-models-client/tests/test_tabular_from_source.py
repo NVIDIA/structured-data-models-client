@@ -1012,6 +1012,18 @@ def test_the_context_is_in_the_order_of_its_keys_values(key: str) -> None:
     assert keys == sorted(keys)
 
 
+def test_the_sample_is_seeded_within_what_the_source_takes() -> None:
+    shop = _own(_duck(USERS), optional=_ANSWERED)
+    source = shop.source
+    source._declared = dataclasses.replace(source._declared, max_seed=10)
+    _ask(shop, shop.in_source(), indices=[1], num_context_samples=5)
+    assert [
+        request.seed.value
+        for request in source.asked
+        if isinstance(request, p.SampleEntities)
+    ] == [10]
+
+
 class _Turned(SqlSource):
     r"""A source that hands a sample over in the reverse of its order
     when ``turned``."""

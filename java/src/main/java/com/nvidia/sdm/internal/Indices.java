@@ -23,9 +23,9 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * among them a {@code double} where a double holds each of them exactly, text {@code utf8},
  * booleans {@code bool}, decimals a {@code decimal128} as wide as the widest needs, nulls alone
  * the null type; values of more than one kind, a whole number a double rounds beside a {@code
- * Double}, or a whole number past 64 bits, each as its text ({@link #text}), a null null. The core
- * casts the column to the key's type by its own rule table and refuses an entity that does not
- * cast; this decides nothing of it. Not part of the API.
+ * Double}, or a whole number past 64 bits, each as its text ({@link #text}); a null or a float
+ * NaN null. The core casts the column to the key's type by its own rule table and refuses an
+ * entity that does not cast; this decides nothing of it. Not part of the API.
  */
 public final class Indices {
   private Indices() {}
@@ -35,12 +35,19 @@ public final class Indices {
     ArrowType type = type(values);
     List<Object> written = new ArrayList<>();
     for (Object value : values) {
-      written.add(value == null ? null : cell(value, type));
+      written.add(missing(value) ? null : cell(value, type));
     }
     Field field = ArrowColumns.field("indices", type, null);
     Schema schema = new Schema(List.of(field));
     VectorSchemaRoot batch = ArrowColumns.batch(schema, List.of(written), allocator);
     return ArrowData.reader(schema, List.of(batch), allocator);
+  }
+
+  /** Whether a value names no entity: a null or a float NaN, as the Python host reads one. */
+  private static boolean missing(Object value) {
+    return value == null
+        || value instanceof Double real && real.isNaN()
+        || value instanceof Float single && single.isNaN();
   }
 
   private static boolean whole(Object value) {

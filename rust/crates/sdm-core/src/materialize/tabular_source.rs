@@ -557,8 +557,10 @@ fn attached(asker: &Asker, batch: RecordBatch) -> Result<AttachmentId, CoreError
 }
 
 /// `n` rows of `table` meeting `filters`, by the seeded draw, each column
-/// in the type it was described in. A provider sizing its sample by the
-/// `known` row count is asked again while the draw comes back short.
+/// in the type it was described in. The seed is the default one, or the
+/// largest the provider takes where that is smaller. A provider sizing its
+/// sample by the `known` row count is asked again while the draw comes
+/// back short.
 async fn draw(
     asker: &Asker,
     table: &Table,
@@ -568,7 +570,9 @@ async fn draw(
     n: u64,
     known: u64,
 ) -> Result<RecordBatch, CoreError> {
-    let mut rows = asker.capabilities()?.sample_rows.then_some(known.max(1));
+    let capabilities = asker.capabilities()?;
+    let seed = Seed::from(DEFAULT_SEED.min(u128::from(capabilities.max_seed)));
+    let mut rows = capabilities.sample_rows.then_some(known.max(1));
     let mut redraws = 0;
     let drawn = loop {
         let answer = one_batch(
@@ -578,7 +582,7 @@ async fn draw(
                     table: table.source.clone(),
                     key: vec![key.to_owned()],
                     n,
-                    seed: seed_scalar(&Seed::from(DEFAULT_SEED))?,
+                    seed: seed_scalar(&seed)?,
                     columns: columns.to_vec(),
                     filters: filters.to_vec(),
                     key_dtype: asker

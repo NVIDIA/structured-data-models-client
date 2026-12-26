@@ -744,6 +744,28 @@ class TabularSourceTest {
     }
   }
 
+  /** A NaN is a missing index beside text too, where its text would name the row keyed nan. */
+  @Test
+  void aNanIndexBesideTextNamesNoRow() throws Exception {
+    try (Connection connection = users("duckdb")) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE OR REPLACE TABLE users AS SELECT * REPLACE (CASE WHEN user_id = 3 THEN 'nan'"
+                + " ELSE CAST(user_id AS VARCHAR) END AS user_id) FROM users");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      for (Object nan : List.<Object>of(Float.NaN, Double.NaN)) {
+        StructuredDataException refused =
+            assertThrows(
+                StructuredDataException.class,
+                () ->
+                    PredictiveQuery.parse(QUERY)
+                        .materialize(source, tabular().indices(nan, "1").build()));
+        assertEquals("requested entity keys are not present", refused.getMessage());
+      }
+    }
+  }
+
   @Test
   void theRequestSaysTheTimeColumnsItsSchemaDoes() throws Exception {
     try (Connection connection = users("duckdb")) {

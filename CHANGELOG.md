@@ -37,7 +37,11 @@ these packages. The three Python distributions share one version.
   The Java client now names itself `nvidia_structured-data-models-client/<version>` in the User-Agent, as the Python client does, so Databricks attributes its requests to the same partner product.
 - **Java rounded a whole number index past 2^53 that was named beside a `Double`.**
   `indices(9007199254740993L, 1.0)` asked for both as doubles, so the row scored was the one whose key is `9007199254740992`.
-  Such indices are now sent as their text, as the Python client sends them, so each names its own row.
+  Such indices are now sent as their text, as the Python client sends them, so each names its own row of an integer key.
+  A `Double` of `1e10` or more beside such a whole number is written with an exponent and is refused for an integer key, as in Python.
+- **Java read a NaN index named beside text as the text `nan`.**
+  `indices(Double.NaN, "a")` scored the row whose key is the text `nan`.
+  A NaN index is now a missing one beside any other value, as in Python.
 - **A frame of rows to score raised a bare error over a key backed by Arrow.**
   `materialize(predict=<frame>)` over rows in memory raised `OverflowError` or a pyarrow error when the key column was backed by Arrow, as text is by default on pandas 3, and an id was an integer past int64 or another value pyarrow cannot compare with the key.
   Ids are now compared with such a key as Python values, as they are for a key that is not backed by Arrow, so an id equal to no key matches no row.
