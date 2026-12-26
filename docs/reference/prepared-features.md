@@ -101,3 +101,121 @@ data versions. Keep the audit and original reports outside the model schema.
 Save the snapshot IDs with the data. Rebuild when the inputs, cutoff set or
 score policy change. At warehouse scale, compute running totals and backward
 time joins in the source and expose the saved tables with `Schema.from_source`.
+
+## Choose tables for customer spending
+
+Start with the catalog, including disconnected tables. For an existing schema,
+`schema.metadata_report()` and `schema.link_report()` show columns, keys and
+links without reading rows. Building a new schema can itself read data.
+Use [cached statistics and a shared read budget](prepared-event-history.md#check-coverage-before-counting-a-day-of-sales)
+for any previews. A sample can disprove a link but cannot establish uniqueness
+or prove two tables are copies.
+
+Here is a review of an existing `catalog` schema after checking the definitions
+and lineage with its owner. Supply the reasons for this particular snapshot.
+A new table requires review even when it has no links.
+
+```python
+keep = {
+    'Customers': 'Who to score, including customers without profiles',
+    'Orders': 'Purchases linked by buyer give the amounts and dates',
+    'Profiles': 'Tier history, owner confirmed AccountRef means Customers.ID',
+}
+skip = {
+    'ImportLog': 'Job IDs and run status only matter for pipeline tasks',
+    'TempOrders': 'Staging copy verified against the order records',
+    'Inventory': 'No verified path from SKU to these orders',
+    'CustomerVectors': 'Embedding export with unverified inputs and model support',
+}
+
+print(catalog.link_report().to_text())
+for table in catalog.metadata_report().tables:
+    print(table.to_text())
+    if table.name in keep:
+        print('Use', keep[table.name])
+    elif table.name in skip:
+        print('Skip', skip[table.name])
+    else:
+        raise ValueError(f'Review {table.name} with the data owner.')
+```
+
+[Compare staged orders](prepared-event-history.md#choose-one-copy-of-each-event)
+before leaving them out. Ask about order lines that could link inventory.
+For a vector export, check its origin, the availability of original records,
+their dates and whether the model accepts those inputs.
+
+If the meaning of a key is unclear, ask before joining. If a source is
+filtered, verify its scope. Fetch only the required IDs, columns and changes
+for the requested customers up to the last cutoff. Include the state in
+effect before the first cutoff. Use source constraints or exact key checks
+for that selection. Keep the review with the snapshot and revisit it when
+the question, source or filters change.
+
+### Keep one tier per prediction date
+
+A customer changed from Bronze to Gold on March 1. A direct link to all
+profile changes can show both tiers in March. Reducing the neighbor count
+to one would also remove eligible orders. Instead, give each customer and
+cutoff its own `ExampleID` and attach the tier to that example.
+
+| Prediction date | Change known March 1 | Change known March 3 |
+| --- | --- | --- |
+| February 29 | Bronze | Bronze |
+| March 1 | Gold | Bronze |
+| March 3 | Gold | Gold |
+
+Use a complete change log where each new tier replaces the previous one.
+The latest `ValidFrom` wins among changes already effective and known.
+For corrections to that date, the latest `KnownAt` wins. Exact copies count
+once. Conflicts at the same two instants stop preparation. A missing profile,
+a cleared tier or a known expiry leaves the tier missing. Supply both
+`ValidTo` and `ValidToKnownAt` for an expiry. Use one consistent ID type.
+
+Here `cutoffs` contains `ExampleID`, `EntityId`, `AsOf` and confirmed
+`Complete` flags. Use the [same cutoff for each order](prepared-event-history.md#keep-corrections-out-of-earlier-examples).
+Keep the customer mapping and raw change log outside the prediction schema.
+Linking back through a shared customer can expose other examples.
+
+```python
+import pandas as pd
+from examples.local.prepared_event_sources import events_by_cutoff
+from examples.local.prepared_features import profiles_by_cutoff
+from sdm_client import RelationalTask, Relationship, Schema
+
+examples = profiles_by_cutoff(
+    cutoffs, profiles.rename(columns={'AccountRef': 'EntityId'}),
+    customer_ids=pd.Index(customers.ID),
+)
+history = events_by_cutoff(
+    {'Orders': orders.rename(columns={'Buyer': 'EntityId'})}, cutoffs,
+    key=['OrderID'], customer='EntityId', date='Sold',
+    known_at='Published', amount='Amount',
+)
+schema = Schema.from_data(
+    {'Examples': examples,
+     'Orders': history[['ExampleID', 'OrderID', 'Sold', 'Amount']]},
+    primary_keys={'Examples': 'ExampleID', 'Orders': ('ExampleID', 'OrderID')},
+    time_columns={'Orders': 'Sold'},
+    relationships=[Relationship('Orders', 'ExampleID', 'Examples', 'ExampleID')],
+)
+schema['Examples']['Tier'].stype = 'categorical'
+```
+
+Calculate targets on the original orders with
+`PREDICT SUM(Orders.Amount, 0, 1, days) FOR EACH Customers.ID`.
+Map completed answers to their example IDs in `training` with columns
+`ENTITY` and `TARGET`. Use just `ENTITY` in `scoring`. Only include training
+answers available by the scoring date.
+
+```python
+anchors = cutoffs.set_index('ExampleID').AsOf
+request = schema.materialize_examples(
+    RelationalTask('regression', 'Examples'),
+    training.assign(ANCHOR_TIMESTAMP=anchors.loc[training.ENTITY].array),
+    scoring.assign(ANCHOR_TIMESTAMP=anchors.loc[scoring.ENTITY].array),
+)
+```
+
+Reuse the prepared tables for the same snapshot and cutoffs. Compare
+held-out predictions and runtime on the intended workload before adopting
+a different set of features.
