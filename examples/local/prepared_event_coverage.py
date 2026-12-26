@@ -4,10 +4,12 @@
 
 """Review candidate tables before using them for calendar-day targets."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 
 import pandas as pd
 from pandas.api.types import is_datetime64_any_dtype
+from sdm_client import StructuredDataError
 
 Interval = tuple[pd.Timestamp, pd.Timestamp]
 
@@ -92,18 +94,27 @@ def require_history(
     if isinstance(selected, str) or len(set(selected)) != len(selected):
         raise ValueError('List each selected source once.')
     mismatch = set(selected).symmetric_difference(required)
-    if mismatch or not required:
+    if mismatch:
         raise ValueError(
             f'Confirm the required sources and dates for {sorted(mismatch)}.'
         )
+    _check_coverage(required, confirmed)
+
+
+def _check_coverage(required, confirmed):
+    if not required:
+        raise ValueError('Specify the required history for each event table.')
     for name, (start, end) in required.items():
         ranges = confirmed.get(name, ())
         for left, right in [(start, end), *ranges]:
-            if not (
-                isinstance(left, pd.Timestamp)
-                and isinstance(right, pd.Timestamp)
-                and left < right
-            ):
+            for boundary in (left, right):
+                if not isinstance(boundary, pd.Timestamp):
+                    raise ValueError(f'{name}: supply timestamp boundaries.')
+                if (boundary.tz is None) != (start.tz is None):
+                    raise ValueError(
+                        f'{name}: align recording period time zones.'
+                    )
+            if left >= right:
                 raise ValueError(
                     f'{name}: supply valid half-open time intervals.'
                 )
@@ -113,7 +124,72 @@ def require_history(
                 break
             cursor = max(cursor, right)
         if cursor < end:
-            raise ValueError(f'{name}: unconfirmed history from {cursor}.')
+            raise ValueError(f'{name} has unconfirmed history from {cursor}.')
+
+
+@contextmanager
+def checked_history(
+    task: str,
+    *,
+    catalog: Mapping[str, Mapping],
+    required: Mapping[str, Interval],
+    confirmed: Mapping[str, Sequence[Interval]],
+    entities: Sequence[str] = (),
+    excluded: Sequence[str] = (),
+) -> Iterator[None]:
+    """Check cached facts before building a schema or reading historical labels."""
+    if isinstance(entities, str) or isinstance(excluded, str):
+        raise ValueError('List entity and excluded tables separately.')
+    names = [*entities, *required]
+    if set(names).intersection(excluded):
+        raise ValueError('A required table cannot be excluded.')
+
+    def explain(problem: str) -> str:
+        omitted = (
+            f' Excluded linked tables include {", ".join(excluded)}.'
+            if excluded
+            else ''
+        )
+        return (
+            f'Cannot calculate {task}. {problem}{omitted} '
+            'Should I look in another schema or source?'
+        )
+
+    for name in names:
+        if name not in catalog:
+            raise ValueError(explain(f'{name} is missing.'))
+        count = catalog[name].get('rows')
+        if pd.notna(count) and count == 0:
+            raise ValueError(
+                explain(f'{name} is empty. Check the feed and filters.')
+            )
+    try:
+        _check_coverage(required, confirmed)
+    except ValueError as error:
+        raise ValueError(explain(str(error))) from error
+
+    try:
+        yield
+    except StructuredDataError as error:
+        details = error.details
+        if error.code == 'PROVIDER_ERROR':
+            problem = (
+                f'Could not read the required data for {", ".join(names)}.'
+            )
+        elif error.code == 'INVALID_REQUEST' and (
+            details.get('rule') == 'empty_table'
+            or details.get('input_rows') == 0
+            or details.get('reason') == 'PQL_SCHEMA_UNKNOWN_TABLE'
+        ):
+            problem = error.message
+        else:
+            raise
+        raise StructuredDataError(
+            explain(problem),
+            code=error.code,
+            details=details,
+            reason=error.reason,
+        ) from error
 
 
 def calendar_day_end(values: pd.Series, *, zone: str | None) -> pd.Series:

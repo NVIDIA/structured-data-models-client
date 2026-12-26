@@ -11,14 +11,21 @@ import pandas as pd
 import pytest
 from customer_journeys import SOURCES
 from linked_dates import described
+from test_source_streaming import GeneratedSource
 
-from sdm_client import PredictiveQuery, Relationship
+from sdm_client import (
+    PredictiveQuery,
+    Relationship,
+    Schema,
+    StructuredDataError,
+)
 
 example = runpy.run_path(
     Path(__file__).resolve().parents[3]
     / 'examples/local/prepared_event_coverage.py'
 )
 review = example['review_event_tables']
+checked_history = example['checked_history']
 require_history = example['require_history']
 day_end = example['calendar_day_end']
 DAY = pd.Timestamp('2024-03-01')
@@ -81,6 +88,67 @@ def test_review_uses_existing_statistics_then_one_shared_read_budget():
     assert 'snapshot' in filtered.at['archive', 'review']
 
 
+def spending(catalog, intervals):
+    return checked_history(
+        'March 1 spending',
+        catalog=catalog,
+        entities=['Customers'],
+        required={'Orders': (DAY, DAY + pd.DateOffset(days=1))},
+        confirmed={'Orders': intervals},
+        excluded=['Profiles'],
+    )
+
+
+def test_stop_before_reading_incomplete_or_missing_history():
+    before, after = DAY - pd.Timedelta(days=2), DAY + pd.Timedelta(days=2)
+    catalog = {
+        'Customers': {},
+        'Orders': {'rows': 100, 'first': before, 'last': after},
+    }
+    complete = [(before, after)]
+    for sources, coverage, reason in [
+        ({'Customers': {}}, complete, 'Orders is missing'),
+        ({**catalog, 'Orders': {'rows': 0}}, complete, 'Orders is empty'),
+        (catalog, [], 'unconfirmed history'),
+        (
+            catalog,
+            [(before, DAY), (DAY + pd.Timedelta(days=1), after)],
+            'unconfirmed history',
+        ),
+    ]:
+        with pytest.raises(ValueError) as error, spending(sources, coverage):
+            pytest.fail('Must stop before fetching labels')
+        for text in (
+            'March 1 spending',
+            'Orders',
+            reason,
+            'Profiles',
+            'another schema or source',
+        ):
+            assert text in str(error.value)
+
+
+def test_source_failure_preserves_sdk_error_without_claiming_empty_data():
+    source = GeneratedSource(fail=True)
+    end = DAY + pd.DateOffset(days=1)
+    with (
+        pytest.raises(StructuredDataError) as error,
+        checked_history(
+            'March 1 spending',
+            catalog={'events': {'estimated_rows': 0}},
+            required={'events': (DAY, end)},
+            confirmed={'events': [(DAY, end)]},
+        ),
+    ):
+        Schema.from_source(
+            source, primary_keys={'events': 'id'}, check_keys=False
+        )
+    assert error.value.code == 'PROVIDER_ERROR'
+    assert error.value.details == error.value.__cause__.details
+    assert 'March 1 spending' in str(error.value)
+    assert 'empty' not in str(error.value)
+
+
 def test_confirm_each_source_and_interval_independently_of_row_dates():
     jan, feb, gap = map(
         pd.Timestamp, ['2024-01-01', '2024-02-01', '2024-02-02']
@@ -90,7 +158,12 @@ def test_confirm_each_source_and_interval_independently_of_row_dates():
     require_history(['archive'], required=needed, confirmed=confirmed)
     with pytest.raises(ValueError, match='archive'):
         require_history(['paid'], required=needed, confirmed=confirmed)
-    for intervals in [[], [(jan, feb), (gap, DAY)], [(jan, pd.NaT)]]:
+    for intervals in [
+        [],
+        [(jan, feb), (gap, DAY)],
+        [(jan, pd.NaT)],
+        [(jan, DAY.tz_localize('UTC'))],
+    ]:
         with pytest.raises(ValueError, match='archive'):
             require_history(
                 ['archive'], required=needed, confirmed={'archive': intervals}
@@ -170,5 +243,7 @@ def test_whole_day_includes_midnight_and_afternoon_only(source, tmp_path):
             'PREDICT SUM(Orders.Amount, 0, 1, days) FOR EACH Customers.ID',
             schema,
         )
-        labels = query.labels(10, anchor_time=DAY)
+        catalog = {t.name: {} for t in schema.metadata_report().tables}
+        with spending(catalog, [(DAY, DAY + pd.DateOffset(days=1))]):
+            labels = query.labels(10, anchor_time=DAY)
         assert labels.set_index('ENTITY').TARGET.to_dict() == {1: 50, 2: 0}

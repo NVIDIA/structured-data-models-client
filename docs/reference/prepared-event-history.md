@@ -26,7 +26,7 @@ example. Use `rows` for exact counts and `estimated_rows` for estimates.
 ```python
 import pandas as pd
 from examples.local.prepared_event_coverage import (
-    calendar_day_end, require_history, review_event_tables,
+    calendar_day_end, checked_history, review_event_tables,
 )
 
 catalog = {
@@ -68,31 +68,59 @@ recorded intervals independently, including any gaps.
 from sdm_client import PredictiveQuery, Relationship, Schema
 
 # The data owner confirmed this interval for all stores.
-recording = {'OrdersArchive': [
-    (pd.Timestamp('2024-01-01', tz=zone), pd.Timestamp('2024-03-02', tz=zone)),
-]}
-require_history(
-    ['OrdersArchive'], required={'OrdersArchive': (start, end)}, confirmed=recording,
-)
-sales = archive[['OrderID', 'Buyer', 'Amount']].copy()
-sales['Closed'] = calendar_day_end(archive.Sold, zone=zone)
-daily = Schema.from_data(
-    {'Customers': customers[['ID']], 'OrdersArchive': sales},
-    primary_keys={'Customers': 'ID', 'OrdersArchive': 'OrderID'},
-    relationships=[Relationship('OrdersArchive', 'Buyer', 'Customers', 'ID')],
-    time_columns={'OrdersArchive': 'Closed'},
-)
-query = PredictiveQuery(
-    'PREDICT SUM(OrdersArchive.Amount, 0, 1, days) FOR EACH Customers.ID', daily
-)
-answers = query.labels(10, anchor_time=start.tz_localize(None))
+history_start = pd.Timestamp('2024-01-01', tz=zone)
+recording = {'OrdersArchive': [(history_start, end)]}
+catalog['Customers'] = {'rows': len(customers)}
+with checked_history(
+    'March 1 spending', catalog=catalog, entities=['Customers'],
+    required={'OrdersArchive': (history_start, end)}, confirmed=recording,
+    excluded=['Profiles'],
+):
+    sales = archive[['OrderID', 'Buyer', 'Amount']].copy()
+    sales['Closed'] = calendar_day_end(archive.Sold, zone=zone)
+    daily = Schema.from_data(
+        {'Customers': customers[['ID']], 'OrdersArchive': sales},
+        primary_keys={'Customers': 'ID', 'OrdersArchive': 'OrderID'},
+        relationships=[Relationship('OrdersArchive', 'Buyer', 'Customers', 'ID')],
+        time_columns={'OrdersArchive': 'Closed'},
+    )
+    query = PredictiveQuery(
+        'PREDICT SUM(OrdersArchive.Amount, 0, 1, days) FOR EACH Customers.ID', daily
+    )
+    answers = query.labels(10, anchor_time=start.tz_localize(None))
 ```
 
-The archive has a March 2 sale, but only March 1 and earlier are confirmed.
-The coverage check includes the start and excludes the end. Use the full
-required period for each source, including earlier examples. Missing history
-stops preparation. Only a confirmed day with no sales justifies a zero.
-`labels` alone cannot distinguish a gap from zero.
+### Missing orders or zero purchases?
+
+Orders on February 29 and March 2 leave March 1 in doubt. Did nobody
+buy anything, or did the feed fail? Without a coverage check, `labels()`
+can give $0 in either case.
+
+| Evidence for March 1 | What happens |
+| --- | --- |
+| A load failed or coverage is unknown | Stop before reading orders. The missing period could hide purchases. |
+| The required table is absent or unexpectedly empty | Name the table and the spending calculation that cannot proceed. |
+| A source fails during a read | Preserve the SDK error code, details and cause. Discard the failed result. |
+| The feed is complete and a customer made no purchases | Accept $0 for that customer. |
+| Optional Profiles is unavailable | Continue without loading it. |
+
+Use the catalog for the selected snapshot. Supply exact counts only when
+already available. An estimate of zero is inconclusive. List linked tables
+left out of this calculation in `excluded`. The example offers to look
+elsewhere and leaves that decision to the caller.
+
+Check the entire period used by the task, including earlier training examples
+and any tables used in conditions. Each interval includes its start and
+excludes its end. Keep gaps separate. For example, a load that stopped on
+March 1 and resumed on March 2 covers `(history_start, start)` and
+`(end, next_stop)`. Neither includes March 1. Get this information from
+recording logs or the data owner for the same customers and filters.
+An incorrect declaration of complete coverage can still produce a false zero.
+
+For automatic training examples, also pass
+[confirmed recording periods](date-rules.md#complete-historical-examples)
+through `data_coverage` on the time axis of the query. When using calendar
+labels as above, check the original reporting dates before relabeling.
 
 PQL excludes the start and includes the end. With raw timestamps, a local
 February 29 midnight anchor includes $75 that afternoon and $20 at midnight on March 1.
