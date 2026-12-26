@@ -13,6 +13,61 @@ the source and preserve the same rules.
 For lifetime totals, prepared reports, prior model scores and changing status,
 see [Prepare historical features](prepared-features.md).
 
+## Choose one copy of each event
+
+Compare sources before assigning new row IDs. If order 7 was corrected
+from $100 to $80, loading both versions adds $180 for one purchase.
+Matching totals can also hide a change of customer.
+
+Use the [event source example](../../examples/local/prepared_event_sources.py)
+with snapshots covering the same task and reporting period. Supply the
+object type, source tables and any known filters or joins from your catalog.
+The example leaves missing source information unknown.
+
+```python
+from examples.local.prepared_event_sources import EventSources
+
+review = EventSources(
+    {'jan': january, 'raw': raw_february, 'clean': clean_february, 'view': filtered},
+    key=['OrderID'], customer='Buyer', date='Day', amount='Amount',
+    origins={
+        'jan': ('external table', 'January export'),
+        'raw': ('table', 'February orders'),
+        'clean': ('table', 'February orders after corrections'),
+        'view': ('view', 'clean filtered to buyer C1'),
+    },
+)
+print(review.summary.to_string())
+shared, changes = review.compare('raw', 'clean')
+print(len(shared), changes.head())
+```
+
+Use a stable key such as `['StoreID', 'OrderID']` if order numbers repeat
+across stores. A composite customer ID can use `customer=['StoreID', 'Buyer']`.
+Keep fields that may change, such as the buyer on a corrected order, out of
+the event key. Align column types, units and time zones first. Each source
+must contain at most one visible row per key. Only shared keys need a
+comparison of buyer, date and amount. A correction can change any of them.
+
+After confirming the correction, keep January and clean February. A complete
+combined table would work on its own. Exclude the raw copy because it repeats
+orders and the view because it omits other customers.
+
+```python
+orders = review.select(priority=['jan', 'clean'])
+```
+
+List sources in confirmed order of preference. The first source wins for
+shared keys. Later sources fill gaps. Selection fails if an event from an
+omitted source would disappear. Rows absent from every source require an
+independent record of expected IDs to detect.
+
+Reuse the resulting table for the same cutoff. For historical corrections,
+pass `known_at='PublishedAt'` and `as_of=pd.Timestamp('2024-03-01')` to
+`EventSources` to exclude versions published later. The sale date still
+defines the sales window. Use a separate snapshot for earlier cutoffs.
+If publication history is unavailable, ask for it before backtesting.
+
 ## Keep sale IDs stable
 
 Two purchases by the same customer need different sale IDs, even when all
