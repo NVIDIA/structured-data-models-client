@@ -107,10 +107,13 @@ history = events_by_cutoff(
     key=['Store', 'OrderID'], customer=['Store', 'Buyer'],
     date='Sold', known_at='Published', amount='Amount',
 )
-orders = history[['ExampleID', 'Sold', 'Amount']].reset_index(names='id')
+orders = history[['ExampleID', 'Store', 'OrderID', 'Sold', 'Amount']]
 schema = Schema.from_data(
     {'Examples': cutoffs[['ExampleID']], 'Orders': orders},
-    primary_keys={'Examples': 'ExampleID', 'Orders': 'id'},
+    primary_keys={
+        'Examples': 'ExampleID',
+        'Orders': ('ExampleID', 'Store', 'OrderID'),
+    },
     time_columns={'Orders': 'Sold'},
     relationships=[Relationship('Orders', 'ExampleID', 'Examples', 'ExampleID')],
 )
@@ -131,13 +134,14 @@ request = schema.materialize_examples(
 )
 ```
 
-Keep the original composite IDs and publication dates in `history` for
-auditing. Use the single row ID shown above for sampling. Passing a composite
-order key directly to `materialize_examples` can fail on a Source.
-Link orders only to their own example. Joining through a shared customer
-could expose another date's rows. For a PQL sales total, use just the rows
-for the selected cutoff with the original sale date. Summing across the
-prepared examples counts the same order more than once.
+`Store` and `OrderID` identify the purchase. Adding `ExampleID` keeps its
+versions separate across cutoffs. Link each row to its example through
+`ExampleID`. Joining through the customer could expose a later correction.
+Keep publication dates in `history` for auditing.
+
+For a PQL sales total, use only the rows for the selected cutoff with the
+original sale date. Summing across examples counts the same order more than
+once.
 
 Prepare all requested dates together. The helper sorts versions once and
 finds matching cutoffs by customer. Reuse the output for the same inputs.

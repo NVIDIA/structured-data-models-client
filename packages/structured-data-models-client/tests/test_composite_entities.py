@@ -19,6 +19,7 @@ from sdm_client import (
     KumoTabular,
     PredictionResult,
     PredictiveQuery,
+    RelationalTask,
     Relationship,
     Request,
     Schema,
@@ -480,6 +481,42 @@ def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
         assert ids == [pair, 27]
         assert type(ids[0]) is tuple and type(ids[0][0]) is int
         assert type(ids[0][1]) is Decimal and type(ids[1]) is int
+
+
+def test_related_composite_keys_preserve_unsigned_ids_above_int64():
+    customers = pd.DataFrame({'id': range(20), 'score': range(20)})
+    orders = pd.DataFrame(
+        {
+            'buyer': customers.id,
+            'number': pd.Series(
+                [2**63 + i for i in customers.id], dtype='uint64'
+            ),
+        }
+    )
+    schema = Schema.from_source(
+        PartialPartnerSource(
+            {'customers': arrow(customers), 'orders': arrow(orders)}
+        ),
+        primary_keys={'customers': 'id', 'orders': ('buyer', 'number')},
+        relationships=[Relationship('orders', 'buyer', 'customers', 'id')],
+    )
+    query = PredictiveQuery(
+        'PREDICT customers.score FOR EACH customers.id', schema
+    )
+    supplied = schema.materialize_examples(
+        RelationalTask('regression', 'customers'),
+        pd.DataFrame({'ENTITY': [0, 1], 'TARGET': [2, 3]}),
+        pd.DataFrame({'ENTITY': [4, 5]}),
+    )
+    for request in (
+        supplied,
+        query.materialize(indices=[4, 5], num_context_samples=8),
+    ):
+        rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
+        assert dict(zip(rows.buyer, rows.number, strict=True)) == {
+            4: str(2**63 + 4),
+            5: str(2**63 + 5),
+        }
 
 
 def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():

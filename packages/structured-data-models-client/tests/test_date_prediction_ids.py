@@ -21,6 +21,7 @@ from sdm_client import (
     KumoRelational,
     PredictionResult,
     PredictiveQuery,
+    RelationalTask,
     Relationship,
     Request,
     Schema,
@@ -74,6 +75,13 @@ def test_date_ids_survive_payload_reconstruction_and_result_merge(
             num_context_samples=8,
             anchor_time=pd.Timestamp('2024-06-04'),
         )
+        supplied = schema.materialize_examples(
+            RelationalTask('regression', 'balances'),
+            pd.DataFrame(
+                {'ENTITY': tables['balances'].snapshot[:2], 'TARGET': [1, 2]}
+            ),
+            pd.DataFrame({'ENTITY': picked}),
+        )
     rebuilt = Request.materialized(
         payloads=deepcopy(request._envelopes),
         schema=request.schema,
@@ -109,7 +117,8 @@ def test_date_ids_survive_payload_reconstruction_and_result_merge(
     with SDMClient('http://localhost', max_retries=0) as client:
         direct = client.predict(request, model=KumoRelational())
         restored = client.predict(restored_request, model=KumoRelational())
-        results = [(direct, 1), (restored, 1)]
+        examples = client.predict(supplied, model=KumoRelational())
+        results = [(direct, 1), (restored, 1), (examples, 1)]
         if source == 'frames' and kind == 'zoned':
             sessions = 'http://localhost/v1/sessions'
             requests_mock.post(sessions, json={'session_id': 'date-session'})

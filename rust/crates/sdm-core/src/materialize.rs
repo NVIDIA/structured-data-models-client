@@ -97,7 +97,7 @@ use sdm_contract::data::{
     MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderChoice, SEED_STORED_TIME, TableColumn,
     TextTimes,
 };
-use sdm_contract::graph::GraphLink;
+use sdm_contract::graph::{FoldedKey, GraphLink};
 use sdm_contract::names;
 use sdm_contract::ops::{
     ColumnRef, ForecastStep, Materialized, MemoBounds, MemoRows, MemoStoredTime, OperationResult,
@@ -125,6 +125,7 @@ use sdm_engine::time::offset::{Offset, timeframe};
 use sdm_engine::time::text::{Reader, Unread};
 use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
+use sdm_schema::derive::Derived;
 
 use crate::describe::{ask, describe};
 use crate::profiles::{Profile, Rule};
@@ -4792,6 +4793,33 @@ async fn sampler_metadata(
     table_rows(memo, &graph.tables[..source_tables]).await
 }
 
+/// Prepare keys and time columns for labels, queries and supplied examples.
+/// Frames already carry them. Sources must be asked for the physical key parts.
+async fn prepare_tables(
+    asker: &Asker,
+    description: &mut SourceDescription,
+    frames: Option<&frames::FrameGraph>,
+    reader: Reader,
+) -> Result<(Vec<FoldedKey>, Vec<Derived>), CoreError> {
+    if let Some(frames) = frames {
+        return Ok((frames.folds().to_vec(), Vec::new()));
+    }
+    derived::validate_paths(asker, description).await?;
+    let folded = sdm_schema::fold::operational(description);
+    let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+    let timed = crate::folding::timed_keys(&folded.folds, &folded.description);
+    asker.fold(
+        crate::folding::Folds::new(&folded.folds, &folded.description)
+            .times_of(&folded.description, &timed, reader, utc)
+            .with_time_keys(&folded.description, reader, utc),
+    );
+    let (operational, derived_times) = derived::operational(asker, &folded.description)?;
+    *description = operational;
+    crate::kept::keep_first_of(asker, description, &folded.folds, &derived_times);
+    crate::kept::drop_undated(asker, description, &derived_times);
+    Ok((folded.folds, derived_times))
+}
+
 /// One question gathered: the body of `materialize` before fix 21.
 pub(crate) async fn one(
     asker: &Asker,
@@ -5020,50 +5048,8 @@ pub(crate) async fn one(
             }
         }
     }
-    // Each key of several columns, and each foreign key of several, folded
-    // into one hidden column of its table, which the graph, the query and
-    // the labels read as any other key; a source's rows are read with the
-    // key's columns and folded alike (`composite-keys.md`). A part the
-    // source stores as text, and the run reads as a time, is folded as that
-    // time. A key of one column holding a declared time as text is read by
-    // key sets of times. A frame graph's description was folded as the
-    // graph was prepared.
-    let mut folds = if let Some(frames) = &frames {
-        frames.folds().to_vec()
-    } else {
-        derived::validate_paths(asker, &description).await?;
-        let folded = sdm_schema::fold::operational(&description);
-        let reader = crate::describe::text_reader(&facts)?;
-        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-        asker.fold(
-            crate::folding::Folds::new(&folded.folds, &folded.description)
-                .times_of(
-                    &folded.description,
-                    &crate::folding::timed_keys(&folded.folds, &folded.description),
-                    reader,
-                    utc,
-                )
-                .with_time_keys(&folded.description, reader, utc),
-        );
-        description = folded.description;
-        folded.folds
-    };
-    // Each table whose time the run derives given its hidden time column,
-    // computed and held once the run reads times (below); a frame graph's
-    // tables were given it as the graph was prepared.
-    let derived_times = if frames.is_none() {
-        let (operational, derived) = derived::operational(asker, &description)?;
-        description = operational;
-        derived
-    } else {
-        Vec::new()
-    };
-    // Each table of the source whose key repeats, kept to one row a key;
-    // each whose time column is empty in some rows, read without them.
-    if frames.is_none() {
-        crate::kept::keep_first_of(asker, &description, &folds, &derived_times);
-        crate::kept::drop_undated(asker, &description, &derived_times);
-    }
+    let (mut folds, derived_times) =
+        prepare_tables(asker, &mut description, frames.as_ref(), reader).await?;
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -6860,7 +6846,7 @@ pub(crate) async fn one(
         .map_err(|_| internal("the entity rows do not make one batch"))?;
 
         // The neighbors of each example's entity, hop by hop.
-        let walked = walk_examples(
+        let mut walked = walk_examples(
             crate::subgraph::Walk {
                 link_entity: match &asked.target {
                     Shape::Links(window) => graph.edges.iter().find_map(|edge| {
@@ -6882,15 +6868,12 @@ pub(crate) async fn one(
                 lookback: &lookback,
             },
             frames.as_ref(),
+            &folds,
             &all_keys,
             entity_rows,
             (!unseeded).then(|| seed.to_u128()).flatten(),
         )
         .await?;
-        let mut walked = walked;
-        if !composite_parts.is_empty() {
-            composite::wire_parts(&mut walked.tables, &folds)?;
-        }
         if let Some(values) = &values {
             values.attributed(&graph, &mut walked.tables)?;
         }
@@ -10208,6 +10191,7 @@ fn label_examples(
 async fn walk_examples(
     walk: crate::subgraph::Walk<'_>,
     frames: Option<&frames::FrameGraph>,
+    folds: &[FoldedKey],
     keys: &ArrayRef,
     entity_rows: RecordBatch,
     seed: Option<u128>,
@@ -10230,6 +10214,9 @@ async fn walk_examples(
         walk.run(entity_rows).await?
     };
     mask_future_end_times(graph, &mut sampled, anchors)?;
+    if !folds.is_empty() {
+        composite::wire_parts(&mut sampled.tables, folds)?;
+    }
     Ok(sampled)
 }
 

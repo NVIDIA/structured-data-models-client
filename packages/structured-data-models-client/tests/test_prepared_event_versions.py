@@ -116,7 +116,10 @@ def test_future_corrections_leave_past_model_inputs_unchanged(source, tmp_path):
     for part in (context, predict):
         part['ANCHOR_TIMESTAMP'] = part.ENTITY.map(ids)
     graph = dict(
-        primary_keys={'Examples': 'ExampleID', 'Orders': 'id'},
+        primary_keys={
+            'Examples': 'ExampleID',
+            'Orders': ('ExampleID', 'Store', 'OrderID'),
+        },
         relationships=[
             Relationship('Orders', 'ExampleID', 'Examples', 'ExampleID')
         ],
@@ -133,9 +136,9 @@ def test_future_corrections_leave_past_model_inputs_unchanged(source, tmp_path):
         history = prepare(src, rows)
         tables = {
             'Examples': rows[['ExampleID']],
-            'Orders': history[['ExampleID', 'Sold', 'Amount']].reset_index(
-                names='id'
-            ),
+            'Orders': history[
+                ['ExampleID', 'Store', 'OrderID', 'Sold', 'Amount']
+            ],
         }
         with described(source, tables, graph, tmp_path) as schema:
             request = schema.materialize_examples(
