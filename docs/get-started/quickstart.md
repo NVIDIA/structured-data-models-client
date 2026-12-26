@@ -27,6 +27,60 @@ with SDMClient(url='http://localhost:8000') as client:
 
 The model can score rows absent from the labelled half.
 
+### Check accuracy and classify new flowers
+
+All 150 flowers in the Iris dataset have a known species. Use 120 as labelled
+examples and hide the species of the other 30 to measure accuracy. Then use
+all 150 labelled flowers to classify two new ones in a single call.
+
+This example requires `scikit-learn` for the dataset and a Kumo Tabular endpoint.
+The dataset is sorted by species, so shuffle it before assigning IDs.
+
+```python
+import pandas as pd
+from sklearn.datasets import load_iris
+from sdm_client import KumoTabular, PredictiveQuery, Schema, SDMClient
+
+iris = load_iris()
+features = ['SepalLength', 'SepalWidth', 'PetalLength', 'PetalWidth']
+flowers = pd.DataFrame(iris.data, columns=features)
+flowers['Species'] = iris.target_names[iris.target]
+flowers = flowers.sample(frac=1, random_state=42, ignore_index=True)
+flowers['ID'] = flowers.index
+
+schema = Schema.from_data({'Flowers': flowers}, primary_keys={'Flowers': 'ID'})
+query = PredictiveQuery('PREDICT Flowers.Species FOR EACH Flowers.ID', schema)
+model = KumoTabular()
+new_flowers = pd.DataFrame(
+    [[301, 5.1, 3.5, 1.4, 0.2], [302, 6.7, 3.1, 5.6, 2.4]],
+    columns=['ID', *features],
+)
+
+with SDMClient(url='http://localhost:8000') as client:
+    report = query.accuracy_report(
+        client, model=model, held_back=30, random_seed=42
+    )
+    print(f'Accuracy on {report.held_back} flowers was {report.score:.1%}')
+
+    request = query.materialize(predict=new_flowers, model=model)
+    results = client.predict(request, model=model).to_pandas()
+    print(results[['id', 'prediction']])
+```
+
+During the accuracy check, the SDK excludes the 30 test IDs from context
+and sends their measurements without `Species`. It compares predictions with
+the known answers locally. The score describes this split.
+
+Give each new flower a unique ID unused in `flowers`. Match the feature
+names, types and units (centimetres), and omit `Species`. Pass the whole
+batch together or use a single row to classify one flower.
+
+`materialize(predict=...)` requires a single in-memory table. With
+`Schema.from_source`, both SQL and custom Sources reject `predict=`. For
+rows already in the source, use `indices=` with `KumoRelational()`. For new
+rows, load the labelled examples into memory and use `Schema.from_data` as
+above.
+
 ## Several related tables
 
 Describe the tables, ask in PQL, and name the entities to score.
@@ -360,7 +414,7 @@ Use `FOR EACH` with explicit indices to choose the rows at call time.
 | You want to score | Schema | Use |
 |---|---|---|
 | existing rows | single table | `materialize(indices=[...])` |
-| new rows supplied separately | single table | `Request(context=…, predict=…)` or `materialize(predict=…)` |
+| [new rows supplied separately](#check-accuracy-and-classify-new-flowers) | one in-memory table | `Request(context=…, predict=…)` or `materialize(predict=…)` |
 | existing entities | multiple related tables | `materialize(indices=[...])` |
 
 There is no all-rows default, because it would silently score a whole table.
