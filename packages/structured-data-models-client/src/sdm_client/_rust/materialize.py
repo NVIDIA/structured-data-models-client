@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -132,8 +131,8 @@ def _indices(indices: Sequence[Any]) -> Any:
     infers none, as when numbers and text are mixed or an integer is past
     int64, each value as its text (``_text``: ``str``, a boolean as
     ``true`` or ``false``, as Arrow writes one, and a float as the core
-    writes a float entity), a missing one (``None``, ``pd.NA``,
-    ``pd.NaT`` or a float NaN) null, and missing values alone a column of
+    writes a float entity), a missing one (``None``, ``pd.NA``, or a NaN
+    or a NaT of any type) null, and missing values alone a column of
     Arrow's null type. A float NaN pyarrow infers stays a NaN, which the
     core reads as missing, as it reads this null. The core casts the
     column to the key's type under its own rule table, and refuses an
@@ -266,17 +265,15 @@ def _text(value: Any) -> str:
 
 
 def _missing(value: Any) -> bool:
-    r"""Whether ``value`` is a missing value of Python, pandas or a float
-    of any width."""
-    import numpy as np
+    r"""Whether ``value`` is a missing value: ``None``, ``pd.NA``, or a
+    NaN or a NaT of any type. A signalling NaN compares with nothing, so
+    it is the value it is."""
     import pandas as pd
 
-    return (
-        value is None
-        or value is pd.NA
-        or value is pd.NaT
-        or (isinstance(value, (float, np.floating)) and math.isnan(value))
-    )
+    try:
+        return pd.isna(value) is True
+    except (ArithmeticError, TypeError, ValueError):
+        return False
 
 
 def gather(

@@ -42,9 +42,9 @@ these packages. The three Python distributions share one version.
 - **Java read a NaN index named beside text as the text `nan`.**
   `indices(Double.NaN, "a")` scored the row whose key is the text `nan`.
   A NaN index is now a missing one beside any other value, as in Python.
-- **A NumPy `float32` or `float16` NaN index named beside text was read as the text `nan`.**
-  `indices=[np.float32('nan'), 'a']` scored the row whose key is the text `nan`.
-  A NumPy NaN of any width is now a missing index, as a Python float NaN is.
+- **A NaN or NaT index that is not a Python float was read as its text when named beside text.**
+  `indices=[np.float32('nan'), 'a']` scored the row whose key is the text `nan`. A `Decimal('NaN')` scored the row keyed `NaN`, and a NumPy `NaT` the row keyed `NaT`.
+  Each is now a missing index, as a float NaN is.
 - **A frame of rows to score raised a bare error over a key backed by Arrow.**
   `materialize(predict=<frame>)` over rows in memory raised `OverflowError` or a pyarrow error when the key column was backed by Arrow, as text is by default on pandas 3, and an id was an integer past int64 or another value pyarrow cannot compare with the key.
   Ids are now compared with such a key as Python values, as they are for a key that is not backed by Arrow, so an id equal to no key matches no row.

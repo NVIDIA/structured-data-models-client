@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import numbers
 import os
 import warnings
 from collections.abc import Iterable
@@ -613,7 +614,8 @@ def _typed(value: Any) -> tuple[Any, Any] | None:
     r"""A supplied id and the Arrow type that holds it exactly, or None
     for an id that is neither a number nor text, which is no key. A UUID,
     an IP address or an IP network is the text of it, which a source hands
-    its key over as."""
+    its key over as. A real number of any other type, a
+    ``numpy.longdouble`` or a ``Fraction``, is the double it is exactly."""
     import pyarrow as pa
 
     if isinstance(value, np.generic):
@@ -642,7 +644,7 @@ def _typed(value: Any) -> tuple[Any, Any] | None:
         assert isinstance(exponent, int)
         if max(len(digits), -exponent) <= 76:
             return value, pa.decimal256(76, -exponent)
-    else:
+    elif not isinstance(value, numbers.Real):
         return None
     try:
         real = float(value)
@@ -657,8 +659,9 @@ def _supplied(ids: Iterable[Any]) -> Any:
     so the core compares each by its value and none by its text: text as
     text, a float as a double, a whole number as an ``int64``, a
     ``uint64`` or a ``decimal256`` as it fits, a decimal as a
-    ``decimal256`` of its own scale, and a number past 76 digits as the
-    double it is exactly, or left out when it is none. A boolean is the
+    ``decimal256`` of its own scale, and a number past 76 digits or a
+    real of any other type as the double it is exactly, or left out when
+    it is none. A boolean is the
     whole number Python compares it as, and a UUID, an IP address or an IP
     network is the text of it."""
     import pyarrow as pa

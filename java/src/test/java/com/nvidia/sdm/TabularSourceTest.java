@@ -799,7 +799,9 @@ class TabularSourceTest {
       for (Schema schema :
           List.of(
               source.withoutTimeColumn("users"),
-              source.withEndTimeColumn("users", "expires_at"))) {
+              source
+                  .withTimeColumn("users", "expires_at")
+                  .withEndTimeColumn("users", "created_at"))) {
         Table held = schema.table("users");
         Table said =
             PredictiveQuery.parse(QUERY)
@@ -925,7 +927,7 @@ class TabularSourceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"a-task-the-model-does-not-serve", "candidates"})
+  @ValueSource(strings = {"a-task-the-model-does-not-serve", "candidates", "an-anchor-time"})
   void whatTheOptionsAloneRefuseIsRefusedBeforeTheSourceIsAsked(String option) throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
@@ -934,9 +936,11 @@ class TabularSourceTest {
       Schema held = inMemory(connection, source, allocator);
       MaterializeOptions.Builder asked = tabular().indices(1L);
       MaterializeOptions options =
-          option.equals("candidates")
-              ? asked.candidates(List.of(1L)).build()
-              : asked.task("ranking").build();
+          switch (option) {
+            case "candidates" -> asked.candidates(List.of(1L)).build();
+            case "an-anchor-time" -> asked.anchorTime(java.time.LocalDate.of(2024, 1, 1)).build();
+            default -> asked.task("ranking").build();
+          };
       PredictiveQuery query = PredictiveQuery.parse(QUERY);
       StructuredDataException memory =
           assertThrows(StructuredDataException.class, () -> query.materialize(held, options));

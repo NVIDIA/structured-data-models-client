@@ -468,8 +468,8 @@ def test_a_table_in_its_source_is_asked_as_its_rows_in_memory_are(
 
 @pytest.mark.parametrize(
     ('time', 'end'),
-    [(None, None), ('created_at', 'expires_at')],
-    ids=['no-time', 'an-end-time'],
+    [(None, None), ('expires_at', 'created_at')],
+    ids=['no-time', 'another-time-and-an-end-time'],
 )
 def test_the_request_says_the_time_columns_its_schema_does(
     time: str | None, end: str | None
@@ -810,6 +810,18 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 
+def test_a_supplied_real_of_another_type_is_the_double_it_is() -> None:
+    shop = _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, 20 + i AS age, '
+        'i % 2 AS label FROM range(12) t(i)'
+    )
+    schema = shop.in_source()
+    ids = pd.Series([np.longdouble(1)], dtype=object)
+    frame = pd.DataFrame({'id': ids, 'age': [30]})
+    there = _outcome(shop, schema, predict=frame)
+    assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
+
+
 @pytest.mark.parametrize(
     ('key', 'indices'),
     [
@@ -820,12 +832,17 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
             "CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END",
             [np.float32('nan'), '1'],
         ),
+        (
+            "CASE WHEN i = 3 THEN 'NaN' ELSE i::VARCHAR END",
+            [Decimal('NaN'), '1'],
+        ),
     ],
     ids=[
         'missing',
         'one-missing',
         'a-nan-beside-a-key-of-that-text',
         'a-numpy-nan-beside-text',
+        'a-decimal-nan-beside-text',
     ],
 )
 def test_an_index_that_is_missing_is_refused_as_it_is_in_memory(
@@ -1411,6 +1428,23 @@ def test_a_key_of_no_value_in_a_fetch_typed_by_values_holds_no_key() -> None:
     scored = pd.DataFrame({'id': [1000], 'age': [7]})
     asked = _ask(shop, shop.in_source(), predict=scored)
     assert asked.context.instance_table['id'].isna().sum() == 18
+
+
+def test_an_own_source_typing_by_value_is_compared_as_sqlite_is() -> None:
+    shop = _typed_by_value(
+        'CREATE TABLE users AS SELECT i::VARCHAR AS id, i AS age, '
+        'i % 2 AS label FROM range(12) t(i)',
+        check_keys=False,
+    )
+    source = shop.source
+    source._declared = dataclasses.replace(
+        source._declared, column_types_are_affinities=True
+    )
+    schema = shop.in_source()
+    asked = _ask(shop, schema, predict=pd.DataFrame({'id': [2], 'age': [3]}))
+    assert '2' not in asked.context.instance_table['id'].tolist()
+    with pytest.raises(StructuredDataError, match='reals beside text'):
+        _ask(shop, schema, predict=pd.DataFrame({'id': ['inf'], 'age': [3]}))
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:
