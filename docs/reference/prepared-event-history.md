@@ -68,6 +68,83 @@ pass `known_at='PublishedAt'` and `as_of=pd.Timestamp('2024-03-01')` to
 defines the sales window. Use a separate snapshot for earlier cutoffs.
 If publication history is unavailable, ask for it before backtesting.
 
+## Keep corrections out of earlier examples
+
+An order sold March 1 was recorded as $100. Corrections on March 5 and
+March 10 changed it to $120 and then $90. Another $30 order exists only
+in the archive. These are the histories for the same customer.
+
+| Example date | First order | Archive order | Total |
+| --- | ---: | ---: | ---: |
+| March 3 | $100 | $30 | $130 |
+| March 7 | $120 | $30 | $150 |
+| March 11 | $90 | $30 | $120 |
+
+A March 11 snapshot still says the sale happened March 1. Filtering it
+by sale date would put $90 in the March 3 training example. Use a separate
+history for every customer and date, including each training date.
+
+First confirm the snapshots describe the same events. Check keys, columns,
+counts, reporting periods and overlapping IDs as above. For an archive
+with multiple rows per order, compare copies by order ID and publication
+time. Agree whether the report needs current amounts or historical amounts.
+For a current report, use the latest confirmed cutoff. For backtesting,
+use the original cutoffs.
+
+Give each example a unique `ExampleID`. Supply the customer key, `AsOf`
+and a boolean `Complete` for each row in `cutoffs`. Confirm coverage from
+the source before marking it complete. Missing revisions cannot be inferred.
+Use parsed timestamps with a time zone or in UTC. A correction published
+exactly at the cutoff is included. Identical copies count once. Conflicting
+values for one key and publication time stop preparation.
+
+```python
+from examples.local.prepared_event_sources import events_by_cutoff
+from sdm_client import RelationalTask, Relationship, Schema
+
+history = events_by_cutoff(
+    {'archive': archive, 'current': current}, cutoffs,
+    key=['Store', 'OrderID'], customer=['Store', 'Buyer'],
+    date='Sold', known_at='Published', amount='Amount',
+)
+orders = history[['ExampleID', 'Sold', 'Amount']].reset_index(names='id')
+schema = Schema.from_data(
+    {'Examples': cutoffs[['ExampleID']], 'Orders': orders},
+    primary_keys={'Examples': 'ExampleID', 'Orders': 'id'},
+    time_columns={'Orders': 'Sold'},
+    relationships=[Relationship('Orders', 'ExampleID', 'Examples', 'ExampleID')],
+)
+```
+
+Use the same example IDs and dates for the request. Here `training` has
+`ENTITY` and `TARGET`, and `scoring` has only `ENTITY`. Each `ENTITY` is
+an example ID. Supply only [completed training answers](prepared-targets.md#keep-future-answers-out-of-training)
+known by the scoring date. Group requests by scoring date when the set of
+available answers changes.
+
+```python
+anchors = cutoffs.set_index('ExampleID').AsOf
+request = schema.materialize_examples(
+    RelationalTask('regression', 'Examples'),
+    training.assign(ANCHOR_TIMESTAMP=anchors.loc[training.ENTITY].array),
+    scoring.assign(ANCHOR_TIMESTAMP=anchors.loc[scoring.ENTITY].array),
+)
+```
+
+Keep the original composite IDs and publication dates in `history` for
+auditing. Use the single row ID shown above for sampling. Passing a composite
+order key directly to `materialize_examples` can fail on a Source.
+Link orders only to their own example. Joining through a shared customer
+could expose another date's rows. For a PQL sales total, use just the rows
+for the selected cutoff with the original sale date. Summing across the
+prepared examples counts the same order more than once.
+
+Prepare all requested dates together. The helper sorts versions once and
+finds matching cutoffs by customer. Reuse the output for the same inputs.
+For large histories, run the equivalent join in the source. Each version
+starts when both sale and publication have occurred. It ends just before
+the next publication for the same event, even if the buyer changes.
+
 ## Keep sale IDs stable
 
 Two purchases by the same customer need different sale IDs, even when all
