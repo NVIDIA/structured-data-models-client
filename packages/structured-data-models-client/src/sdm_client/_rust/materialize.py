@@ -266,14 +266,16 @@ def _text(value: Any) -> str:
 
 
 def _missing(value: Any) -> bool:
-    r"""Whether ``value`` is a missing value of Python, pandas or a float."""
+    r"""Whether ``value`` is a missing value of Python, pandas or a float
+    of any width."""
+    import numpy as np
     import pandas as pd
 
     return (
         value is None
         or value is pd.NA
         or value is pd.NaT
-        or (isinstance(value, float) and math.isnan(value))
+        or (isinstance(value, (float, np.floating)) and math.isnan(value))
     )
 
 

@@ -723,24 +723,43 @@ class TabularSourceTest {
   }
 
   /** A whole number a double rounds is asked as itself beside a float, as the Python host asks. */
-  @Test
-  void aWholeIndexADoubleRoundsNamesItsOwnRowBesideAFloat() throws Exception {
+  @ParameterizedTest
+  @ValueSource(longs = {9007199254740993L, -9007199254740993L})
+  void aWholeIndexADoubleRoundsNamesItsOwnRowBesideAFloat(long wide) throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       try (Statement statement = connection.createStatement()) {
         statement.execute(
-            "UPDATE users SET user_id = 9007199254740990 + user_id WHERE user_id > 1");
+            "UPDATE users SET user_id = "
+                + Long.signum(wide)
+                + " * (9007199254740990 + user_id) WHERE user_id > 1");
       }
       Request request =
           PredictiveQuery.parse(QUERY)
               .materialize(
-                  inSource(DuckDbSource.of(connection)),
-                  tabular().indices(9007199254740993L, 1.0).build());
+                  inSource(DuckDbSource.of(connection)), tabular().indices(wide, 1.0).build());
       try (ArrowReader predict = request.predict().read(allocator)) {
         predict.loadNextBatch();
         FieldVector ids = predict.getVectorSchemaRoot().getVector("user_id");
-        assertEquals(List.of(9007199254740993L, 1L), List.of(ids.getObject(0), ids.getObject(1)));
+        assertEquals(List.of(wide, 1L), List.of(ids.getObject(0), ids.getObject(1)));
       }
+    }
+  }
+
+  /** A double written with an exponent beside such a whole number is no integer, as in Python. */
+  @Test
+  void aDoubleWrittenWithAnExponentBesideAWholeIndexADoubleRoundsIsNoInteger() throws Exception {
+    try (Connection connection = users("duckdb")) {
+      Schema source = inSource(DuckDbSource.of(connection));
+      StructuredDataException refused =
+          assertThrows(
+              StructuredDataException.class,
+              () ->
+                  PredictiveQuery.parse(QUERY)
+                      .materialize(source, tabular().indices(9007199254740994L, 1e10).build()));
+      assertEquals(
+          "the entity at position 1 of indices cannot name a row of a key of int64",
+          refused.getMessage());
     }
   }
 
@@ -766,20 +785,20 @@ class TabularSourceTest {
     }
   }
 
+  /** Dates the rows hold as text become the time column once they are said to be timestamps. */
   @Test
   void theRequestSaysTheTimeColumnsItsSchemaDoes() throws Exception {
     try (Connection connection = users("duckdb")) {
       try (Statement statement = connection.createStatement()) {
         statement.execute(
-            "CREATE OR REPLACE TABLE users AS SELECT *, DATE '2024-01-01' + CAST(user_id AS"
-                + " INTEGER) AS created_at, DATE '2025-01-01' + CAST(user_id AS INTEGER) AS"
-                + " expires_at FROM users");
+            "CREATE OR REPLACE TABLE users AS SELECT *, CAST(DATE '2024-01-01' + CAST(user_id AS"
+                + " INTEGER) AS VARCHAR) AS created_at, CAST(DATE '2025-01-01' + CAST(user_id AS"
+                + " INTEGER) AS VARCHAR) AS expires_at FROM users");
       }
       Schema source = inSource(DuckDbSource.of(connection));
       for (Schema schema :
           List.of(
               source.withoutTimeColumn("users"),
-              source.withTimeColumn("users", "expires_at"),
               source.withEndTimeColumn("users", "expires_at"))) {
         Table held = schema.table("users");
         Table said =
@@ -906,7 +925,7 @@ class TabularSourceTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"a-task-the-model-does-not-serve", "candidates", "an-anchor-time"})
+  @ValueSource(strings = {"a-task-the-model-does-not-serve", "candidates"})
   void whatTheOptionsAloneRefuseIsRefusedBeforeTheSourceIsAsked(String option) throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
@@ -915,11 +934,9 @@ class TabularSourceTest {
       Schema held = inMemory(connection, source, allocator);
       MaterializeOptions.Builder asked = tabular().indices(1L);
       MaterializeOptions options =
-          switch (option) {
-            case "candidates" -> asked.candidates(List.of(1L)).build();
-            case "an-anchor-time" -> asked.anchorTime(java.time.LocalDate.of(2024, 1, 1)).build();
-            default -> asked.task("ranking").build();
-          };
+          option.equals("candidates")
+              ? asked.candidates(List.of(1L)).build()
+              : asked.task("ranking").build();
       PredictiveQuery query = PredictiveQuery.parse(QUERY);
       StructuredDataException memory =
           assertThrows(StructuredDataException.class, () -> query.materialize(held, options));

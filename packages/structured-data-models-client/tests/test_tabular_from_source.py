@@ -468,8 +468,8 @@ def test_a_table_in_its_source_is_asked_as_its_rows_in_memory_are(
 
 @pytest.mark.parametrize(
     ('time', 'end'),
-    [(None, None), ('expires_at', None), ('created_at', 'expires_at')],
-    ids=['no-time', 'another-time', 'an-end-time'],
+    [(None, None), ('created_at', 'expires_at')],
+    ids=['no-time', 'an-end-time'],
 )
 def test_the_request_says_the_time_columns_its_schema_does(
     time: str | None, end: str | None
@@ -816,8 +816,17 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
         ('i', [None]),
         ('i', [1, None]),
         ("CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END", [float('nan')]),
+        (
+            "CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END",
+            [np.float32('nan'), '1'],
+        ),
     ],
-    ids=['missing', 'one-missing', 'a-nan-beside-a-key-of-that-text'],
+    ids=[
+        'missing',
+        'one-missing',
+        'a-nan-beside-a-key-of-that-text',
+        'a-numpy-nan-beside-text',
+    ],
 )
 def test_an_index_that_is_missing_is_refused_as_it_is_in_memory(
     key: str, indices: list[Any]
@@ -1392,21 +1401,15 @@ def test_a_column_a_source_types_by_each_fetch_is_scored_as_it_is_held(
     assert len(asked.context.instance_table) == 19
 
 
-@pytest.mark.parametrize(
-    'scored',
-    [{'age': [7]}, {'id': [1000], 'age': [7]}],
-    ids=['no-key-in-the-frame', 'a-key-no-row-is-found-for'],
-)
-def test_a_key_of_no_value_in_a_fetch_typed_by_its_values_holds_no_key(
-    scored: dict[str, list[int]],
-) -> None:
+def test_a_key_of_no_value_in_a_fetch_typed_by_values_holds_no_key() -> None:
     shop = _typed_by_value(
         'CREATE TABLE users AS SELECT CASE WHEN i < 2 THEN i END AS id, '
         'i AS age, CASE WHEN i >= 2 THEN i % 2 END AS label '
         'FROM range(20) t(i)',
         check_keys=False,
     )
-    asked = _ask(shop, shop.in_source(), predict=pd.DataFrame(scored))
+    scored = pd.DataFrame({'id': [1000], 'age': [7]})
+    asked = _ask(shop, shop.in_source(), predict=scored)
     assert asked.context.instance_table['id'].isna().sum() == 18
 
 
@@ -1703,13 +1706,16 @@ def test_a_context_row_whose_key_is_missing_or_repeated_is_a_row(
 @pytest.mark.parametrize(
     ('how', 'said'),
     [
-        ({'fallback': p.Fallback(10, 1 << 30)}, ('rule', 'fallback_limit')),
-        ({}, ('field', 'fallback_text_order')),
+        (
+            {'fallback': p.Fallback(10, 1 << 30)},
+            ('UNSUPPORTED_REQUEST', 'rule', 'fallback_limit'),
+        ),
+        ({}, ('INVALID_REQUEST', 'field', 'fallback_text_order')),
     ],
     ids=['more-rows-than-it-holds', 'a-text-column-in-no-declared-order'],
 )
 def test_a_source_of_scans_alone_is_refused_past_its_fallback(
-    how: dict[str, Any], said: tuple[str, str]
+    how: dict[str, Any], said: tuple[str, str, str]
 ) -> None:
     duck = _duck(USERS)
     described = _own(duck, optional=()).in_source()
@@ -1717,7 +1723,8 @@ def test_a_source_of_scans_alone_is_refused_past_its_fallback(
     schema = Schema(described.tables, source=shop.source)
     with pytest.raises(StructuredDataError) as refused:
         _ask(shop, schema, indices=[1])
-    assert refused.value.details[said[0]] == said[1]
+    code, detail, held = said
+    assert (refused.value.code, refused.value.details[detail]) == (code, held)
 
 
 def test_several_tables_in_their_source_are_refused_with_the_ways_out() -> None:

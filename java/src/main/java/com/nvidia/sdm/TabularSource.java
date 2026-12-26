@@ -249,7 +249,8 @@ final class TabularSource {
    * the rows are a sample, so the core is told they hold it once and does not count them again. A
    * column the rows read as their key stops meaning an id once the key is the source's, so what it
    * means is said again. The time columns are the source's too, not the ones the rows read as
-   * theirs.
+   * theirs, and the time column is said after what each column means, since a column said to be
+   * a timestamp becomes the time column of a table that has none.
    */
   private static Map<String, Object> said(Table table, Schema typed, long rows) {
     String name = table.name();
@@ -270,9 +271,7 @@ final class TabularSource {
         }
       }
     }
-    if (!typed.table(name).timeColumn().equals(table.timeColumn())) {
-      held = edited(held, name, rows, "time_column", "column", table.timeColumn().orElse(null));
-    }
+    held = edited(held, name, rows, "time_column", "column", table.timeColumn().orElse(null));
     if (!typed.table(name).endTimeColumn().equals(table.endTimeColumn())) {
       held =
           edited(held, name, rows, "end_time_column", "column", table.endTimeColumn().orElse(null));
