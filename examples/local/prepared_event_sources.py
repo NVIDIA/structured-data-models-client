@@ -5,6 +5,15 @@
 """Review overlapping event tables once, before building a prediction schema."""
 
 from collections.abc import Mapping, Sequence
+from decimal import (
+    ROUND_HALF_EVEN,
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DecimalException,
+    Inexact,
+    localcontext,
+)
 
 import numpy as np
 import pandas as pd
@@ -180,11 +189,15 @@ def events_by_cutoff(
     date: str,
     known_at: str,
     amount: str,
+    details: Sequence[str] = (),
 ) -> pd.DataFrame:
-    """Prepare one history per ExampleID from confirmed versions of the same events."""
+    """Keep the requested details with each version visible at a cutoff."""
     owners, fields, columns = _event_fields(
         sources, key, customer, date, amount, known_at
     )
+    columns = [*columns, *details]
+    if len(set(columns)) != len(columns):
+        raise ValueError('Use distinct columns for event details.')
     _check_columns(sources, columns, [date, known_at], normalize_dates=True)
     if set(columns).intersection({'AsOf', 'ExampleID', 'Complete'}):
         raise ValueError('Reserve ExampleID, AsOf and Complete for cutoffs.')
@@ -240,3 +253,145 @@ def events_by_cutoff(
         0, 'ExampleID', requests.ExampleID.array.take(selected[order])
     )
     return result
+
+
+def _convert(rows, rates, currency, unit, rounding):
+    """Match the latest published quote for the agreed rate date and units."""
+    if rounding not in (ROUND_HALF_EVEN, ROUND_HALF_UP):
+        raise ValueError('Choose half-even or half-up rounding per event.')
+    if not all(isinstance(s, str) and s.strip() for s in (currency, unit)):
+        raise ValueError('Specify the target currency and unit.')
+    by = ['Currency', 'Unit', 'RateDate']
+    fields = [*by, 'Published', 'Rate', 'TargetCurrency', 'TargetUnit']
+    _check_columns({'rates': rates}, fields, ['RateDate', 'Published'])
+    quotes = rates.loc[
+        (rates.TargetCurrency == currency) & (rates.TargetUnit == unit),
+        [*by, 'Published', 'Rate'],
+    ].copy()
+    if rows.empty:
+        return np.empty(0, dtype=np.int64)
+    if quotes.Published.hasnans:
+        raise ValueError('Supply publication times for conversion rates.')
+    quotes['Published'] = _utc(quotes.Published)
+    quotes = quotes.loc[quotes.Published <= rows.AsOf.max()].copy()
+    if quotes.empty or quotes.isna().any().any():
+        raise ValueError('Supply complete conversion rates.')
+    lookup = rows[[*by, 'AsOf']].copy()
+    for table in (lookup, quotes):
+        table['RateDate'] = _utc(table.RateDate)
+        for col in ('Currency', 'Unit'):
+            values = table[col].astype(object)
+            if pd.api.types.infer_dtype(values) != 'string':
+                raise ValueError(f'Supply text {col} for rate matching.')
+            table[col] = values
+    if any(
+        quotes[col].str.strip().eq('').any() for col in ('Currency', 'Unit')
+    ):
+        raise ValueError('Specify currency and unit on every rate.')
+    if quotes.duplicated([*by, 'Published']).any():
+        raise ValueError(
+            'Resolve ambiguous rates at the same publication time.'
+        )
+    if not all(
+        isinstance(r, Decimal) and r.is_finite() and r > 0 for r in quotes.Rate
+    ):
+        raise ValueError('Supply positive, finite Decimal rates.')
+    if lookup.RateDate.isna().any() or (lookup.RateDate > lookup.AsOf).any():
+        raise ValueError('Supply a rate date on or before each cutoff.')
+    matched = pd.merge_asof(
+        lookup,
+        quotes.sort_values('Published'),
+        by=by,
+        left_on='AsOf',
+        right_on='Published',
+        direction='backward',
+    )
+    if matched.Rate.hasnans:
+        raise ValueError('Missing a conversion rate known by the cutoff.')
+    amounts = rows.Amount
+    if not pd.api.types.is_integer_dtype(amounts) and not all(
+        isinstance(a, Decimal) and a.is_finite() for a in amounts
+    ):
+        raise ValueError('Use exact integer or Decimal amounts.')
+    # Two 38-digit decimals can multiply exactly. Round only the final amount.
+    try:
+        with localcontext(Context(prec=76, Emax=18)) as ctx:
+            ctx.traps[Inexact] = True
+            converted = amounts.to_numpy(dtype=object) * matched.Rate.to_numpy()
+            return np.fromiter(
+                (
+                    int(v.to_integral_value(rounding=rounding))
+                    for v in converted
+                ),
+                dtype=np.int64,
+                count=len(rows),
+            )
+    except (DecimalException, OverflowError) as exc:
+        raise ValueError(
+            'Conversion exceeds decimal precision or the signed 64-bit range.'
+        ) from exc
+
+
+def spending_by_cutoff(
+    sources: Mapping[str, pd.DataFrame],
+    cutoffs: pd.DataFrame,
+    rates: pd.DataFrame,
+    *,
+    key: Sequence[str],
+    customer: str | Sequence[str],
+    include_tests: bool,
+    include_deleted: bool,
+    target_currency: str,
+    target_unit: str,
+    rounding: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Return model rows and separate counts for each confirmed customer cutoff."""
+    if not isinstance(include_tests, bool) or not isinstance(
+        include_deleted, bool
+    ):
+        raise ValueError('Confirm whether test and deleted events count.')
+    if 'ConvertedAmount' in key:
+        raise ValueError('Reserve ConvertedAmount for the converted value.')
+    events = events_by_cutoff(
+        sources,
+        cutoffs,
+        key=key,
+        customer=customer,
+        date='Sold',
+        known_at='Published',
+        amount='Amount',
+        details=[
+            'IsTest',
+            'DeletedAt',
+            'DeletionKnownAt',
+            'Currency',
+            'Unit',
+            'RateDate',
+        ],
+    )
+    times = ['DeletedAt', 'DeletionKnownAt', 'RateDate']
+    _check_columns({'events': events}, times, times)
+    if not pd.api.types.is_bool_dtype(events.IsTest) or events.IsTest.hasnans:
+        raise ValueError('Supply a boolean IsTest flag for every order.')
+    if not events.DeletedAt.isna().equals(events.DeletionKnownAt.isna()):
+        raise ValueError('Supply both deletion times or neither.')
+    dates = _utc(cutoffs.set_index('ExampleID').AsOf)
+    events['AsOf'] = events.ExampleID.map(dates).astype('datetime64[ns]')
+    deleted = (_utc(events.DeletedAt) <= events.AsOf) & (
+        _utc(events.DeletionKnownAt) <= events.AsOf
+    )
+    keep = (include_tests | ~events.IsTest) & (include_deleted | ~deleted)
+    counts = (
+        pd.DataFrame(
+            {'tests': events.IsTest, 'deleted': deleted, 'included': keep}
+        )
+        .groupby(events.ExampleID, observed=True)
+        .sum()
+        .reindex(dates.index, fill_value=0)
+    )
+    rows = events.loc[keep].reset_index(drop=True)
+    result = rows[['ExampleID', *key, 'Sold']].copy()
+    result['ConvertedAmount'] = _convert(
+        rows, rates, target_currency, target_unit, rounding
+    )
+    return result, counts

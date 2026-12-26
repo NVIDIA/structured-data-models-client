@@ -149,6 +149,58 @@ For large histories, run the equivalent join in the source. Each version
 starts when both sale and publication have occurred. It ends just before
 the next publication for the same event, even if the buyer changes.
 
+## Count only the spending known at each cutoff
+
+On March 1 a customer placed a $10 order, a $10 test order, a €10 order
+and a 1,000 cent order. The last order was deleted on March 4. We learned
+about the deletion on March 6. Excluding tests and using $1.10 per euro
+gives $31 on March 3 and 5, then $21 on March 7. Using the March 7 snapshot
+for training would understate March 3 spending by $10.
+
+Keep each order revision with its original `Amount`, `Currency`, `Unit`,
+`Sold`, `Published` and boolean `IsTest`. A changed test flag needs its own
+publication time. Supply `DeletedAt` and `DeletionKnownAt` together, or leave
+both missing when there is no deletion. With `include_deleted=False`, an order
+stops counting when both dates have arrived. Use one row per buyer and
+cutoff with `ExampleID`, `Buyer`, `AsOf` and `Complete` as above.
+
+Agree on a rate source and a `RateDate` for each order. This example uses
+the sale day. Each quote gives the number of **US cents per input unit**.
+Even the dollar and cent rules are explicit. Use parsed timestamps for
+all dates and integers or exact decimals for amounts.
+
+```python
+from decimal import Decimal, ROUND_HALF_EVEN
+import pandas as pd
+from examples.local.prepared_event_sources import spending_by_cutoff
+
+day = pd.Timestamp('2024-03-01')
+rates = pd.DataFrame({
+    'Currency': ['USD', 'EUR', 'USD'],
+    'Unit': ['dollar', 'euro', 'cent'],
+    'RateDate': day, 'Published': day,
+    'TargetCurrency': 'USD', 'TargetUnit': 'cent',
+    'Rate': [Decimal('100'), Decimal('110'), Decimal('1')],
+})
+orders, counts = spending_by_cutoff(
+    {'orders': revisions}, cutoffs, rates,
+    key=['Order'], customer='Buyer',
+    include_tests=False, include_deleted=False,
+    target_currency='USD', target_unit='cent', rounding=ROUND_HALF_EVEN,
+)
+```
+
+The helper uses the latest matching quote published by each cutoff. Missing
+or conflicting quotes stop preparation. Choose half-even or half-up rounding
+once per order. In this example `ConvertedAmount` holds signed integer cents.
+Sum cents before formatting a total in dollars. Keep the originals for
+auditing. For exact accounting totals, sum with Python integers before
+sending data to the model.
+
+Review `counts` by example ID. Test and deletion counts can overlap.
+Only `orders` goes into the graph, keyed by `(ExampleID, Order)` and linked
+to its example as above. Reuse the prepared rows for the same inputs.
+
 ## Keep sale IDs stable
 
 Two purchases by the same customer need different sale IDs, even when all
