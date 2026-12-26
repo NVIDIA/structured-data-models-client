@@ -102,6 +102,65 @@ Save the snapshot IDs with the data. Rebuild when the inputs, cutoff set or
 score policy change. At warehouse scale, compute running totals and backward
 time joins in the source and expose the saved tables with `Schema.from_source`.
 
+## Keep every requested account
+
+Confirm who needs a prediction. For all accounts, start with Accounts.
+Link People and Businesses for details. A missing profile does not establish
+an account's type. For a people-only task, confirm membership independently
+and state that business accounts are excluded.
+
+| Account | People.Region | Businesses.Industry | March 1 orders |
+| --- | --- | --- | --- |
+| A | West | | $20 + $30 |
+| B | | Retail | $10 |
+| C | | | $5 |
+
+With People as the population, only A gets a prediction. Even a table with
+three rows could contain A, B and X instead of C. Compare the complete
+keys once per snapshot using the [population example](../../examples/local/prepared_population.py).
+Here the profile attributes are static and known throughout the history.
+
+```python
+import pandas as pd
+from examples.local.prepared_population import Population
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+population = Population(
+    accounts.ID,
+    profiles={'People': people.AccountRef, 'Businesses': businesses.AccountRef},
+)
+indices = population.indices(pd.Series(['C', 'A', 'A', 'B', 'C']))
+schema = Schema.from_data(
+    {'Accounts': accounts, 'People': people, 'Businesses': businesses,
+     'Orders': orders},
+    primary_keys={'Accounts': 'ID', 'People': 'AccountRef',
+                  'Businesses': 'AccountRef', 'Orders': 'ID'},
+    time_columns={'Orders': 'Sold'},
+    relationships=[
+        Relationship('People', 'AccountRef', 'Accounts', 'ID'),
+        Relationship('Businesses', 'AccountRef', 'Accounts', 'ID'),
+        Relationship('Orders', 'Buyer', 'Accounts', 'ID'),
+    ],
+)
+query = PredictiveQuery(
+    'PREDICT SUM(Orders.Amount, 0, 1, days) FOR EACH Accounts.ID', schema
+)
+```
+
+Pass `indices` to `query.materialize` to keep the requested order and repeats.
+Read only key columns for the comparison. Use matching types, including
+integer signedness. For composite IDs, pass the columns in the same order.
+Rebuild the comparison when the data, population or filters change.
+
+`population.coverage` reports missing and extra IDs for each profile.
+Before switching to a richer table, confirm its meaning and links, then
+pass its name as `replace_with` to `population.indices`. This checks that
+every ID occurs exactly once on both sides. It does not change the schema
+or query. A missing profile is fine. A null or duplicate ID in an existing
+row stops preparation. For changing profiles,
+[choose one version per cutoff](#keep-one-tier-per-prediction-date) using
+both effective and publication dates before linking.
+
 ## Choose tables for customer spending
 
 Start with the catalog, including disconnected tables. For an existing schema,
