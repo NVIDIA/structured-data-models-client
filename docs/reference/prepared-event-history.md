@@ -13,6 +13,101 @@ the source and preserve the same rules.
 For lifetime totals, prepared reports, prior model scores and changing status,
 see [Prepare historical features](prepared-features.md).
 
+## Check coverage before counting a day of sales
+
+`RecentOrders` is empty. `CurrentOrders` is a view of last year's inventory.
+`OrdersArchive` contains the sales. Check the contents before choosing by name.
+
+Start with catalog statistics for the **same snapshot, filters and date
+column**. An existing SDK schema supplies column names without another read.
+You can also reuse `EventSources.summary.to_dict('index')` from the next
+example. Use `rows` for exact counts and `estimated_rows` for estimates.
+
+```python
+import pandas as pd
+from examples.local.prepared_event_coverage import (
+    calendar_day_end, require_history, review_event_tables,
+)
+
+catalog = {
+    table.name: {'columns': [c.name for c in table.columns]}
+    for table in schema.metadata_report().tables
+}
+zone = 'America/Los_Angeles'
+catalog['OrdersArchive'].update(
+    kind='table', origin='All stores', rows=5000,
+    first=pd.Timestamp('2024-01-01', tz=zone),
+    last=pd.Timestamp('2024-03-02', tz=zone),
+)
+catalog['CurrentOrders'].update(
+    kind='view', origin='Inventory', estimated_rows=500,
+    last=pd.Timestamp('2023-12-31', tz='UTC'),
+)
+start = pd.Timestamp('2024-03-01', tz=zone)
+end = start + pd.DateOffset(days=1)
+print(review_event_tables(
+    catalog, date='Sold', required=['Buyer', 'Amount'], since=start,
+    frames={'RecentOrders': recent}, max_rows=1000,
+).to_string())
+```
+
+The [review helper](../../examples/local/prepared_event_coverage.py) makes
+no remote calls. Pass only complete, already loaded frames. It checks the date
+column only when bounds are missing and the whole column fits the remaining
+row budget, zero by default. Use comparable timestamps for bounds and
+`since`. Unknown dates appear as `NaT`. A partial sample cannot prove a
+table is empty or establish its bounds.
+
+Ask the data owner which table and filters cover the requested customers.
+Keep an empty structure if needed for its schema. Keep older sources needed
+for training. Equal counts or a recent sale cannot confirm completeness.
+Use a distinct name for each snapshot or filtered view and confirm its
+recorded intervals independently, including any gaps.
+
+```python
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+# The data owner confirmed this interval for all stores.
+recording = {'OrdersArchive': [
+    (pd.Timestamp('2024-01-01', tz=zone), pd.Timestamp('2024-03-02', tz=zone)),
+]}
+require_history(
+    ['OrdersArchive'], required={'OrdersArchive': (start, end)}, confirmed=recording,
+)
+sales = archive[['OrderID', 'Buyer', 'Amount']].copy()
+sales['Closed'] = calendar_day_end(archive.Sold, zone=zone)
+daily = Schema.from_data(
+    {'Customers': customers[['ID']], 'OrdersArchive': sales},
+    primary_keys={'Customers': 'ID', 'OrdersArchive': 'OrderID'},
+    relationships=[Relationship('OrdersArchive', 'Buyer', 'Customers', 'ID')],
+    time_columns={'OrdersArchive': 'Closed'},
+)
+query = PredictiveQuery(
+    'PREDICT SUM(OrdersArchive.Amount, 0, 1, days) FOR EACH Customers.ID', daily
+)
+answers = query.labels(10, anchor_time=start.tz_localize(None))
+```
+
+The archive has a March 2 sale, but only March 1 and earlier are confirmed.
+The coverage check includes the start and excludes the end. Use the full
+required period for each source, including earlier examples. Missing history
+stops preparation. Only a confirmed day with no sales justifies a zero.
+`labels` alone cannot distinguish a gap from zero.
+
+PQL excludes the start and includes the end. With raw timestamps, a local
+February 29 midnight anchor includes $75 that afternoon and $20 at midnight on March 1.
+It misses $30 later on March 1. For whole days, label each sale with the
+**next calendar date**. With a March 1 anchor, both March 1 sales now have
+the March 2 label and give **$50**.
+
+Localize timestamps in their original zone first. The example converts to
+the reporting zone before assigning dates, even on 23- and 25-hour days.
+For dates without times, pass parsed midnight dates with `zone=None`.
+Use the same calendar labels for all dates in the daily graph. Keep the
+original timestamps for elapsed-time windows and publication checks.
+This example assumes sales are known by day close. For late corrections,
+[check each cutoff separately](#keep-corrections-out-of-earlier-examples).
+
 ## Choose one copy of each event
 
 Compare sources before assigning new row IDs. If order 7 was corrected
