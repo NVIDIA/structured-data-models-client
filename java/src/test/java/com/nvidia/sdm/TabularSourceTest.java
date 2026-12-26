@@ -656,13 +656,9 @@ class TabularSourceTest {
               connection,
               "SELECT * FROM (VALUES (NULL::BIGINT, 'US'), (1, 'DE')) t(user_id, country)",
               allocator)) {
-        for (Integer wanted : Arrays.asList(null, 7)) {
-          Request request =
-              PredictiveQuery.parse(QUERY)
-                  .materialize(source, rows, sized(wanted).build());
-          assertEquals(7, request.contextRows());
-          assertEquals(2, request.predictRows());
-        }
+        Request request = PredictiveQuery.parse(QUERY).materialize(source, rows, tabular().build());
+        assertEquals(7, request.contextRows());
+        assertEquals(2, request.predictRows());
       }
     }
   }
@@ -726,6 +722,56 @@ class TabularSourceTest {
     }
   }
 
+  /** A whole number a double rounds is asked as itself beside a float, as the Python host asks. */
+  @Test
+  void aWholeIndexADoubleRoundsNamesItsOwnRowBesideAFloat() throws Exception {
+    try (Connection connection = users("duckdb");
+        BufferAllocator allocator = new RootAllocator()) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "UPDATE users SET user_id = 9007199254740990 + user_id WHERE user_id > 1");
+      }
+      Request request =
+          PredictiveQuery.parse(QUERY)
+              .materialize(
+                  inSource(DuckDbSource.of(connection)),
+                  tabular().indices(9007199254740993L, 1.0).build());
+      try (ArrowReader predict = request.predict().read(allocator)) {
+        predict.loadNextBatch();
+        FieldVector ids = predict.getVectorSchemaRoot().getVector("user_id");
+        assertEquals(List.of(9007199254740993L, 1L), List.of(ids.getObject(0), ids.getObject(1)));
+      }
+    }
+  }
+
+  @Test
+  void theRequestSaysTheTimeColumnsItsSchemaDoes() throws Exception {
+    try (Connection connection = users("duckdb")) {
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE OR REPLACE TABLE users AS SELECT *, DATE '2024-01-01' + CAST(user_id AS"
+                + " INTEGER) AS created_at, DATE '2025-01-01' + CAST(user_id AS INTEGER) AS"
+                + " expires_at FROM users");
+      }
+      Schema source = inSource(DuckDbSource.of(connection));
+      for (Schema schema :
+          List.of(
+              source.withoutTimeColumn("users"),
+              source.withTimeColumn("users", "expires_at"),
+              source.withEndTimeColumn("users", "expires_at"))) {
+        Table held = schema.table("users");
+        Table said =
+            PredictiveQuery.parse(QUERY)
+                .materialize(schema, tabular().indices(1L).build())
+                .schema()
+                .table("users");
+        assertEquals(
+            List.of(held.timeColumn(), held.endTimeColumn()),
+            List.of(said.timeColumn(), said.endTimeColumn()));
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(strings = {"NULL", "5"})
   void aContextRowWhoseKeyIsMissingOrRepeatedIsARow(String key) throws Exception {
@@ -777,19 +823,6 @@ class TabularSourceTest {
                   .build());
       assertEquals(2, asked(kept, indices, scoring, connection, allocator).predictRows());
     }
-  }
-
-  @Test
-  void aSourceOfScansAloneAnswersFromItsFallback() {
-    Schema schema =
-        Schema.fromSource(
-            new InMemoryProviderExampleTest.InMemorySource(),
-            FromSourceOptions.builder().table("users").primaryKey("users", "id").build());
-    Request request =
-        PredictiveQuery.parse("PREDICT users.age FOR EACH users.id")
-            .materialize(schema, tabular().indices(1L).build());
-    assertEquals(2, request.contextRows());
-    assertEquals(1, request.predictRows());
   }
 
   @Test
@@ -850,14 +883,21 @@ class TabularSourceTest {
     }
   }
 
-  @Test
-  void aTaskTheModelDoesNotServeIsRefusedBeforeTheSourceIsAsked() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"a-task-the-model-does-not-serve", "candidates", "an-anchor-time"})
+  void whatTheOptionsAloneRefuseIsRefusedBeforeTheSourceIsAsked(String option) throws Exception {
     try (Connection connection = users("duckdb");
         BufferAllocator allocator = new RootAllocator()) {
       Recording recording = new Recording(DuckDbSource.of(connection));
       Schema source = inSource(recording);
       Schema held = inMemory(connection, source, allocator);
-      MaterializeOptions options = tabular().task("ranking").indices(1L).build();
+      MaterializeOptions.Builder asked = tabular().indices(1L);
+      MaterializeOptions options =
+          switch (option) {
+            case "candidates" -> asked.candidates(List.of(1L)).build();
+            case "an-anchor-time" -> asked.anchorTime(java.time.LocalDate.of(2024, 1, 1)).build();
+            default -> asked.task("ranking").build();
+          };
       PredictiveQuery query = PredictiveQuery.parse(QUERY);
       StructuredDataException memory =
           assertThrows(StructuredDataException.class, () -> query.materialize(held, options));

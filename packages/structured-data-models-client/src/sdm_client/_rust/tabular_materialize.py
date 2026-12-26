@@ -668,7 +668,9 @@ def _supplied(ids: Iterable[Any]) -> Any:
     for at, value in enumerate(values):
         typed = _typed(value)
         if typed is not None:
-            columns.setdefault(typed[1], [None] * len(values))[at] = typed[0]
+            if typed[1] not in columns:
+                columns[typed[1]] = [None] * len(values)
+            columns[typed[1]][at] = typed[0]
     return pa.table(
         {str(kind): pa.array(held, kind) for kind, held in columns.items()}
     )
@@ -797,9 +799,10 @@ def _said(table: Any, rows: pd.DataFrame) -> Any:
     each column meaning what ``table``, left in its source, says it means.
     A column holding no value in ``rows`` has no type of its own, a
     decimal's being objects and SQLite's integers, so it is of the type
-    ``table`` says. What reading ``rows`` would warn of a key missing or
-    repeated in them is not said: they are the context, and such a row is
-    in it. No rows, and the request refuses them itself."""
+    ``table`` says. The key and the time columns are ``table``'s, not the
+    ones ``rows`` read as theirs. What reading ``rows`` would warn of a key
+    missing or repeated in them is not said: they are the context, and such
+    a row is in it. No rows, and the request refuses them itself."""
     from sdm_client._rust.frame_schema import infer_tables
 
     if rows.empty:
@@ -813,4 +816,6 @@ def _said(table: Any, rows: pd.DataFrame) -> Any:
             if rows[name].isna().all():
                 read[name].dtype = column.dtype
             read[name].stype = column.stype
+    read.time_column = table.time_column
+    read.end_time_column = table.end_time_column
     return read._schema

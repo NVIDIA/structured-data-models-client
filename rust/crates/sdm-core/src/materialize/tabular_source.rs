@@ -105,9 +105,23 @@ async fn asked_table(
     Ok((table, entity.column.clone(), target.column.clone()))
 }
 
-/// The one column of `data`, cast to the key's type. Against a key of
-/// numbers handed over as their exact text, a number asked for is written
-/// in full, so it names the row holding that number and no nearby one.
+/// `ids` with no value where one is a float NaN, which a host's values may
+/// write for a missing id ([`keys::missing`]): it names no row, whatever
+/// text a cast would write for it.
+fn without_nan(ids: &ArrayRef) -> Result<ArrayRef, CoreError> {
+    let nan = nan_rows(ids);
+    if nan.is_empty() {
+        return Ok(Arc::clone(ids));
+    }
+    let held: arrow_array::BooleanArray =
+        (0..ids.len()).map(|row| Some(nan.contains(&row))).collect();
+    arrow_select::nullif::nullif(ids, &held).map_err(|_| internal("a NaN id is not left out"))
+}
+
+/// The one column of `data`, cast to the key's type, a missing id one of
+/// no value. Against a key of numbers handed over as their exact text, a
+/// number asked for is written in full, so it names the row holding that
+/// number and no nearby one.
 fn asked_keys(
     data: &ArrowData,
     table: &Table,
@@ -118,7 +132,7 @@ fn asked_keys(
     if batch.num_columns() != 1 {
         return Err(internal("the scored keys are not one column"));
     }
-    let ids = batch.column(0);
+    let ids = &without_nan(batch.column(0))?;
     let cast = keys::cast(ids, key_type)?;
     if !crate::subgraph::exact_text(table, key) {
         return Ok(cast);
@@ -725,7 +739,8 @@ fn retyped(batch: RecordBatch, name: &str, wanted: &DataType) -> Result<RecordBa
 
 /// The rows drawn and those looked up with each column of `table` in one
 /// type ([`one_type`]), so a key is the same key in both and the two make
-/// one table.
+/// one table. A key that type is Arrow's null type for, no fetch holding a
+/// value of it, is of the type it was described in, which a key is read by.
 fn alike(
     table: &Table,
     by_value: bool,
@@ -741,7 +756,12 @@ fn alike(
         if fetched.is_empty() {
             continue;
         }
-        let wanted = one_type(described.dtype, by_value, &fetched).ok_or_else(|| unmade(name))?;
+        let wanted = match one_type(described.dtype, by_value, &fetched) {
+            Some(DataType::Null) if table.primary_key.as_ref() == Some(name) => {
+                described.received.to_arrow()
+            }
+            wanted => wanted.ok_or_else(|| unmade(name))?,
+        };
         drawn = retyped(drawn, name, &wanted)?;
         looked = looked
             .map(|rows| retyped(rows, name, &wanted))

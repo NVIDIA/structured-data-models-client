@@ -466,6 +466,35 @@ def test_a_table_in_its_source_is_asked_as_its_rows_in_memory_are(
     assert _posted(there) == _posted(here)
 
 
+@pytest.mark.parametrize(
+    ('time', 'end'),
+    [(None, None), ('expires_at', None), ('created_at', 'expires_at')],
+    ids=['no-time', 'another-time', 'an-end-time'],
+)
+def test_the_request_says_the_time_columns_its_schema_does(
+    time: str | None, end: str | None
+) -> None:
+    connection = _duck(
+        'CREATE TABLE users AS SELECT i AS id, i % 2 AS label, '
+        "DATE '2024-01-01' + CAST(i AS INTEGER) AS created_at, "
+        "DATE '2025-01-01' + CAST(i AS INTEGER) AS expires_at "
+        'FROM range(40) t(i)'
+    )
+    source = DuckDBSource(connection)
+    schema = Schema.from_source(
+        source,
+        {'users': 'users'},
+        primary_keys={'users': 'id'},
+        time_columns={'users': time},
+    )
+    schema['users'].end_time_column = end
+    said = _ask(Shop(source, lambda: None), schema, indices=[1]).schema
+    assert (said['users'].time_column, said['users'].end_time_column) == (
+        time,
+        end,
+    )
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_the_context_is_filtered_and_reduced_where_the_rows_are(
     source: str,
@@ -607,6 +636,40 @@ def test_a_float_target_holding_a_nan_is_no_label(
         reduced = fewer.context.instance_table
         assert len(reduced) == 5
         assert reduced[shop.target].notna().all()
+
+
+INFINITE = (
+    'CREATE TABLE users AS SELECT i AS id, i % 7 AS age, '
+    "CASE WHEN i < 15 THEN 'inf'::DOUBLE WHEN i < 30 THEN '-inf'::DOUBLE "
+    'ELSE i END AS label FROM range(40) t(i)'
+)
+
+
+@pytest.mark.parametrize(
+    ('source', 'drawn'), [('duckdb', [6]), ('sqlite', [6, 40])]
+)
+def test_an_infinite_float_target_is_no_label(
+    source: str,
+    drawn: list[int],
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    asked: list[tuple[dict[str, Any], int]],
+) -> None:
+    r"""SQLite is sent no comparison, so a draw holding an infinite target
+    is drawn again from every row holding a target."""
+    shop = (
+        _duckdb(INFINITE)
+        if source == 'duckdb'
+        else _sqlite(request, tmp_path, _duck(INFINITE))
+    )
+    shop.task = 'regression'
+    schema = shop.in_source()
+    del asked[:]
+    there = _ask(shop, schema, indices=[39], num_context_samples=5)
+    assert np.isfinite(there.context.instance_table['label']).sum() == 5
+    assert [
+        rows for r, rows in asked if r['request'] == 'sample_entities'
+    ] == drawn
 
 
 class _Declaring(SqlSource):
@@ -758,16 +821,25 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
 
 
 @pytest.mark.parametrize(
-    'indices', [[None], [1, None]], ids=['missing', 'one-missing']
+    ('key', 'indices'),
+    [
+        ('i', [None]),
+        ('i', [1, None]),
+        ("CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END", [float('nan')]),
+    ],
+    ids=['missing', 'one-missing', 'a-nan-beside-a-key-of-that-text'],
 )
 def test_an_index_that_is_missing_is_refused_as_it_is_in_memory(
-    indices: list[Any],
+    key: str, indices: list[Any]
 ) -> None:
-    shop = _duckdb()
+    shop = _duckdb(
+        f'CREATE TABLE users AS SELECT {key} AS id, i AS age, '
+        'i % 2 AS label FROM range(12) t(i)'
+    )
     schema = shop.in_source()
     there = _outcome(shop, schema, indices=indices)
-    assert there[0] == 'INVALID_REQUEST'
     assert there == _outcome(shop, shop.in_memory(schema), indices=indices)
+    assert there[0] == 'INVALID_REQUEST'
 
 
 def test_a_missing_id_leaves_nothing_out_and_is_not_refused() -> None:
@@ -1275,6 +1347,17 @@ class TypedByValue(SqlSource):
         return pa.Table.from_pylist(table.to_pylist())
 
 
+def _typed_by_value(statement: str, **how: Any) -> Shop:
+    duck = _duck(statement)
+    engine = Engine(
+        query=lambda sql: duck.sql(sql).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    return Shop(TypedByValue(engine, optional=_ANSWERED), lambda: None, **how)
+
+
 @pytest.mark.parametrize(
     ('held', 'scored'),
     [
@@ -1289,21 +1372,27 @@ class TypedByValue(SqlSource):
 def test_a_column_a_source_types_by_each_fetch_is_scored_as_it_is_held(
     held: str, scored: Any
 ) -> None:
-    duck = _duck(
+    shop = _typed_by_value(
         f'CREATE TABLE users AS SELECT i AS id, {held} AS x, '
         'CASE WHEN i = 5 THEN NULL ELSE i % 2 END AS label '
         'FROM range(20) t(i)'
     )
-    engine = Engine(
-        query=lambda sql: duck.sql(sql).to_arrow_table(),
-        table=lambda name: f'"{name}"',
-        hashed=lambda text: f'hash({text})',
-        schema_name='main',
-    )
-    shop = Shop(TypedByValue(engine, optional=_ANSWERED), lambda: None)
     asked = _ask(shop, shop.in_source(), indices=[5])
     assert asked.predict.instance_table['x'].tolist() == [scored]
     assert len(asked.context.instance_table) == 19
+
+
+def test_a_key_of_no_value_in_a_fetch_typed_by_its_values_holds_no_key() -> (
+    None
+):
+    shop = _typed_by_value(
+        'CREATE TABLE users AS SELECT CASE WHEN i < 2 THEN i END AS id, '
+        'i AS age, CASE WHEN i >= 2 THEN i % 2 END AS label '
+        'FROM range(20) t(i)',
+        check_keys=False,
+    )
+    asked = _ask(shop, shop.in_source(), predict=pd.DataFrame({'age': [7]}))
+    assert asked.context.instance_table['id'].isna().sum() == 18
 
 
 def _column(values: list[Any], kind: str | None) -> pa.Array:
@@ -1534,8 +1623,11 @@ def _unchecked(*extra: str) -> Shop:
 
 @pytest.mark.parametrize(
     'how',
-    [{'indices': [1, 7]}, {'predict': pd.DataFrame({'id': [7], 'age': [3]})}],
-    ids=['indices', 'frame'],
+    [
+        {'indices': [1, 7]},
+        {'predict': pd.DataFrame({'id': ['new', 7], 'age': 3})},
+    ],
+    ids=['indices', 'frame-after-an-id-that-is-no-key'],
 )
 def test_a_key_several_rows_hold_is_not_scored_and_the_way_out_works(
     how: dict[str, Any],
@@ -1593,15 +1685,24 @@ def test_a_context_row_whose_key_is_missing_or_repeated_is_a_row(
     assert fewer.context_rows == 4
 
 
-def test_a_source_of_scans_alone_is_refused_past_its_fallback() -> None:
+@pytest.mark.parametrize(
+    ('how', 'said'),
+    [
+        ({'fallback': p.Fallback(10, 1 << 30)}, ('rule', 'fallback_limit')),
+        ({}, ('field', 'fallback_text_order')),
+    ],
+    ids=['more-rows-than-it-holds', 'a-text-column-in-no-declared-order'],
+)
+def test_a_source_of_scans_alone_is_refused_past_its_fallback(
+    how: dict[str, Any], said: tuple[str, str]
+) -> None:
     duck = _duck(USERS)
     described = _own(duck, optional=()).in_source()
-    shop = _own(duck, optional=(), fallback=p.Fallback(10, 1 << 30))
+    shop = _own(duck, optional=(), **how)
     schema = Schema(described.tables, source=shop.source)
     with pytest.raises(StructuredDataError) as refused:
         _ask(shop, schema, indices=[1])
-    assert refused.value.code == 'UNSUPPORTED_REQUEST'
-    assert refused.value.details['rule'] == 'fallback_limit'
+    assert refused.value.details[said[0]] == said[1]
 
 
 def test_several_tables_in_their_source_are_refused_with_the_ways_out() -> None:
