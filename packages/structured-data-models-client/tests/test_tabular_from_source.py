@@ -812,27 +812,30 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 
-LABELLED = (
-    'CREATE TABLE users AS SELECT i AS id, 20 + i AS age, '
-    'i % 2 AS label FROM range(12) t(i)'
-)
-
-
 @pytest.mark.parametrize(
-    'given', [np.longdouble(1), Fraction(2)], ids=['a-longdouble', 'a-fraction']
+    'given',
+    [np.longdouble(1), Fraction(1, 2), Fraction(1, 10)],
+    ids=['a-longdouble', 'a-fraction', 'a-fraction-no-double-holds'],
 )
 def test_a_supplied_real_of_another_type_is_the_double_it_is(
     given: Any,
 ) -> None:
-    shop = _duckdb(LABELLED)
+    shop = _duckdb(
+        'CREATE TABLE users AS SELECT i / 10.0 AS id, 20 + i AS age, '
+        'i % 2 AS label FROM range(12) t(i)'
+    )
     ids = pd.Series([given], dtype=object)
     frame = pd.DataFrame({'id': ids, 'age': [30]})
     context = _ask(shop, shop.in_source(), predict=frame).context.instance_table
-    assert list(context['id']) == [i for i in range(12) if i != given]
+    keys = [i / 10.0 for i in range(12)]
+    assert list(context['id']) == [key for key in keys if key != given]
 
 
 def test_a_supplied_date_is_refused_as_it_is_in_memory() -> None:
-    shop = _duckdb(LABELLED)
+    shop = _duckdb(
+        'CREATE TABLE users AS SELECT i AS id, 20 + i AS age, '
+        'i % 2 AS label FROM range(12) t(i)'
+    )
     schema = shop.in_source()
     frame = pd.DataFrame({'id': [datetime.date(2020, 1, 1)], 'age': [30]})
     there = _outcome(shop, schema, predict=frame)
