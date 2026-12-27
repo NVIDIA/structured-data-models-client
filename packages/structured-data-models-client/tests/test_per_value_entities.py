@@ -1099,11 +1099,24 @@ def test_tables_left_out_are_told_apart_as_the_schema_links_them():
     )
 
 
-def context_draw(described: Schema, seed: int) -> list[tuple[Any, Any]]:
+def test_selected_groups_are_sampled_in_the_same_order_on_sources(tmp_path):
+    from test_linked_dates import described
+
+    data = {'customers': customers(), 'transactions': transactions()}
+    graph = dict(relationships=[LINK], primary_keys=KEYS, time_columns=TIMES)
+    ids = ['Rome', 'Paris', 'paris', 'Lyon', 'Nice', 'Nice ']
+    with described('partial', data, graph, tmp_path) as source:
+        assert context_draw(source, 1, ids) == context_draw(schema(), 1, ids)
+
+
+def context_draw(
+    described: Schema, seed: int, ids: list[str] | None = None
+) -> list[tuple[Any, Any]]:
     request, _ = materialize(
         SUM_PER_CITY + CITY,
         described,
         ['Paris'],
+        context_indices=ids,
         num_context_samples=4,
         random_seed=seed,
     )

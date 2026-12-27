@@ -5794,13 +5794,6 @@ pub(crate) async fn one(
             )
         })
         .transpose()?;
-    let allowed_context = context_indices
-        .as_ref()
-        .map(|indices| {
-            crate::subgraph::key_values(entity, &key, indices)
-                .map(|keys| keys.into_iter().collect::<BTreeSet<_>>())
-        })
-        .transpose()?;
     // The draw, its examples and their labels; drawn again, larger, while
     // the labels keep fewer than the context asks for and the source has
     // more rows than were drawn, within the rows a request may draw
@@ -5842,7 +5835,6 @@ pub(crate) async fn one(
                     built.absent(context, requested.original, requested.field)?;
                 }
                 let mut missing = keys::MissingEntities::default();
-                let mut positions = None;
                 let rows = if let Some(frames) = &frames {
                     frames
                         .lookup_requested(entity, context, &columns, |at, time| {
@@ -5881,15 +5873,7 @@ pub(crate) async fn one(
                         )?,
                         context.len(),
                     )?;
-                    positions = Some(checked_lookup(
-                        entity,
-                        &key,
-                        &rows,
-                        &requested,
-                        &mut missing,
-                        counted,
-                        &far,
-                    )?);
+                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted, &far)?;
                     if let Some(error) =
                         missing.error(&entity.name, Some(&key), requested.field, || None)
                     {
@@ -5899,19 +5883,22 @@ pub(crate) async fn one(
                     }
                     rows
                 };
-                // Enforce membership even when a provider over-returns rows.
-                let allowed = allowed_context.as_ref().expect("context keys are admitted");
-                let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
-                let mut selected: Vec<_> = keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(row, key)| allowed.contains(key).then_some(row))
-                    .collect();
-                // A lookup may return rows in any order. Restore the caller's
-                // order before the seeded draw, just as for in-memory rows.
-                if let Some(positions) = positions {
-                    selected.sort_by_key(|&row| positions[row]);
+                // A lookup can return any order, and groups are in value order.
+                // Keep only requested keys, once each in the caller's order, so
+                // a seeded draw does not depend on how the rows were read.
+                let mut positions = BTreeMap::new();
+                let keys = crate::subgraph::key_values(entity, &key, context)?;
+                for (at, id) in keys.into_iter().enumerate() {
+                    positions.entry(id).or_insert(at);
                 }
+                let mut selected = vec![None; context.len()];
+                let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
+                for (row, id) in keys.into_iter().enumerate() {
+                    if let Some(at) = positions.remove(&id) {
+                        selected[at] = Some(row);
+                    }
+                }
+                let selected: Vec<_> = selected.into_iter().flatten().collect();
                 let selected = take_batch(&rows, &selected)?;
                 selected_context = Some(selected.clone());
                 selected
