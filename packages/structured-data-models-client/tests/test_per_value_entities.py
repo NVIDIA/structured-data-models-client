@@ -977,7 +977,7 @@ def test_grouped_timestamps_keep_their_utc_instant_on_pushdown():
     ids = list(times.tz_localize(None))
     for graph in (schema(customers=data), duckdb_schema(frame=data)):
         request, _ = materialize(
-            f'{SUM_PER_CITY}customers.cohort',
+            f'{SUM_PER_CITY}customers.cohort WHERE customers.cohort > 2023-11-05',
             graph,
             ids[::-1],
             context_indices=ids,
@@ -990,13 +990,22 @@ def test_grouped_timestamps_keep_their_utc_instant_on_pushdown():
 
 def test_group_ids_finer_than_microseconds_stay_distinct():
     data = customers()
-    times = pd.to_datetime([-2, -1], unit='ns')
-    data['cohort'] = times.take(data.index % 2)
-    request, _ = materialize(
-        f'{SUM_PER_CITY}customers.cohort',
-        schema(customers=data),
-        list(times[::-1]),
-    )
+    times = pd.to_datetime([-2, -1, 0], unit='ns')
+    data['cohort'] = times.take(data.index % len(times))
+    graph = schema(customers=data)
+
+    def batch(ids):
+        return materialize(
+            f'{SUM_PER_CITY}customers.cohort',
+            graph,
+            ids,
+            context_indices=[times[2]],
+        )[0]
+
+    # Fitting with an aligned ID must give the same schema as scoring finer IDs.
+    aligned = batch([times[2]])
+    request = batch([times[1], times[0]])
+    assert aligned.payloads[0]['schema'] == request.payloads[0]['schema']
     expected_ids = [
         '1969-12-31T23:59:59.999999999Z',
         '1969-12-31T23:59:59.999999998Z',

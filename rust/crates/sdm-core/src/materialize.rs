@@ -1416,10 +1416,10 @@ pub(crate) fn mask_future_end_times(
     Ok(())
 }
 
-/// A time column's values in nanoseconds, a zone-less timestamp's only; a
-/// time past what they hold is refused (DT-14).
+/// A typed time column in nanoseconds. A time past what they hold is
+/// refused (DT-14).
 fn times_ns(array: &ArrayRef, column: &str) -> Result<Vec<Option<i64>>, CoreError> {
-    held_times(array)?
+    held_times(array, column)?
         .into_iter()
         .map(|time| match time {
             TimeRead::None => Ok(None),
@@ -1458,7 +1458,7 @@ impl TimeRead {
 /// `array`, a zone-less timestamp, with each time too far to hold given
 /// none and its row pushed to `far`; none where it holds no such time.
 fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>, CoreError> {
-    let read = held_times(array)?;
+    let read = held_times(array, "")?;
     if !read.contains(&TimeRead::Far) {
         return Ok(None);
     }
@@ -1473,9 +1473,21 @@ fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>,
         .map_err(|_| internal("times too far could not be left with none"))
 }
 
-/// A zone-less timestamp's values as [`TimeRead`]s.
-fn held_times(array: &ArrayRef) -> Result<Vec<TimeRead>, CoreError> {
-    let DataType::Timestamp(unit, None) = array.data_type() else {
+/// Arrow dates represent midnight and zoned timestamps already hold UTC ticks.
+/// Pushed group keys may retain either type when evaluated in a condition.
+fn held_times(array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
+    if array.data_type() == &DataType::Date32 {
+        return Ok(array
+            .as_primitive::<Date32Type>()
+            .iter()
+            .map(|d| {
+                d.map_or(TimeRead::None, |d| {
+                    TimeRead::of(Instant::from_days(d), column)
+                })
+            })
+            .collect());
+    }
+    let DataType::Timestamp(unit, _) = array.data_type() else {
         return Err(not_yet("time_type"));
     };
     let per: i64 = match unit {
@@ -1976,36 +1988,8 @@ impl Times {
     /// reading takes refused by name ([`text_unread`]). A time past what
     /// nanoseconds hold is [`TimeRead::Far`], which the bounds leave out.
     fn bounds(&self, array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
-        macro_rules! unzoned {
-            ($t:ty) => {
-                Arc::new(
-                    array
-                        .as_primitive::<$t>()
-                        .clone()
-                        .with_timezone_opt::<Arc<str>>(None),
-                ) as ArrayRef
-            };
-        }
         match array.data_type() {
-            DataType::Timestamp(_, None) => held_times(array),
-            DataType::Timestamp(unit, Some(_)) => {
-                let unzoned = match unit {
-                    ArrowUnit::Second => unzoned!(TimestampSecondType),
-                    ArrowUnit::Millisecond => unzoned!(TimestampMillisecondType),
-                    ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
-                    ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
-                };
-                held_times(&unzoned)
-            }
-            DataType::Date32 => Ok(array
-                .as_primitive::<Date32Type>()
-                .iter()
-                .map(|d| {
-                    d.map_or(TimeRead::None, |d| {
-                        TimeRead::of(Instant::from_days(d), column)
-                    })
-                })
-                .collect()),
+            DataType::Timestamp(..) | DataType::Date32 => held_times(array, column),
             _ if array.null_count() == array.len() => Ok(vec![TimeRead::None; array.len()]),
             DataType::Utf8 => {
                 let values: Vec<Option<&str>> = array.as_string::<i32>().iter().collect();
@@ -2691,13 +2675,12 @@ fn class_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Labelled, Co
 
 /// A condition's column at `rows` of `array` (an entity's static column,
 /// or a column of the rows a filter tests), as the executor reads it: as
-/// [`static_column`] reads a target; a time too, which the reads have
-/// made a zone-less timestamp ([`Times::read`]), in nanoseconds; and an
+/// [`static_column`] reads a target, a typed time in nanoseconds, and an
 /// unsigned 64-bit column whole, past int64 too, which a condition
 /// compares without the target's signed reading.
 fn condition_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Column, CoreError> {
     match array.data_type() {
-        DataType::Timestamp(_, None) => {
+        DataType::Timestamp(..) | DataType::Date32 => {
             let all = times_ns(array, "")?;
             Ok(labels::Column::Time(rows.iter().map(|&r| all[r]).collect()))
         }

@@ -155,6 +155,11 @@ Snowflake samples rows without a warehouse seed.
 `random_seed` is optional, and setting it does not make Snowflake's warehouse row sample reproducible.
 Repeated predictions can therefore differ even with the same seed.
 
+The same history rows can arrive in a different order in memory and through
+a connector. The model can return different scores for those orders. To
+compare results, keep the data source, context IDs, seed and anchor times
+fixed.
+
 ## What a deployment serves
 
 `capabilities()` describes **this client** and reports `source='sdk'`. It is
