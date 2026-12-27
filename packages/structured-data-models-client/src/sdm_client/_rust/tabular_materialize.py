@@ -188,16 +188,11 @@ def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
         pd.api.types.infer_dtype(column, skipna=True)
         for column in (source, supplied)
     }
-    # In a mixed batch, a text ID can widen the entire column. For a
-    # spelling present in training, keep its distinct numeric neighbor.
-    text_kinds = {'mixed', 'mixed-integer', 'categorical', 'string'}
-    if (
-        kinds != {'string'}
-        and kinds & text_kinds
-        and (
-            infer_tfm_dtype(supplied) == 'string'
-            or infer_tfm_dtype(source) == 'string'
-        )
+    # Text IDs and integers beyond int64 can both widen a whole
+    # column to text. Match the transmitted spelling first.
+    if kinds != {'string'} and (
+        infer_tfm_dtype(supplied) == 'string'
+        or infer_tfm_dtype(source) == 'string'
     ):
         names = pd.Series(
             serialize_column(source, 'string'), index=source.index, dtype=object
@@ -211,7 +206,11 @@ def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
             for value, text in zip(supplied, scored, strict=True)
             if text not in found
         }
-        return matches | source.isin(remaining) if remaining else matches
+        if not remaining:
+            return matches
+        # Native isin can round adjacent large integers to one float,
+        # or try to coerce new text IDs to the storage type in Arrow.
+        return matches | source.astype(object).isin(remaining)
     # An object column containing integers and floats also encodes as float64.
     if 'decimal' not in kinds or kinds.isdisjoint(
         {'floating', 'mixed-integer-float'}

@@ -467,9 +467,11 @@ before it.
   its related rows. Tabular timestamp keys match at microsecond precision.
   In Tabular sessions, pass exact strings for text IDs. Holding out
   `1.0` no longer removes the distinct text ID `"1"`.
-- **Tabular scoring excludes IDs widened to text.** When a supplied
-  batch mixes text and numeric IDs, `materialize(predict=...)` excludes
-  the rows whose IDs match the text sent for scoring.
+- **Tabular scoring excludes IDs widened to text.** A mixed batch or
+  an integer outside the signed 64-bit range can make an ID column
+  travel as text. With supplied rows, Tabular matches the spelling
+  sent for scoring. In Python and Java, the text ID `"5"` is distinct
+  from `"5.00"`. Use the same spelling in both tables.
 - **Date and timestamp groups work across Sources.** Supplied context
   values use the same type as the group index. Zoned group keys read
   through pushdown keep their UTC instant. Group IDs finer than a

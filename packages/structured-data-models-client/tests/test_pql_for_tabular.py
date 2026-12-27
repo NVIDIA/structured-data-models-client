@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -133,6 +134,42 @@ def test_supplied_mixed_ids_exclude_the_transmitted_id_only():
             ids[0],
             *ids[2:],
         ]
+
+
+@pytest.mark.parametrize(
+    ('dtype', 'other_ids'),
+    [('int64', ['3']), ('int64[pyarrow]', ['3', 'A7'])],
+)
+def test_supplied_mixed_ids_preserve_adjacent_large_integers(dtype, other_ids):
+    key = 2**53
+    ids = pd.Series([key, key + 1, 3, 4, 5], dtype=dtype)
+    q = PredictiveQuery(
+        'PREDICT users.churn FOR EACH users.user_id',
+        {'users': users(5).assign(user_id=ids)},
+    )
+    supplied = pd.DataFrame({'user_id': [float(key), *other_ids], 'age': 42.0})
+    result = q.materialize(predict=supplied)
+    assert result.context.instance_table.user_id.tolist() == [key + 1, 4, 5]
+
+
+def test_numeric_ids_sent_as_text_match_the_supplied_spelling():
+    held = np.float32(123456789)
+    native = Decimal(int(held))
+    rounded = Decimal('123456790.0')
+    # The wide integer makes the training IDs travel as text.
+    ids = [rounded, native, Decimal(2**64), Decimal(4)]
+    q = PredictiveQuery(
+        'PREDICT users.churn FOR EACH users.user_id',
+        {'users': users(4).assign(user_id=ids)},
+    )
+    supplied = (
+        new_rows().iloc[:1].assign(user_id=pd.Series([held], dtype=object))
+    )
+    result = q.materialize(predict=supplied)
+    # Older NumPy writes the rounded ID. Exponent notation has no
+    # matching fixed-point spelling, so the native ID applies.
+    kept = native if str(held) == '123456790.0' else rounded
+    assert result.context.instance_table.user_id.tolist() == [kept, *ids[2:]]
 
 
 def test_indices_and_predict_are_mutually_exclusive():
