@@ -192,6 +192,9 @@ fn ranges(values: &[Option<f64>], count: bool, outcome: &[Vec<f64>]) -> Option<C
             let lo = at.floor() as usize;
             let hi = at.ceil() as usize;
             let v = sorted[lo] * (1.0 - (at - lo as f64)) + sorted[hi] * (at - lo as f64);
+            // Rounding can put the edge between two equal values beside them,
+            // and the rows that hold it in the next cohort.
+            let v = v.clamp(sorted[lo], sorted[hi]);
             if count { v.ceil() } else { v }
         })
         .collect::<Vec<_>>();
@@ -847,6 +850,33 @@ mod tests {
             assert_eq!(labels.last().unwrap(), last);
             assert_eq!(labels.iter().collect::<BTreeSet<_>>().len(), labels.len());
         }
+    }
+    #[test]
+    fn repeated_values_on_an_edge_stay_in_the_cohort_that_names_them() {
+        let one = |values: &[f64], count| {
+            let values = values.iter().copied().map(Some).collect::<Vec<_>>();
+            ranges(&values, count, &vec![vec![1.0]; values.len()]).unwrap()
+        };
+        let held = one(
+            &[
+                23.97, 23.97, 41.72, 41.72, 45.76, 62.24, 62.24, 62.24, 62.24, 63.62, 93.76, 93.76,
+                93.76, 93.76,
+            ],
+            false,
+        );
+        assert_eq!(
+            held.labels,
+            [
+                "[23.97 - 29.30]",
+                "(29.30 - 41.72]",
+                "(41.72 - 62.24]",
+                "(62.24 - 66.63]",
+                "(66.63 - 93.76]"
+            ]
+        );
+        assert_eq!(held.counts, [2.0, 2.0, 5.0, 1.0, 4.0]);
+        assert_eq!(one(&[0.1; 4], false).labels, ["[0.10 - 0.10]"]);
+        assert_eq!(one(&[3.0, 3.0], true).labels, ["[3 - 3+]"]);
     }
     #[test]
     fn missing_values_keep_their_own_cohort_beside_the_merged_tail() {

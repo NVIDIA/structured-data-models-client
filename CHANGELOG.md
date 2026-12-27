@@ -9,6 +9,9 @@ these packages. The three Python distributions share one version.
 
 ### Fixed
 
+- **Column explanation cohorts miscounted repeated values at quantile boundaries.**
+  Floating-point rounding could move a tied boundary away from the shared value.
+  Interpolated boundaries now stay within their adjacent sorted values.
 - **Snowflake samples ignored `random_seed`.**
   The draw now orders by a hash of the key and the seed (`ORDER BY HASH(<key>, <seed>) LIMIT <n>`) instead of `SAMPLE ROW`, which takes no seed, so the same seed gives the same rows on Snowflake as on the other sources, and the `SEED_IGNORED` warning is no longer raised for Snowflake sources.
   The not-null filters on the key/time column now apply before the draw, so a table with nulls in that column returns the requested number of rows instead of fewer.
