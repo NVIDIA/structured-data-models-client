@@ -461,9 +461,9 @@ before it.
   column as text on both sides of the link. Numerical features must fit the
   wire range.
 - **Sampling can retry after dropping incomplete or repeated keys.**
-  Snowflake and custom sources can return uppercase batch aliases or
-  change integer widths between reads. The sampler now combines these
-  rows without losing large IDs or failing with an internal error.
+  The sampler handles uppercase batch aliases, changes in integer width
+  and columns containing only nulls across reads. This preserves large
+  IDs and missing attributes on Snowflake, SQLite and custom sources.
 - **PostgreSQL intervals preserve microseconds and reject overflow.**
   Java now checks the normalized duration against Python's `timedelta` limits.
   The `postgres` and `all` extras require psycopg 3.3.11 or later because

@@ -789,6 +789,9 @@ impl Limited {
             if column.data_type() != field.data_type() {
                 Arc::make_mut(field).set_data_type(column.data_type().clone());
             }
+            if !field.is_nullable() && column.logical_null_count() > 0 {
+                Arc::make_mut(field).set_nullable(true);
+            }
             columns.push(column);
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
@@ -820,18 +823,32 @@ impl Limited {
             .iter()
             .map(|part| Arc::clone(part.column(at)))
             .collect();
-        // A source may narrow whole numbers per read. Widen only mixed
-        // integer columns. Normal schema checks apply to the selected rows.
+        // A driver may infer the type per read. SQLite reports an all-null
+        // column as integers even when the other reads contain text.
         if arrays.iter().any(|a| a.data_type() != field.data_type()) {
-            let wide = DataType::Decimal128(38, 0);
+            let mut populated = arrays.iter().filter(|a| a.logical_null_count() < a.len());
+            let first = populated
+                .next()
+                .map_or(field.data_type(), |a| a.data_type());
+            let target = if populated.any(|a| a.data_type() != first) {
+                // Whole numbers of different widths share one exact type
+                // until the selected rows are checked against the schema.
+                DataType::Decimal128(38, 0)
+            } else {
+                first.clone()
+            };
             for array in &mut arrays {
                 let dtype = array.data_type();
-                if !dtype.is_integer() && !matches!(dtype, DataType::Decimal128(_, 0)) {
+                if dtype == &target {
+                    continue;
+                }
+                *array = if array.logical_null_count() == array.len() {
+                    arrow_array::new_null_array(&target, array.len())
+                } else if dtype.is_integer() || matches!(dtype, DataType::Decimal128(_, 0)) {
+                    crate::discover::cast_number(field.name(), array, &target)?
+                } else {
                     return Err(mismatch());
-                }
-                if dtype != &wide {
-                    *array = crate::discover::cast_number(field.name(), array, &wide)?;
-                }
+                };
             }
         }
         let sources: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();

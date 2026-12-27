@@ -174,6 +174,7 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         # Snowflake uppercases the batch alias and returns whole numbers
         # as int64 when every value in this particular read fits.
         read = DuckDBProvider.__call__
+        line_types = set()
 
         def snowflake_batch(provider, step, keys=None):
             rows = read(provider, step, keys)
@@ -186,6 +187,11 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
                     'Line',
                     rows['Line'].cast('int64'),
                 )
+            if (
+                'Line' in rows.column_names
+                and '__kumo_batch__' in rows.column_names
+            ):
+                line_types.add(rows['Line'].type)
             return rows.rename_columns(
                 [
                     name.upper() if name == '__kumo_batch__' else name
@@ -280,7 +286,44 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         history = request.payloads[0]['predict']['related_tables']['Sales']
         assert frame(history).Amount.tolist() == [7.0]
         if snowflake_reads:
+            assert len(line_types) == 2
             assert frame(history).Line.tolist() == [str(10**24 + 5)]
+
+
+def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):
+    # Only buyer 5 needs more rows. SQLite reads that buyer's all-null
+    # notes as integers, even though the first read returned text.
+    orders = pd.DataFrame(
+        [(i, j, 'gift' if i != 5 else None) for i in range(6) for j in range(2)]
+        + [(5, None, None)],
+        columns=['buyer', 'number', 'note'],
+    )
+    orders['number'] = orders.number.astype('Int64')
+    tables = {
+        'buyers': pd.DataFrame({'id': range(6), 'age': range(20, 26)}),
+        'orders': orders,
+    }
+    with opened('sqlite', tables, tmp_path) as db:
+        schema = Schema.from_source(
+            db,
+            primary_keys={'buyers': 'id', 'orders': ('buyer', 'number')},
+            relationships=[Relationship('orders', 'buyer', 'buyers', 'id')],
+        )
+        request = schema.materialize_examples(
+            RelationalTask('regression', 'buyers'),
+            pd.DataFrame({'ENTITY': [0, 1], 'TARGET': [1, 2]}),
+            pd.DataFrame({'ENTITY': [4, 5]}),
+            num_neighbors=[2],
+        )
+    rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
+    assert sorted(zip(rows.buyer, rows.number, strict=True)) == [
+        (4, 0),
+        (4, 1),
+        (5, 0),
+        (5, 1),
+    ]
+    assert rows.loc[rows.buyer == 4, 'note'].tolist() == ['gift', 'gift']
+    assert rows.loc[rows.buyer == 5, 'note'].isna().all()
 
 
 def rare_repeat(target: float) -> pd.DataFrame:
