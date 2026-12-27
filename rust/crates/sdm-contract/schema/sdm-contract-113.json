@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/112",
+  "$id": "sdm-contract/113",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -10943,13 +10943,14 @@
           "additionalProperties": false,
           "patternProperties": {
             "^\\d+$": {
-              "type": [
-                "object",
-                "null"
-              ],
-              "additionalProperties": {
-                "$ref": "#/$defs/SessionKeyPart"
-              }
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedTextKeys"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "default": {}
@@ -10958,6 +10959,35 @@
       "additionalProperties": false,
       "required": [
         "rows"
+      ]
+    },
+    "MixedTextKeys": {
+      "description": "Mixed text columns can contain literal and numeric IDs with identical\nspellings. Row positions refer to the context and holdout independently.",
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "$ref": "#/$defs/SessionKeyPart"
+            }
+          }
+        },
+        "held": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "held"
       ]
     },
     "PreparedTabularScore": {

@@ -89,11 +89,18 @@ pub struct SessionKeys {
     pub rows: Vec<SessionKey>,
 }
 
-/// Native numeric parts stored as text, by primary key position. A null
-/// entry covers the entire column. For mixed object columns only the
-/// observed numeric cells are keyed by wire spelling. The map stays local.
-pub type NumericTextKeys =
-    std::collections::BTreeMap<usize, Option<std::collections::BTreeMap<String, SessionKeyPart>>>;
+/// Mixed text columns can contain literal and numeric IDs with identical
+/// spellings. Row positions refer to the context and holdout independently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MixedTextKeys {
+    pub context: std::collections::BTreeMap<usize, SessionKeyPart>,
+    pub held: std::collections::BTreeMap<usize, String>,
+}
+
+/// Native numeric parts sent as text, by key position. A null entry
+/// identifies a uniformly numeric column. These facts stay local.
+pub type NumericTextKeys = std::collections::BTreeMap<usize, Option<MixedTextKeys>>;
 
 /// Fit input only. The pinned session retains the original encoded keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

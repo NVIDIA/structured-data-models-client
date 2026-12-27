@@ -300,6 +300,7 @@ def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
             float(2**64),
             [str(2**64), '2'],
         ),
+        ([1.0, '1', 2], 1, 1, ['1.0', '2']),
         ([1.0, '1', 2], 1.0, 1.0, ['1', '2']),
         (
             [Decimal(2**64), '007', 2],
@@ -321,6 +322,34 @@ def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
             row[training['columns'].index('id')] for row in training['rows']
         ] == kept
         assert scoring['rows'][0][scoring['columns'].index('id')] == str(score)
+
+
+@pytest.mark.parametrize(
+    ('ids', 'selected'),
+    [
+        ([Decimal('0.2'), np.float32(0.2), '007'], 0),
+        ([1, '1', Decimal('1.00')], 1),
+    ],
+)
+def test_mixed_key_types_belong_to_each_tenant(client, ids, selected):
+    client, endpoint = client
+    rows = frame().assign(
+        id=pd.Series(ids, dtype=object), tenant=['a', 'b', 'b']
+    )
+    score = rows.iloc[[selected]].drop(columns='y')
+    held = (ids[selected], rows.tenant.iloc[selected])
+    for context in (rows, rows.iloc[::-1]):
+        schema = Schema.from_data(
+            {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+        )
+        opening = Request(
+            context, score, target='y', task='regression', schema=schema
+        )
+        with client.fit(opening, model=KumoTabular(), holdout=[held]) as fitted:
+            fitted.predict(opening)
+            table = endpoint.created[-1]['context']['instance_table']
+            kept = [row[table['columns'].index('x')] for row in table['rows']]
+            assert kept == context.drop(index=selected).x.tolist()
 
 
 @pytest.mark.parametrize(

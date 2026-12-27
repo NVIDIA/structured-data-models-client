@@ -805,25 +805,15 @@ fn canonical_with_types(
     let mut parts = Vec::with_capacity(key.len());
     for (at, part) in key.iter().enumerate() {
         let native = numeric_text.get(&at);
-        // Mixed columns can hold both the number 1.00 and the literal "1".
-        // Use only observed numeric cells for numeric matching. A literal
-        // stays exact even when its spelling looks like a canonical integer.
-        let part = match (native, part) {
-            (Some(Some(cells)), SessionKeyPart::Spelling { value }) => {
-                let Some(cell) = cells.get(value) else {
-                    parts.push(KeyPart::Spelling(value.clone()));
-                    continue;
-                };
-                cell
-            }
-            _ => part,
-        };
         parts.push(match part {
             SessionKeyPart::Missing => return Ok(None),
             SessionKeyPart::Boolean { value } => {
                 KeyPart::Spelling(if *value { "True" } else { "False" }.into())
             }
-            SessionKeyPart::Spelling { value } => spelling(value, matches!(native, Some(None))),
+            SessionKeyPart::Spelling { value } => match native {
+                Some(Some(_)) => KeyPart::Spelling(value.clone()),
+                _ => spelling(value, native.is_some()),
+            },
             SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
                 if let Some(number) =
                     DecimalKey::observed(part, decimal, matches!(native, Some(Some(_))))
@@ -937,7 +927,95 @@ pub fn tabular_holdout(
             }
         }
     }
+    if numeric_text.values().any(Option::is_some) {
+        return mixed_holdout(context, &mut held, numeric_text);
+    }
     filter_typed(context, &held, numeric_text)
+}
+
+/// A numeric request for a mixed text key can name an exact wire ID
+/// (1 vs "1.0"), or a native number written at another scale. Prefer
+/// the complete wire key. Only unmatched numbers need a native lookup.
+fn mixed_holdout(
+    context: &[SessionKey],
+    held: &mut [SessionKey],
+    types: &NumericTextKeys,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    let mut unresolved = BTreeMap::new();
+    for (row, key) in held.iter_mut().enumerate() {
+        let Some(native) = canonical_with_types(key, types)? else {
+            continue;
+        };
+        let mut columns = Vec::new();
+        for (&at, cells) in types {
+            if let Some(value) = cells.as_ref().and_then(|c| c.held.get(&row))
+                && let Some(part) = key.get_mut(at)
+            {
+                *part = SessionKeyPart::Spelling {
+                    value: value.clone(),
+                };
+                columns.push(at);
+            }
+        }
+        if !columns.is_empty()
+            && let Some(wire) = canonical_with_types(key, types)?
+        {
+            unresolved
+                .entry(wire)
+                .or_insert_with(Vec::new)
+                .push((columns, native));
+        }
+    }
+    let (mut wanted, unidentified) = key_set(held, types)?;
+    let named_keys = wanted.len() + unidentified;
+    for key in context {
+        if unresolved.is_empty() {
+            break;
+        }
+        if let Some(wire) = canonical_with_types(key, types)? {
+            unresolved.remove(&wire);
+        }
+    }
+    // Group by numeric components so a literal in another component is
+    // always compared as text. Never infer a cell's type from another row.
+    let mut groups = BTreeMap::new();
+    for (columns, key) in unresolved.into_values().flatten() {
+        groups
+            .entry(columns)
+            .or_insert_with(BTreeSet::new)
+            .insert(key);
+    }
+    for (columns, keys) in groups {
+        // Only rows with native numbers in every requested slot qualify.
+        let candidates = columns
+            .iter()
+            .filter_map(|at| types[at].as_ref())
+            .min_by_key(|cells| cells.context.len());
+        let Some(candidates) = candidates else {
+            continue;
+        };
+        'rows: for &row in candidates.context.keys() {
+            let Some(key) = context.get(row) else {
+                continue;
+            };
+            let mut observed = key.clone();
+            for &at in &columns {
+                let Some(part) = types[&at].as_ref().and_then(|c| c.context.get(&row)) else {
+                    continue 'rows;
+                };
+                let Some(cell) = observed.get_mut(at) else {
+                    continue 'rows;
+                };
+                *cell = part.clone();
+            }
+            if canonical_with_types(&observed, types)?.is_some_and(|id| keys.contains(&id))
+                && let Some(wire) = canonical_with_types(key, types)?
+            {
+                wanted.insert(wire);
+            }
+        }
+    }
+    select_rows(context, types, &wanted, named_keys)
 }
 
 /// Select surviving context row positions; source order and duplicates remain.
@@ -956,6 +1034,15 @@ fn filter_typed(
 ) -> Result<SessionHoldoutSelection, CoreError> {
     let (wanted, unidentified) = key_set(holdout, numeric_text)?;
     let named_keys = wanted.len() + unidentified;
+    select_rows(context, numeric_text, &wanted, named_keys)
+}
+
+fn select_rows(
+    context: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+    wanted: &BTreeSet<CanonicalSessionKey>,
+    named_keys: usize,
+) -> Result<SessionHoldoutSelection, CoreError> {
     let mut retained_rows = Vec::with_capacity(context.len());
     for (row, key) in context.iter().enumerate() {
         if canonical_with_types(key, numeric_text)?.is_none_or(|key| !wanted.contains(&key)) {

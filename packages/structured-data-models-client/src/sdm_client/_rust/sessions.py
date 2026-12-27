@@ -185,13 +185,16 @@ def send(
 
 
 def _numeric_text_keys(
-    context: Any, dtypes: dict[str, str], primary: list[str]
+    context: Any,
+    dtypes: dict[str, str],
+    primary: list[str],
+    held: list[Any],
+    rows: list[list[dict[str, Any]]],
 ) -> dict[int, dict[str, Any] | None]:
-    """Report native numbers encoded as text, without matching composite IDs."""
-
+    """Describe native numeric cells and the text used to transmit a held ID."""
     import pandas as pd
 
-    from sdm_client.wire.dtypes import arrow_decimal_type, serialize_cell
+    from sdm_client.wire.dtypes import arrow_decimal_type
 
     keys: dict[int, dict[str, Any] | None] = {}
     for i, name in enumerate(primary):
@@ -207,16 +210,28 @@ def _numeric_text_keys(
             kind = pd.api.types.infer_dtype(column, skipna=True)
             if kind in ('integer', 'decimal'):
                 keys[i] = None
-            elif kind in ('mixed', 'mixed-integer'):
-                # In a mixed column the wire spelling alone cannot tell a
-                # literal code from an integer, decimal or float.
-                numbers = {}
-                for value in column:
-                    part = key_part(value)
-                    if part['kind'] in ('numeric', 'floating'):
-                        numbers[serialize_cell(value, 'string')] = part
-                if numbers:
-                    keys[i] = numbers
+            elif kind in ('mixed', 'mixed-integer', 'mixed-integer-float'):
+                # The same spelling can come from different types in different
+                # rows. Observe by position, independent of the frame index.
+                spellings = {}
+                for row, parts in enumerate(rows):
+                    if i >= len(parts):
+                        continue
+                    part = parts[i]
+                    if part['kind'] == 'numeric':
+                        spellings[row] = part['decimal']
+                    elif part['kind'] == 'floating':
+                        key = held[row]
+                        spellings[row] = str(
+                            key[i] if isinstance(key, tuple) else key
+                        )
+                if spellings:
+                    numbers = {}
+                    for row, value in enumerate(column):
+                        part = key_part(value)
+                        if part['kind'] in ('numeric', 'floating'):
+                            numbers[row] = part
+                    keys[i] = {'context': numbers, 'held': spellings}
     return keys
 
 
@@ -261,6 +276,8 @@ def fit(
             context,
             native_dtypes or dict(resolved['columns']['dtypes']),
             primary_key,
+            held,
+            holdout_rows,
         )
     finished = direct._run(
         'prepare_tabular_fit',
