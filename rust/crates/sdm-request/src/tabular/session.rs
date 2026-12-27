@@ -548,11 +548,14 @@ impl DecimalKey {
 
     /// A host can spell the same binary double differently from the wire.
     /// Only floating observations round-trip through f64, never exact IDs.
-    fn observed(part: &SessionKeyPart, decimal: &str) -> Option<Self> {
+    fn observed(part: &SessionKeyPart, decimal: &str, exact_whole: bool) -> Option<Self> {
         if matches!(part, SessionKeyPart::Floating { .. })
             && let Ok(value) = decimal.parse::<f64>()
             && value.is_finite()
         {
+            if exact_whole && value.fract() == 0.0 {
+                return Self::parse(&exact_float(value));
+            }
             return Self::parse(&sdm_engine::keys::float_text(value, false));
         }
         Self::parse(decimal)
@@ -801,19 +804,30 @@ fn canonical_with_types(
     }
     let mut parts = Vec::with_capacity(key.len());
     for (at, part) in key.iter().enumerate() {
+        let native = numeric_text.get(&at);
+        // Mixed columns can hold both the number 1.00 and the literal "1".
+        // Use only observed numeric cells for numeric matching. A literal
+        // stays exact even when its spelling looks like a canonical integer.
+        let part = match (native, part) {
+            (Some(Some(cells)), SessionKeyPart::Spelling { value }) => {
+                let Some(cell) = cells.get(value) else {
+                    parts.push(KeyPart::Spelling(value.clone()));
+                    continue;
+                };
+                cell
+            }
+            _ => part,
+        };
         parts.push(match part {
             SessionKeyPart::Missing => return Ok(None),
             SessionKeyPart::Boolean { value } => {
                 KeyPart::Spelling(if *value { "True" } else { "False" }.into())
             }
-            SessionKeyPart::Spelling { value } => {
-                let numeric = numeric_text
-                    .get(&at)
-                    .is_some_and(|values| values.as_ref().is_none_or(|set| set.contains(value)));
-                spelling(value, numeric)
-            }
+            SessionKeyPart::Spelling { value } => spelling(value, matches!(native, Some(None))),
             SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
-                if let Some(number) = DecimalKey::observed(part, decimal) {
+                if let Some(number) =
+                    DecimalKey::observed(part, decimal, matches!(native, Some(Some(_))))
+                {
                     KeyPart::Decimal(number)
                 } else if matches!(
                     decimal.as_str(),
@@ -879,7 +893,7 @@ pub(crate) fn widen_single(part: &mut SessionKeyPart) {
     | SessionKeyPart::Spelling { value: decimal } = &*part
         && let Ok(f) = decimal.parse::<f32>()
         && f.is_finite()
-        && DecimalKey::observed(part, decimal)
+        && DecimalKey::observed(part, decimal, false)
             == DecimalKey::parse(&sdm_engine::keys::float_text(f64::from(f), true))
     {
         *part = SessionKeyPart::Numeric {
@@ -910,11 +924,14 @@ pub fn tabular_holdout(
                         *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
                     }
                 }
-                (Some(Dtype::String), part) if numeric_text.contains_key(&at) => {
-                    whole_float(part);
-                    text_key(part);
-                }
-                (Some(Dtype::String), part) => text_key(part),
+                (Some(Dtype::String), part) => match numeric_text.get(&at) {
+                    Some(Some(_)) => {} // Resolve both sides from native cells below.
+                    Some(None) => {
+                        whole_float(part);
+                        text_key(part);
+                    }
+                    None => text_key(part),
+                },
                 (Some(dtype), part) => tabular_number(part, *dtype, true),
                 (None, _) => {}
             }

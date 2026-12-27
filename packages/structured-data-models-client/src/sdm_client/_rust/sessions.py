@@ -186,16 +186,14 @@ def send(
 
 def _numeric_text_keys(
     context: Any, dtypes: dict[str, str], primary: list[str]
-) -> dict[int, list[str] | None]:
+) -> dict[int, dict[str, Any] | None]:
     """Report native numbers encoded as text, without matching composite IDs."""
-    from decimal import Decimal
-    from numbers import Integral
 
     import pandas as pd
 
-    from sdm_client.wire.dtypes import arrow_decimal_type
+    from sdm_client.wire.dtypes import arrow_decimal_type, serialize_cell
 
-    keys: dict[int, list[str] | None] = {}
+    keys: dict[int, dict[str, Any] | None] = {}
     for i, name in enumerate(primary):
         if dtypes.get(name) != 'string' or name not in context:
             continue
@@ -210,17 +208,15 @@ def _numeric_text_keys(
             if kind in ('integer', 'decimal'):
                 keys[i] = None
             elif kind in ('mixed', 'mixed-integer'):
-                # A heterogeneous column may also contain literal IDs like "007".
-                numbers = {
-                    format(value, 'f')
-                    if isinstance(value, Decimal)
-                    else str(value)
-                    for value in column
-                    if isinstance(value, (Decimal, Integral))
-                    and not isinstance(value, bool)
-                }
+                # In a mixed column the wire spelling alone cannot tell a
+                # literal code from an integer, decimal or float.
+                numbers = {}
+                for value in column:
+                    part = key_part(value)
+                    if part['kind'] in ('numeric', 'floating'):
+                        numbers[serialize_cell(value, 'string')] = part
                 if numbers:
-                    keys[i] = sorted(numbers)
+                    keys[i] = numbers
     return keys
 
 

@@ -290,6 +290,40 @@ def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
 
 
 @pytest.mark.parametrize(
+    ('ids', 'held', 'score', 'kept'),
+    [
+        ([Decimal('1.00'), '1', '007'], '1', '1', ['1.00', '007']),
+        ([Decimal('1.00'), '1', '007'], '1.00', '1.00', ['1', '007']),
+        (
+            [float(2**64), str(2**64), 2],
+            float(2**64),
+            float(2**64),
+            [str(2**64), '2'],
+        ),
+        ([1.0, '1', 2], 1.0, 1.0, ['1', '2']),
+        (
+            [Decimal(2**64), '007', 2],
+            float(2**64),
+            Decimal(2**64),
+            ['007', '2'],
+        ),
+    ],
+)
+def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
+    client, endpoint = client
+    context = frame().assign(id=pd.Series(ids, dtype=object))
+    opening = request(context, pd.DataFrame({'id': [score], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=[held]) as fitted:
+        fitted.predict(opening)
+        training = endpoint.created[0]['context']['instance_table']
+        scoring = endpoint.scored[0][1]['predict']['instance_table']
+        assert [
+            row[training['columns'].index('id')] for row in training['rows']
+        ] == kept
+        assert scoring['rows'][0][scoring['columns'].index('id')] == str(score)
+
+
+@pytest.mark.parametrize(
     'tenants',
     [
         ['a', 'b', 'b', 'b'],

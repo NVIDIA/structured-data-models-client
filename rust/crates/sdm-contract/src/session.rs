@@ -91,9 +91,9 @@ pub struct SessionKeys {
 
 /// Native numeric parts stored as text, by primary key position. A null
 /// entry covers the entire column. For mixed object columns only the
-/// observed numeric spellings qualify. These observations stay local.
+/// observed numeric cells are keyed by wire spelling. The map stays local.
 pub type NumericTextKeys =
-    std::collections::BTreeMap<usize, Option<std::collections::BTreeSet<String>>>;
+    std::collections::BTreeMap<usize, Option<std::collections::BTreeMap<String, SessionKeyPart>>>;
 
 /// Fit input only. The pinned session retains the original encoded keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
