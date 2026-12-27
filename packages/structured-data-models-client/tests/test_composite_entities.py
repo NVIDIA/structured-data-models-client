@@ -360,7 +360,26 @@ def test_repeated_parent_keeps_its_value_across_narrower_lookups(composite):
     assert scored.fee.tolist() == [2.5]
 
 
-def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):
+@pytest.mark.parametrize('source', ['sqlite', 'custom'])
+def test_neighbor_retry_with_only_missing_attributes(source, tmp_path):
+    import pyarrow as pa
+    from test_groups_across_tables import FullSource
+
+    missing = []
+
+    class Source(FullSource):
+        def neighbors(self, request):
+            rows = super().neighbors(request)
+            for name in ('fee', 'note'):
+                if rows[name].null_count == rows.num_rows:
+                    missing.append(name)
+                    rows = rows.set_column(
+                        rows.column_names.index(name),
+                        name,
+                        pa.nulls(rows.num_rows),
+                    )
+            return rows
+
     # SQLite infers integers for fees on the first read and notes on
     # the retry. A duplicate elsewhere enables comparison across reads.
     orders = pd.DataFrame(
@@ -373,23 +392,37 @@ def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):
         columns=['buyer', 'number', 'note'],
     )
     orders['number'] = orders.number.astype('Int64')
-    orders.loc[(orders.buyer == 5) & (orders.number == 1), 'fee'] = 5.5
+    day = pd.Timestamp('2024-01-04')
+    orders['date'] = day - pd.to_timedelta(
+        3 - orders.number.fillna(2), unit='D'
+    )
+    orders.loc[(orders.buyer == 5) & (orders.number == 0), 'fee'] = 5.5
     tables = {
         'buyers': pd.DataFrame({'id': range(60), 'age': range(20, 80)}),
         'orders': orders,
     }
-    with opened('sqlite', tables, tmp_path) as db:
+    opened_db = (
+        nullcontext(Source(tables))
+        if source == 'custom'
+        else opened(source, tables, tmp_path)
+    )
+    with opened_db as db:
         schema = Schema.from_source(
             db,
+            time_columns={'orders': 'date'},
             primary_keys={'buyers': 'id', 'orders': ('buyer', 'number')},
             relationships=[Relationship('orders', 'buyer', 'buyers', 'id')],
         )
         request = schema.materialize_examples(
             RelationalTask('regression', 'buyers'),
-            pd.DataFrame({'ENTITY': [0, 1], 'TARGET': [1, 2]}),
-            pd.DataFrame({'ENTITY': [4, 5]}),
+            pd.DataFrame(
+                {'ENTITY': [0, 1], 'TARGET': [1, 2], 'ANCHOR_TIMESTAMP': day}
+            ),
+            pd.DataFrame({'ENTITY': [4, 5], 'ANCHOR_TIMESTAMP': day}),
             num_neighbors=[2],
         )
+    if source == 'custom':
+        assert missing == ['fee', 'note']
     rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
     assert sorted(zip(rows.buyer, rows.number, strict=True)) == [
         (4, 0),

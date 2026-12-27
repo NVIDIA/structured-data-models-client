@@ -531,11 +531,13 @@ impl Repeated {
 /// first read's types, and an overflowing value must never match a null.
 fn same_row(first: &RecordBatch, at: usize, current: &RecordBatch, row: usize) -> bool {
     first.columns().iter().zip(current.columns()).all(|(a, b)| {
-        if a.is_null(at) || b.is_null(row) {
-            return a.is_null(at) && b.is_null(row);
-        }
         let left = a.slice(at, 1);
         let right = b.slice(row, 1);
+        // A NullArray has no physical validity bitmap.
+        let missing = (left.logical_null_count(), right.logical_null_count());
+        if missing != (0, 0) {
+            return missing.0 == missing.1;
+        }
         if left.data_type() == right.data_type() {
             return left == right;
         }
@@ -829,7 +831,19 @@ fn selected_column(
             // doubles. The round trip below must preserve every value.
             DataType::Float64
         } else {
-            DataType::Decimal128(38, 0)
+            // Decimal precision may also be inferred per read. Preserve
+            // the finest scale and require the same lossless round trip.
+            let scale = arrays
+                .iter()
+                .filter_map(|a| match a.data_type() {
+                    DataType::Decimal128(_, scale) if a.logical_null_count() < a.len() => {
+                        Some(*scale)
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            DataType::Decimal128(38, scale.max(0))
         };
         for array in &mut arrays {
             let dtype = array.data_type();
@@ -840,7 +854,7 @@ fn selected_column(
                 arrow_array::new_null_array(&target, array.len())
             } else if dtype.is_integer()
                 || dtype.is_floating()
-                || matches!(dtype, DataType::Decimal128(_, 0))
+                || matches!(dtype, DataType::Decimal128(_, _))
             {
                 crate::discover::cast_number(field.name(), array, &target)?
             } else {
