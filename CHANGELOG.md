@@ -448,6 +448,18 @@ before it.
 
 ### Fixed
 
+- **Calendar windows keep their actual dates.** When a query combines months
+  with days, the SDK now checks each window at the date of the example.
+  This can change automatic training dates, lag values and the prediction
+  period shown in the result. A nested filter no longer turns a calendar
+  month into 30 days. The default date for `labels()` also accounts for
+  longer `ASSUMING` windows.
+- **Equal timestamps use the smaller key.** In-memory sampling compares
+  decimal keys exactly, including each part of a composite key.
+- **Custom Sources retain matching rows in batches.** For reads without
+  a ranking limit, the SDK copies each matching row once per page and
+  reuses it across examples. Every match counts toward the byte limit.
+
 - **Supplied examples now sample related tables with composite keys.**
   `materialize_examples` preserves date IDs and composite ID parts.
   The example table still needs a single-column primary key.
