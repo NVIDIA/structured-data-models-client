@@ -272,11 +272,17 @@ pub(super) fn wire_parts(
             {
                 continue;
             }
+            // Only ID features can use digits. Retyping a category can
+            // reorder its codes, and scalar scoring keys must stay stable.
             if values
                 .as_primitive::<arrow_array::types::UInt64Type>()
                 .iter()
                 .flatten()
                 .any(|v| i64::try_from(v).is_err())
+                && table
+                    .stypes
+                    .iter()
+                    .any(|(feature, stype)| feature == name && *stype == Stype::Id)
             {
                 *values = arrow_cast::cast(values, &DataType::Utf8).map_err(|_| {
                     internal("an unsigned tuple component cannot be written as digits")

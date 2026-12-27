@@ -225,6 +225,14 @@ async fn run(
         .primary_key
         .as_ref()
         .ok_or_else(|| refuse("entity_table requires a primary key"))?;
+    if folds
+        .iter()
+        .any(|fold| fold.table == entity.name && &fold.column == key && fold.parts.len() > 1)
+    {
+        return Err(refuse(
+            "supplied examples require a single-column primary key on entity_table for ENTITY",
+        ));
+    }
     let destination = call
         .task
         .link_target_table

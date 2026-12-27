@@ -534,3 +534,51 @@ def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():
         PredictiveQuery(QUERY, schema).materialize(
             indices=[('S1', 1)], num_context_samples=8
         )
+
+
+@pytest.mark.parametrize('role', ['primary_key', 'numerical', 'categorical'])
+def test_tuple_link_does_not_retype_scoring_ids_or_features_per_batch(role):
+    entity_key = 'buyer' if role == 'primary_key' else 'id'
+    customers = pd.DataFrame(
+        {
+            'id': range(4),
+            'buyer': pd.Series([0, 1, 2, 2**63], dtype='uint64'),
+            'region': range(4),
+        }
+    )
+    orders = customers[['buyer', 'region']]
+    schema = Schema.from_source(
+        PartialPartnerSource(
+            {'customers': arrow(customers), 'orders': arrow(orders)}
+        ),
+        primary_keys={'customers': entity_key, 'orders': ('buyer', 'region')},
+        relationships=[
+            Relationship(
+                'customers', {'buyer': 'buyer', 'region': 'region'}, 'orders'
+            )
+        ],
+    )
+    if entity_key != 'buyer':
+        schema['customers']['buyer'].stype = role
+    ids = customers[entity_key]
+    with pytest.raises(StructuredDataError, match='outside the range int64'):
+        schema.materialize_examples(
+            RelationalTask('regression', 'customers'),
+            pd.DataFrame({'ENTITY': ids[:2], 'TARGET': [2, 3]}),
+            pd.DataFrame({'ENTITY': ids.iloc[[2, 3, 2]]}),
+            rows_per_call=2,
+        )
+
+
+def test_supplied_examples_require_a_single_column_entity_key():
+    schema = Schema.from_source(
+        PartialPartnerSource({'Budget': arrow(budgets())}),
+        primary_keys={'Budget': ('StoreKey', 'Month')},
+    )
+    with pytest.raises(StructuredDataError, match='single-column') as caught:
+        schema.materialize_examples(
+            RelationalTask('regression', 'Budget'),
+            pd.DataFrame({'ENTITY': ['S1', 'S2'], 'TARGET': [2, 3]}),
+            pd.DataFrame({'ENTITY': ['S3']}),
+        )
+    assert caught.value.code == 'INVALID_REQUEST'

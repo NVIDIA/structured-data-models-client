@@ -135,6 +135,9 @@ class LookupSelection:
                     name, tables[parent][[code, local_label]], unique=False
                 )
             observed = observed_pairs[pair]
+            # Aligning signed and unsigned indexes can round codes above 2**53.
+            if observed.index.dtype != lookup.index.dtype:
+                raise ValueError(f'{name}: align code types before comparison.')
             if len(observed) != len(lookup) or not observed.equals(
                 lookup.reindex(observed.index)
             ):

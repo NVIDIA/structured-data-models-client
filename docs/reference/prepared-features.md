@@ -230,8 +230,9 @@ once. Conflicts at the same two instants stop preparation. A missing profile,
 a cleared tier or a known expiry leaves the tier missing. Supply both
 `ValidTo` and `ValidToKnownAt` for an expiry. Use one consistent ID type.
 
-Here `cutoffs` contains `ExampleID`, `EntityId`, `AsOf` and confirmed
-`Complete` flags. Use the [same cutoff for each order](prepared-event-history.md#keep-corrections-out-of-earlier-examples).
+Profile selection uses `ExampleID`, `EntityId` and `AsOf` from `cutoffs`.
+`events_by_cutoff` also checks `Complete` for order history.
+Use the [same cutoff for each order](prepared-event-history.md#keep-corrections-out-of-earlier-examples).
 Keep the customer mapping and raw change log outside the prediction schema.
 Linking back through a shared customer can expose other examples.
 

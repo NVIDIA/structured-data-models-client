@@ -164,3 +164,13 @@ def test_category_totals_and_scoring_order_survive_lookup_removal(
         assert set(spec) == {'Products', 'Categories', 'Sales'}
         for col in ('BrandCode', 'BrandName'):
             assert spec['Products']['columns'][col]['stype'] == 'categorical'
+
+
+def test_lookup_codes_must_match_exactly_across_integer_types():
+    tables = data()
+    tables['Products']['BrandCode'] = pd.Series(
+        [2**53, 3, 2**53], dtype='UInt64'
+    )
+    tables['Brands']['Code'] = [3, 2**53 + 1]
+    with pytest.raises(ValueError, match='Brands'):
+        select(tables)

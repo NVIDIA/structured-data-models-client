@@ -243,8 +243,14 @@ schema = Schema.from_data(
 ```
 
 Use the same example IDs and dates for the request. Here `training` has
-`ENTITY` and `TARGET`, and `scoring` has only `ENTITY`. Each `ENTITY` is
-an example ID. Supply only [completed training answers](prepared-targets.md#keep-future-answers-out-of-training)
+`ENTITY` and `TARGET`, and `scoring` has only `ENTITY`. Each `ENTITY` must match
+the single-column key of the example table. Related tables can use composite
+keys. If a scoring ID or category can exceed the signed 64-bit range, supply
+the entire column as text on both sides of the link. This keeps the same
+representation across batches. If a foreign key component serves only to
+identify rows, you can instead set its semantic type to `ID` before sampling.
+
+Supply only [completed training answers](prepared-targets.md#keep-future-answers-out-of-training)
 known by the scoring date. Group requests by scoring date when the set of
 available answers changes.
 

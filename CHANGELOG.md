@@ -448,6 +448,14 @@ before it.
 
 ### Fixed
 
+- **Supplied examples now sample related tables with composite keys.**
+  `materialize_examples` preserves date IDs and composite ID parts.
+  The example table still needs a single-column primary key.
+- **A composite link no longer changes scoring IDs or categories between batches.**
+  Only ID components can use decimal text for oversized unsigned integers.
+  For a scoring ID or category above the signed 64-bit limit, supply the
+  column as text on both sides of the link. Numerical features must fit the
+  wire range.
 - **PostgreSQL intervals preserve microseconds and reject overflow.**
   Java now checks the normalized duration against Python's `timedelta` limits.
   The `postgres` and `all` extras require psycopg 3.3.11 or later because
