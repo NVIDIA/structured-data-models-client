@@ -451,14 +451,18 @@ before it.
 - **Supplied examples now sample related tables with composite keys.**
   `materialize_examples` preserves date IDs and composite ID parts.
   The example table still needs a single-column primary key.
-- **A composite link no longer changes scoring IDs or categories between batches.**
-  The client sends unsigned 64-bit integers, fractional decimals and whole
-  decimals with over 18 digits of precision as text when they are parts
-  of a composite ID. This keeps the values exact and the schema stable
-  across batches in fitted sessions.
+- **Related composite IDs keep a stable type in fitted sessions.**
+  For composite ID features received as unsigned 64-bit integers or as
+  fractional or wide (over 18 digits) Arrow decimals, the client sends
+  exact digits as text. This conversion leaves scoring IDs and categories
+  alone. If the source reads decimal IDs as floats, expose them as text
+  before the client reads them.
   For a scoring ID or category above the signed 64-bit limit, supply the
   column as text on both sides of the link. Numerical features must fit the
   wire range.
+- **Snowflake keeps the correct neighbors after dropping invalid keys.**
+  The sampler now recognizes uppercase batch aliases when it removes
+  incomplete or repeated keys and requests replacement rows.
 - **PostgreSQL intervals preserve microseconds and reject overflow.**
   Java now checks the normalized duration against Python's `timedelta` limits.
   The `postgres` and `all` extras require psycopg 3.3.11 or later because

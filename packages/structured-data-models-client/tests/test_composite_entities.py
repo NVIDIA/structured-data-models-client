@@ -26,6 +26,7 @@ from sdm_client import (
     SDMClient,
     StructuredDataError,
 )
+from sdm_client._rust.providers.duckdb import DuckDBProvider
 
 ENTITY = 'Budget.(StoreKey, Month)'
 QUERY = f'PREDICT Budget.Target FOR EACH {ENTITY}'
@@ -161,11 +162,28 @@ def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
 
 
 @pytest.mark.parametrize(
-    'source', ['frames', 'partial', 'duckdb', 'sqlite', 'postgres']
+    'source',
+    ['frames', 'partial', 'duckdb', 'duckdb-upper', 'sqlite', 'postgres'],
 )
 def test_composite_sales_join_needs_both_parts_and_the_right_window(
-    source, tmp_path
+    source, tmp_path, monkeypatch
 ):
+    if source == 'duckdb-upper':
+        source = 'duckdb'
+        # Like Snowflake, fold the unquoted batch alias on reads and retries.
+        read = DuckDBProvider.__call__
+
+        def uppercase_batch(provider, step, keys=None):
+            rows = read(provider, step, keys)
+            return rows.rename_columns(
+                [
+                    name.upper() if name == '__kumo_batch__' else name
+                    for name in rows.column_names
+                ]
+            )
+
+        monkeypatch.setattr(DuckDBProvider, '__call__', uppercase_batch)
+
     budget = budgets()
     keys = {'Budget': ('StoreKey', 'Month'), 'Sales': ('SaleKey', 'Line')}
     anchor = pd.Timestamp('2024-06-01')

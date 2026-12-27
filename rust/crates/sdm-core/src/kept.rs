@@ -402,7 +402,7 @@ impl Repeated {
         let at = |name: &str| schema.index_of(name).map_err(|_| unread());
         let keys = encoded(batch.column(at(&self.key)?))?;
         let groups: Option<Vec<i64>> = match read {
-            Read::Neighbors => Some(integers(batch.column(at(BATCH_COLUMN)?))?),
+            Read::Neighbors => Some(positions(&batch)?),
             Read::Scan => Some(vec![0; batch.num_rows()]),
             Read::Sample | Read::Lookup => None,
         };
@@ -660,13 +660,6 @@ impl Limited {
     /// each named by its own batch position: each seed read is given its
     /// first `limit` rows kept, in place of any given before.
     pub(crate) fn take(&mut self, raw: &ArrowData, kept: ArrowData) -> Result<(), CoreError> {
-        let positions = |batch: &RecordBatch| {
-            let at = batch
-                .schema()
-                .index_of(BATCH_COLUMN)
-                .map_err(|_| internal("a neighbors read holds no seed positions"))?;
-            integers(batch.column(at))
-        };
         let mut read: BTreeMap<i64, u64> = BTreeMap::new();
         for batch in &raw.batches {
             for seed in positions(batch)? {
@@ -735,10 +728,7 @@ impl Limited {
 
     /// Put each returned neighbor back under its original seed.
     pub(crate) fn restore(data: &mut ArrowData, original: &ArrayRef) -> Result<(), CoreError> {
-        let at = data
-            .schema
-            .index_of(BATCH_COLUMN)
-            .map_err(|_| internal("a neighbors read holds no seed positions"))?;
+        let at = batch_position(&data.schema)?;
         let checked = arrow_select::take::TakeOptions { check_bounds: true };
         for batch in &mut data.batches {
             let mut columns = batch.columns().to_vec();
@@ -811,6 +801,17 @@ fn encoded(key: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>, CoreError> {
     Ok((0..key.len())
         .map(|at| key.is_valid(at).then(|| rows.row(at).as_ref().to_vec()))
         .collect())
+}
+
+// A provider may fold its unquoted seed alias. Table columns still match exactly.
+fn batch_position(schema: &Schema) -> Result<usize, CoreError> {
+    sdm_schema::catalog::result_index(schema, BATCH_COLUMN).ok_or_else(|| {
+        crate::run::schema_mismatch("expected", Some(BATCH_COLUMN), "missing seed positions")
+    })
+}
+
+fn positions(batch: &RecordBatch) -> Result<Vec<i64>, CoreError> {
+    integers(batch.column(batch_position(batch.schema_ref())?))
 }
 
 fn integers(array: &ArrayRef) -> Result<Vec<i64>, CoreError> {

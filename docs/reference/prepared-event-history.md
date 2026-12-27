@@ -250,6 +250,12 @@ the entire column as text on both sides of the link. This keeps the same
 representation across batches. If a foreign key component serves only to
 identify rows, you can instead set its semantic type to `ID` before sampling.
 
+Some sources, including Snowflake, return fractional decimals as floating
+point numbers. Distinct IDs can then compare equal. For exact decimal IDs,
+cast both sides of the link to text with the same format in the source
+before building the schema. Changing the semantic type cannot restore
+digits lost during a read.
+
 Supply only [completed training answers](prepared-targets.md#keep-future-answers-out-of-training)
 known by the scoring date. Group requests by scoring date when the set of
 available answers changes.

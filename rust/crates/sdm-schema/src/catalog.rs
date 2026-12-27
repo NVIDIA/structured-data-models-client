@@ -29,18 +29,23 @@ pub struct KeyCount {
 /// case, as a source folds an unquoted alias (Snowflake upper-cases the
 /// reference's `AS k`, `as table_index`); `None` for none, or for two.
 pub fn result_column<'a>(batch: &'a RecordBatch, name: &str) -> Option<&'a ArrayRef> {
-    batch.column_by_name(name).or_else(|| {
-        let mut found = batch
-            .schema_ref()
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, field)| field.name().eq_ignore_ascii_case(name));
-        match (found.next(), found.next()) {
-            (Some((at, _)), None) => Some(batch.column(at)),
-            _ => None,
-        }
-    })
+    result_index(batch.schema_ref(), name).map(|at| batch.column(at))
+}
+
+/// The position of a generated alias, resolved as in [`result_column`].
+pub fn result_index(schema: &arrow_schema::Schema, name: &str) -> Option<usize> {
+    if let Some((at, _)) = schema.fields().find(name) {
+        return Some(at);
+    }
+    let mut found = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name().eq_ignore_ascii_case(name));
+    match (found.next(), found.next()) {
+        (Some((at, _)), None) => Some(at),
+        _ => None,
+    }
 }
 
 /// The column `name` of a batch, which the checked shape guarantees, as
