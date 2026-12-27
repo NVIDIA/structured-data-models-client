@@ -335,6 +335,30 @@ def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
     [
         ([1.0, 2.0, 3.0], [1.0, 'A7'], '1.0', ['2.0', '3.0']),
         (
+            [Decimal('-0'), Decimal(2), Decimal(3)],
+            [Decimal('-0'), 'A7'],
+            '-0',
+            ['2', '3'],
+        ),
+        (
+            [Decimal('12345678901.5'), Decimal('12345678901.51'), Decimal(3)],
+            [12345678901.5, 'A7'],
+            '12345678901.5',
+            ['12345678901.51', '3'],
+        ),
+        (
+            [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal(3)],
+            pd.Series([np.float32(0.2)], dtype='category'),
+            '0.20000000298023224',
+            ['0.2', '3'],
+        ),
+        (
+            [Decimal('0.2'), Decimal('0.199951171875'), Decimal(3)],
+            [np.float16(0.2), 'A7'],
+            '0.2',
+            ['0.199951171875', '3'],
+        ),
+        (
             [0.2, float(np.float32(0.2)), Decimal('0.3')],
             [np.float32(0.2)],
             str(float(np.float32(0.2))),
@@ -348,13 +372,15 @@ def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
         ),
     ],
 )
-def test_float_id_widened_to_text_is_held_by_its_transmitted_spelling(
+def test_numeric_id_widened_to_text_is_held_by_its_transmitted_spelling(
     client, ids, scores, expected, kept
 ):
     client, endpoint = client
     context = frame().assign(id=ids)
     opening = request(context, pd.DataFrame({'id': scores, 'x': 4.0}))
-    with client.fit(opening, model=KumoTabular(), holdout=scores[:1]) as fitted:
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[scores[0]]
+    ) as fitted:
         fitted.predict(opening)
         training = endpoint.created[0]['context']['instance_table']
         scoring = endpoint.scored[0][1]['predict']['instance_table']

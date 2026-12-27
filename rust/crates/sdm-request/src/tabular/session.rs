@@ -674,14 +674,19 @@ pub fn decimal_key(
 }
 
 // A whole float's shortest round-trip spelling can name a different
-// integer. Compare the exact value when the column stores whole numbers.
-fn whole_float(part: &mut SessionKeyPart) {
-    if let SessionKeyPart::Floating { decimal, .. } = part
+// integer. Keep that value exact. A fraction must still match by value
+// when its shortest spelling uses an exponent and the column has a scale.
+fn fixed_point_float(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Floating { decimal, single } = part
         && let Ok(value) = decimal.parse::<f64>()
-        && value.fract() == 0.0
+        && value.is_finite()
     {
         *part = SessionKeyPart::Numeric {
-            decimal: exact_float(value),
+            decimal: if value.fract() == 0.0 {
+                exact_float(value)
+            } else {
+                sdm_engine::keys::float_text(value, *single)
+            },
         };
     }
 }
@@ -695,7 +700,7 @@ fn tabular_number(part: &mut SessionKeyPart, dtype: Dtype, encoded: bool) {
         Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
     );
     if integer {
-        whole_float(part);
+        fixed_point_float(part);
     }
     if let SessionKeyPart::Boolean { value } = part
         && (floating || integer)
@@ -775,11 +780,12 @@ fn spelling(value: &str, numeric: bool) -> KeyPart {
     // Native decimals may include a scale even when they are whole. A
     // literal such as "002" is not a native fixed-point spelling of 2.
     let fixed = numeric
-        && value.split_once('.').is_some_and(|(integer, fraction)| {
-            (canonical_integer(integer) || integer == "-0")
-                && !fraction.is_empty()
-                && fraction.bytes().all(|c| c.is_ascii_digit())
-        });
+        && (value == "-0"
+            || value.split_once('.').is_some_and(|(integer, fraction)| {
+                (canonical_integer(integer) || integer == "-0")
+                    && !fraction.is_empty()
+                    && fraction.bytes().all(|c| c.is_ascii_digit())
+            }));
     match DecimalKey::parse(value) {
         Some(decimal) if fixed || decimal.spells(value) => KeyPart::Decimal(decimal),
         _ => KeyPart::Spelling(value.into()),
@@ -916,10 +922,7 @@ pub fn tabular_holdout(
                 }
                 (Some(Dtype::String), part) => match numeric_text.get(&at) {
                     Some(Some(_)) => {} // Resolve both sides from native cells below.
-                    Some(None) => {
-                        whole_float(part);
-                        text_key(part);
-                    }
+                    Some(None) => fixed_point_float(part),
                     None => text_key(part),
                 },
                 (Some(dtype), part) => tabular_number(part, *dtype, true),

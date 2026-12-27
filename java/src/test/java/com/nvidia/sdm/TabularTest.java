@@ -238,19 +238,35 @@ class TabularTest {
   }
 
   @Test void floatingHoldoutsUseTheTextSentToTheSession() throws Exception {
-    try (var allocator = new RootAllocator(); var endpoint = new Endpoint();
-        var client = SdmClient.connect(endpoint.url())) {
-      var id = new Float8Vector("id", allocator);
+    try (var allocator = new RootAllocator()) {
+      var floats = new Float8Vector("id", allocator);
+      double[] ids = {1.0, -0.0, Math.nextUp(1.0), 1e-5, 2.0};
+      for (int i = 0; i < ids.length; i++) floats.setSafe(i, ids[i]);
+      floats.setValueCount(ids.length);
+      checkTextHoldout(allocator, floats, List.of(1.0, -0.0, 1e-5),
+          List.of("1.0", "-0.0", "1e-05", "A7"), List.of("1.0000000000000002", "2.0"));
+
+      var decimals = new org.apache.arrow.vector.DecimalVector("id", allocator, 20, 2);
+      decimals.setSafe(0, new BigDecimal("12345678901.50"));
+      decimals.setSafe(1, new BigDecimal("12345678901.51"));
+      decimals.setSafe(2, new BigDecimal("3.00"));
+      decimals.setValueCount(3);
+      checkTextHoldout(allocator, decimals, List.of(12345678901.5),
+          List.of("12345678901.50", "A7"), List.of("12345678901.51", "3.00"));
+    }
+  }
+
+  private static void checkTextHoldout(RootAllocator allocator, FieldVector id, List<Double> held,
+      List<String> keys, List<String> expected) throws Exception {
+    try (var endpoint = new Endpoint(); var client = SdmClient.connect(endpoint.url())) {
       var x = new Float8Vector("x", allocator);
       var y = new Float8Vector("y", allocator);
       var scoring = new VarCharVector("id", allocator);
       var feature = new Float8Vector("x", allocator);
-      double[] ids = {1.0, -0.0, Math.nextUp(1.0), 1e-5, 2.0};
-      for (int i = 0; i < ids.length; i++) {
-        id.setSafe(i, ids[i]); x.setSafe(i, i); y.setSafe(i, 10 + i);
+      for (int i = 0; i < id.getValueCount(); i++) {
+        x.setSafe(i, i); y.setSafe(i, 10 + i);
       }
-      id.setValueCount(ids.length); x.setValueCount(ids.length); y.setValueCount(ids.length);
-      var keys = List.of("1.0", "-0.0", "1e-05", "A7");
+      x.setValueCount(id.getValueCount()); y.setValueCount(id.getValueCount());
       for (int i = 0; i < keys.size(); i++) {
         scoring.setSafe(i, keys.get(i).getBytes(StandardCharsets.UTF_8)); feature.setSafe(i, i);
       }
@@ -259,10 +275,10 @@ class TabularTest {
         var schema = Schema.fromData(Map.of("data", context)).withPrimaryKey("data", "id");
         var request = new Request(context, score, "y", "regression",
             RequestOptions.builder().schema(schema).entityTable("data").build());
-        try (var fitted = client.fit(request, SdmClient.KUMO_TABULAR, List.of(1.0, -0.0, 1e-5))) {
+        try (var fitted = client.fit(request, SdmClient.KUMO_TABULAR, held)) {
           var training = (Map<?, ?>) endpoint.calls.get(0).get("context");
           var rows = (List<?>) ((Map<?, ?>) training.get("instance_table")).get("rows");
-          assertEquals(List.of("1.0000000000000002", "2.0"), rows.stream().map(row -> ((List<?>) row).get(0)).toList());
+          assertEquals(expected, rows.stream().map(row -> ((List<?>) row).get(0)).toList());
           assertEquals(keys.size(), fitted.predict(request).rows());
         }
       }

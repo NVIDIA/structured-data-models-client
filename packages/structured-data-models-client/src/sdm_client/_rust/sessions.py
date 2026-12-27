@@ -210,13 +210,11 @@ def _numeric_text_keys(
             if pd.api.types.is_object_dtype(column.dtype)
             else None
         )
-        if (
+        fixed_point = (
             pd.api.types.is_integer_dtype(column.dtype)
             or arrow_decimal_type(column.dtype) is not None
             or kind in ('integer', 'decimal')
-        ):
-            keys[i] = None
-            continue
+        )
         # A text value in the scoring frame can also widen a numeric
         # training column to text. Use the spelling sent by this host.
         score_type = scoring[name].dtype if name in scoring else None
@@ -236,6 +234,18 @@ def _numeric_text_keys(
             # encoding. An object column preserves the scalar's own spelling.
             if float_scores and parts[i]['kind'] == 'floating':
                 value = float(value)
+            if fixed_point:
+                # For fractions the host's spelling sets the precision.
+                # Keep whole floats intact for exact integer matching.
+                if (
+                    parts[i]['kind'] == 'floating'
+                    and not float(value).is_integer()
+                ):
+                    parts[i] = {
+                        'kind': 'numeric',
+                        'decimal': serialize_cell(value, 'string'),
+                    }
+                continue
             # Do not expand a caller's exponent beyond the entire
             # encoded context. That spelling cannot occur in a row.
             if isinstance(value, Decimal) and value.is_finite():
@@ -248,6 +258,9 @@ def _numeric_text_keys(
             # The text encoder preserves signed zero and scale,
             # unlike a key normalized for numeric comparison.
             spellings[row] = serialize_cell(value, 'string')
+        if fixed_point:
+            keys[i] = None
+            continue
         numbers = {}
         if spellings and (
             pd.api.types.is_float_dtype(column.dtype)
