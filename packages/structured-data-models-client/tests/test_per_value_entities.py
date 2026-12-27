@@ -1104,16 +1104,29 @@ def test_selected_groups_are_sampled_in_the_same_order_on_sources(tmp_path):
 
     data = {'customers': customers(), 'transactions': transactions()}
     graph = dict(relationships=[LINK], primary_keys=KEYS, time_columns=TIMES)
-    ids = ['Rome', 'Paris', 'paris', 'Lyon', 'Nice', 'Nice ']
+    ids = ['Rome', 'Paris', 'paris', 'Rome', 'Lyon', 'Nice', 'Nice ']
     with described('partial', data, graph, tmp_path) as source:
-        assert context_draw(source, 1, ids) == context_draw(schema(), 1, ids)
+        for clause in (
+            '',
+            " WHERE customers.city IN ('Rome', 'Paris', 'paris', 'Lyon')",
+        ):
+            actual = context_draw(source, 4, ids, clause)
+            assert actual == context_draw(schema(), 4, ids, clause)
+            assert len({key for key, _ in actual}) == 4
+            if clause:
+                assert {key for key, _ in actual} == {
+                    'Rome',
+                    'Paris',
+                    'paris',
+                    'Lyon',
+                }
 
 
 def context_draw(
-    described: Schema, seed: int, ids: list[str] | None = None
+    described: Schema, seed: int, ids: list[str] | None = None, clause: str = ''
 ) -> list[tuple[Any, Any]]:
     request, _ = materialize(
-        SUM_PER_CITY + CITY,
+        SUM_PER_CITY + CITY + clause,
         described,
         ['Paris'],
         context_indices=ids,

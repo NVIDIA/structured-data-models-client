@@ -1463,23 +1463,7 @@ impl Built {
             drawn = ranked.into_iter().take(n).map(|(_, _, row)| row).collect();
             drawn.sort_unstable();
         }
-        let indices = super::take_indices(&drawn);
-        let mut fields = Vec::new();
-        let mut arrays = Vec::new();
-        for name in columns {
-            let array = named(&self.rows, name)?;
-            fields.push(arrow_schema::Field::new(
-                name,
-                array.data_type().clone(),
-                true,
-            ));
-            arrays.push(
-                arrow_select::take::take(array.as_ref(), indices.as_ref(), None)
-                    .map_err(|_| internal("a draw of values cannot be taken"))?,
-            );
-        }
-        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
-            .map_err(|_| internal("a draw of values does not make one batch"))
+        self.take(columns, &drawn)
     }
 
     /// At most `limit` of the table's values, `columns` of them, drawn as
@@ -1514,7 +1498,16 @@ impl Built {
         } else {
             (0..rows).collect()
         };
-        let indices = super::take_indices(&drawn);
+        self.take(columns, &drawn)
+    }
+
+    /// Project the selected groups in the supplied order.
+    pub(super) fn take(
+        &self,
+        columns: &[String],
+        drawn: &[usize],
+    ) -> Result<RecordBatch, CoreError> {
+        let indices = super::take_indices(drawn);
         let mut fields = Vec::new();
         let mut arrays = Vec::new();
         for name in columns {
@@ -1533,24 +1526,28 @@ impl Built {
             .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
-    /// The refusal of entities to predict for that are no value of the
-    /// table: `absent`, each as the caller gave it, and the present values
-    /// that differ from one only by case or surrounding spaces.
-    pub(super) fn absent(
+    /// Look up supplied values in order. Report missing values as the caller
+    /// gave them, with near matches differing only by case or spaces.
+    pub(super) fn positions(
         &self,
         indices: &ArrayRef,
         originals: &ArrayRef,
         field: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<usize>, CoreError> {
         let rows = self
             .converter
             .convert_columns(&[fallback::compared(indices)])
             .map_err(|_| not_yet("value_type"))?;
-        let missing: Vec<usize> = (0..indices.len())
-            .filter(|&at| !self.index.contains_key(&rows.row(at).owned()))
-            .collect();
+        let mut found = Vec::with_capacity(indices.len());
+        let mut missing = Vec::new();
+        for at in 0..indices.len() {
+            match self.index.get(&rows.row(at).owned()) {
+                Some(&position) => found.push(position),
+                None => missing.push(at),
+            }
+        }
         if missing.is_empty() {
-            return Ok(());
+            return Ok(found);
         }
         let mut keys = Vec::new();
         for &at in &missing {

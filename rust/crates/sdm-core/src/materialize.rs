@@ -5810,7 +5810,17 @@ pub(crate) async fn one(
     // The time is the host's, told with its replies.
     let drawing_since = asker.elapsed();
     let mut answering: usize;
-    let mut selected_context: Option<RecordBatch> = None;
+    // Use the existing group index on every backend. As with ordinary
+    // explicit IDs, apply WHERE when labelling, after the seeded shuffle.
+    let mut selected_context = match (values_entity, &context_indices, &original_context) {
+        (Some(built), Some(context), Some(original)) => {
+            let mut positions = built.positions(context, original, "context_indices")?;
+            let mut seen = BTreeSet::new();
+            positions.retain(|at| seen.insert(*at));
+            Some(built.take(&columns, &positions)?)
+        }
+        _ => None,
+    };
     let mut skipped_coverage_windows = 0;
     // When each value of a table of values first has a member row, read
     // for the values drawn: a value is an example at an anchor only where
@@ -5831,9 +5841,6 @@ pub(crate) async fn one(
                     original: original_context.as_ref().expect("context supplied"),
                     field: "context_indices",
                 };
-                if let Some(built) = values_entity {
-                    built.absent(context, requested.original, requested.field)?;
-                }
                 let mut missing = keys::MissingEntities::default();
                 let rows = if let Some(frames) = &frames {
                     frames
@@ -5847,14 +5854,6 @@ pub(crate) async fn one(
                                 })
                                 .expect("missing frame rows")
                         })?
-                } else if let Some(built) = value_entity {
-                    built.draw(
-                        &columns,
-                        &filters,
-                        usize::MAX,
-                        seed.to_u128()
-                            .ok_or_else(|| internal("a values seed exceeds u128"))?,
-                    )?
                 } else {
                     let (rows, far) = read_times.read_lookup(
                         asker,
@@ -5883,7 +5882,7 @@ pub(crate) async fn one(
                     }
                     rows
                 };
-                // A lookup can return any order, and groups are in value order.
+                // A lookup can return matching rows in any order.
                 // Keep only requested keys, once each in the caller's order, so
                 // a seeded draw does not depend on how the rows were read.
                 let mut positions = BTreeMap::new();
@@ -6377,7 +6376,7 @@ pub(crate) async fn one(
     };
     // Validate value entities before a lag can look them up in the folded graph.
     if let Some(built) = values_entity {
-        built.absent(&indices, &original_indices, "indices")?;
+        built.positions(&indices, &original_indices, "indices")?;
     }
     let lag = match steps {
         0 => None,
