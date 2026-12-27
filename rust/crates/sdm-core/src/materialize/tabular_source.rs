@@ -821,7 +821,7 @@ async fn gather(
         if !call.supplied {
             let found: BTreeSet<usize> = looked.positions.iter().copied().collect();
             let missing: Vec<u64> = (0..asked.len())
-                .filter(|at| !found.contains(at))
+                .filter(|&at| asked.is_null(at) || !found.contains(&at))
                 .map(|at| at as u64)
                 .collect();
             if !missing.is_empty() {

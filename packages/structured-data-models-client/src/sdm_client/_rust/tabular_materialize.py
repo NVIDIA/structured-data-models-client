@@ -615,7 +615,8 @@ def _typed(value: Any) -> tuple[Any, Any] | None:
     for an id that is neither a number nor text, which is no key. A UUID,
     an IP address or an IP network is the text of it, which a source hands
     its key over as. A real number of any other type, a
-    ``numpy.longdouble`` or a ``Fraction``, is the double it is exactly."""
+    ``numpy.longdouble`` or a ``Fraction``, is the double equal to it, or
+    None where no double is."""
     import pyarrow as pa
 
     if isinstance(value, np.generic):

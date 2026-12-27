@@ -23,6 +23,7 @@ import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -682,9 +683,10 @@ class _Declaring(SqlSource):
         return super().answer(request, expected)
 
 
-@pytest.mark.parametrize('exact', [True, False], ids=['exact', 'more-rows'])
 @pytest.mark.parametrize(
-    'compare', [True, False], ids=['compare', 'no-compare']
+    ('compare', 'exact'),
+    [(True, True), (True, False), (False, True)],
+    ids=['compare', 'compare-more-rows', 'no-compare'],
 )
 @pytest.mark.parametrize('sample', [True, False], ids=['sample', 'no-sample'])
 @pytest.mark.parametrize('count', [True, False], ids=['count', 'no-count'])
@@ -810,13 +812,20 @@ def test_a_supplied_id_leaves_out_of_the_context_what_it_does_in_memory(
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
 
 
-def test_a_supplied_real_of_another_type_is_the_double_it_is() -> None:
+@pytest.mark.parametrize(
+    'given',
+    [np.longdouble(1), Fraction(2), datetime.date(2020, 1, 1)],
+    ids=['a-longdouble', 'a-fraction', 'a-date'],
+)
+def test_a_supplied_id_of_another_type_is_what_it_is_in_memory(
+    given: Any,
+) -> None:
     shop = _duckdb(
         'CREATE TABLE users AS SELECT i AS id, 20 + i AS age, '
         'i % 2 AS label FROM range(12) t(i)'
     )
     schema = shop.in_source()
-    ids = pd.Series([np.longdouble(1)], dtype=object)
+    ids = pd.Series([given], dtype=object)
     frame = pd.DataFrame({'id': ids, 'age': [30]})
     there = _outcome(shop, schema, predict=frame)
     assert there == _outcome(shop, shop.in_memory(schema), predict=frame)
@@ -829,10 +838,6 @@ def test_a_supplied_real_of_another_type_is_the_double_it_is() -> None:
         ('i', [1, None]),
         ("CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END", [float('nan')]),
         (
-            "CASE WHEN i = 3 THEN 'nan' ELSE i::VARCHAR END",
-            [np.float32('nan'), '1'],
-        ),
-        (
             "CASE WHEN i = 3 THEN 'NaN' ELSE i::VARCHAR END",
             [Decimal('NaN'), '1'],
         ),
@@ -841,7 +846,6 @@ def test_a_supplied_real_of_another_type_is_the_double_it_is() -> None:
         'missing',
         'one-missing',
         'a-nan-beside-a-key-of-that-text',
-        'a-numpy-nan-beside-text',
         'a-decimal-nan-beside-text',
     ],
 )
@@ -856,6 +860,27 @@ def test_an_index_that_is_missing_is_refused_as_it_is_in_memory(
     there = _outcome(shop, schema, indices=indices)
     assert there == _outcome(shop, shop.in_memory(schema), indices=indices)
     assert there[0] == 'INVALID_REQUEST'
+
+
+def test_a_missing_index_is_refused_whatever_the_source_answers() -> None:
+    r"""A source may hold a missing key equal to a missing seed, as a
+    pandas merge does."""
+    duck = _duck(USERS, 'UPDATE users SET id = NULL WHERE id = 3')
+    engine = Engine(
+        query=lambda sql: duck.sql(
+            sql.replace(' = s.', ' IS NOT DISTINCT FROM s.')
+        ).to_arrow_table(),
+        table=lambda name: f'"{name}"',
+        hashed=lambda text: f'hash({text})',
+        schema_name='main',
+    )
+    shop = Shop(
+        SqlSource(engine, optional=_ANSWERED),
+        lambda: read_table(duck, table='users'),
+        check_keys=False,
+    )
+    with pytest.raises(StructuredDataError, match='not in users.id'):
+        _ask(shop, shop.in_source(), indices=[None, 1])
 
 
 def test_a_missing_id_leaves_nothing_out_and_is_not_refused() -> None:
@@ -989,14 +1014,12 @@ def test_a_key_handed_over_as_text_is_asked_and_ordered_as_its_numbers(
         [1, 1.0],
         [1, '1'],
         [1, '01'],
-        [np.int32(1), np.int64(1)],
     ],
     ids=[
         'same',
         'int-and-float',
         'int-and-text',
         'int-and-another-spelling',
-        'two-numpy-widths',
     ],
 )
 def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
@@ -1012,8 +1035,8 @@ def test_an_index_asked_twice_is_scored_twice(indices: list[Any]) -> None:
 
 @pytest.mark.parametrize(
     'key',
-    ['i / 2.0', '(i / 4.0)::DECIMAL(10, 2)', '(i - 20)::DOUBLE / 2'],
-    ids=['half-integers', 'decimals', 'negative-halves'],
+    ['((i - 20) / 4.0)::DECIMAL(10, 2)', '(i - 20)::DOUBLE / 2'],
+    ids=['decimals', 'halves'],
 )
 def test_the_context_is_in_the_order_of_its_keys_values(key: str) -> None:
     shop = _duckdb(

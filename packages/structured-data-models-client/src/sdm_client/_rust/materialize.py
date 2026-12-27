@@ -139,15 +139,20 @@ def _indices(indices: Sequence[Any]) -> Any:
     entity that does not cast; this host decides nothing of it."""
     import pyarrow as pa
 
+    from sdm_client.wire.dtypes import _is_missing
+
     values = list(indices)
     try:
         column = pa.array(values)
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
-        if all(_missing(value) for value in values):
+        if all(_is_missing(value) for value in values):
             column = pa.nulls(len(values))
         else:
             column = pa.array(
-                [None if _missing(value) else _text(value) for value in values],
+                [
+                    None if _is_missing(value) else _text(value)
+                    for value in values
+                ],
                 pa.string(),
             )
     return pa.table({'indices': column})
@@ -262,18 +267,6 @@ def _text(value: Any) -> str:
 
         return str(pa.array([value]).cast(pa.string())[0].as_py())
     return str(value)
-
-
-def _missing(value: Any) -> bool:
-    r"""Whether ``value`` is a missing value: ``None``, ``pd.NA``, or a
-    NaN or a NaT of any type. A signalling NaN compares with nothing, so
-    it is the value it is."""
-    import pandas as pd
-
-    try:
-        return pd.isna(value) is True
-    except (ArithmeticError, TypeError, ValueError):
-        return False
 
 
 def gather(
