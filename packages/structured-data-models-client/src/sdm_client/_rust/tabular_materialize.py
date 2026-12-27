@@ -28,6 +28,7 @@ from sdm_client.core.warnings import SDMWarning, caller_stacklevel
 from sdm_client.errors import StructuredDataError
 from sdm_client.materializers.tabular import _asking, _is_whole, _rows
 from sdm_client.request import Request
+from sdm_client.wire.dtypes import infer_tfm_dtype, serialize_column
 
 
 def _integer(value: int) -> dict[str, Any]:
@@ -187,6 +188,30 @@ def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
         pd.api.types.infer_dtype(column, skipna=True)
         for column in (source, supplied)
     }
+    # In a mixed batch, a text ID can widen the entire column. For a
+    # spelling present in training, keep its distinct numeric neighbor.
+    text_kinds = {'mixed', 'mixed-integer', 'categorical', 'string'}
+    if (
+        kinds != {'string'}
+        and kinds & text_kinds
+        and (
+            infer_tfm_dtype(supplied) == 'string'
+            or infer_tfm_dtype(source) == 'string'
+        )
+    ):
+        names = pd.Series(
+            serialize_column(source, 'string'), index=source.index, dtype=object
+        )
+        scored = serialize_column(supplied, 'string')
+        matches = names.isin(set(scored))
+        found = set(names[matches])
+        # Only unmatched spellings need the existing native comparison.
+        remaining = {
+            value
+            for value, text in zip(supplied, scored, strict=True)
+            if text not in found
+        }
+        return matches | source.isin(remaining) if remaining else matches
     # An object column containing integers and floats also encodes as float64.
     if 'decimal' not in kinds or kinds.isdisjoint(
         {'floating', 'mixed-integer-float'}

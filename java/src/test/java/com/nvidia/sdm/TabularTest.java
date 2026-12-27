@@ -272,7 +272,8 @@ class TabularTest {
       }
       scoring.setValueCount(keys.size()); feature.setValueCount(keys.size());
       try (Table context = new Table(List.of(id, x, y)); Table score = new Table(List.of(scoring, feature))) {
-        var schema = Schema.fromData(Map.of("data", context)).withPrimaryKey("data", "id");
+        var schema = Schema.fromData(Map.of("data", context)).withPrimaryKey("data", "id")
+            .withStype("data", "y", "numerical");
         var request = new Request(context, score, "y", "regression",
             RequestOptions.builder().schema(schema).entityTable("data").build());
         try (var fitted = client.fit(request, SdmClient.KUMO_TABULAR, held)) {
@@ -280,6 +281,16 @@ class TabularTest {
           var rows = (List<?>) ((Map<?, ?>) training.get("instance_table")).get("rows");
           assertEquals(expected, rows.stream().map(row -> ((List<?>) row).get(0)).toList());
           assertEquals(keys.size(), fitted.predict(request).rows());
+        }
+        Request supplied = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+            .materialize(schema, score);
+        try (var reader = ArrowData.reader(supplied.contextData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var kept = reader.getVectorSchemaRoot().getVector("id");
+          assertEquals(expected.size(), kept.getValueCount());
+          for (int i = 0; i < expected.size(); i++) {
+            assertEquals(expected.get(i), kept.getObject(i).toString());
+          }
         }
       }
     }

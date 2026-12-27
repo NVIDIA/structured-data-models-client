@@ -390,6 +390,35 @@ def test_numeric_id_widened_to_text_is_held_by_its_transmitted_spelling(
         assert scoring['rows'][0][scoring['columns'].index('id')] == expected
 
 
+def test_rounded_whole_float_prefers_matching_text_within_tenant(client):
+    client, endpoint = client
+    held = np.float16(65504)
+    # Older NumPy writes 65500.0. Newer versions use an exponent
+    # that cannot be a fixed-point cell, so only the native ID matches.
+    ids = [Decimal(65504), Decimal('65500.0'), Decimal(65504)]
+    context = frame().assign(id=ids, tenant=['a', 'a', 'b'])
+    schema = Schema.from_data(
+        {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+    )
+    scores = pd.DataFrame(
+        {'id': [held, held, 'A7'], 'tenant': ['a', 'b', 'a'], 'x': 4.0}
+    )
+    opening = Request(
+        context, scores, target='y', task='regression', schema=schema
+    )
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[(held, 'a'), (held, 'b')]
+    ) as fitted:
+        fitted.predict(opening)
+        train = endpoint.created[0]['context']['instance_table']
+        score = endpoint.scored[0][1]['predict']['instance_table']
+        sent = score['rows'][0][score['columns'].index('id')]
+        kept = '65504' if sent == '65500.0' else '65500.0'
+        assert [row[train['columns'].index('id')] for row in train['rows']] == [
+            kept
+        ]
+
+
 @pytest.mark.parametrize(
     ('ids', 'selected'),
     [

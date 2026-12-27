@@ -221,6 +221,7 @@ def _numeric_text_keys(
         if isinstance(score_type, pd.CategoricalDtype):
             score_type = score_type.categories.dtype
         float_scores = pd.api.types.is_float_dtype(score_type)
+        needs_cells = not fixed_point
         spellings = {}
         for row, parts in enumerate(rows):
             if i >= len(parts) or parts[i]['kind'] not in (
@@ -234,18 +235,6 @@ def _numeric_text_keys(
             # encoding. An object column preserves the scalar's own spelling.
             if float_scores and parts[i]['kind'] == 'floating':
                 value = float(value)
-            if fixed_point:
-                # For fractions the host's spelling sets the precision.
-                # Keep whole floats intact for exact integer matching.
-                if (
-                    parts[i]['kind'] == 'floating'
-                    and not float(value).is_integer()
-                ):
-                    parts[i] = {
-                        'kind': 'numeric',
-                        'decimal': serialize_cell(value, 'string'),
-                    }
-                continue
             # Do not expand a caller's exponent beyond the entire
             # encoded context. That spelling cannot occur in a row.
             if isinstance(value, Decimal) and value.is_finite():
@@ -257,13 +246,23 @@ def _numeric_text_keys(
                     continue
             # The text encoder preserves signed zero and scale,
             # unlike a key normalized for numeric comparison.
-            spellings[row] = serialize_cell(value, 'string')
-        if fixed_point:
+            text = serialize_cell(value, 'string')
+            spellings[row] = text
+            if fixed_point and parts[i]['kind'] == 'floating':
+                if not float(value).is_integer():
+                    parts[i] = {'kind': 'numeric', 'decimal': text}
+                elif 'e' not in text.lower() and Decimal(text) != int(value):
+                    # A narrow float can print as a different whole ID.
+                    # Prefer an exact text key in this group, then fall
+                    # back to the original integer if no such key exists.
+                    needs_cells = True
+        if not needs_cells:
             keys[i] = None
             continue
         numbers = {}
         if spellings and (
-            pd.api.types.is_float_dtype(column.dtype)
+            fixed_point
+            or pd.api.types.is_float_dtype(column.dtype)
             or kind
             in ('mixed', 'mixed-integer', 'mixed-integer-float', 'floating')
         ):

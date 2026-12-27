@@ -899,23 +899,28 @@ fn materialize(
         .ok_or_else(|| invalid("entity column absent"))?
         .dtype;
     // A native decimal's schema dtype describes the wire, not the exact ID.
-    let exact_decimal = data
+    let source_type = data
         .schema
         .field_with_name(entity)
-        .is_ok_and(|field| field.data_type().is_decimal());
-    let key_dtype = (!exact_decimal).then_some(dtype);
-    // A supplied floating ID may have lost decimal precision. Exclude all
-    // rows sharing its model value, but keep explicit selections exact.
-    let mixed = exact_decimal
-        && supplied.as_ref().is_some_and(|rows| {
-            rows.schema
-                .field_with_name(entity)
-                .is_ok_and(|field| field.data_type().is_floating())
-        });
-    let overlap_dtype = if mixed {
-        Some(Dtype::Float64)
-    } else {
-        key_dtype
+        .map_err(|_| invalid("entity column absent"))?
+        .data_type();
+    let key_dtype = (!source_type.is_decimal()).then_some(dtype);
+    // Supplied rows can widen the ID to text or round a decimal to a
+    // double. Exclude matches at the transmitted precision. Explicit
+    // indices still select original rows, even when the request is mixed.
+    let supplied_type = supplied
+        .as_ref()
+        .and_then(|rows| rows.schema.field_with_name(entity).ok())
+        .map(|field| field.data_type());
+    let overlap_dtype = match supplied_type {
+        Some(t) if source_type.is_decimal() && t.is_floating() => Some(Dtype::Float64),
+        Some(t)
+            if source_type.is_numeric() && t.is_string()
+                || source_type.is_string() && t.is_numeric() =>
+        {
+            Some(Dtype::String)
+        }
+        _ => key_dtype,
     };
     let source = entity_keys(&data, entity, overlap_dtype)?;
     let requested = |ids: Vec<_>| {
@@ -952,7 +957,7 @@ fn materialize(
         .map(|indices| {
             let requested = requested(indices)?;
             let native;
-            let keys = if mixed {
+            let keys = if overlap_dtype != key_dtype {
                 native = entity_keys(&data, entity, key_dtype)?;
                 &native
             } else {
@@ -1143,7 +1148,9 @@ fn encoded_column(
     // Widen numeric IDs to the common wire precision for mixed comparisons.
     // Unsigned values past int64 would otherwise travel as text.
     let physical = schema.field(0).data_type();
-    let dtype = if matches!(key_dtype, Some(Dtype::Float32 | Dtype::Float64))
+    let dtype = if key_dtype == Some(Dtype::String) && physical.is_numeric() {
+        Dtype::String
+    } else if matches!(key_dtype, Some(Dtype::Float32 | Dtype::Float64))
         && (physical.is_integer() || physical.is_decimal())
     {
         Dtype::Float64
@@ -1192,7 +1199,12 @@ fn entity_keys(
             .collect());
     }
     let physical = data.schema.field(at).data_type();
-    if physical.is_decimal() && !matches!(key_dtype, Some(Dtype::Float32 | Dtype::Float64)) {
+    if physical.is_decimal()
+        && !matches!(
+            key_dtype,
+            Some(Dtype::String | Dtype::Float32 | Dtype::Float64)
+        )
+    {
         // Distinct source decimals can encode as a single model value.
         return data
             .batches

@@ -120,6 +120,21 @@ def test_supplied_float_and_decimal_ids_exclude_rounded_matches(
     ).context.instance_table.user_id.tolist() == list(ids[1:])
 
 
+def test_supplied_mixed_ids_exclude_the_transmitted_id_only():
+    ids = [Decimal.from_float(0.2), Decimal('0.2'), Decimal('0.21'), Decimal(4)]
+    q = PredictiveQuery(
+        'PREDICT users.churn FOR EACH users.user_id',
+        {'users': users(4).assign(user_id=ids)},
+    )
+    supplied = new_rows().assign(user_id=[0.2, 'A7'])
+    for allowed in (None, ids):
+        result = q.materialize(predict=supplied, context_indices=allowed)
+        assert result.context.instance_table.user_id.tolist() == [
+            ids[0],
+            *ids[2:],
+        ]
+
+
 def test_indices_and_predict_are_mutually_exclusive():
     with pytest.raises(StructuredDataError) as error:
         query().materialize(indices=[1], predict=new_rows())

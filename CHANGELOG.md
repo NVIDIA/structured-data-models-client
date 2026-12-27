@@ -465,8 +465,11 @@ before it.
 - **Fitted sessions exclude named groups.** Use the same tuple or timestamp
   IDs as in the request. Matching removes every training occurrence and
   its related rows. Tabular timestamp keys match at microsecond precision.
-  For text IDs, pass the exact string in both holdout and scoring. A
-  numeric `1.0` no longer holds out the distinct text ID `"1"`.
+  In Tabular sessions, pass exact strings for text IDs. Holding out
+  `1.0` no longer removes the distinct text ID `"1"`.
+- **Tabular scoring excludes IDs widened to text.** When a supplied
+  batch mixes text and numeric IDs, `materialize(predict=...)` excludes
+  the rows whose IDs match the text sent for scoring.
 - **Date and timestamp groups work across Sources.** Supplied context
   values use the same type as the group index. Zoned group keys read
   through pushdown keep their UTC instant. Group IDs finer than a
