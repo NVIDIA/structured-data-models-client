@@ -605,7 +605,9 @@ pub fn filter(target: NodeRef, condition: NodeRef, location: Option<Location>) -
 }
 
 /// `Aggregation(target=..., aggr=..., aggr_time_range=..., location=...)`:
-/// its range starts as the window itself, the same object.
+/// Fixed spans can share the range that validation normalizes in place.
+/// Give calendar months a separate range so the 30-day approximation
+/// used for a mixed subtree never changes the written or executed window.
 pub fn aggregation(
     target: NodeRef,
     aggr: AggregationType,
@@ -615,7 +617,14 @@ pub fn aggregation(
     location: Option<Location>,
 ) -> Built {
     let base = Base {
-        date_offset_range: aggr_time_range.clone(),
+        date_offset_range: aggr_time_range.as_ref().map(|range| {
+            let window = *range.borrow();
+            if window.unit == crate::types::TimeUnit::Months {
+                Rc::new(RefCell::new(window))
+            } else {
+                Rc::clone(range)
+            }
+        }),
         location,
         ..Base::default()
     };

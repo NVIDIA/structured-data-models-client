@@ -778,3 +778,42 @@ def test_supplied_examples_require_a_single_column_entity_key():
             pd.DataFrame({'ENTITY': ['S3']}),
         )
     assert caught.value.code == 'INVALID_REQUEST'
+
+
+@pytest.mark.parametrize('key', ['number', ('buyer', 'number')])
+def test_same_time_neighbors_keep_the_smaller_decimal_key(key):
+    """Each pair rounds to one float, including the negative and whole keys."""
+    base = Decimal('9007199254740992')
+    orders = pd.DataFrame(
+        {
+            'buyer': [0, 0, 1, 1, 2, 2, 3],
+            'number': [
+                base + Decimal('.3'),
+                base + Decimal('.2'),
+                -base - Decimal('.21'),
+                -base - Decimal('.2'),
+                base + Decimal('.1'),
+                base,
+                Decimal(4),
+            ],
+            'amount': range(7),
+            'stamp': pd.to_datetime(['2024-05-04'] * 6 + ['2024-06-02']),
+        }
+    )
+    schema = Schema.from_data(
+        {'buyers': pd.DataFrame({'id': range(4)}), 'orders': orders},
+        primary_keys={'buyers': 'id', 'orders': key},
+        time_columns={'buyers': None, 'orders': 'stamp'},
+        relationships=[Relationship('orders', 'buyer', 'buyers', 'id')],
+    )
+    request = PredictiveQuery(
+        'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH buyers.id', schema
+    ).materialize(
+        indices=[0, 1, 2],
+        anchor_time=pd.Timestamp('2024-06-01'),
+        num_neighbors=[1],
+        num_context_samples=4,
+        random_seed=3,
+    )
+    rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
+    assert rows.set_index('buyer').amount.to_dict() == {0: 1, 1: 2, 2: 5}

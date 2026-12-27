@@ -1750,19 +1750,9 @@ fn tie_ranks(
 /// its bytes, a folded key of several columns part by part
 /// ([`crate::fold::order`]).
 fn key_order(a: &Key, b: &Key, folded: bool) -> Ordering {
-    let number = |key: &Key| match key {
-        Key::Int(value) => *value as f64,
-        Key::Decimal { value, scale } => *value as f64 / 10f64.powi(i32::from(*scale)),
-        Key::Float(bits) => f64::from_bits(*bits),
-        Key::Text(_) => f64::NAN,
-    };
     match (a, b) {
         (Key::Text(a), Key::Text(b)) if folded => crate::fold::order(a, b),
-        (Key::Text(a), Key::Text(b)) => a.cmp(b),
-        (Key::Int(a), Key::Int(b)) => a.cmp(b),
-        (Key::Text(_), _) => Ordering::Greater,
-        (_, Key::Text(_)) => Ordering::Less,
-        _ => number(a).total_cmp(&number(b)),
+        _ => a.value_order(b),
     }
 }
 

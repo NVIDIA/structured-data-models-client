@@ -51,7 +51,76 @@ pub enum Key {
     Float(u64),
 }
 
+/// Compare two exact numbers, including a PQL constant with an exponent
+/// outside the range of a decimal column.
+pub(crate) fn scaled_order(
+    value: i128,
+    scale: i8,
+    digits: i128,
+    exponent: i32,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // value * 10**-scale against digits * 10**exponent: the constant at the
+    // value's scale is digits * 10**shift.
+    let shift = exponent + i32::from(scale);
+    // Past every value a 38-digit decimal holds.
+    let beyond = || match digits.signum() {
+        1 => Ordering::Less,
+        -1 => Ordering::Greater,
+        _ => value.cmp(&0),
+    };
+    if shift >= 0 {
+        return match 10_i128
+            .checked_pow(shift as u32)
+            .and_then(|unit| digits.checked_mul(unit))
+        {
+            Some(scaled) => value.cmp(&scaled),
+            None => beyond(),
+        };
+    }
+    // The constant at the value's scale lies in [floor, floor + 1), at floor
+    // exactly when nothing is left over.
+    let (floor, exact) = match 10_i128.checked_pow(shift.unsigned_abs()) {
+        Some(unit) => (digits.div_euclid(unit), digits.rem_euclid(unit) == 0),
+        // A unit past i128: the constant's digits are all below it.
+        None => (if digits < 0 { -1 } else { 0 }, digits == 0),
+    };
+    match value.cmp(&floor) {
+        Ordering::Equal if !exact => Ordering::Less,
+        other => other,
+    }
+}
+
 impl Key {
+    /// Compare by numeric value within a key column. Whole decimals are
+    /// stored as integers and fractional ones can have different scales.
+    pub(crate) fn value_order(&self, other: &Key) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Key::Text(a), Key::Text(b)) => a.cmp(b),
+            (Key::Text(_), _) => Ordering::Greater,
+            (_, Key::Text(_)) => Ordering::Less,
+            (Key::Int(a), Key::Int(b)) => a.cmp(b),
+            (Key::Decimal { value, scale }, Key::Int(b)) => scaled_order(*value, *scale, *b, 0),
+            (Key::Int(a), Key::Decimal { value, scale }) => {
+                scaled_order(*value, *scale, *a, 0).reverse()
+            }
+            (Key::Decimal { value, scale }, Key::Decimal { value: b, scale: s }) => {
+                scaled_order(*value, *scale, *b, -i32::from(*s))
+            }
+            (a, b) => a.float_value().total_cmp(&b.float_value()),
+        }
+    }
+
+    fn float_value(&self) -> f64 {
+        match self {
+            Key::Int(value) => *value as f64,
+            Key::Decimal { value, scale } => *value as f64 / 10f64.powi(i32::from(*scale)),
+            Key::Float(bits) => f64::from_bits(*bits),
+            Key::Text(_) => f64::NAN,
+        }
+    }
+
     /// The key a decimal of `value` ten-to-the-`scale`ths is.
     fn decimal(mut value: i128, mut scale: i8) -> Key {
         while scale > 0 && value % 10 == 0 {

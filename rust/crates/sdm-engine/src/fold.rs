@@ -292,18 +292,21 @@ impl Part {
             (Part::Text(a), Part::Text(b)) => a.cmp(b),
             (Part::Bool(a), Part::Bool(b)) => a.cmp(b),
             (a, b) => match (a.number(), b.number()) {
-                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(a), Some(b)) => a.value_order(&b),
                 _ => std::cmp::Ordering::Equal,
             },
         }
     }
 
-    /// A number's value, as a double.
-    fn number(&self) -> Option<f64> {
+    /// Restore a numeric key without rounding its digits.
+    fn number(&self) -> Option<Key> {
         match self {
-            Part::Int(value) => Some(*value as f64),
-            Part::Decimal(value, scale) => Some(*value as f64 / 10f64.powi(i32::from(*scale))),
-            Part::Float(value) => Some(*value),
+            Part::Int(value) => Some(Key::Int(*value)),
+            Part::Decimal(value, scale) => Some(Key::Decimal {
+                value: *value,
+                scale: *scale,
+            }),
+            Part::Float(value) => Some(Key::Float(value.to_bits())),
             _ => None,
         }
     }
