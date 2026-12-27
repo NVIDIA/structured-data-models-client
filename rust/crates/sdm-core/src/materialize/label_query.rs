@@ -509,21 +509,25 @@ pub(crate) async fn extract(
             // Far enough back that every window a label reads, nested ones
             // too, ends inside the data.
             let latest = bounds.as_ref().map_or(TIME_MIN, |b| b.max);
-            match asked.reach {
-                Some(end) => Offset {
-                    count: end
-                        .count
-                        .checked_mul(
-                            i64::try_from(forecast_steps)
-                                .map_err(|_| sample::out_of_range("anchor_time"))?,
-                        )
-                        .ok_or_else(|| sample::out_of_range("anchor_time"))?,
-                    unit: end.unit,
-                }
-                .negated()
-                .add_to(latest, "anchor_time")?,
-                None => latest,
-            }
+            asked
+                .reach
+                .iter()
+                .chain(&asked.assumed)
+                .try_fold(latest, |cutoff, end| {
+                    let back = Offset {
+                        count: end
+                            .count
+                            .checked_mul(
+                                i64::try_from(forecast_steps)
+                                    .map_err(|_| sample::out_of_range("anchor_time"))?,
+                            )
+                            .ok_or_else(|| sample::out_of_range("anchor_time"))?,
+                        unit: end.unit,
+                    }
+                    .negated()
+                    .add_to(latest, "anchor_time")?;
+                    Ok::<_, CoreError>(cutoff.min(back))
+                })?
         }
     };
     let anchor = match scoring {
@@ -731,13 +735,16 @@ pub(crate) async fn extract(
     // A window ending after the data, at an anchor not after it: its
     // labels count only the data up to the latest time. A forecast's last
     // step ends last.
-    if let (Some(b), Some(reach), Some(&last), None) = (
-        &bounds,
-        asked.reach,
-        examples.anchors.iter().max(),
-        after_data,
-    ) {
-        let end = reach.add_to(last, "anchor_time")?;
+    if let (Some(b), Some(&last), None) = (&bounds, examples.anchors.iter().max(), after_data)
+        && !(asked.reach.is_empty() && asked.assumed.is_empty())
+    {
+        let end = asked
+            .reach
+            .iter()
+            .chain(&asked.assumed)
+            .try_fold(last, |latest, offset| {
+                Ok::<_, CoreError>(latest.max(offset.add_to(last, "anchor_time")?))
+            })?;
         if end > b.max {
             warn_times(
                 asker,

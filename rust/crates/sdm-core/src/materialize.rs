@@ -553,16 +553,9 @@ struct Asked {
     /// counts, whose length steps the context's dates back. None for a
     /// static target.
     range: Option<sdm_contract::pql::Window>,
-    /// How far after its anchor an example's label reads rows: the end of
-    /// the target's window merged with every window nested in its filters
-    /// (`target_ast.date_offset_range`). The context's latest date and the
-    /// lags keep this far before the predictions' anchor, so no label reads
-    /// a row past it.
-    reach: Option<Offset>,
-    /// How far after its anchor the assumption (`ASSUMING`) reads rows: the
-    /// end of its windows merged. The context's latest date keeps this far
-    /// before the predictions' anchor too; the lags do not.
-    assumed: Option<Offset>,
+    /// Actual window ends. Both constrain context. Only targets drive lags.
+    reach: Vec<Offset>,
+    assumed: Vec<Offset>,
     task: Task,
     /// The conditions that choose the examples, each over the entity's row
     /// and its windowed aggregations: the entity filter (`WHERE`), then
@@ -645,22 +638,17 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     };
     let mut windows = Vec::new();
     target.windowed(&mut windows);
-    let (range, reach) = match (
-        windows.is_empty(),
-        crate::pql::own_window(&query.target)?,
-        query.target.range,
-    ) {
-        (true, ..) => (None, None),
-        (false, Some(range), Some(merged)) => {
-            (Some(range), Some(Offset::of(merged.end, merged.unit)))
-        }
-        (false, ..) => return Err(internal("a windowed target spans no window")),
+    let range = match (windows.is_empty(), crate::pql::own_window(&query.target)?) {
+        (true, _) => None,
+        (false, Some(range)) => Some(range),
+        (false, None) => return Err(internal("a windowed target spans no window")),
     };
+    let reach = crate::pql::window_ends(&query.target);
     let assumed = query
         .assuming
         .as_ref()
-        .and_then(|condition| condition.range)
-        .map(|merged| Offset::of(merged.end, merged.unit));
+        .map(crate::pql::window_ends)
+        .unwrap_or_default();
     Ok(Asked {
         entity_table: entity.table.clone(),
         entity_column: entity.column.clone(),
@@ -5548,8 +5536,8 @@ pub(crate) async fn one(
             &mut memo,
             &read_times,
             &bounded,
-            asked.reach,
-            asked.assumed,
+            &asked.reach,
+            &asked.assumed,
             anchor_time,
             &context_anchor,
             confirmed_coverage,
@@ -5557,7 +5545,7 @@ pub(crate) async fn one(
         .await?
     };
     let earliest = bounds.as_ref().map(|b| b.min);
-    let prediction_window = span.map(|(start, end)| {
+    let prediction_window = span.map(|_| {
         let inferred_from = if inferred {
             bounds.as_ref().and_then(|b| b.latest).map(|index| {
                 let table = bounded[index];
@@ -5571,8 +5559,14 @@ pub(crate) async fn one(
         // Diagnostics must never reject a valid request near a timestamp limit.
         Box::new(PredictionWindow {
             anchor_ns: anchor,
-            start_exclusive_ns: start.add_to(anchor, "anchor_time").ok(),
-            end_inclusive_ns: end.add_to(anchor, "anchor_time").ok(),
+            // Report the actual outer target windows, not a 30-day
+            // approximation or the windows used to select training rows.
+            start_exclusive_ns: windows.iter().try_fold(i64::MAX, |first, w| {
+                Some(first.min(w.start?.add_to(anchor, "anchor_time").ok()?))
+            }),
+            end_inclusive_ns: windows.iter().try_fold(i64::MIN, |last, w| {
+                Some(last.max(w.end.add_to(anchor, "anchor_time").ok()?))
+            }),
             inferred_from,
         })
     });
@@ -6118,6 +6112,10 @@ pub(crate) async fn one(
             }
         };
 
+        if explicit_context_anchor && !confirmed_coverage && context_anchor <= anchor {
+            warn_clamped_context(asker, &asked, &examples.anchors, context_anchor, anchor)?;
+        }
+
         // A NaN key a source hands over, which the reference reads as missing
         // where it reads floats into NumPy-backed pandas (Postgres's rows), is
         // a missing key its sampler cannot coerce (`_coerce_id`'s `int` or
@@ -6383,12 +6381,6 @@ pub(crate) async fn one(
     let lag = match steps {
         0 => None,
         steps => {
-            // Each step moves by the target's window's end
-            // (`target_timeframe.end_date_offset`), its nested windows' too:
-            // no lag reads a row past its example's anchor.
-            let end = asked
-                .reach
-                .ok_or_else(|| internal("a lag without its target's window"))?;
             let context: Vec<usize> = labelled_rows[..gathered]
                 .iter()
                 .map(|&row| examples.index[row])
@@ -6403,16 +6395,15 @@ pub(crate) async fn one(
                 .map(|&row| examples.anchors[row])
                 .collect();
             lag_anchors.extend(std::iter::repeat_n(anchor, indices.len()));
-            let back = crate::lag::shifted(steps, end, &lag_anchors)?;
-            // Each table read once from the moved anchors, over its pooled
-            // window stretched by the steps (`sample_lagged_target`'s
-            // `time_offset_dict`).
+            let lagged = lag_anchors.len();
+            let dates = crate::lag::Dates::new(steps, &asked.reach, lag_anchors)?;
+            // One read per table covers every lag in its pooled window.
             let mut fetched = BTreeMap::new();
             for fetch in &fetches {
                 // Only the target's windows are lagged, and validation
                 // refuses a target's window with no start.
                 let start = fetch.start.ok_or_else(|| assumed(Rule::PastWindow))?;
-                let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
+                let (starts, ends) = dates.bounds(start, fetch.end)?;
                 let rows = fetch_rows(
                     asker,
                     &read_times,
@@ -6440,7 +6431,7 @@ pub(crate) async fn one(
                 asker,
                 times: &read_times,
             };
-            let masks = inner.lagged(&shape, &fetched, steps, end, &back).await?;
+            let masks = inner.lagged(&shape, &fetched, &dates).await?;
             keep_stored_times(&mut memo, &read_times);
             // Each column of the entity's row the target reads, for each
             // lagged example's entity, as it is now.
@@ -6472,11 +6463,8 @@ pub(crate) async fn one(
                     .map_err(|_| internal("an entity's column could not be taken"))?;
                 statics.insert(column, values);
             }
-            let lagged = lag_anchors.len();
             Some(crate::lag::Lag {
-                steps,
-                end,
-                shifted: back,
+                dates,
                 target: Box::new(move |anchors: &[i64]| {
                     temporal_target(
                         &shape,
@@ -7168,6 +7156,52 @@ fn shared_anchor() -> CoreError {
     .with_field("reason", Detail::text("entity_not_shared"))
 }
 
+/// With an explicit context date and unknown coverage, callers can request
+/// Jan 31 at midnight for a Feb 28 prediction. An hourly step back to Jan 30
+/// at 23:00 also clamps to Feb 28, but now ends 23 hours too late. Only
+/// dates later than the automatic cutoff can do this, newest first.
+fn warn_clamped_context(
+    asker: &Asker,
+    asked: &Asked,
+    dates: &[i64],
+    context: i64,
+    prediction: i64,
+) -> Result<(), CoreError> {
+    for end in asked.reach.iter().chain(&asked.assumed) {
+        if end.fixed_nanos().is_some()
+            || end.count <= 0
+            || reaches(*end, context)? > i128::from(prediction)
+        {
+            continue;
+        }
+        let safe = end.negated().add_to(prediction, "anchor_time")?;
+        if context <= safe {
+            continue;
+        }
+        let mut previous = context;
+        for &at in dates.iter().take_while(|&&at| at > safe) {
+            if at == previous {
+                continue;
+            }
+            if reaches(*end, at)? > i128::from(prediction) {
+                asker.warn(
+                    CoreWarning::new(
+                        Sentence::ContextLeaks,
+                        "the context's window reaches past the predictions' anchor time",
+                    )
+                    .with_fields([
+                        ("context_anchor", coverage::at_detail(at)),
+                        ("anchor", coverage::at_detail(prediction)),
+                    ]),
+                );
+                return Ok(());
+            }
+            previous = at;
+        }
+    }
+    Ok(())
+}
+
 /// The anchor and the context's anchor, in nanoseconds, checked against
 /// the times of the tables that bound them (`bounded`, `_validate_time`):
 /// the anchor given, or the latest time of those tables; the context's
@@ -7186,8 +7220,8 @@ async fn anchors_checked(
     memo: &mut Memo<'_>,
     read_times: &Times,
     bounded: &[&Table],
-    end: Option<Offset>,
-    assumed: Option<Offset>,
+    ends: &[Offset],
+    assumed: &[Offset],
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
     confirmed_coverage: bool,
@@ -7222,17 +7256,12 @@ async fn anchors_checked(
     let context_anchor = match context_given {
         AskedAnchor::Entity => return Err(shared_anchor()),
         AskedAnchor::At(at) => *at,
-        AskedAnchor::Absent => {
-            let target = match end {
-                Some(end) => end.negated().add_to(anchor, "anchor_time")?,
-                None => anchor,
-            };
-            // No assumption's window ends after the anchor either.
-            match assumed {
-                Some(assumed) => target.min(assumed.negated().add_to(anchor, "anchor_time")?),
-                None => target,
-            }
-        }
+        AskedAnchor::Absent => ends
+            .iter()
+            .chain(assumed)
+            .try_fold(anchor, |latest, offset| {
+                Ok::<_, CoreError>(latest.min(offset.negated().add_to(anchor, "anchor_time")?))
+            })?,
     };
     let bounds = match bounds {
         Some(bounds) => Some(bounds),
@@ -7312,24 +7341,30 @@ async fn anchors_checked(
         };
         // Whether a window ending `end` after the context's anchor ends
         // after the predictions' anchor: the target's, or the assumption's.
-        let passes = |end: Option<Offset>| -> Result<bool, CoreError> {
-            Ok(match end {
-                Some(end) => reaches(end, context_anchor)? > i128::from(anchor),
-                None => false,
-            })
+        let passes = || {
+            for offset in ends.iter().chain(assumed) {
+                if reaches(*offset, context_anchor)? > i128::from(anchor) {
+                    return Ok::<_, CoreError>(true);
+                }
+            }
+            Ok(false)
         };
         if context_anchor > anchor {
             anchored(
                 Sentence::ContextAfterAnchor,
                 "the context's anchor time is after the predictions' anchor time",
             );
-        } else if passes(end)? || passes(assumed)? {
+        } else if passes()? {
             anchored(
                 Sentence::ContextLeaks,
                 "the context's window reaches past the predictions' anchor time",
             );
-        } else if let Some(end) = end
-            && let back = reaches(end.negated(), context_anchor)?
+        } else if !ends.is_empty()
+            && let back = ends
+                .iter()
+                .try_fold(i128::from(context_anchor), |earliest, offset| {
+                    Ok::<_, CoreError>(earliest.min(reaches(offset.negated(), context_anchor)?))
+                })?
             && back < i128::from(bounds.min)
         {
             // How far back the context reaches, and the earliest time of

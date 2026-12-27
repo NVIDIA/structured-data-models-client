@@ -42,6 +42,7 @@ use sdm_contract::question::Question;
 use sdm_contract::{
     CoreError, CoreWarning, Detail, HostFacts, RefusalReason, Scalar, Sentence, Unit, WarningCode,
 };
+use sdm_engine::time::offset::Offset;
 use sdm_engine::time::{Instant, Zones};
 use sdm_pql as parser;
 use sdm_pql::ast::{self, ConstValue, Kind, NodeRef};
@@ -2213,6 +2214,36 @@ pub(crate) fn own_window(target: &PqlNode) -> Result<Option<Window>, CoreError> 
     merged
         .map(|range| self::window(&range.borrow()))
         .transpose()
+}
+
+/// Keep the longest fixed span and the longest calendar span, including
+/// nested filters. Their order depends on the anchor. The validator's
+/// merged range approximates a month as 30 days when units differ.
+pub(crate) fn window_ends(node: &PqlNode) -> Vec<Offset> {
+    let mut fixed: Option<Offset> = None;
+    let mut calendar: Option<Offset> = None;
+    walk(node, &mut |child| {
+        if let NodeKind::Aggregation {
+            window: Some(window),
+            ..
+        } = &child.kind
+        {
+            let end = Offset::of(window.end, window.unit);
+            if end.fixed_nanos().is_some() {
+                if fixed.is_none_or(|old| end.fixed_nanos() > old.fixed_nanos()) {
+                    fixed = Some(end);
+                }
+            } else if calendar.is_none_or(|old| end.count > old.count) {
+                calendar = Some(end);
+            }
+        }
+    });
+    // Past-only nested filters cannot lengthen a forward target.
+    fixed
+        .into_iter()
+        .chain(calendar)
+        .filter(|end| end.count > 0)
+        .collect()
 }
 
 /// `unit` as the language holds it.
