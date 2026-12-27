@@ -290,7 +290,8 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
             assert frame(history).Line.tolist() == [str(10**24 + 5)]
 
 
-def test_repeated_parent_keeps_its_value_across_narrower_lookups():
+@pytest.mark.parametrize('composite', [False, True])
+def test_repeated_parent_keeps_its_value_across_narrower_lookups(composite):
     from test_groups_across_tables import FullSource
 
     amounts = []
@@ -300,17 +301,20 @@ def test_repeated_parent_keeps_its_value_across_narrower_lookups():
             rows = super().lookup(request)
             if 'amount' not in rows.column_names:
                 return rows
-            # A lookup may return either duplicate. The second read fits in int8.
+            # A lookup may return either duplicate. As in SQLite, the fee
+            # reads as integers until a batch includes a fractional value.
             if not amounts:
                 self.tables['parents'] = self.tables['parents'].sort_by(
                     [('amount', 'ascending')]
                 )
+                column, dtype = 'fee', 'int64'
             else:
-                rows = rows.set_column(
-                    rows.column_names.index('amount'),
-                    'amount',
-                    rows['amount'].cast('int8'),
-                )
+                column, dtype = ('amount' if composite else 'id'), 'int8'
+            rows = rows.set_column(
+                rows.column_names.index(column),
+                column,
+                rows[column].cast(dtype),
+            )
             amounts.append(max(rows['amount'].to_pylist()))
             return rows
 
@@ -321,6 +325,7 @@ def test_repeated_parent_keeps_its_value_across_narrower_lookups():
                     'id': [*range(600), 5],
                     'branch': 0,
                     'amount': [777 if i == 5 else 1 for i in range(600)] + [7],
+                    'fee': [2.5 if i == 4 else 1.0 for i in range(600)] + [1.0],
                 }
             ),
             'orders': pd.DataFrame(
@@ -330,9 +335,14 @@ def test_repeated_parent_keeps_its_value_across_narrower_lookups():
     )
     schema = Schema.from_source(
         source,
-        primary_keys={'parents': ('id', 'branch'), 'orders': 'key'},
+        primary_keys={
+            'parents': ('id', 'branch') if composite else 'id',
+            'orders': 'key',
+        },
         relationships=[
             Relationship('orders', {'buyer': 'id', 'area': 'branch'}, 'parents')
+            if composite
+            else Relationship('orders', 'buyer', 'parents', 'id')
         ],
     )
     request = schema.materialize_examples(
@@ -345,7 +355,9 @@ def test_repeated_parent_keeps_its_value_across_narrower_lookups():
     assert amounts == [777, 7]
     for payload in request.payloads:
         parents = frame(payload['context']['related_tables']['parents'])
-        assert parents.set_index('id').loc[5, 'amount'] == 777
+        assert sorted(parents.amount.tolist()) == [1, 777]
+    scored = frame(request.payloads[1]['predict']['related_tables']['parents'])
+    assert scored.fee.tolist() == [2.5]
 
 
 def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):

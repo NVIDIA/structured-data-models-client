@@ -31,7 +31,7 @@ use sdm_contract::names::{BATCH_COLUMN, MATCHES_COLUMN};
 
 use sdm_contract::Scalar;
 use sdm_contract::graph::FoldedKey;
-use sdm_contract::ops::{Dtype, SourceDescription};
+use sdm_contract::ops::SourceDescription;
 use sdm_schema::derive::Derived;
 
 use crate::run::{ArrowData, Asker, internal};
@@ -142,24 +142,19 @@ pub(crate) fn keep_first_of(
             .filter(|clock| clock.table == table.name)
             .map(|clock| clock.column.as_str())
             .collect();
-        let (columns, types) = table
-            .columns
-            .iter()
-            .filter(|c| !computed.contains(&c.name.as_str()))
-            .map(|c| {
-                let saved = c.received.to_arrow();
-                // An all-null read may be reported as integers, including
-                // SQLite REAL columns. Keep the schema as a fallback.
-                let dtype = match c.dtype {
-                    Dtype::Float if saved.is_integer() => DataType::Float64,
-                    _ => comparison_type(&saved),
-                };
-                (c.name.clone(), dtype)
-            })
-            .unzip();
         asker.keep_first(
             table.source.clone(),
-            Repeated::new(table.name.clone(), key.clone(), columns, types, repeats),
+            Repeated::new(
+                table.name.clone(),
+                key.clone(),
+                table
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .filter(|name| !computed.contains(&name.as_str()))
+                    .collect(),
+                repeats,
+            ),
         );
     }
 }
@@ -354,20 +349,10 @@ pub(crate) struct Repeated {
     pub said: bool,
     kept: Vec<RecordBatch>,
     at: BTreeMap<Vec<u8>, (usize, usize)>,
-    /// The row kept of each key, its columns as compared ([`Repeated::compared`]).
-    compared: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// The comparison types, stable even if a driver narrows whole numbers.
-    types: Vec<DataType>,
 }
 
 impl Repeated {
-    pub(crate) fn new(
-        table: String,
-        key: String,
-        columns: Vec<String>,
-        types: Vec<DataType>,
-        repeats: u64,
-    ) -> Repeated {
+    pub(crate) fn new(table: String, key: String, columns: Vec<String>, repeats: u64) -> Repeated {
         Repeated {
             table,
             key,
@@ -377,17 +362,16 @@ impl Repeated {
             said: false,
             kept: Vec::new(),
             at: BTreeMap::new(),
-            compared: BTreeMap::new(),
-            types,
         }
     }
 
     /// The bytes the rows kept hold.
     pub(crate) fn bytes(&self) -> u64 {
-        let compared = self.compared.iter().fold(0u64, |bytes, (key, row)| {
-            bytes.saturating_add((key.len() + row.len()) as u64)
-        });
-        self.kept.iter().fold(compared, |bytes, batch| {
+        let keys = self
+            .at
+            .keys()
+            .fold(0u64, |bytes, key| bytes.saturating_add(key.len() as u64));
+        self.kept.iter().fold(keys, |bytes, batch| {
             bytes.saturating_add(crate::memory::batch_bytes(batch).unwrap_or(u64::MAX))
         })
     }
@@ -422,7 +406,7 @@ impl Repeated {
             .iter()
             .map(|c| at(c))
             .collect::<Result<_, _>>()?;
-        let compared = self.compared(&batch, &own)?;
+        let current = batch.project(&own).map_err(|_| unread())?;
         // Each row given: from the answer, or the row kept of its key.
         let mut given: Vec<(usize, Option<(usize, usize)>)> = Vec::with_capacity(keys.len());
         let mut new_rows: Vec<u32> = Vec::new();
@@ -431,41 +415,37 @@ impl Repeated {
                 given.push((row, None));
                 continue;
             };
-            // Another row of a key kept before, read for a seed that is no
-            // lookup of the key: left out, never given the row kept, which
-            // may belong to another seed.
+            let kept = self.at.get(&key).copied();
+            // A different duplicate may belong to another seed. Only a
+            // lookup can substitute the row kept for that key.
             if read != Read::Lookup
-                && self
-                    .compared
-                    .get(&key)
-                    .is_some_and(|kept| *kept != compared[row])
+                && let Some((part, index)) = kept
             {
-                continue;
+                let (first, at) = match self.kept.get(part) {
+                    Some(earlier) => (earlier, index),
+                    None => (&current, new_rows[index] as usize),
+                };
+                if !same_row(first, at, &current, row) {
+                    continue;
+                }
             }
             if let Some(groups) = &groups
                 && !seen.insert((groups[row], key.clone()))
             {
                 continue;
             }
-            match self.at.get(&key) {
-                Some(&kept) => given.push((row, Some(kept))),
-                None => {
-                    self.compared.insert(key.clone(), compared[row].clone());
-                    let place = (self.kept.len(), new_rows.len());
-                    new_rows.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
-                    self.at.insert(key, place);
-                    given.push((row, None));
-                }
+            if kept.is_none() {
+                self.at.insert(key, (self.kept.len(), new_rows.len()));
+                new_rows.push(u32::try_from(row).map_err(|_| internal("too many rows"))?);
             }
+            // A matching scan row already has the right values and its
+            // page's types. Substitution is needed only for a lookup.
+            given.push((row, if read == Read::Lookup { kept } else { None }));
         }
         if !new_rows.is_empty() {
-            let taken = arrow_select::take::take_record_batch(
-                &batch
-                    .project(&own)
-                    .map_err(|_| internal("a read's columns do not project"))?,
-                &UInt32Array::from(new_rows),
-            )
-            .map_err(|_| internal("a read's rows cannot be kept"))?;
+            let taken =
+                arrow_select::take::take_record_batch(&current, &UInt32Array::from(new_rows))
+                    .map_err(|_| internal("a read's rows cannot be kept"))?;
             self.kept.push(taken);
         }
         // Select the contributing batches once. A later lookup can return a
@@ -545,49 +525,24 @@ impl Repeated {
             received,
         })
     }
+}
 
-    /// Each row of `batch`'s own columns, at `own`, as bytes equal where
-    /// the rows' values are, even across different integer widths.
-    fn compared(&mut self, batch: &RecordBatch, own: &[usize]) -> Result<Vec<Vec<u8>>, CoreError> {
-        // Compare as read where the first page has values. The preview
-        // can be narrower, and discarded duplicates need not fit it.
-        if self.kept.is_empty() {
-            for (&at, dtype) in own.iter().zip(&mut self.types) {
-                let values = batch.column(at);
-                if values.logical_null_count() < values.len() {
-                    *dtype = comparison_type(values.data_type());
-                }
-            }
+/// Compare only keys seen before. A different duplicate need not fit the
+/// first read's types, and an overflowing value must never match a null.
+fn same_row(first: &RecordBatch, at: usize, current: &RecordBatch, row: usize) -> bool {
+    first.columns().iter().zip(current.columns()).all(|(a, b)| {
+        if a.is_null(at) || b.is_null(row) {
+            return a.is_null(at) && b.is_null(row);
         }
-        let columns = own
-            .iter()
-            .zip(&self.types)
-            .map(|(&at, dtype)| {
-                let column = batch.column(at);
-                if column.data_type() == dtype {
-                    Ok(Arc::clone(column))
-                } else if column.logical_null_count() == column.len() {
-                    Ok(arrow_array::new_null_array(dtype, column.len()))
-                } else if column.data_type().is_numeric()
-                    && dtype.is_numeric()
-                    && comparison_type(column.data_type()) != *dtype
-                {
-                    crate::discover::cast_number(batch.schema_ref().field(at).name(), column, dtype)
-                } else {
-                    arrow_cast::cast(column, dtype)
-                        .map_err(|_| internal("a row read does not read as the row kept"))
-                }
-            })
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        let converter = RowConverter::new(self.types.iter().cloned().map(SortField::new).collect())
-            .map_err(|_| internal("a row cannot be compared"))?;
-        let rows = converter
-            .convert_columns(&columns)
-            .map_err(|_| internal("a row cannot be compared"))?;
-        Ok((0..batch.num_rows())
-            .map(|at| rows.row(at).as_ref().to_vec())
-            .collect())
-    }
+        let left = a.slice(at, 1);
+        let right = b.slice(row, 1);
+        if left.data_type() == right.data_type() {
+            return left == right;
+        }
+        // Only a lossless conversion can establish equality across widths.
+        crate::discover::cast_number("value", &right, left.data_type())
+            .is_ok_and(|value| value == left)
+    })
 }
 
 // Arrow row bytes include the integer width. Use one lossless representation
@@ -844,17 +799,37 @@ fn selected_column(
     };
     // A driver may infer the type per read. SQLite reports an all-null
     // column as integers even when the other reads contain text.
+    let mut selected = Vec::new();
+    let mut picks = rows;
     if arrays.iter().any(|a| a.data_type() != field.data_type()) {
+        // An unrelated row in a cached batch may not fit the common type.
+        // Limit conversions to the values that will actually be returned.
+        let mut indices = vec![Vec::new(); arrays.len()];
+        for &(part, row) in rows {
+            selected.push((part, indices[part].len()));
+            indices[part].push(row as u64);
+        }
+        for (array, indices) in arrays.iter_mut().zip(indices) {
+            *array =
+                arrow_select::take::take(array, &arrow_array::UInt64Array::from(indices), None)
+                    .map_err(|_| mismatch())?;
+        }
+        picks = &selected;
         let mut populated = arrays.iter().filter(|a| a.logical_null_count() < a.len());
         let first = populated
             .next()
             .map_or(field.data_type(), |a| a.data_type());
-        let target = if populated.any(|a| a.data_type() != first) {
-            // Whole numbers of different widths share one exact type
-            // until the selected rows are checked against the schema.
-            DataType::Decimal128(38, 0)
-        } else {
+        let target = if populated.all(|a| a.data_type() == first) {
             first.clone()
+        } else if arrays
+            .iter()
+            .any(|a| a.data_type().is_floating() && a.logical_null_count() < a.len())
+        {
+            // SQLite may read the same NUMERIC column as integers or
+            // doubles. The round trip below must preserve every value.
+            DataType::Float64
+        } else {
+            DataType::Decimal128(38, 0)
         };
         for array in &mut arrays {
             let dtype = array.data_type();
@@ -863,7 +838,10 @@ fn selected_column(
             }
             *array = if array.logical_null_count() == array.len() {
                 arrow_array::new_null_array(&target, array.len())
-            } else if dtype.is_integer() || matches!(dtype, DataType::Decimal128(_, 0)) {
+            } else if dtype.is_integer()
+                || dtype.is_floating()
+                || matches!(dtype, DataType::Decimal128(_, 0))
+            {
                 crate::discover::cast_number(field.name(), array, &target)?
             } else {
                 return Err(mismatch());
@@ -871,7 +849,7 @@ fn selected_column(
         }
     }
     let sources: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-    let column = arrow_select::interleave::interleave(&sources, rows).map_err(|_| mismatch())?;
+    let column = arrow_select::interleave::interleave(&sources, picks).map_err(|_| mismatch())?;
     if column.data_type() != field.data_type() {
         field.set_data_type(column.data_type().clone());
     }
