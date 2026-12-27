@@ -988,6 +988,33 @@ def test_grouped_timestamps_keep_their_utc_instant_on_pushdown():
         ]
 
 
+def test_group_ids_finer_than_microseconds_stay_distinct():
+    data = customers()
+    times = pd.to_datetime([-2, -1], unit='ns')
+    data['cohort'] = times.take(data.index % 2)
+    request, _ = materialize(
+        f'{SUM_PER_CITY}customers.cohort',
+        schema(customers=data),
+        list(times[::-1]),
+    )
+    expected_ids = [
+        '1969-12-31T23:59:59.999999999Z',
+        '1969-12-31T23:59:59.999999998Z',
+    ]
+    assert (
+        instances(request, 'predict')['__kumo_entity_ref_0'].tolist()
+        == expected_ids
+    )
+    name, key = value_table(request)
+    groups = related(request, 'predict', name)
+    assert groups[key].tolist() == expected_ids
+    # Only the identifier needs the extra precision. The feature stays a timestamp.
+    assert (
+        groups['__kumo_group_cohort'].tolist()
+        == ['1969-12-31T23:59:59.999999Z'] * 2
+    )
+
+
 #: Sources the core reads by its in-memory fallback.
 FALLBACK_SOURCES = ['custom', 'partner', 'partial']
 

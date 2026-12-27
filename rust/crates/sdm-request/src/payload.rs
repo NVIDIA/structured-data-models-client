@@ -367,6 +367,17 @@ pub fn key_dtype(array: &ArrayRef) -> Result<Dtype, CoreError> {
             Ok(if fits { Dtype::Int64 } else { Dtype::String })
         }
         DataType::Decimal128(_, scale) if *scale > 0 => Ok(Dtype::String),
+        // The timestamp wire type would merge distinct keys within one
+        // microsecond. Keep the key and its references exact as ISO text.
+        DataType::Timestamp(TimeUnit::Nanosecond, _)
+            if array
+                .as_primitive::<TimestampNanosecondType>()
+                .iter()
+                .flatten()
+                .any(|ns| ns % 1_000 != 0) =>
+        {
+            Ok(Dtype::String)
+        }
         _ => wire_dtype(array),
     }
 }
@@ -553,7 +564,13 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
                 }
                 TimeUnit::Nanosecond => array.as_primitive::<TimestampNanosecondType>().value(row),
             };
-            Ok(Value::Text(iso_microseconds(to_ns(value, *unit, column)?)))
+            let ns = to_ns(value, *unit, column)?;
+            let mut text = iso_microseconds(ns);
+            if dtype == Dtype::String && ns % 1_000 != 0 {
+                text.pop(); // trailing Z
+                text.push_str(&format!("{:03}Z", ns.rem_euclid(1_000)));
+            }
+            Ok(Value::Text(text))
         }
         DataType::Date32 => {
             let seconds = i64::from(array.as_primitive::<Date32Type>().value(row)) * 86_400;
