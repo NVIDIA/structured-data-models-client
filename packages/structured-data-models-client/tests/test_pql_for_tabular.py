@@ -13,6 +13,8 @@ place by saying which column is the target and what kind of question it is.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pandas as pd
 import pytest
 
@@ -81,6 +83,37 @@ def test_the_targets_dtype_still_comes_from_the_schema():
     request = query().materialize(predict=new_rows())
     column = request.schema[request.entity_table]['churn']
     assert request.task.target.dtype == column.dtype
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_supplied_float_and_decimal_ids_exclude_rounded_matches(reverse):
+    exact = Decimal.from_float(0.2)
+    rounded = Decimal('0.2')
+    other = Decimal('0.20000000000000004')
+    ids = (
+        [0.2, float(other), 0.5, 0.6]
+        if reverse
+        else [exact, rounded, other, Decimal('0.5')]
+    )
+    frame = users(4).assign(user_id=ids)
+    q = PredictiveQuery(
+        'PREDICT users.churn FOR EACH users.user_id', {'users': frame}
+    )
+    supplied = new_rows().assign(
+        user_id=[rounded, Decimal(1)] if reverse else [0.2, 1.0]
+    )
+    expected = ids[1:] if reverse else ids[2:]
+    for allowed in (None, ids):
+        result = q.materialize(predict=supplied, context_indices=allowed)
+        assert result.context.instance_table.user_id.tolist() == expected
+        assert (
+            result.predict.instance_table.user_id.tolist()
+            == supplied.user_id.tolist()
+        )
+    assert (
+        q.materialize(indices=[0.2]).context.instance_table.user_id.tolist()
+        == ids[1:]
+    )
 
 
 def test_indices_and_predict_are_mutually_exclusive():

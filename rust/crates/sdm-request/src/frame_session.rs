@@ -9,7 +9,10 @@ use sdm_contract::{
     ColumnType, CoreError, Detail, Sentence, names,
     session::{SessionKeyPart as Key, SessionKeys},
 };
-use sdm_engine::{fold, keys::float_text};
+use sdm_engine::{
+    fold,
+    keys::{Key as EngineKey, float_text},
+};
 use sdm_wire::json::Value;
 
 pub fn invalid(reason: &str) -> CoreError {
@@ -104,13 +107,6 @@ fn public_part(part: fold::Part, field: &sdm_contract::Field) -> Key {
         Part::Time(ns) => Key::Spelling {
             value: format!("t{ns}"),
         },
-        // Whole floats fold as exact integers. Restore the host's shortest
-        // floating spelling without converting actual integer keys to floats.
-        Part::Int(n) if matches!(field.column_type, ColumnType::Float32 | ColumnType::Float64) => {
-            Key::Numeric {
-                decimal: float_text(n as f64, false),
-            }
-        }
         Part::Int(n) => Key::Numeric {
             decimal: n.to_string(),
         },
@@ -120,6 +116,31 @@ fn public_part(part: fold::Part, field: &sdm_contract::Field) -> Key {
         Part::Decimal(n, scale) => Key::Numeric {
             decimal: format!("{n}e{}", -i16::from(scale)),
         },
+    }
+}
+
+fn holdout_part(part: &mut Key, field: &sdm_contract::Field) {
+    let exact = numeric_text(field);
+    match field.column_type {
+        ColumnType::Date32 | ColumnType::Timestamp { .. } => return normalize_time(part),
+        ColumnType::Utf8 | ColumnType::LargeUtf8 | ColumnType::DictionaryUtf8 { .. } if !exact => {
+            return keys::text_key(part);
+        }
+        _ => {}
+    }
+    // Match the tuple codec. A whole float folds to its exact integer,
+    // which can differ from its shortest round-trip decimal spelling.
+    if let Key::Floating { decimal, .. } = part
+        && let Ok(value) = decimal.parse::<f64>()
+        && let EngineKey::Int(n) = EngineKey::float(value)
+    {
+        *part = Key::Numeric {
+            decimal: n.to_string(),
+        };
+    } else if field.column_type == ColumnType::Float32 {
+        keys::widen_single(part);
+    } else if exact {
+        scalar_key(part, "decimal");
     }
 }
 
@@ -159,15 +180,7 @@ fn public_keys(
             }
             for row in &mut held.rows {
                 for (field, part) in fields.iter().zip(row) {
-                    match field.column_type {
-                        ColumnType::Date32 | ColumnType::Timestamp { .. } => normalize_time(part),
-                        ColumnType::Float32 => keys::widen_single(part),
-                        ColumnType::Utf8 if numeric_text(field) => scalar_key(part, "decimal"),
-                        ColumnType::Utf8
-                        | ColumnType::LargeUtf8
-                        | ColumnType::DictionaryUtf8 { .. } => keys::text_key(part),
-                        _ => {}
-                    }
+                    holdout_part(part, field);
                 }
             }
         } else if key.exact_number || matches!(dtype, ColumnType::Decimal128 { .. }) {

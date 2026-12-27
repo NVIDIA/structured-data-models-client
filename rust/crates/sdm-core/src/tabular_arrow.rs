@@ -13,7 +13,7 @@ use sdm_contract::direct::storage::{
 };
 use sdm_contract::direct::*;
 use sdm_contract::names::INSTANCE_TABLE;
-use sdm_contract::ops::{HeldSchema, OperationResult};
+use sdm_contract::ops::{Dtype, HeldSchema, OperationResult};
 use sdm_contract::tabular_arrow::*;
 use sdm_contract::{CoreError, Detail, HostFacts, Sentence};
 use sdm_engine::time::Zones;
@@ -829,16 +829,35 @@ fn materialize(
         .and_then(|t| t.column(entity))
         .ok_or_else(|| invalid("entity column absent"))?
         .dtype;
-    let source = entity_keys(&data, entity)?;
+    // A native decimal's schema dtype describes the wire, not the exact ID.
+    let exact_decimal = data
+        .schema
+        .field_with_name(entity)
+        .is_ok_and(|field| field.data_type().is_decimal());
+    let key_dtype = (!exact_decimal).then_some(dtype);
+    // A supplied floating ID may have lost decimal precision. Exclude all
+    // rows sharing its model value, but keep explicit selections exact.
+    let mixed = exact_decimal
+        && supplied.as_ref().is_some_and(|rows| {
+            rows.schema
+                .field_with_name(entity)
+                .is_ok_and(|field| field.data_type().is_floating())
+        });
+    let overlap_dtype = if mixed {
+        Some(Dtype::Float64)
+    } else {
+        key_dtype
+    };
+    let source = entity_keys(&data, entity, overlap_dtype)?;
     let requested = |ids: Vec<_>| {
         ids.into_iter()
-            .map(|id| tabular::session::index_key(id, dtype))
+            .map(|id| tabular::session::index_key(id, key_dtype))
             .collect::<Result<Vec<_>, _>>()
     };
     let excluded = if let Some(scoring) = &supplied {
         // Supplied rows can contain both new and known IDs. Exclude every
         // overlap even when some IDs have never appeared in training.
-        sdm_engine::tabular::matching_rows(&source, &entity_keys(scoring, entity)?)
+        sdm_engine::tabular::matching_rows(&source, &entity_keys(scoring, entity, overlap_dtype)?)
     } else {
         let indices = requested(input.indices)?;
         if indices.iter().any(Option::is_none) {
@@ -863,7 +882,14 @@ fn materialize(
         .context_indices
         .map(|indices| {
             let requested = requested(indices)?;
-            let selected = sdm_engine::tabular::expand_keys(&source, &requested);
+            let native;
+            let keys = if mixed {
+                native = entity_keys(&data, entity, key_dtype)?;
+                &native
+            } else {
+                &source
+            };
+            let selected = sdm_engine::tabular::expand_keys(keys, &requested);
             if !selected.missing.is_empty() || requested.iter().any(Option::is_none) {
                 return Err(invalid("context entity keys are not present"));
             }
@@ -907,7 +933,7 @@ fn materialize(
     let task = match query.problem_type {
         Some(ProblemType::Classify) if input.task.is_none() => "classification".to_owned(),
         _ => {
-            let encoded = encoded_column(&context, &target.column)?;
+            let encoded = encoded_column(&context, &target.column, None)?;
             let distinct = match encoded.get("rows") {
                 Some(Value::Array(rows)) => rows
                     .iter()
@@ -1022,7 +1048,11 @@ fn native(data: ArrowData) -> Result<ArrowData, CoreError> {
     Ok(ArrowData::new(schema, batches))
 }
 
-fn encoded_column(data: &ArrowData, entity: &str) -> Result<Value, CoreError> {
+fn encoded_column(
+    data: &ArrowData,
+    entity: &str,
+    key_dtype: Option<Dtype>,
+) -> Result<Value, CoreError> {
     let at = data
         .schema
         .index_of(entity)
@@ -1041,9 +1071,18 @@ fn encoded_column(data: &ArrowData, entity: &str) -> Result<Value, CoreError> {
                 .map_err(|_| internal("key projection failed"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let dtypes = sdm_schema::direct::storage_dtypes(&schema, &batches)?;
+    // Widen numeric IDs to the common wire precision for mixed comparisons.
+    // Unsigned values past int64 would otherwise travel as text.
+    let physical = schema.field(0).data_type();
+    let dtype = if matches!(key_dtype, Some(Dtype::Float32 | Dtype::Float64))
+        && (physical.is_integer() || physical.is_decimal())
+    {
+        Dtype::Float64
+    } else {
+        sdm_schema::direct::storage_dtypes(&schema, &batches)?[0]
+    };
     let columns = TabularColumns {
-        dtypes: vec![(entity.to_owned(), dtypes[0])],
+        dtypes: vec![(entity.to_owned(), dtype)],
         columns: vec![],
         target: String::new(),
     };
@@ -1053,6 +1092,7 @@ fn encoded_column(data: &ArrowData, entity: &str) -> Result<Value, CoreError> {
 fn entity_keys(
     data: &ArrowData,
     entity: &str,
+    key_dtype: Option<Dtype>,
 ) -> Result<Vec<Option<tabular::session::CanonicalSessionKey>>, CoreError> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
@@ -1082,11 +1122,27 @@ fn entity_keys(
             })
             .collect());
     }
-    tabular::session::encoded_keys(&encoded_column(data, entity)?, &[entity.to_owned()])?
-        .rows
-        .iter()
-        .map(tabular::session::canonical_key)
-        .collect()
+    let physical = data.schema.field(at).data_type();
+    if physical.is_decimal() && !matches!(key_dtype, Some(Dtype::Float32 | Dtype::Float64)) {
+        // Distinct source decimals can encode as a single model value.
+        return data
+            .batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(move |row| {
+                    tabular::session::decimal_key(batch.column(at), row, entity, key_dtype)
+                })
+            })
+            .collect();
+    }
+    tabular::session::encoded_keys(
+        &encoded_column(data, entity, key_dtype)?,
+        &[entity.to_owned()],
+    )?
+    .rows
+    .iter()
+    .map(tabular::session::canonical_key)
+    .collect()
 }
 
 #[cfg(test)]

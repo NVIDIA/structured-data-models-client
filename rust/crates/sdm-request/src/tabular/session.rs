@@ -7,6 +7,7 @@
 
 use sdm_contract::direct::{BoundDirectCall, TabularColumns};
 use sdm_contract::names::INSTANCE_TABLE;
+use sdm_contract::ops::Dtype;
 use sdm_contract::session::{
     SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
     SessionQuestionDifference, SessionQuestionField, TABULAR_SESSION_VERSION, TabularSessionState,
@@ -545,6 +546,18 @@ impl DecimalKey {
         })
     }
 
+    /// A host can spell the same binary double differently from the wire.
+    /// Only floating observations round-trip through f64, never exact IDs.
+    fn observed(part: &SessionKeyPart, decimal: &str) -> Option<Self> {
+        if matches!(part, SessionKeyPart::Floating { .. })
+            && let Ok(value) = decimal.parse::<f64>()
+            && value.is_finite()
+        {
+            return Self::parse(&sdm_engine::keys::float_text(value, false));
+        }
+        Self::parse(decimal)
+    }
+
     /// Does text already have the legacy canonical spelling for this number?
     /// Check the required length first, so an exponent cannot cause an
     /// allocation proportional to its magnitude merely to compare a short key.
@@ -620,19 +633,121 @@ impl CanonicalSessionKey {
     }
 }
 
-/// Match one requested Tabular ID at the precision of the source column.
+/// A double's shortest spelling can point to a different decimal ID.
+/// Only expand binary fractions when comparing to an exact decimal column.
+fn exact_float(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        // The smallest binary64 subnormal needs 1074 places.
+        format!("{value:.1074}")
+    }
+}
+
+/// Preserve native decimal IDs during row selection, with the same precision
+/// checks as the request encoder. A decimal can arrive on either side.
+pub fn decimal_key(
+    values: &arrow_array::ArrayRef,
+    row: usize,
+    column: &str,
+    key_dtype: Option<Dtype>,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    use sdm_contract::Scalar;
+    let (digits, scale) = match super::raw(values, row)? {
+        Scalar::Null => return Ok(None),
+        Scalar::Decimal128 { value, scale, .. } => (value.to_string(), scale),
+        Scalar::Decimal256 { value, scale, .. } => (value.to_string(), scale),
+        _ => return Err(malformed("expected a decimal Arrow key")),
+    };
+    if scale > 0 {
+        super::decimal::encode(&digits, scale, Dtype::Float64, column)?;
+    }
+    index_key(
+        SessionKeyPart::Numeric {
+            decimal: format!("{digits}e{}", -i16::from(scale)),
+        },
+        key_dtype,
+    )
+}
+
+/// Selection uses source precision. A fitted session only knows the encoded
+/// column, so its holdout must exclude all aliases at that precision.
+fn tabular_number(part: &mut SessionKeyPart, dtype: Dtype, encoded: bool) {
+    let floating = matches!(dtype, Dtype::Float | Dtype::Float32 | Dtype::Float64);
+    if let SessionKeyPart::Boolean { value } = part
+        && (floating
+            || matches!(
+                dtype,
+                Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+            ))
+    {
+        *part = SessionKeyPart::Numeric {
+            decimal: u8::from(*value).to_string(),
+        };
+        return;
+    }
+    if !floating {
+        return;
+    }
+    if let SessionKeyPart::Numeric { decimal } = part
+        && let Ok(value) = decimal.parse::<f64>()
+        && value.is_finite()
+        && let Some(input) = DecimalKey::parse(decimal)
+    {
+        // Beyond 2^53, even a whole double's shortest spelling can name
+        // another integer. An unrepresentable integer cannot identify a row.
+        if input.exponent >= 0 {
+            if value.abs() >= 2f64.powi(53) {
+                *part = if input.spells(&format!("{value:.0}")) {
+                    SessionKeyPart::Numeric {
+                        decimal: sdm_engine::keys::float_text(value, false),
+                    }
+                } else {
+                    SessionKeyPart::Missing
+                };
+            }
+            return;
+        }
+        // A decimal column with fractions is encoded as binary64. Mirror
+        // that rounding only for holdout, never to select an adjacent ID.
+        if encoded && dtype == Dtype::Float64 && value.abs() < 2f64.powi(53) {
+            *decimal = sdm_engine::keys::float_text(value, false);
+            return;
+        }
+        // An exact fractional decimal can also name a binary float. The
+        // longest exact binary64 fraction has 1074 decimal places.
+        if DecimalKey::parse(&exact_float(value)).as_ref() == Some(&input) {
+            *decimal = sdm_engine::keys::float_text(value, false);
+            return;
+        }
+    }
+    if dtype == Dtype::Float32 {
+        widen_single(part);
+    }
+}
+
+/// Match one requested Tabular ID at source precision. Native decimals
+/// have no corresponding exact schema dtype.
 pub fn index_key(
     mut part: SessionKeyPart,
-    dtype: sdm_contract::ops::Dtype,
+    dtype: Option<Dtype>,
 ) -> Result<Option<CanonicalSessionKey>, CoreError> {
-    use sdm_contract::ops::Dtype;
     match (dtype, &part) {
-        (Dtype::Time | Dtype::Date, SessionKeyPart::Spelling { value }) => {
+        (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
             return Ok(instant(value).map(CanonicalSessionKey::timestamp));
         }
-        (Dtype::Float32, _) => widen_single(&mut part),
-        (Dtype::String, _) => text_key(&mut part),
-        _ => {}
+        (Some(Dtype::String), _) => text_key(&mut part),
+        (Some(dtype), _) => tabular_number(&mut part, dtype, false),
+        (None, SessionKeyPart::Floating { decimal, .. }) => {
+            if let Ok(value) = decimal.parse::<f64>()
+                && value.is_finite()
+            {
+                part = SessionKeyPart::Numeric {
+                    decimal: exact_float(value),
+                };
+            }
+        }
+        (None, _) => {}
     }
     canonical_key(&vec![part])
 }
@@ -662,7 +777,7 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
             }
             SessionKeyPart::Spelling { value } => spelling(value),
             SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
-                if let Some(number) = DecimalKey::parse(decimal) {
+                if let Some(number) = DecimalKey::observed(part, decimal) {
                     KeyPart::Decimal(number)
                 } else if matches!(
                     decimal.as_str(),
@@ -722,10 +837,10 @@ pub(crate) fn text_key(part: &mut SessionKeyPart) {
 pub(crate) fn widen_single(part: &mut SessionKeyPart) {
     if let SessionKeyPart::Numeric { decimal }
     | SessionKeyPart::Floating { decimal, .. }
-    | SessionKeyPart::Spelling { value: decimal } = part
+    | SessionKeyPart::Spelling { value: decimal } = &*part
         && let Ok(f) = decimal.parse::<f32>()
         && f.is_finite()
-        && DecimalKey::parse(decimal)
+        && DecimalKey::observed(part, decimal)
             == DecimalKey::parse(&sdm_engine::keys::float_text(f64::from(f), true))
     {
         *part = SessionKeyPart::Numeric {
@@ -742,7 +857,6 @@ pub fn tabular_holdout(
     primary: &[String],
     columns: &TabularColumns,
 ) -> Result<SessionHoldoutSelection, CoreError> {
-    use sdm_contract::ops::Dtype;
     for (at, key) in primary.iter().enumerate() {
         let dtype = columns
             .dtypes
@@ -756,9 +870,9 @@ pub fn tabular_holdout(
                         *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
                     }
                 }
-                (Some(Dtype::Float32), part) => widen_single(part),
                 (Some(Dtype::String), part) => text_key(part),
-                _ => {}
+                (Some(dtype), part) => tabular_number(part, *dtype, true),
+                (None, _) => {}
             }
         }
     }

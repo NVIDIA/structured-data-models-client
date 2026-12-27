@@ -32,6 +32,22 @@ fn ordinary_numeric_spelling_matches_frozen_reference_matrix() {
 }
 
 #[test]
+fn floating_holdout_matches_the_encoded_double_but_not_a_distinct_exact_decimal() {
+    // Java and Arrow can spell the same binary double differently.
+    for (java, arrow) in [("4.9E-324", "5e-324"), ("9.999999999999999E22", "1e+23")] {
+        let held = vec![SessionKeyPart::Floating {
+            decimal: java.into(),
+            single: false,
+        }];
+        let context = [number(arrow), number(java)];
+        assert_eq!(
+            filter_holdout(&context, &[held]).unwrap().retained_rows,
+            [1]
+        );
+    }
+}
+
+#[test]
 fn missing_components_never_match_or_remove_rows() {
     let missing = vec![SessionKeyPart::Missing];
     let mut composite = text("present");

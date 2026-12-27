@@ -135,7 +135,7 @@ impl Key {
     }
 
     /// The key a float of `value` is: a whole one as the integer it is.
-    fn float(value: f64) -> Key {
+    pub fn float(value: f64) -> Key {
         if value.fract() == 0.0 && value.abs() < 2f64.powi(127) {
             Key::Int(value as i128)
         } else if value.is_nan() {

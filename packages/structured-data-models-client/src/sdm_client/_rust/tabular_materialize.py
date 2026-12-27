@@ -9,7 +9,13 @@ from __future__ import annotations
 import os
 import warnings
 from datetime import date, datetime
-from decimal import Context, FloatOperation, InvalidOperation, getcontext
+from decimal import (
+    Context,
+    Decimal,
+    FloatOperation,
+    InvalidOperation,
+    getcontext,
+)
 from typing import Any
 
 import numpy as np
@@ -171,6 +177,31 @@ def _missing(indices: list[Any], ordinals: list[int], entity: str) -> None:
         f'{entity}: {shown}{tail}. Pass predict=<frame> '
         f'to score rows not present in the table',
         code='INVALID_REQUEST',
+    )
+
+
+def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
+    # A float can stand for several fractional decimal IDs. Compare just
+    # these mixed keys at model precision. Never round a large integer.
+    kinds = {
+        pd.api.types.infer_dtype(column, skipna=True)
+        for column in (source, supplied)
+    }
+    if kinds != {'decimal', 'floating'}:
+        return source.isin(set(supplied))
+
+    def key(value: Any) -> Any:
+        if (
+            isinstance(value, Decimal)
+            and value.is_finite()
+            and value.copy_abs() < 2**53
+        ):
+            return float(value)
+        return value
+
+    ids = {key(value) for value in supplied}
+    return pd.Series(
+        [key(value) in ids for value in source], index=source.index, dtype=bool
     )
 
 
@@ -540,16 +571,17 @@ def materialize(
         if allowed is not None:
             known = frame[target].notna()
             if entity in predict.columns:
-                known &= ~frame[entity].isin(set(predict[entity]))
+                known &= ~_overlap(frame[entity], predict[entity])
             candidates = _filtered(frame, known, [], allowed=allowed)
         elif selected is not None:
             mask = np.zeros(len(frame), dtype=bool)
             mask[selected['candidates']] = True
             candidates = frame[mask]
         elif entity in frame.columns and entity in predict.columns:
-            keys = set(predict[entity])
-            if keys:
-                candidates = _filtered(frame, ~frame[entity].isin(keys), [])
+            if not predict.empty:
+                candidates = _filtered(
+                    frame, ~_overlap(frame[entity], predict[entity]), []
+                )
         if selected is None and allowed is None and target in candidates:
             candidates = _filtered(candidates, candidates[target].notna(), [])
         remedy = (

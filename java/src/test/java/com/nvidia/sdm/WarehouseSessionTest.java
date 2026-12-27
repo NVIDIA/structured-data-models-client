@@ -62,6 +62,30 @@ class WarehouseSessionTest {
         .anchorTime(LocalDate.of(2024, 6, 1));
   }
 
+  @Test void wholeDoubleInCompositeKeyMatchesTheIntegerUsedToScoreIt() throws Exception {
+    try (Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+        Statement sql = connection.createStatement();
+        Endpoint endpoint = new Endpoint(); SdmClient client = endpoint.client()) {
+      long id = 1L << 60; // Exact as a double, but its shortest decimal spells a different integer.
+      sql.execute("CREATE TABLE sales(code DOUBLE, tenant VARCHAR, price DOUBLE)");
+      sql.execute("INSERT INTO sales VALUES (" + id + ", 'a', 1), (" + id + ", 'b', 2), (3, 'a', 3)");
+      Schema schema = Schema.fromSource(DuckDbSource.of(connection))
+          .withPrimaryKey("sales", "code", "tenant").withStype("sales", "price", "numerical");
+      var query = PredictiveQuery.parse("PREDICT sales.price FOR EACH sales.(code, tenant)");
+      var opening = query.materialize(schema, asked(List.of(3L, "a")).build());
+      for (Number code : List.<Number>of(id, (double) id)) {
+        var held = List.of(List.of(code, "a"));
+        var scored = query.materialize(schema, asked(held.toArray()).build());
+        client.fit(opening, SdmClient.KUMO_RELATIONAL, held).close();
+        var predicted = instance(payload(scored, 0), "predict");
+        int key = ((List<?>) predicted.get("columns")).indexOf("__kumo_entity_ref_0");
+        var kept = rows(instance(endpoint.created.get(endpoint.created.size() - 1), "context"));
+        assertEquals(1, kept.size());
+        assertNotEquals(rows(predicted).get(0).get(key), kept.get(0).get(key));
+      }
+    }
+  }
+
   @Test void textHoldoutRejectsIdsThatDependOnBatching() throws Exception {
     String wide = Double.toString(0.2f);
     checkTextHoldout(List.of(0.2f), List.of("0.2"), wide);

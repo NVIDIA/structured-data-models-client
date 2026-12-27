@@ -184,6 +184,47 @@ def send(
     return observed['reply'], observed['payload']
 
 
+def _decimal_spellings(
+    context: Any,
+    dtypes: dict[str, str],
+    primary: list[str],
+    held: list[Any],
+    rows: list[list[dict[str, Any]]],
+) -> None:
+    """Observe the original scale of Decimal IDs stored as fixed-point text."""
+    from decimal import Decimal
+
+    text = [i for i, name in enumerate(primary) if dtypes.get(name) == 'string']
+    if not text or not all(name in context for name in primary):
+        return
+    # One numeric value can be stored at different scales for different
+    # tenants. Resolve the original spelling against the entire native key.
+    wanted: dict[tuple[Any, ...], list[Any]] = {}
+    for key, row in zip(held, rows, strict=True):
+        if len(row) == len(primary) and any(
+            row[i]['kind'] in ('numeric', 'floating') for i in text
+        ):
+            parts = key if isinstance(key, tuple) else (key,)
+            wanted.setdefault(parts, []).append(row)
+    if not wanted:
+        return
+    for values in zip(*(context[name] for name in primary), strict=True):
+        if not any(isinstance(values[i], Decimal) for i in text):
+            continue
+        for row in wanted.pop(values, ()):
+            for i in text:
+                if isinstance(values[i], Decimal) and row[i]['kind'] in (
+                    'numeric',
+                    'floating',
+                ):
+                    row[i] = {
+                        'kind': 'spelling',
+                        'value': format(values[i], 'f'),
+                    }
+        if not wanted:
+            break
+
+
 def fit(
     client: Any, request: Any, model: Any, outputs: Any, holdout: Any
 ) -> Any:
@@ -194,7 +235,7 @@ def fit(
 
     bound = direct.bind_request(request, model, outputs)
     _require_frames(request)
-    table, context, _scoring, resolved, _native_dtypes = direct.resolve_request(
+    table, context, _scoring, resolved, native_dtypes = direct.resolve_request(
         request, bound
     )
     encoded = encode_table(context, resolved['columns'], 'context')
@@ -219,6 +260,10 @@ def fit(
         [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
         for key in held
     ]
+    if native_dtypes and holdout_rows:
+        _decimal_spellings(
+            context, native_dtypes, primary_key, held, holdout_rows
+        )
     finished = direct._run(
         'prepare_tabular_fit',
         {

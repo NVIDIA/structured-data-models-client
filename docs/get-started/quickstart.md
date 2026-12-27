@@ -316,10 +316,13 @@ numeric types or decimal scales can change how an ID is written when calls
 are split into batches. Relational `fit` rejects a holdout if the IDs
 resolve differently when interpreted individually and as one batch.
 
-Tabular sessions store timestamps to the microsecond. Holding out a
-timestamp excludes all rows with that encoded key. This can leave no
-training rows. If two IDs differ within one microsecond, use distinct text
-IDs to keep them separate when scoring.
+Tabular sessions store timestamps to the microsecond and fractional
+decimal IDs as double-precision numbers. Holding out an ID excludes all
+rows with that encoded key. When one ID column is decimal and the other
+is floating point, `materialize(predict=...)` also excludes every ID that
+matches at double precision. This can leave no training rows. Explicit
+`indices` and `context_indices` select the original IDs. Use distinct text
+IDs when finer precision matters.
 
 ## A model served on Databricks
 

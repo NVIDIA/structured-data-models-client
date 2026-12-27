@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.nvidia.sdm.internal.ArrowData;
 import com.nvidia.sdm.internal.Json;
 import com.sun.net.httpserver.HttpServer;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -328,6 +329,28 @@ class TabularTest {
     }
   }
 
+  @Test void suppliedIntegerIdsMatchFloatingKeysOnlyWithoutPrecisionLoss() {
+    try (RootAllocator allocator = new RootAllocator();
+        Table exact = table(allocator, false, 1L << 60, 9);
+        Table rounded = table(allocator, false, 1152921504606847000L)) {
+      var id = new Float8Vector("id", allocator);
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      for (int i = 0; i < 4; i++) {
+        id.setSafe(i, i == 0 ? 0x1p60 : i);
+        x.setSafe(i, i + 0.5);
+        y.setSafe(i, i + 10.5);
+      }
+      id.setValueCount(4); x.setValueCount(4); y.setValueCount(4);
+      try (Table all = new Table(List.of(id, x, y))) {
+        Schema schema = Schema.fromData(Map.of("data", all)).withPrimaryKey("data", "id");
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+        assertEquals(3, query.materialize(schema, exact).contextRows());
+        assertThrows(StructuredDataException.class, () -> query.materialize(schema, rounded));
+      }
+    }
+  }
+
   @Test void suppliedRowsHoldOutEveryKnownIdEvenAlongsideNewIds() throws Exception {
     try (RootAllocator allocator = new RootAllocator(); Table all = table(allocator, true, 1, 2, 3, 4);
         Table scoring = table(allocator, false, 2, 9, 2)) {
@@ -401,14 +424,19 @@ class TabularTest {
   @Test void pqlRetainsLogicalTimestampAndExactDecimalKeys() throws Exception {
     for (boolean large : new boolean[] {true, false}) {
     try (RootAllocator allocator = new RootAllocator()) {
-      var id = new org.apache.arrow.vector.DecimalVector("id", allocator, 30, 2);
+      var id = new org.apache.arrow.vector.DecimalVector("id", allocator, 38, large ? 2 : 26);
       var amount = new org.apache.arrow.vector.DecimalVector("amount", allocator, 30, 2);
       var time = new org.apache.arrow.vector.TimeStampMicroVector("when", allocator);
       var target = new Float8Vector("y", allocator);
       id.allocateNew(3); amount.allocateNew(3); time.allocateNew(3); target.allocateNew(3);
+      // A float's exact value and its shortest double spelling are distinct IDs.
+      var exact = new BigDecimal("0.20000000298023223876953125");
+      var ids = List.of(BigDecimal.valueOf((double) 0.2f), exact, BigDecimal.ONE);
       for (int i = 0; i < 3; i++) {
-        id.setSafe(i, new java.math.BigDecimal(large ? "9007199254740993.25" : "100.25").add(java.math.BigDecimal.valueOf(i)));
-        amount.setSafe(i, new java.math.BigDecimal("3.25"));
+        id.setSafe(i, large
+            ? new BigDecimal("9007199254740993.25").add(BigDecimal.valueOf(i))
+            : ids.get(i).setScale(26));
+        amount.setSafe(i, new BigDecimal("3.25"));
         time.setSafe(i, 1_700_000_000_123456L + i); target.setSafe(i, i * 10.5);
       }
       id.setValueCount(3); amount.setValueCount(3); time.setValueCount(3); target.setValueCount(3);
@@ -418,14 +446,35 @@ class TabularTest {
           StructuredDataException precision = assertThrows(StructuredDataException.class,
               () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
                   .materialize(Schema.fromData(Map.of("data", all)), MaterializeOptions.builder()
-                      .indices(new java.math.BigDecimal("9007199254740994.25")).build()));
+                      .indices(new BigDecimal("9007199254740994.25")).build()));
           assertTrue(precision.getMessage().contains("without losing precision"));
           continue;
         }
-        Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
-            .materialize(Schema.fromData(Map.of("data", all)), MaterializeOptions.builder()
-                .indices(new java.math.BigDecimal("101.25")).build());
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+        var schema = Schema.fromData(Map.of("data", all));
+        Request request = query.materialize(schema, MaterializeOptions.builder()
+            .indices((double) 0.2f).build());
         assertEquals(1, request.predictRows());
+        assertEquals(1, query.materialize(schema, MaterializeOptions.builder()
+            .indices(exact).build()).predictRows());
+        // A supplied double, unlike an explicit index, cannot disambiguate
+        // the two decimals. Neither answer should reach the model.
+        var scoreId = new Float8Vector("id", allocator);
+        scoreId.setSafe(0, (double) 0.2f);
+        scoreId.setValueCount(1);
+        var scoreAmount = new org.apache.arrow.vector.DecimalVector("amount", allocator, 30, 2);
+        scoreAmount.setSafe(0, new BigDecimal("3.25"));
+        scoreAmount.setValueCount(1);
+        var scoreTime = new org.apache.arrow.vector.TimeStampMicroVector("when", allocator);
+        scoreTime.setSafe(0, 1_700_000_000_123457L);
+        scoreTime.setValueCount(1);
+        try (Table supplied = new Table(List.of(scoreId, scoreAmount, scoreTime));
+            ArrowReader reader = ArrowData.reader(query.materialize(schema, supplied).contextData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var rows = reader.getVectorSchemaRoot();
+          assertEquals(1, rows.getRowCount());
+          assertEquals(BigDecimal.ONE.setScale(26), rows.getVector("id").getObject(0));
+        }
         assertEquals(1, client.predict(request, SdmClient.KUMO_TABULAR).rows());
         assertTrue(new String(Json.write(endpoint.calls.get(0)), StandardCharsets.UTF_8).contains("3.25"));
         try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {

@@ -5,6 +5,7 @@
 """Public fitted Tabular lifecycle through the explicit core session routes."""
 
 import copy
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -214,6 +215,23 @@ def test_incompatible_pinned_column_fails_before_scoring_call(client):
             [1.0, 3.0],
         ),
         (pd.to_datetime([-2, -1, 0, 1000], unit='ns'), [3.0]),
+        # The first two IDs share one float64 wire value. The third does not.
+        (
+            list(
+                map(
+                    Decimal,
+                    [
+                        '0.12345678901234567891',
+                        '0.12345678901234567892',
+                        '0.12345678901234568899',
+                        '0.4',
+                    ],
+                )
+            ),
+            [3.0],
+        ),
+        # Whole decimals beyond int64 are sent as fixed-point text.
+        ([Decimal(f'1234567890123456789{i}.00') for i in range(4)], [1.0, 3.0]),
         (pd.Index([0.1, 1048576.25, 0.3, 0.4], dtype='float32'), [1.0, 3.0]),
     ],
 )
@@ -227,19 +245,52 @@ def test_holdout_matches_the_encoded_tabular_key(client, ids, kept):
         assert [row[x] for row in table['rows']] == kept
 
 
-def test_holdout_preserves_the_value_of_a_float32_id_in_a_wider_column(client):
+@pytest.mark.parametrize(
+    ('ids', 'held', 'kept'),
+    [
+        ([0.2, float(np.float32(0.2)), 0.3], [np.float32(0.2)], [1.0, 3.0]),
+        # The double is exactly 2**60. Its shortest decimal is a different integer.
+        ([float(2**60), 2.0, 3.0], [2**60], [2.0, 3.0]),
+        ([float(2**60), 2.0, 3.0], [1152921504606847000, 2], [1.0, 3.0]),
+        ([0.2, 1.0, 3.0], [Decimal.from_float(0.2), True], [3.0]),
+    ],
+)
+def test_holdout_matches_numeric_ids_without_rounding_neighbors(
+    client, ids, held, kept
+):
     client, endpoint = client
-    key = np.float32(0.2)
-    context = frame().assign(id=[0.2, float(key), 0.3])
+    context = frame().assign(id=ids)
     opening = request(context, pd.DataFrame({'id': [0.4], 'x': [4.0]}))
-    with client.fit(opening, model=KumoTabular(), holdout=[key]):
+    with client.fit(opening, model=KumoTabular(), holdout=held):
         table = endpoint.created[0]['context']['instance_table']
-        at = table['columns'].index('id')
-        assert [row[at] for row in table['rows']] == [0.2, 0.3]
+        at = table['columns'].index('x')
+        assert [row[at] for row in table['rows']] == kept
+
+
+def test_decimal_holdout_observes_scale_of_the_whole_key(client):
+    client, endpoint = client
+    value = 12345678901234567890
+    context = frame().assign(
+        id=[Decimal(f'{value}.0'), Decimal(f'{value}.00'), Decimal(value + 1)],
+        tenant=['a', 'b', 'a'],
+    )
+    schema = Schema.from_data(
+        {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+    )
+    scores = pd.DataFrame(
+        {'id': [Decimal(value + 2)], 'tenant': ['a'], 'x': [4.0]}
+    )
+    opening = Request(
+        context, scores, target='y', task='regression', schema=schema
+    )
+    with client.fit(opening, model=KumoTabular(), holdout=[(value, 'b')]):
+        table = endpoint.created[0]['context']['instance_table']
+        at = table['columns'].index('x')
+        assert [row[at] for row in table['rows']] == [1.0, 3.0]
 
 
 def test_holdout_does_not_round_high_precision_entity_identity(client):
-    from decimal import Decimal, localcontext
+    from decimal import localcontext
 
     client, endpoint = client
     keys = [
