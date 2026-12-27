@@ -290,17 +290,80 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
             assert frame(history).Line.tolist() == [str(10**24 + 5)]
 
 
+def test_repeated_parent_keeps_its_value_across_narrower_lookups():
+    from test_groups_across_tables import FullSource
+
+    amounts = []
+
+    class Source(FullSource):
+        def lookup(self, request):
+            rows = super().lookup(request)
+            if 'amount' not in rows.column_names:
+                return rows
+            # A lookup may return either duplicate. The second read fits in int8.
+            if not amounts:
+                self.tables['parents'] = self.tables['parents'].sort_by(
+                    [('amount', 'ascending')]
+                )
+            else:
+                rows = rows.set_column(
+                    rows.column_names.index('amount'),
+                    'amount',
+                    rows['amount'].cast('int8'),
+                )
+            amounts.append(max(rows['amount'].to_pylist()))
+            return rows
+
+    source = Source(
+        {
+            'parents': pd.DataFrame(
+                {
+                    'id': [*range(600), 5],
+                    'branch': 0,
+                    'amount': [777 if i == 5 else 1 for i in range(600)] + [7],
+                }
+            ),
+            'orders': pd.DataFrame(
+                {'key': range(6), 'buyer': range(6), 'area': 0}
+            ),
+        }
+    )
+    schema = Schema.from_source(
+        source,
+        primary_keys={'parents': ('id', 'branch'), 'orders': 'key'},
+        relationships=[
+            Relationship('orders', {'buyer': 'id', 'area': 'branch'}, 'parents')
+        ],
+    )
+    request = schema.materialize_examples(
+        RelationalTask('regression', 'orders'),
+        pd.DataFrame({'ENTITY': [0, 5], 'TARGET': [1.0, 2.0]}),
+        pd.DataFrame({'ENTITY': [1, 4]}),
+        rows_per_call=1,
+        num_neighbors=[2],
+    )
+    assert amounts == [777, 7]
+    for payload in request.payloads:
+        parents = frame(payload['context']['related_tables']['parents'])
+        assert parents.set_index('id').loc[5, 'amount'] == 777
+
+
 def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):
-    # Only buyer 5 needs more rows. SQLite reads that buyer's all-null
-    # notes as integers, even though the first read returned text.
+    # SQLite infers integers for fees on the first read and notes on
+    # the retry. A duplicate elsewhere enables comparison across reads.
     orders = pd.DataFrame(
-        [(i, j, 'gift' if i != 5 else None) for i in range(6) for j in range(2)]
-        + [(5, None, None)],
+        [
+            (i, j, 'gift' if i != 5 else None)
+            for i in range(60)
+            for j in range(2)
+        ]
+        + [(5, None, None), (45, 1, 'gift')],
         columns=['buyer', 'number', 'note'],
     )
     orders['number'] = orders.number.astype('Int64')
+    orders.loc[(orders.buyer == 5) & (orders.number == 1), 'fee'] = 5.5
     tables = {
-        'buyers': pd.DataFrame({'id': range(6), 'age': range(20, 26)}),
+        'buyers': pd.DataFrame({'id': range(60), 'age': range(20, 80)}),
         'orders': orders,
     }
     with opened('sqlite', tables, tmp_path) as db:
@@ -324,6 +387,7 @@ def test_sqlite_neighbor_retry_with_only_missing_attributes(tmp_path):
     ]
     assert rows.loc[rows.buyer == 4, 'note'].tolist() == ['gift', 'gift']
     assert rows.loc[rows.buyer == 5, 'note'].isna().all()
+    assert rows.fee.dropna().tolist() == [5.5]
 
 
 def rare_repeat(target: float) -> pd.DataFrame:

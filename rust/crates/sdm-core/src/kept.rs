@@ -31,7 +31,7 @@ use sdm_contract::names::{BATCH_COLUMN, MATCHES_COLUMN};
 
 use sdm_contract::Scalar;
 use sdm_contract::graph::FoldedKey;
-use sdm_contract::ops::SourceDescription;
+use sdm_contract::ops::{Dtype, SourceDescription};
 use sdm_schema::derive::Derived;
 
 use crate::run::{ArrowData, Asker, internal};
@@ -142,19 +142,24 @@ pub(crate) fn keep_first_of(
             .filter(|clock| clock.table == table.name)
             .map(|clock| clock.column.as_str())
             .collect();
+        let (columns, types) = table
+            .columns
+            .iter()
+            .filter(|c| !computed.contains(&c.name.as_str()))
+            .map(|c| {
+                let saved = c.received.to_arrow();
+                // An all-null read may be reported as integers, including
+                // SQLite REAL columns. Keep the schema as a fallback.
+                let dtype = match c.dtype {
+                    Dtype::Float if saved.is_integer() => DataType::Float64,
+                    _ => comparison_type(&saved),
+                };
+                (c.name.clone(), dtype)
+            })
+            .unzip();
         asker.keep_first(
             table.source.clone(),
-            Repeated::new(
-                table.name.clone(),
-                key.clone(),
-                table
-                    .columns
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .filter(|name| !computed.contains(&name.as_str()))
-                    .collect(),
-                repeats,
-            ),
+            Repeated::new(table.name.clone(), key.clone(), columns, types, repeats),
         );
     }
 }
@@ -351,12 +356,18 @@ pub(crate) struct Repeated {
     at: BTreeMap<Vec<u8>, (usize, usize)>,
     /// The row kept of each key, its columns as compared ([`Repeated::compared`]).
     compared: BTreeMap<Vec<u8>, Vec<u8>>,
-    /// The types the columns are compared as: those the first read gave.
-    types: Option<Vec<DataType>>,
+    /// The comparison types, stable even if a driver narrows whole numbers.
+    types: Vec<DataType>,
 }
 
 impl Repeated {
-    pub(crate) fn new(table: String, key: String, columns: Vec<String>, repeats: u64) -> Repeated {
+    pub(crate) fn new(
+        table: String,
+        key: String,
+        columns: Vec<String>,
+        types: Vec<DataType>,
+        repeats: u64,
+    ) -> Repeated {
         Repeated {
             table,
             key,
@@ -367,7 +378,7 @@ impl Repeated {
             kept: Vec::new(),
             at: BTreeMap::new(),
             compared: BTreeMap::new(),
-            types: None,
+            types,
         }
     }
 
@@ -448,31 +459,53 @@ impl Repeated {
             }
         }
         if !new_rows.is_empty() {
-            let indices: Vec<usize> = self
-                .columns
-                .iter()
-                .map(|c| at(c))
-                .collect::<Result<_, _>>()?;
             let taken = arrow_select::take::take_record_batch(
                 &batch
-                    .project(&indices)
+                    .project(&own)
                     .map_err(|_| internal("a read's columns do not project"))?,
                 &UInt32Array::from(new_rows),
             )
             .map_err(|_| internal("a read's rows cannot be kept"))?;
             self.kept.push(taken);
         }
+        // Select the contributing batches once. A later lookup can return a
+        // different duplicate in a type too narrow for the first row kept.
+        let mut parts = Vec::new();
+        let mut positions = BTreeMap::new();
+        let picks: Vec<_> = given
+            .iter()
+            .map(|&(row, kept)| {
+                let (part, index) = kept.map_or((None, row), |(part, i)| (Some(part), i));
+                let source = positions.entry(part).or_insert_with(|| {
+                    parts.push(part);
+                    parts.len() - 1
+                });
+                (*source, index)
+            })
+            .collect();
         let mut fields = Vec::new();
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (index, field) in schema.fields().iter().enumerate() {
-            let name = field.name().as_str();
+            let mut field = Field::clone(field);
+            let name = field.name();
             let own = self.columns.iter().position(|c| c == name);
-            if own.is_some() && !asked.iter().any(|c| c == name) {
+            if own.is_some() && !asked.contains(name) {
                 continue;
             }
             let answer = batch.column(index);
             let column = match own {
-                Some(kept_at) => self.given(answer, kept_at, &given)?,
+                Some(kept_at) => {
+                    let arrays = parts
+                        .iter()
+                        .map(|part| {
+                            Arc::clone(match part {
+                                Some(i) => self.kept[*i].column(kept_at),
+                                None => answer,
+                            })
+                        })
+                        .collect();
+                    selected_column(&mut field, arrays, &picks)?
+                }
                 None => {
                     let rows = UInt32Array::from(
                         given
@@ -489,7 +522,7 @@ impl Repeated {
                     }
                 }
             };
-            fields.push(Field::clone(field));
+            fields.push(field);
             columns.push(column);
         }
         let out_schema = Arc::new(Schema::new(fields));
@@ -514,30 +547,39 @@ impl Repeated {
     }
 
     /// Each row of `batch`'s own columns, at `own`, as bytes equal where
-    /// the rows' values are: each column read as the first read gave it.
+    /// the rows' values are, even across different integer widths.
     fn compared(&mut self, batch: &RecordBatch, own: &[usize]) -> Result<Vec<Vec<u8>>, CoreError> {
-        let types = self
-            .types
-            .get_or_insert_with(|| {
-                own.iter()
-                    .map(|&at| batch.column(at).data_type().clone())
-                    .collect()
-            })
-            .clone();
+        // Compare as read where the first page has values. The preview
+        // can be narrower, and discarded duplicates need not fit it.
+        if self.kept.is_empty() {
+            for (&at, dtype) in own.iter().zip(&mut self.types) {
+                let values = batch.column(at);
+                if values.logical_null_count() < values.len() {
+                    *dtype = comparison_type(values.data_type());
+                }
+            }
+        }
         let columns = own
             .iter()
-            .zip(&types)
+            .zip(&self.types)
             .map(|(&at, dtype)| {
                 let column = batch.column(at);
                 if column.data_type() == dtype {
                     Ok(Arc::clone(column))
+                } else if column.logical_null_count() == column.len() {
+                    Ok(arrow_array::new_null_array(dtype, column.len()))
+                } else if column.data_type().is_numeric()
+                    && dtype.is_numeric()
+                    && comparison_type(column.data_type()) != *dtype
+                {
+                    crate::discover::cast_number(batch.schema_ref().field(at).name(), column, dtype)
                 } else {
                     arrow_cast::cast(column, dtype)
                         .map_err(|_| internal("a row read does not read as the row kept"))
                 }
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
-        let converter = RowConverter::new(types.into_iter().map(SortField::new).collect())
+        let converter = RowConverter::new(self.types.iter().cloned().map(SortField::new).collect())
             .map_err(|_| internal("a row cannot be compared"))?;
         let rows = converter
             .convert_columns(&columns)
@@ -546,35 +588,15 @@ impl Repeated {
             .map(|at| rows.row(at).as_ref().to_vec())
             .collect())
     }
+}
 
-    /// The column at `kept_at` of the table, each row as `given` says: from
-    /// `answer`, or from the row kept of its key.
-    fn given(
-        &self,
-        answer: &ArrayRef,
-        kept_at: usize,
-        given: &[(usize, Option<(usize, usize)>)],
-    ) -> Result<ArrayRef, CoreError> {
-        let mut sources: Vec<ArrayRef> = vec![Arc::clone(answer)];
-        for batch in &self.kept {
-            let column = batch.column(kept_at);
-            sources.push(if column.data_type() == answer.data_type() {
-                Arc::clone(column)
-            } else {
-                arrow_cast::cast(column, answer.data_type())
-                    .map_err(|_| internal("a row kept does not read as its table's"))?
-            });
-        }
-        let picks: Vec<(usize, usize)> = given
-            .iter()
-            .map(|(row, kept)| match kept {
-                Some((batch, at)) => (batch + 1, *at),
-                None => (0, *row),
-            })
-            .collect();
-        let arrays: Vec<&dyn Array> = sources.iter().map(|a| a.as_ref()).collect();
-        arrow_select::interleave::interleave(&arrays, &picks)
-            .map_err(|_| internal("a row kept does not read as its table's"))
+// Arrow row bytes include the integer width. Use one lossless representation
+// for comparison only, so a narrow read still finds the original key and row.
+fn comparison_type(dtype: &DataType) -> DataType {
+    if dtype.is_integer() || matches!(dtype, DataType::Decimal128(_, 0)) {
+        DataType::Decimal128(38, 0)
+    } else {
+        dtype.clone()
     }
 }
 
@@ -785,14 +807,12 @@ impl Limited {
         }
         let mut columns = Vec::with_capacity(fields.len());
         for (at, field) in fields.iter_mut().enumerate() {
-            let column = self.retry_column(at, field, &rows)?;
-            if column.data_type() != field.data_type() {
-                Arc::make_mut(field).set_data_type(column.data_type().clone());
-            }
-            if !field.is_nullable() && column.logical_null_count() > 0 {
-                Arc::make_mut(field).set_nullable(true);
-            }
-            columns.push(column);
+            let arrays = self
+                .parts
+                .iter()
+                .map(|part| Arc::clone(part.column(at)))
+                .collect();
+            columns.push(selected_column(Arc::make_mut(field), arrays, &rows)?);
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
         let taken = RecordBatch::try_new(schema, columns)
@@ -803,66 +823,73 @@ impl Limited {
             received,
         })
     }
+}
 
-    /// Pick only the retained rows, without concatenating discarded retries.
-    fn retry_column(
-        &self,
-        at: usize,
-        field: &Field,
-        rows: &[(usize, usize)],
-    ) -> Result<ArrayRef, CoreError> {
-        let mismatch = || {
-            crate::run::schema_mismatch(
-                "expected",
-                Some(field.name()),
-                "inconsistent neighbor retry column",
-            )
-        };
-        let mut arrays: Vec<_> = self
-            .parts
-            .iter()
-            .map(|part| Arc::clone(part.column(at)))
-            .collect();
-        // A driver may infer the type per read. SQLite reports an all-null
-        // column as integers even when the other reads contain text.
-        if arrays.iter().any(|a| a.data_type() != field.data_type()) {
-            let mut populated = arrays.iter().filter(|a| a.logical_null_count() < a.len());
-            let first = populated
-                .next()
-                .map_or(field.data_type(), |a| a.data_type());
-            let target = if populated.any(|a| a.data_type() != first) {
-                // Whole numbers of different widths share one exact type
-                // until the selected rows are checked against the schema.
-                DataType::Decimal128(38, 0)
-            } else {
-                first.clone()
-            };
-            for array in &mut arrays {
-                let dtype = array.data_type();
-                if dtype == &target {
-                    continue;
-                }
-                *array = if array.logical_null_count() == array.len() {
-                    arrow_array::new_null_array(&target, array.len())
-                } else if dtype.is_integer() || matches!(dtype, DataType::Decimal128(_, 0)) {
-                    crate::discover::cast_number(field.name(), array, &target)?
-                } else {
-                    return Err(mismatch());
-                };
-            }
-        }
-        let sources: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
-        arrow_select::interleave::interleave(&sources, rows).map_err(|_| mismatch())
+/// Assemble retained rows across source reads, without casting earlier
+/// values to the storage width inferred for a later read.
+fn selected_column(
+    field: &mut Field,
+    mut arrays: Vec<ArrayRef>,
+    rows: &[(usize, usize)],
+) -> Result<ArrayRef, CoreError> {
+    if rows.is_empty() {
+        return Ok(arrow_array::new_empty_array(field.data_type()));
     }
+    let mismatch = || {
+        crate::run::schema_mismatch(
+            "expected",
+            Some(field.name()),
+            "inconsistent source column across reads",
+        )
+    };
+    // A driver may infer the type per read. SQLite reports an all-null
+    // column as integers even when the other reads contain text.
+    if arrays.iter().any(|a| a.data_type() != field.data_type()) {
+        let mut populated = arrays.iter().filter(|a| a.logical_null_count() < a.len());
+        let first = populated
+            .next()
+            .map_or(field.data_type(), |a| a.data_type());
+        let target = if populated.any(|a| a.data_type() != first) {
+            // Whole numbers of different widths share one exact type
+            // until the selected rows are checked against the schema.
+            DataType::Decimal128(38, 0)
+        } else {
+            first.clone()
+        };
+        for array in &mut arrays {
+            let dtype = array.data_type();
+            if dtype == &target {
+                continue;
+            }
+            *array = if array.logical_null_count() == array.len() {
+                arrow_array::new_null_array(&target, array.len())
+            } else if dtype.is_integer() || matches!(dtype, DataType::Decimal128(_, 0)) {
+                crate::discover::cast_number(field.name(), array, &target)?
+            } else {
+                return Err(mismatch());
+            };
+        }
+    }
+    let sources: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+    let column = arrow_select::interleave::interleave(&sources, rows).map_err(|_| mismatch())?;
+    if column.data_type() != field.data_type() {
+        field.set_data_type(column.data_type().clone());
+    }
+    if !field.is_nullable() && column.logical_null_count() > 0 {
+        field.set_nullable(true);
+    }
+    Ok(column)
 }
 
 /// Each value of `key` as bytes that compare as the values do; none for a
 /// row with no key.
 fn encoded(key: &ArrayRef) -> Result<Vec<Option<Vec<u8>>>, CoreError> {
-    let converter = RowConverter::new(vec![SortField::new(key.data_type().clone())])
+    let dtype = comparison_type(key.data_type());
+    let key = arrow_cast::cast(key, &dtype).map_err(|_| internal("a key cannot be compared"))?;
+    let converter = RowConverter::new(vec![SortField::new(dtype)])
         .map_err(|_| internal("a key cannot be compared"))?;
     let rows = converter
-        .convert_columns(&[Arc::clone(key)])
+        .convert_columns(std::slice::from_ref(&key))
         .map_err(|_| internal("a key cannot be compared"))?;
     Ok((0..key.len())
         .map(|at| key.is_valid(at).then(|| rows.row(at).as_ref().to_vec()))

@@ -462,8 +462,9 @@ before it.
   wire range.
 - **Sampling can retry after dropping incomplete or repeated keys.**
   The sampler handles uppercase batch aliases, changes in integer width
-  and columns containing only nulls across reads. This preserves large
-  IDs and missing attributes on Snowflake, SQLite and custom sources.
+  and columns containing only nulls across reads. When a later lookup
+  returns a different duplicate in a narrower integer type, the model
+  still receives the original row with its values intact.
 - **PostgreSQL intervals preserve microseconds and reject overflow.**
   Java now checks the normalized duration against Python's `timedelta` limits.
   The `postgres` and `all` extras require psycopg 3.3.11 or later because
