@@ -184,18 +184,35 @@ def send(
     return observed['reply'], observed['payload']
 
 
-def _decimal_spellings(
+def _numeric_spellings(
     context: Any,
     dtypes: dict[str, str],
     primary: list[str],
     held: list[Any],
     rows: list[list[dict[str, Any]]],
 ) -> None:
-    """Observe the original scale of Decimal IDs stored as fixed-point text."""
+    """Recover native numeric IDs stored as fixed-point text."""
     from decimal import Decimal
+    from numbers import Integral
 
-    text = [i for i, name in enumerate(primary) if dtypes.get(name) == 'string']
-    if not text or not all(name in context for name in primary):
+    import pandas as pd
+
+    from sdm_client.wire.dtypes import arrow_decimal_type
+
+    if not all(name in context for name in primary):
+        return
+    text = []
+    for i, name in enumerate(primary):
+        if dtypes.get(name) != 'string':
+            continue
+        dtype = context[name].dtype
+        if (
+            pd.api.types.is_integer_dtype(dtype)
+            or pd.api.types.is_object_dtype(dtype)
+            or arrow_decimal_type(dtype) is not None
+        ):
+            text.append(i)
+    if not text:
         return
     # One numeric value can be stored at different scales for different
     # tenants. Resolve the original spelling against the entire native key.
@@ -209,18 +226,17 @@ def _decimal_spellings(
     if not wanted:
         return
     for values in zip(*(context[name] for name in primary), strict=True):
-        if not any(isinstance(values[i], Decimal) for i in text):
-            continue
         for row in wanted.pop(values, ()):
             for i in text:
-                if isinstance(values[i], Decimal) and row[i]['kind'] in (
-                    'numeric',
-                    'floating',
+                if row[i]['kind'] not in ('numeric', 'floating'):
+                    continue
+                value = values[i]
+                if isinstance(value, Decimal):
+                    row[i] = {'kind': 'spelling', 'value': format(value, 'f')}
+                elif isinstance(value, Integral) and not isinstance(
+                    value, bool
                 ):
-                    row[i] = {
-                        'kind': 'spelling',
-                        'value': format(values[i], 'f'),
-                    }
+                    row[i] = {'kind': 'spelling', 'value': str(value)}
         if not wanted:
             break
 
@@ -260,9 +276,13 @@ def fit(
         [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
         for key in held
     ]
-    if native_dtypes and holdout_rows:
-        _decimal_spellings(
-            context, native_dtypes, primary_key, held, holdout_rows
+    if holdout_rows:
+        _numeric_spellings(
+            context,
+            native_dtypes or dict(resolved['columns']['dtypes']),
+            primary_key,
+            held,
+            holdout_rows,
         )
     finished = direct._run(
         'prepare_tabular_fit',

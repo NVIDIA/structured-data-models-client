@@ -536,6 +536,7 @@ async fn fit(
         input.holdout.rows,
         &prepared.keys,
         &prepared.columns,
+        Some(&context.schema),
     )?;
     let keys = SessionKeys {
         rows: selection

@@ -74,6 +74,7 @@ pub(crate) fn prepare_fit(
         holdout.rows,
         &request.primary_key,
         &request.columns,
+        None,
     )?;
     let surviving = SessionKeys {
         rows: selected

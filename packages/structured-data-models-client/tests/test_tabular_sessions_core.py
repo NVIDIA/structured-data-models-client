@@ -267,6 +267,28 @@ def test_holdout_matches_numeric_ids_without_rounding_neighbors(
         assert [row[at] for row in table['rows']] == kept
 
 
+@pytest.mark.parametrize('power', [60, 64])
+def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
+    client, power
+):
+    import pyarrow as pa
+
+    client, endpoint = client
+    held = float(2**power)
+    ids = pd.Series(
+        [Decimal.from_float(held), Decimal(str(held)), Decimal(3), Decimal(4)],
+        dtype=pd.ArrowDtype(pa.decimal128(38, 0)),
+    )
+    context = frame().assign(id=ids[:3])
+    scoring = pd.DataFrame({'id': ids[3:], 'x': [4.0]})
+    with client.fit(
+        request(context, scoring), model=KumoTabular(), holdout=[held]
+    ):
+        table = endpoint.created[0]['context']['instance_table']
+        x = table['columns'].index('x')
+        assert [row[x] for row in table['rows']] == [2.0, 3.0]
+
+
 def test_decimal_holdout_observes_scale_of_the_whole_key(client):
     client, endpoint = client
     value = 12345678901234567890

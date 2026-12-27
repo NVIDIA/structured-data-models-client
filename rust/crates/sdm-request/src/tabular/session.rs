@@ -670,16 +670,32 @@ pub fn decimal_key(
     )
 }
 
+// A whole float's shortest round-trip spelling can name a different
+// integer. Compare the exact value when the column stores whole numbers.
+fn whole_float(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Floating { decimal, .. } = part
+        && let Ok(value) = decimal.parse::<f64>()
+        && value.fract() == 0.0
+    {
+        *part = SessionKeyPart::Numeric {
+            decimal: exact_float(value),
+        };
+    }
+}
+
 /// Selection uses source precision. A fitted session only knows the encoded
 /// column, so its holdout must exclude all aliases at that precision.
 fn tabular_number(part: &mut SessionKeyPart, dtype: Dtype, encoded: bool) {
     let floating = matches!(dtype, Dtype::Float | Dtype::Float32 | Dtype::Float64);
+    let integer = matches!(
+        dtype,
+        Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+    );
+    if integer {
+        whole_float(part);
+    }
     if let SessionKeyPart::Boolean { value } = part
-        && (floating
-            || matches!(
-                dtype,
-                Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
-            ))
+        && (floating || integer)
     {
         *part = SessionKeyPart::Numeric {
             decimal: u8::from(*value).to_string(),
@@ -856,6 +872,7 @@ pub fn tabular_holdout(
     mut held: Vec<SessionKey>,
     primary: &[String],
     columns: &TabularColumns,
+    native: Option<&arrow_schema::Schema>,
 ) -> Result<SessionHoldoutSelection, CoreError> {
     for (at, key) in primary.iter().enumerate() {
         let dtype = columns
@@ -863,6 +880,14 @@ pub fn tabular_holdout(
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, t)| t);
+        // Wide Arrow integers and whole decimals travel as fixed-point
+        // text. Real string IDs still follow their original spelling.
+        let numeric_text = dtype == Some(&Dtype::String)
+            && native
+                .and_then(|schema| schema.field_with_name(key).ok())
+                .is_some_and(|field| {
+                    field.data_type().is_integer() || field.data_type().is_decimal()
+                });
         for part in held.iter_mut().filter_map(|row| row.get_mut(at)) {
             match (dtype, part) {
                 (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
@@ -870,6 +895,7 @@ pub fn tabular_holdout(
                         *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
                     }
                 }
+                (Some(Dtype::String), part) if numeric_text => whole_float(part),
                 (Some(Dtype::String), part) => text_key(part),
                 (Some(dtype), part) => tabular_number(part, *dtype, true),
                 (None, _) => {}

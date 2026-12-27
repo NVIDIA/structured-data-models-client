@@ -168,3 +168,27 @@ fn nonfinite_numeric_spellings_and_malformed_facts_are_explicit() {
         assert!(canonical_key(&number(invalid)).is_err());
     }
 }
+
+#[test]
+fn numeric_ids_sent_as_text_keep_their_exact_integer_identity() {
+    use arrow_schema::{DataType, Field, Schema};
+    use sdm_contract::{direct::TabularColumns, ops::Dtype};
+    use sdm_request::tabular::session::tabular_holdout;
+
+    let context = [text("18446744073709551616"), text("1.8446744073709552e+19")];
+    let columns = TabularColumns {
+        dtypes: vec![("id".into(), Dtype::String)],
+        columns: vec![],
+        target: "y".into(),
+    };
+    for (dtype, retained) in [(DataType::Decimal128(38, 0), 1), (DataType::Utf8, 0)] {
+        let schema = Schema::new(vec![Field::new("id", dtype, false)]);
+        let held = vec![vec![SessionKeyPart::Floating {
+            decimal: "1.8446744073709552e+19".into(),
+            single: false,
+        }]];
+        let selected =
+            tabular_holdout(&context, held, &["id".into()], &columns, Some(&schema)).unwrap();
+        assert_eq!(selected.retained_rows, [retained]);
+    }
+}

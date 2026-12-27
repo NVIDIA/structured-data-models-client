@@ -187,7 +187,10 @@ def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
         pd.api.types.infer_dtype(column, skipna=True)
         for column in (source, supplied)
     }
-    if kinds != {'decimal', 'floating'}:
+    # An object column containing integers and floats also encodes as float64.
+    if 'decimal' not in kinds or kinds.isdisjoint(
+        {'floating', 'mixed-integer-float'}
+    ):
         return source.isin(set(supplied))
 
     def key(value: Any) -> Any:

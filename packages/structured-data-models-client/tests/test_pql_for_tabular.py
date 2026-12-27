@@ -86,12 +86,15 @@ def test_the_targets_dtype_still_comes_from_the_schema():
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-def test_supplied_float_and_decimal_ids_exclude_rounded_matches(reverse):
+@pytest.mark.parametrize('storage', ['float64', 'object'])
+def test_supplied_float_and_decimal_ids_exclude_rounded_matches(
+    reverse, storage
+):
     exact = Decimal.from_float(0.2)
     rounded = Decimal('0.2')
     other = Decimal('0.20000000000000004')
     ids = (
-        [0.2, float(other), 0.5, 0.6]
+        pd.Series([0.2, float(other), 0.5, 2], dtype=storage)
         if reverse
         else [exact, rounded, other, Decimal('0.5')]
     )
@@ -100,9 +103,11 @@ def test_supplied_float_and_decimal_ids_exclude_rounded_matches(reverse):
         'PREDICT users.churn FOR EACH users.user_id', {'users': frame}
     )
     supplied = new_rows().assign(
-        user_id=[rounded, Decimal(1)] if reverse else [0.2, 1.0]
+        user_id=[rounded, Decimal(1)]
+        if reverse
+        else pd.Series([0.2, 1], dtype=storage)
     )
-    expected = ids[1:] if reverse else ids[2:]
+    expected = list(ids[1:] if reverse else ids[2:])
     for allowed in (None, ids):
         result = q.materialize(predict=supplied, context_indices=allowed)
         assert result.context.instance_table.user_id.tolist() == expected
@@ -110,10 +115,9 @@ def test_supplied_float_and_decimal_ids_exclude_rounded_matches(reverse):
             result.predict.instance_table.user_id.tolist()
             == supplied.user_id.tolist()
         )
-    assert (
-        q.materialize(indices=[0.2]).context.instance_table.user_id.tolist()
-        == ids[1:]
-    )
+    assert q.materialize(
+        indices=[0.2]
+    ).context.instance_table.user_id.tolist() == list(ids[1:])
 
 
 def test_indices_and_predict_are_mutually_exclusive():
