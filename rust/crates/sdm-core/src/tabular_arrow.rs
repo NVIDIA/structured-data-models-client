@@ -805,46 +805,51 @@ fn materialize(
         facts,
         zones,
     )?;
-    let validation = validation.for_engine(&schema);
+    // Arrow holds the declared columns. A date key's hidden relational
+    // column does not exist on this path.
     for warning in validation.warnings {
         asker.warn(warning);
     }
     let query = validation
         .query
         .ok_or_else(|| invalid("PQL is not valid for this table and Tabular model"))?;
-    let (NodeKind::Column { column: entity }, NodeKind::Column { column: target }) =
+    let (NodeKind::Key { key }, NodeKind::Column { column: target }) =
         (&query.entity.kind, &query.target.kind)
     else {
         return Err(invalid(
             "Tabular PQL needs an entity column and a target column",
         ));
     };
+    let [entity] = key.columns.as_slice() else {
+        return Err(invalid("Tabular PQL needs a single entity column"));
+    };
     let table = &input.schema.tables[0];
-    let keys = entity_keys(&data, &entity.column)?;
-    let source = keys
-        .rows
-        .iter()
-        .map(tabular::session::canonical_key)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut requested = input
-        .indices
-        .iter()
-        .map(|k| tabular::session::canonical_key(&vec![k.clone()]))
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(scoring) = &supplied {
-        requested = entity_keys(scoring, &entity.column)?
-            .rows
-            .iter()
-            .map(tabular::session::canonical_key)
-            .collect::<Result<Vec<_>, _>>()?;
-    }
-    if supplied.is_none() && requested.iter().any(Option::is_none) {
-        return Err(invalid("missing entity keys cannot be requested"));
-    }
-    let expanded = sdm_engine::tabular::expand_keys(&source, &requested);
-    if supplied.is_none() && !expanded.missing.is_empty() {
-        return Err(invalid("requested entity keys are not present"));
-    }
+    let dtype = schema
+        .table(&table.name)
+        .and_then(|t| t.column(entity))
+        .ok_or_else(|| invalid("entity column absent"))?
+        .dtype;
+    let source = entity_keys(&data, entity)?;
+    let requested = |ids: Vec<_>| {
+        ids.into_iter()
+            .map(|id| tabular::session::index_key(id, dtype))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let excluded = if let Some(scoring) = &supplied {
+        // Supplied rows can contain both new and known IDs. Exclude every
+        // overlap even when some IDs have never appeared in training.
+        sdm_engine::tabular::matching_rows(&source, &entity_keys(scoring, entity)?)
+    } else {
+        let indices = requested(input.indices)?;
+        if indices.iter().any(Option::is_none) {
+            return Err(invalid("missing entity keys cannot be requested"));
+        }
+        let selected = sdm_engine::tabular::expand_keys(&source, &indices);
+        if !selected.missing.is_empty() {
+            return Err(invalid("requested entity keys are not present"));
+        }
+        selected.rows
+    };
     let target_at = data
         .schema
         .index_of(&target.column)
@@ -856,12 +861,8 @@ fn materialize(
         .collect::<Vec<_>>();
     let allowed = input
         .context_indices
-        .as_ref()
         .map(|indices| {
-            let requested = indices
-                .iter()
-                .map(|key| tabular::session::canonical_key(&vec![key.clone()]))
-                .collect::<Result<Vec<_>, _>>()?;
+            let requested = requested(indices)?;
             let selected = sdm_engine::tabular::expand_keys(&source, &requested);
             if !selected.missing.is_empty() || requested.iter().any(Option::is_none) {
                 return Err(invalid("context entity keys are not present"));
@@ -871,7 +872,7 @@ fn materialize(
         .transpose()?;
     let candidates = crate::tabular_selection::filter(sdm_contract::tabular::FilterTabularRows {
         known,
-        excluded: expanded.rows.clone(),
+        excluded: excluded.clone(),
         allowed,
     })?
     .positions;
@@ -895,7 +896,7 @@ fn materialize(
     let context = select(&data, &context_rows, None)?;
     let scoring = match supplied {
         Some(scoring) => scoring,
-        None => select(&data, &expanded.rows, Some(&target.column))?,
+        None => select(&data, &excluded, Some(&target.column))?,
     };
     let selected = describe(asker, &context, &table.name)?;
     let target_column = selected.tables[0]
@@ -1052,8 +1053,40 @@ fn encoded_column(data: &ArrowData, entity: &str) -> Result<Value, CoreError> {
 fn entity_keys(
     data: &ArrowData,
     entity: &str,
-) -> Result<sdm_contract::session::SessionKeys, CoreError> {
-    tabular::session::encoded_keys(&encoded_column(data, entity)?, &[entity.to_owned()])
+) -> Result<Vec<Option<tabular::session::CanonicalSessionKey>>, CoreError> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use tabular::session::CanonicalSessionKey;
+
+    let at = data
+        .schema
+        .index_of(entity)
+        .map_err(|_| invalid("entity column absent"))?;
+    if let Some(DirectStorage::Timestamp { unit, .. }) =
+        sdm_contract::direct::storage::read(data.schema.field(at))?
+    {
+        // Normalization stores timestamps as native counts. Converting them
+        // to model cells first would alias adjacent nanosecond keys.
+        return Ok(data
+            .batches
+            .iter()
+            .flat_map(|b| {
+                b.column(at).as_primitive::<Int64Type>().iter().map(|v| {
+                    v.map(|count| {
+                        CanonicalSessionKey::timestamp(match unit {
+                            TimestampUnit::Nanoseconds => i128::from(count),
+                            _ => unit.microseconds(count) * 1_000,
+                        })
+                    })
+                })
+            })
+            .collect());
+    }
+    tabular::session::encoded_keys(&encoded_column(data, entity)?, &[entity.to_owned()])?
+        .rows
+        .iter()
+        .map(tabular::session::canonical_key)
+        .collect()
 }
 
 #[cfg(test)]

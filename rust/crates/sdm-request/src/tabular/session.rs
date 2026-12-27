@@ -604,6 +604,7 @@ impl DecimalKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum KeyPart {
+    Instant(i128),
     Decimal(DecimalKey),
     Spelling(String),
 }
@@ -611,6 +612,29 @@ enum KeyPart {
 /// Comparable key produced by Rust policy; missing keys have no value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CanonicalSessionKey(Vec<KeyPart>);
+
+impl CanonicalSessionKey {
+    /// Arrow row selection precedes the microsecond encoding of a session.
+    pub fn timestamp(nanos: i128) -> Self {
+        Self(vec![KeyPart::Instant(nanos)])
+    }
+}
+
+/// Match one requested Tabular ID at the precision of the source column.
+pub fn index_key(
+    mut part: SessionKeyPart,
+    dtype: sdm_contract::ops::Dtype,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    use sdm_contract::ops::Dtype;
+    match (dtype, &part) {
+        (Dtype::Time | Dtype::Date, SessionKeyPart::Spelling { value }) => {
+            return Ok(instant(value).map(CanonicalSessionKey::timestamp));
+        }
+        (Dtype::Float32, _) => widen_single(&mut part),
+        _ => {}
+    }
+    canonical_key(&vec![part])
+}
 
 fn spelling(value: &str) -> KeyPart {
     match DecimalKey::parse(value) {

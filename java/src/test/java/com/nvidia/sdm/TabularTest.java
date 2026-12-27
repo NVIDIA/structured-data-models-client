@@ -11,6 +11,7 @@ import com.nvidia.sdm.internal.Json;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -304,6 +305,56 @@ class TabularTest {
       assertThrows(StructuredDataException.class, () -> PredictiveQuery.parse(
           "PREDICT data.y FOR EACH data.id").materialize(schema,
           MaterializeOptions.builder().indices(999L).build()));
+    }
+  }
+
+  @Test void suppliedRowsHoldOutEveryKnownIdEvenAlongsideNewIds() throws Exception {
+    try (RootAllocator allocator = new RootAllocator(); Table all = table(allocator, true, 1, 2, 3, 4);
+        Table scoring = table(allocator, false, 2, 9, 2)) {
+      Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+          .materialize(Schema.fromData(Map.of("data", all)), scoring);
+      try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+        assertTrue(reader.loadNextBatch());
+        BigIntVector ids = (BigIntVector) reader.getVectorSchemaRoot().getVector("id");
+        assertEquals(3, ids.getValueCount());
+        assertArrayEquals(new long[] {2, 9, 2}, new long[] {ids.get(0), ids.get(1), ids.get(2)});
+        assertNull(reader.getVectorSchemaRoot().getVector("y"));
+      }
+      try (ArrowReader reader = ArrowData.reader(request.contextData(), allocator)) {
+        assertTrue(reader.loadNextBatch());
+        BigIntVector ids = (BigIntVector) reader.getVectorSchemaRoot().getVector("id");
+        assertEquals(3, ids.getValueCount());
+        assertArrayEquals(new long[] {1, 3, 4}, new long[] {ids.get(0), ids.get(1), ids.get(2)});
+      }
+    }
+  }
+
+  @Test void timestampIndicesMatchNativeRowsBeforeSessionEncoding() throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      var id = new org.apache.arrow.vector.TimeStampNanoVector("at", allocator);
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      long[] times = {-1, 0, 1, 1000, 2000, 3000};
+      id.allocateNew(times.length); x.allocateNew(times.length); y.allocateNew(times.length);
+      for (int i = 0; i < times.length; i++) {
+        id.setSafe(i, times[i]); x.setSafe(i, i); y.setSafe(i, i + 0.5);
+      }
+      id.setValueCount(times.length); x.setValueCount(times.length); y.setValueCount(times.length);
+      try (Table all = new Table(List.of(id, x, y))) {
+        Schema schema = Schema.fromData(Map.of("data", all)).withPrimaryKey("data", "at");
+        Instant zero = Instant.EPOCH;
+        Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.at").materialize(schema,
+            MaterializeOptions.builder().indices(zero.plusNanos(1), zero)
+                .contextIndices(zero.minusNanos(1), zero, zero.plusNanos(1000), zero.plusNanos(2000)).build());
+        assertEquals(3, request.contextRows());
+        try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var ids = (org.apache.arrow.vector.TimeStampNanoVector) reader.getVectorSchemaRoot().getVector("at");
+          assertEquals(2, ids.getValueCount());
+          assertEquals(1, ids.get(0));
+          assertEquals(0, ids.get(1));
+        }
+      }
     }
   }
 

@@ -459,6 +459,9 @@ before it.
 - **Relational sampling respects the order of supplied training IDs.**
   With `context_indices`, a seeded draw starts from the same ordered IDs
   or groups even if a connector returns rows in a different order.
+- **Java Tabular excludes known scoring IDs from training** even when the
+  same batch includes new IDs. Timestamp selection uses the original column
+  and its full precision. Float32 IDs work in both scoring and training lists.
 - **Fitted sessions exclude named groups.** Use the same tuple or timestamp
   IDs as in the request. Matching removes every training occurrence and
   its related rows. Tabular timestamp keys match at microsecond precision.
