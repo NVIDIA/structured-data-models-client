@@ -118,7 +118,8 @@ fn public_keys(
     held: &mut SessionKeys,
 ) -> Result<(), CoreError> {
     if let Some(key) = payload.get("client_entity_key") {
-        let dtype = crate::temporal_ids::key(key)?.dtype;
+        let key = crate::temporal_ids::key(key)?;
+        let dtype = key.dtype;
         if let ColumnType::Struct { fields } = dtype {
             // Keep matching callers that already use the exact encoded ID.
             let raw = held
@@ -156,7 +157,7 @@ fn public_keys(
                     }
                 }
             }
-        } else if matches!(dtype, ColumnType::Decimal128 { .. }) {
+        } else if key.exact_number || matches!(dtype, ColumnType::Decimal128 { .. }) {
             for part in held.rows.iter_mut().chain(&mut context.rows).flatten() {
                 scalar_key(part, "decimal");
             }

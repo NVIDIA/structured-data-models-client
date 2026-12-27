@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/108",
+  "$id": "sdm-contract/109",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -12899,7 +12899,8 @@
                   "properties": {
                     "type": {
                       "enum": [
-                        "date32"
+                        "date32",
+                        "utf8"
                       ]
                     }
                   },
@@ -12949,7 +12950,7 @@
                     },
                     "scale": {
                       "type": "integer",
-                      "minimum": 1
+                      "minimum": 0
                     }
                   },
                   "required": [
@@ -13085,6 +13086,10 @@
                   "additionalProperties": false
                 }
               ]
+            },
+            "exact_number": {
+              "description": "The provider supplies unbounded numeric IDs as exact text.",
+              "type": "boolean"
             }
           },
           "additionalProperties": false,

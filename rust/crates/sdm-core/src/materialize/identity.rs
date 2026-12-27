@@ -18,39 +18,47 @@ pub(super) fn retain(
     let Some(key) = &entity.primary_key else {
         return Ok(bytes);
     };
-    let dtype = if parts.is_empty() {
-        if let Some(column) =
-            crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
-        {
-            original_type(entity, frames, &column)?
-        } else if matches!(
-            frames.and_then(|f| f.identity_type(&entity.name, key)),
-            Some(DataType::Decimal128(_, 1..))
-        ) || entity
-            .column(key)
-            .is_some_and(|c| matches!(c.received, ColumnType::Decimal128 { scale: 1.., .. }))
-        {
-            // The model receives exact decimal IDs as strings. Keep the
-            // type locally so fit can distinguish 0.20 from the text "0.20".
-            original_type(entity, frames, key)?
-        } else {
+    let dtype = if !parts.is_empty() {
+        composite_type(entity, frames, parts)?
+    } else if let Some(column) =
+        crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
+    {
+        let dtype = original_type(entity, frames, &column)?;
+        if !matches!(dtype, ColumnType::Date32 | ColumnType::Timestamp { .. }) {
             return Ok(bytes);
         }
+        dtype
     } else {
-        composite_type(entity, frames, parts)?
+        // Use the same admitted storage type that scoring casts IDs to.
+        // For example a Decimal256 frame can be stored as Decimal128.
+        let column = entity.column(key);
+        let storage = match frames {
+            Some(f) if f.identity_type(&entity.name, key).is_some() => {
+                f.column_type(&entity.name, key)?
+            }
+            _ => match column {
+                Some(c) => c.received.to_arrow(),
+                None => return Ok(bytes),
+            },
+        };
+        // Scaled and wide whole decimals may be written as exact text.
+        // Preserve their type locally so 0.20 and 0.2 still name one ID.
+        match storage {
+            // Unbounded numeric columns have no fixed Arrow precision.
+            // Only the provider's explicit declaration gives text numeric equality.
+            DataType::Utf8 if column.is_some_and(|c| c.exact_number.is_some()) => ColumnType::Utf8,
+            DataType::Decimal128(precision, scale)
+                if scale > 0 || (scale == 0 && precision > 18) =>
+            {
+                ColumnType::Decimal128 { precision, scale }
+            }
+            _ => return Ok(bytes),
+        }
     };
-    if !matches!(
-        dtype,
-        ColumnType::Date32
-            | ColumnType::Timestamp { .. }
-            | ColumnType::Struct { .. }
-            | ColumnType::Decimal128 { scale: 1.., .. }
-    ) {
-        return Ok(bytes);
-    }
     let key = TemporalKey {
         table: entity.name.clone(),
         column: key.clone(),
+        exact_number: matches!(dtype, ColumnType::Utf8),
         dtype,
     };
     let mut payload =

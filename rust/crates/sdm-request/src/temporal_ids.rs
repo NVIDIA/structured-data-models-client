@@ -23,10 +23,15 @@ fn invalid() -> CoreError {
 pub(crate) fn key(value: &Value) -> Result<TemporalKey, CoreError> {
     let key: TemporalKey = serde_json::from_slice(&value.to_bytes()).map_err(|_| invalid())?;
     key.dtype.check().map_err(|_| invalid())?;
+    if key.exact_number {
+        return matches!(key.dtype, ColumnType::Utf8)
+            .then_some(key)
+            .ok_or_else(invalid);
+    }
     match &key.dtype {
         ColumnType::Date32
         | ColumnType::Timestamp { .. }
-        | ColumnType::Decimal128 { scale: 1.., .. } => Ok(key),
+        | ColumnType::Decimal128 { scale: 0.., .. } => Ok(key),
         ColumnType::Struct { fields }
             if fields.len() >= 2
                 && fields.iter().all(|f| {
@@ -72,11 +77,17 @@ pub(crate) fn restore(id: &Entity, dtype: &ColumnType) -> Result<Entity, CoreErr
     if matches!(id, Entity::None) {
         return Ok(Entity::None);
     }
+    // A whole decimal can already be an integer when the batch fits.
+    if matches!(dtype, ColumnType::Decimal128 { .. }) {
+        return match id {
+            Entity::Text(_) | Entity::Integer(_) => Ok(id.clone()),
+            _ => Err(invalid()),
+        };
+    }
     let Entity::Text(text) = id else {
         return Err(invalid());
     };
-    // Decimal IDs already have their exact public representation.
-    if matches!(dtype, ColumnType::Decimal128 { .. }) {
+    if matches!(dtype, ColumnType::Utf8) {
         return Ok(id.clone());
     }
     if matches!(dtype, ColumnType::Struct { .. }) {

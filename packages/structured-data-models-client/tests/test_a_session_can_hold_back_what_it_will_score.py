@@ -22,7 +22,9 @@ from decimal import Decimal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
+from generated_sources import InMemorySource
 
 from sdm_client import (
     KumoRelational,
@@ -223,12 +225,29 @@ def test_holdout_removes_exactly_the_scored_group(groups, key, expected):
     assert {row[at] for row in context['rows']} == before - {expected}
 
 
-def test_decimal_primary_key_keeps_its_type_only_for_local_matching():
-    ids = [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal('0.3')]
-    schema = Schema.from_data(
-        {'sales': pd.DataFrame({'id': ids, 'price': [2.0, 5.0, 7.0]})},
-        primary_keys={'sales': 'id'},
-    )
+@pytest.mark.parametrize(
+    'storage',
+    [pa.decimal128(35, 17), pa.decimal256(50, 17), pa.decimal128(26, 0)],
+)
+def test_decimal_primary_key_keeps_its_type_only_for_local_matching(storage):
+    if storage.scale:
+        ids = [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal('0.3')]
+        held = Decimal('0.20')
+        column = pd.array(ids, dtype=pd.ArrowDtype(storage))
+        schema = Schema.from_data(
+            {'sales': pd.DataFrame({'id': column, 'price': [2.0, 5.0, 7.0]})},
+            primary_keys={'sales': 'id'},
+        )
+    else:
+        # A wide whole number makes the entire batch use text keys.
+        ids = [Decimal(5), Decimal(2**63 + 5), Decimal(6)]
+        held = Decimal('5.00')
+        table = pa.table(
+            {'id': pa.array(ids, type=storage), 'price': [2.0, 5.0, 7.0]}
+        )
+        schema = Schema.from_source(
+            InMemorySource({'sales': table}), primary_keys={'sales': 'id'}
+        )
     schema['sales']['price'].stype = 'numerical'
     request = PredictiveQuery(
         'PREDICT sales.price FOR EACH sales.id', schema
@@ -237,7 +256,7 @@ def test_decimal_primary_key_keeps_its_type_only_for_local_matching():
         indices=ids[-1:],
         context_indices=ids[:2],
     )
-    uploaded = pin(request, 'kumo-relational', [Decimal('0.20')])
+    uploaded = pin(request, 'kumo-relational', [held])
     assert 'client_entity_key' not in uploaded
     table = uploaded['context']['instance_table']
     at = table['columns'].index('__kumo_entity_ref_0')
