@@ -456,6 +456,9 @@ before it.
   longer `ASSUMING` windows.
 - **Equal timestamps use the smaller key.** In-memory sampling compares
   decimal keys exactly, including each part of a composite key.
+- **Training IDs keep their requested order before sampling.** When
+  `context_indices` is provided, the same seed now selects the same examples
+  even if a connector returns the lookup rows in a different order.
 - **Custom Sources retain matching rows in batches.** For reads without
   a ranking limit, the SDK copies each matching row once per page and
   reuses it across examples. Every match counts toward the byte limit.

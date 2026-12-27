@@ -5842,6 +5842,7 @@ pub(crate) async fn one(
                     built.absent(context, requested.original, requested.field)?;
                 }
                 let mut missing = keys::MissingEntities::default();
+                let mut positions = None;
                 let rows = if let Some(frames) = &frames {
                     frames
                         .lookup_requested(entity, context, &columns, |at, time| {
@@ -5880,7 +5881,15 @@ pub(crate) async fn one(
                         )?,
                         context.len(),
                     )?;
-                    checked_lookup(entity, &key, &rows, &requested, &mut missing, counted, &far)?;
+                    positions = Some(checked_lookup(
+                        entity,
+                        &key,
+                        &rows,
+                        &requested,
+                        &mut missing,
+                        counted,
+                        &far,
+                    )?);
                     if let Some(error) =
                         missing.error(&entity.name, Some(&key), requested.field, || None)
                     {
@@ -5893,11 +5902,16 @@ pub(crate) async fn one(
                 // Enforce membership even when a provider over-returns rows.
                 let allowed = allowed_context.as_ref().expect("context keys are admitted");
                 let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
-                let selected: Vec<_> = keys
+                let mut selected: Vec<_> = keys
                     .iter()
                     .enumerate()
                     .filter_map(|(row, key)| allowed.contains(key).then_some(row))
                     .collect();
+                // A lookup may return rows in any order. Restore the caller's
+                // order before the seeded draw, just as for in-memory rows.
+                if let Some(positions) = positions {
+                    selected.sort_by_key(|&row| positions[row]);
+                }
                 let selected = take_batch(&rows, &selected)?;
                 selected_context = Some(selected.clone());
                 selected
