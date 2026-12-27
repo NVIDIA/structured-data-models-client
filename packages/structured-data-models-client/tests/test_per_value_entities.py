@@ -965,6 +965,29 @@ def test_a_date_column_gives_the_same_groups_and_labels_on_duckdb_as_on_frames()
     assert found[0] == found[1]
 
 
+def test_grouped_timestamps_keep_their_utc_instant_on_pushdown():
+    # The two local 1:30 times during the daylight saving transition.
+    data = customers()
+    times = pd.date_range(
+        '2023-11-05 08:30:00.123456', periods=2, freq='h', tz='UTC'
+    )
+    data['cohort'] = times.tz_convert('America/Los_Angeles').take(
+        data.index % 2
+    )
+    ids = list(times.tz_localize(None))
+    for graph in (schema(customers=data), duckdb_schema(frame=data)):
+        request, _ = materialize(
+            f'{SUM_PER_CITY}customers.cohort',
+            graph,
+            ids[::-1],
+            context_indices=ids,
+        )
+        assert sorted_rows(labels_of(request)) == [
+            ('2023-11-05T08:30:00.123456Z', ANCHOR, 249.0),
+            ('2023-11-05T09:30:00.123456Z', ANCHOR, 192.0),
+        ]
+
+
 #: Sources the core reads by its in-memory fallback.
 FALLBACK_SOURCES = ['custom', 'partner', 'partial']
 
@@ -1026,6 +1049,8 @@ def test_a_date_group_is_materialized_on_a_fallback_source_as_on_frames(
     asked = [pd.Timestamp('2024-01-01')]
     with described(source, data, options, tmp_path) as held:
         labels = labels_of(materialize(query, held, asked)[0])
+        selected, _ = materialize(query, held, asked, context_indices=asked)
+    assert labels_of(selected).label.tolist() == [126.0]
     groups = pd.to_datetime(labels.entity, utc=True).dt.tz_localize(None)
 
     assert sorted(zip(groups, labels.anchor, labels.label, strict=True)) == [

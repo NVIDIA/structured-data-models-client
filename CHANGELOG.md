@@ -459,6 +459,9 @@ before it.
 - **Relational sampling respects the order of supplied training IDs.**
   With `context_indices`, a seeded draw starts from the same ordered IDs
   or groups even if a connector returns rows in a different order.
+- **Date and timestamp groups work across Sources.** Supplied context
+  values use the same type as the group index. Zoned group keys read
+  through pushdown keep their UTC instant in the model request.
 - **Custom Sources retain matching rows in batches.** For reads without
   a ranking limit, the SDK copies each matching row once per page and
   reuses it across examples. Every match counts toward the byte limit.

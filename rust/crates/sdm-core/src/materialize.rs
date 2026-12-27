@@ -5777,9 +5777,12 @@ pub(crate) async fn one(
                     group_written.as_deref(),
                 );
             }
-            let held = match &frames {
-                Some(frames) => frames.column_type(&entity.name, &key)?,
-                None => entity
+            let held = match (values_entity, &frames) {
+                // A fallback can normalize the source date or timestamp
+                // before it builds the group index. Match that index.
+                (Some(built), _) => built.key_type()?,
+                (None, Some(frames)) => frames.column_type(&entity.name, &key)?,
+                (None, None) => entity
                     .column(&key)
                     .map(|column| column.received.to_arrow())
                     .ok_or_else(|| internal("the entity key is absent"))?,

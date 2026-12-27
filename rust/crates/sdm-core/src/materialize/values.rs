@@ -1526,6 +1526,10 @@ impl Built {
             .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
+    pub(super) fn key_type(&self) -> Result<DataType, CoreError> {
+        Ok(named(&self.rows, &self.table.key)?.data_type().clone())
+    }
+
     /// Look up supplied values in order. Report missing values as the caller
     /// gave them, with near matches differing only by case or spaces.
     pub(super) fn positions(
