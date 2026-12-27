@@ -137,6 +137,26 @@ class TabularTest {
     }
   }
 
+  @Test void floatIndexSelectsItsExactValueInADoubleColumn() throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      var id = new Float8Vector("id", allocator);
+      var y = new Float8Vector("y", allocator);
+      id.allocateNew(4); y.allocateNew(4);
+      id.setSafe(0, 0.2); id.setSafe(1, 0.2f); id.setSafe(2, 0.3); id.setSafe(3, 0.4);
+      for (int i = 0; i < 4; i++) y.setSafe(i, i + 0.5);
+      id.setValueCount(4); y.setValueCount(4);
+      try (Table data = new Table(List.of(id, y))) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+        var request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+            .materialize(schema, MaterializeOptions.builder().indices(0.2f).build());
+        try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals((double) 0.2f, ((Float8Vector) reader.getVectorSchemaRoot().getVector("id")).get(0));
+        }
+      }
+    }
+  }
+
   @Test void floatingIndicesMustIdentifyOneIntegerBeforeLookup() {
     try (RootAllocator allocator = new RootAllocator();
         Table data = table(allocator, true, 1, 2, 16777216, 9007199254740992L)) {

@@ -97,6 +97,7 @@ def key_part(value: Any) -> dict[str, Any]:
     from decimal import Decimal
     from numbers import Real
 
+    import numpy as np
     import pandas as pd
 
     try:
@@ -107,6 +108,9 @@ def key_part(value: Any) -> dict[str, Any]:
         return {'kind': 'missing'}
     if isinstance(value, bool):
         return {'kind': 'boolean', 'value': value}
+    # Short float32 text can name a different ID in a float64 column.
+    if isinstance(value, (np.float16, np.float32)):
+        value = float(value)
     if isinstance(value, (Real, Decimal)):
         return {'kind': 'numeric', 'decimal': str(value)}
     return {'kind': 'spelling', 'value': str(value)}

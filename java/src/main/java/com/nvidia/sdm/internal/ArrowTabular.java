@@ -122,6 +122,8 @@ public final class ArrowTabular {
     if (value instanceof Instant || value instanceof LocalDate) value = value.toString();
     if (value instanceof String s) return Map.of("kind", "spelling", "value", s);
     if (value instanceof Boolean b) return Map.of("kind", "boolean", "value", b);
+    // Float.toString can name a different ID in a double column.
+    if (value instanceof Float f) value = f.doubleValue();
     if (value instanceof Number n) return Map.of("kind", "numeric", "decimal", n.toString());
     throw new StructuredDataException("unsupported entity key", "INVALID_REQUEST", Map.of(), null);
   }

@@ -6,6 +6,7 @@
 
 import copy
 
+import numpy as np
 import pandas as pd
 import pytest
 from sdm_connectors import read
@@ -224,6 +225,17 @@ def test_holdout_matches_the_encoded_tabular_key(client, ids, kept):
         table = endpoint.created[0]['context']['instance_table']
         x = table['columns'].index('x')
         assert [row[x] for row in table['rows']] == kept
+
+
+def test_holdout_preserves_the_value_of_a_float32_id_in_a_wider_column(client):
+    client, endpoint = client
+    key = np.float32(0.2)
+    context = frame().assign(id=[0.2, float(key), 0.3])
+    opening = request(context, pd.DataFrame({'id': [0.4], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=[key]):
+        table = endpoint.created[0]['context']['instance_table']
+        at = table['columns'].index('id')
+        assert [row[at] for row in table['rows']] == [0.2, 0.3]
 
 
 def test_holdout_does_not_round_high_precision_entity_identity(client):
