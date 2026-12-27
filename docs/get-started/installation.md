@@ -9,9 +9,10 @@
 | `pip install 'structured-data-models-client[databricks-serving]'` | Reaches a model served on Databricks Model Serving, through `SDMClient.for_databricks_serving`. Not in `[all]`: it is a way to reach a model, not a backend. |
 | `pip install 'structured-data-models-client[in-process]'` | Runs the models in this Python process with structured-data-models, through `SDMClient.in_process`. Brings PyTorch. **Python 3.11 or later**: on 3.10 the extra installs nothing, and `in_process()` says why. Not in `[all]`, for the same reason as `[databricks-serving]`. |
 
-The `postgres`, `lakebase` and `all` extras install psycopg 3.1 or later.
-The `postgres` extra also installs psycopg-binary.
-Both are licensed LGPL-3.0-only.
+The `postgres` and `all` extras install psycopg and psycopg-binary 3.3.11 or later.
+Earlier binary drivers can silently misread large PostgreSQL intervals.
+The `lakebase` extra uses plain psycopg 3.1 or later.
+Both psycopg packages are licensed LGPL-3.0-only.
 Your installer resolves them from the package index.
 NVIDIA's wheels do not bundle them.
 

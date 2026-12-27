@@ -448,6 +448,10 @@ before it.
 
 ### Fixed
 
+- **PostgreSQL intervals preserve microseconds and reject overflow.**
+  Java now checks the normalized duration against Python's `timedelta` limits.
+  The `postgres` and `all` extras require psycopg 3.3.11 or later because
+  earlier binary drivers could silently wrap large intervals.
 - **A source reads a key set as often as it needs.**
   A key set (a `KeyIn` filter's keys, or a `neighbors` or `lookup` request's seeds) could be read only once: a second read failed in Java and read no keys in Python, so a source that read the keys again, such as one testing each row against them, failed or kept no rows.
   Each read of Python's `KeySet.reader` is now a new stream of every key, from the first, independent of any other. Java's `reader()` retains its existing reader identity so existing batch loops continue advancing; `openReader()` explicitly opens an independent replay. Close each acquired replay after use.
