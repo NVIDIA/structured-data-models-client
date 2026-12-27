@@ -5,7 +5,11 @@
 //! Pure materialized-frame session policy; no transport or native owners.
 use crate::tabular::session as keys;
 use sdm_contract::names::{ANCHOR_TIME, INSTANCE_ID, INSTANCE_TABLE, is_entity_reference};
-use sdm_contract::{CoreError, Detail, Sentence, session::SessionKeys};
+use sdm_contract::{
+    ColumnType, CoreError, Detail, Sentence, names,
+    session::{SessionKeyPart as Key, SessionKeys},
+};
+use sdm_engine::{fold, keys::float_text};
 use sdm_wire::json::Value;
 
 pub fn invalid(reason: &str) -> CoreError {
@@ -72,10 +76,130 @@ pub fn row_keys(payload: &Value, half: &str, windowed: bool) -> Result<SessionKe
     }
     keys::encoded_keys(table, &primary)
 }
+fn normalize_time(key: &mut Key) {
+    if let Key::Spelling { value } = key
+        && let Some(ns) = keys::instant(value)
+    {
+        *value = format!("t{ns}");
+    }
+}
+
+fn public_part(part: fold::Part, dtype: &ColumnType) -> Key {
+    use fold::Part;
+    match part {
+        Part::Text(value) => Key::Spelling { value },
+        Part::Bool(value) => Key::Boolean { value },
+        Part::Time(ns) => Key::Spelling {
+            value: format!("t{ns}"),
+        },
+        // Whole floats fold as exact integers. Restore the host's shortest
+        // floating spelling without converting actual integer keys to floats.
+        Part::Int(n) if matches!(dtype, ColumnType::Float32 | ColumnType::Float64) => {
+            Key::Numeric {
+                decimal: float_text(n as f64, false),
+            }
+        }
+        Part::Int(n) => Key::Numeric {
+            decimal: n.to_string(),
+        },
+        Part::Float(n) => Key::Numeric {
+            decimal: float_text(n, false),
+        },
+        Part::Decimal(n, scale) => Key::Numeric {
+            decimal: format!("{n}e{}", -i16::from(scale)),
+        },
+    }
+}
+
+/// Work on the comparison keys only. The model still gets its single ID.
+fn public_keys(
+    payload: &Value,
+    context: &mut SessionKeys,
+    held: &mut SessionKeys,
+) -> Result<(), CoreError> {
+    if let Some(key) = payload.get("client_entity_key") {
+        let dtype = crate::temporal_ids::key(key)?.dtype;
+        if let ColumnType::Struct { fields } = dtype {
+            // Keep matching callers that already use the exact encoded ID.
+            let raw = held
+                .rows
+                .iter()
+                .filter_map(|row| match row.as_slice() {
+                    [Key::Spelling { value }] => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            for row in &mut context.rows {
+                if let [Key::Spelling { value }] = row.as_slice()
+                    && !raw.contains(value.as_str())
+                {
+                    let parts = fold::parts(value)?;
+                    if parts.len() != fields.len() {
+                        return Err(invalid("session key has the wrong number of parts"));
+                    }
+                    *row = parts
+                        .into_iter()
+                        .zip(&fields)
+                        .map(|(part, field)| public_part(part, &field.column_type))
+                        .collect();
+                }
+            }
+            for row in &mut held.rows {
+                for (field, part) in fields.iter().zip(row) {
+                    match field.column_type {
+                        ColumnType::Date32 | ColumnType::Timestamp { .. } => normalize_time(part),
+                        ColumnType::Float32 => keys::widen_single(part),
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            // A folded date or time is already stored as t followed by UTC nanoseconds.
+            for part in held.rows.iter_mut().flatten() {
+                normalize_time(part);
+            }
+        }
+    } else {
+        match scalar_type(payload) {
+            Some("timestamp[us]") => {
+                for part in held.rows.iter_mut().chain(&mut context.rows).flatten() {
+                    normalize_time(part);
+                }
+            }
+            Some("float32") => held.rows.iter_mut().flatten().for_each(keys::widen_single),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A value group's ID may be exact text. Its feature retains the source type.
+fn scalar_type(payload: &Value) -> Option<&str> {
+    let (names, _) = crate::predict::instance_table(payload, "context")?;
+    let reference = names.iter().find(|name| is_entity_reference(name))?;
+    let (table, column) = crate::predict::key_column(payload, reference)?;
+    let columns = payload
+        .get("schema")?
+        .get("related_tables")?
+        .get(table)?
+        .get("columns")?;
+    columns
+        .get(&names::group_attribute(column))
+        .or_else(|| columns.get(column))?
+        .get("dtype")?
+        .as_text()
+}
+
 /// Remove held-out instance rows and only their associated related rows.
 /// The caller's original materialized request is never modified.
-pub fn holdout(payload: &Value, holdout: &SessionKeys) -> Result<(Value, usize, usize), CoreError> {
-    let named = row_keys(payload, "context", false)?;
+pub fn holdout(
+    payload: &Value,
+    mut holdout: SessionKeys,
+) -> Result<(Value, usize, usize), CoreError> {
+    let mut named = row_keys(payload, "context", false)?;
+    if !holdout.rows.is_empty() {
+        public_keys(payload, &mut named, &mut holdout)?;
+    }
     let selection = keys::filter_holdout(&named.rows, &holdout.rows)?;
     let original = table(payload, "context")?;
     let names = columns(original)?;
@@ -164,7 +288,7 @@ mod tests {
                 decimal: "9007199254740993".into(),
             }]],
         };
-        let (filtered, removed, named) = holdout(&original, &hold).unwrap();
+        let (filtered, removed, named) = holdout(&original, hold).unwrap();
         assert_eq!((removed, named), (1, 1));
         assert_eq!(row_keys(&original, "context", false).unwrap().rows.len(), 2);
         assert_eq!(row_keys(&filtered, "context", false).unwrap().rows.len(), 1);

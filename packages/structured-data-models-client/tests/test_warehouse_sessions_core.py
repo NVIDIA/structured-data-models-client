@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import duckdb
+import pandas as pd
 import pytest
 from adbc_driver_sqlite import dbapi as sqlite
 
@@ -250,3 +251,48 @@ def test_fit_refusal_retains_column_advice(warehouse, requests_mock):
             client.fit(request, model=KumoRelational())
     assert 'events.feature' in str(raised.value)
     assert "stype = 'categorical'" in str(raised.value)
+
+
+@pytest.mark.parametrize('pair', [False, True])
+def test_fit_holds_back_public_group_ids(endpoint, pair):
+    """Distinct timestamps and tuple parts survive the model's single key."""
+    times = pd.to_datetime([-2, -1, 0], unit='ns')
+    groups = [(t, region) for t in times for region in ('007', '7')]
+    sales = pd.DataFrame(groups * 8, columns=['cohort', 'region'])
+    sales['id'] = sales.index
+    sales['stamp'] = pd.Timestamp('2024-01-01') + pd.to_timedelta(
+        sales.index // len(groups), unit='D'
+    )
+    with duckdb.connect() as db, SDMClient(URL) as client:
+        db.register('input_data', sales)
+        db.execute('CREATE TABLE sales AS SELECT * FROM input_data')
+        schema = Schema.from_source(
+            DuckDBSource(db),
+            primary_keys={'sales': 'id'},
+            time_columns={'sales': 'stamp'},
+            relationships=[],
+        )
+        fields = 'sales.cohort, sales.region' if pair else 'sales.cohort'
+        query = PredictiveQuery(
+            f'PREDICT COUNT(sales.*, 0, 1, days) FOR EACH {fields}', schema
+        )
+        ids = groups if pair else list(times)
+        req = query.materialize(
+            model=KumoRelational(),
+            indices=ids,
+            context_indices=ids,
+            num_context_samples=len(ids),
+            random_seed=7,
+            anchor_time=pd.Timestamp('2024-01-08'),
+            context_anchor_time=pd.Timestamp('2024-01-07'),
+        )
+        with client.fit(req, model=KumoRelational(), holdout=[ids[0]]):
+            sent = endpoint[0][0]['context']
+        original = req.payloads[0]['context']['instance_table']
+        group = original['columns'].index('__kumo_entity_ref_0')
+        excluded = req.payloads[0]['predict']['instance_table']['rows'][0][
+            group
+        ]
+        keep = [row for row in original['rows'] if row[group] != excluded]
+        assert len(keep) == len(ids) - 1
+        assert sent['instance_table']['rows'] == keep

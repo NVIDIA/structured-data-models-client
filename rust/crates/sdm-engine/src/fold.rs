@@ -252,7 +252,7 @@ fn split(value: &str) -> Result<Vec<String>, CoreError> {
 }
 
 /// What one part of a folded key holds, read back.
-enum Part {
+pub enum Part {
     Int(i128),
     Decimal(i128, i8),
     Float(f64),
@@ -280,6 +280,11 @@ fn part(text: &str) -> Result<Part, CoreError> {
         "b" => Part::Bool(rest == "1"),
         _ => return Err(broken()),
     })
+}
+
+/// Decode one identity without coercing the parts to a shared Arrow type.
+pub fn parts(value: &str) -> Result<Vec<Part>, CoreError> {
+    split(value)?.iter().map(|p| part(p)).collect()
 }
 
 impl Part {
@@ -358,10 +363,7 @@ fn decode_columns(
             rows.push(None);
             continue;
         }
-        let parts = split(values.value(row))?
-            .iter()
-            .map(|p| part(p))
-            .collect::<Result<Vec<_>, _>>()?;
+        let parts = parts(values.value(row))?;
         if parts.len() != width {
             return Err(broken());
         }

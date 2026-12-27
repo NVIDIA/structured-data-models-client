@@ -459,6 +459,9 @@ before it.
 - **Relational sampling respects the order of supplied training IDs.**
   With `context_indices`, a seeded draw starts from the same ordered IDs
   or groups even if a connector returns rows in a different order.
+- **Fitted sessions exclude named groups.** Use the same tuple or timestamp
+  IDs as in the request. Matching removes every training occurrence and
+  its related rows. Tabular timestamp keys match at microsecond precision.
 - **Date and timestamp groups work across Sources.** Supplied context
   values use the same type as the group index. Zoned group keys read
   through pushdown keep their UTC instant. Group IDs finer than a

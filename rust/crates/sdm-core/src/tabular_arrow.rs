@@ -531,7 +531,12 @@ async fn fit(
     let encoded =
         tabular::encode_table(&prepared.columns, &context.batches, crate::pql::float_text)?;
     let keys = policy::encoded_keys(&encoded, &prepared.keys)?;
-    let selection = policy::filter_holdout(&keys.rows, &input.holdout.rows)?;
+    let selection = policy::tabular_holdout(
+        &keys.rows,
+        input.holdout.rows,
+        &prepared.keys,
+        &prepared.columns,
+    )?;
     let keys = SessionKeys {
         rows: selection
             .retained_rows

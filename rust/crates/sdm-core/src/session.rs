@@ -69,7 +69,12 @@ pub(crate) fn prepare_fit(
     let context = take_value(&mut attached, request.context)?;
     let keys = policy::encoded_keys(&context, &request.primary_key)?;
     let holdout: SessionKeys = take_json(&mut attached, request.holdout)?;
-    let selected = policy::filter_holdout(&keys.rows, &holdout.rows)?;
+    let selected = policy::tabular_holdout(
+        &keys.rows,
+        holdout.rows,
+        &request.primary_key,
+        &request.columns,
+    )?;
     let surviving = SessionKeys {
         rows: selected
             .retained_rows

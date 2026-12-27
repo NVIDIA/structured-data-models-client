@@ -8,6 +8,12 @@ import com.nvidia.sdm.StructuredDataException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +116,10 @@ public final class ArrowTabular {
 
   public static Map<String, Object> key(Object value) {
     if (value == null) return Map.of("kind", "missing");
+    if (value instanceof ZonedDateTime zoned) value = zoned.toInstant();
+    if (value instanceof OffsetDateTime offset) value = offset.toInstant();
+    if (value instanceof LocalDateTime local) value = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(local);
+    if (value instanceof Instant || value instanceof LocalDate) value = value.toString();
     if (value instanceof String s) return Map.of("kind", "spelling", "value", s);
     if (value instanceof Boolean b) return Map.of("kind", "boolean", "value", b);
     if (value instanceof Number n) return Map.of("kind", "numeric", "decimal", n.toString());

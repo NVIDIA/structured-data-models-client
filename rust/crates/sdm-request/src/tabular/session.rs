@@ -668,6 +668,61 @@ fn key_set(keys: &[SessionKey]) -> Result<(BTreeSet<CanonicalSessionKey>, usize)
     Ok((named, unidentified))
 }
 
+/// Hosts spell temporal IDs as ISO dates or timestamps. Four-digit years
+/// never use the reader's two-digit year pivot.
+pub(crate) fn instant(value: &str) -> Option<i128> {
+    if value.as_bytes().get(4) != Some(&b'-') || value.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let times = sdm_engine::time::text::Reader::new(1970)
+        .each(&[Some(value)])
+        .ok()?;
+    Some(times.first()?.as_ref()?.nanos())
+}
+
+/// Float32 hosts send the short decimal, while model rows carry the
+/// widened value. Do not round a different, more precise caller ID to it.
+pub(crate) fn widen_single(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Numeric { decimal } = part
+        && let Ok(f) = decimal.parse::<f32>()
+        && f.is_finite()
+        && DecimalKey::parse(decimal)
+            == DecimalKey::parse(&sdm_engine::keys::float_text(f64::from(f), true))
+    {
+        *decimal = sdm_engine::keys::float_text(f64::from(f), false);
+    }
+}
+
+/// Match only the primary key components, at the precision sent to a
+/// tabular session. Keep date-like strings and exact decimal IDs intact.
+pub fn tabular_holdout(
+    context: &[SessionKey],
+    mut held: Vec<SessionKey>,
+    primary: &[String],
+    columns: &TabularColumns,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    use sdm_contract::ops::Dtype;
+    for (at, key) in primary.iter().enumerate() {
+        let dtype = columns
+            .dtypes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, t)| t);
+        for part in held.iter_mut().filter_map(|row| row.get_mut(at)) {
+            match (dtype, part) {
+                (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
+                    if let Some(ns) = instant(value) {
+                        *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
+                    }
+                }
+                (Some(Dtype::Float32), part) => widen_single(part),
+                _ => {}
+            }
+        }
+    }
+    filter_holdout(context, &held)
+}
+
 /// Select surviving context row positions; source order and duplicates remain.
 /// The caller applies these positions to the encoded context and pinned keys.
 pub fn filter_holdout(

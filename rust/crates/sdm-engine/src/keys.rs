@@ -769,7 +769,7 @@ fn decimal_text(digits: &str, scale: i8) -> String {
 /// outside that as one digit, a point and the rest, `e`, the exponent's
 /// sign and its digits, unpadded (`1e-7`, `1e+10`, `1.5e-7`, `5e-324`);
 /// `inf`, `-inf` and `nan`.
-fn float_text(value: f64, single: bool) -> String {
+pub fn float_text(value: f64, single: bool) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }

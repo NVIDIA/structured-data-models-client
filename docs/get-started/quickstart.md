@@ -306,6 +306,16 @@ in that context with its answer attached, and the answer comes back
 flattered. Unlike the one-shot route, nothing can be done about it
 afterwards, because the context cannot be changed once pinned.
 
+For a grouped or composite entity, use the same IDs you give to
+`materialize`. A tuple such as `('West', '007')` holds out that combination
+at every training date. Pass a timezone-aware timestamp to identify an
+instant during a repeated hour.
+
+Tabular sessions store timestamps to the microsecond. Holding out a
+timestamp excludes all rows with that encoded key. This can leave no
+training rows. If two IDs differ within one microsecond, use distinct text
+IDs to keep them separate when scoring.
+
 ## A model served on Databricks
 
 A model deployed to Databricks Model Serving is reached by the endpoint's name.

@@ -203,6 +203,29 @@ def test_incompatible_pinned_column_fails_before_scoring_call(client):
     assert endpoint.scored == []
 
 
+@pytest.mark.parametrize(
+    ('ids', 'kept'),
+    [
+        (
+            pd.date_range(
+                '2024-11-03 08:30', periods=4, freq='h', tz='UTC'
+            ).tz_convert('America/Los_Angeles'),
+            [1.0, 3.0],
+        ),
+        (pd.to_datetime([-2, -1, 0, 1000], unit='ns'), [3.0]),
+        (pd.Index([0.1, 1048576.25, 0.3, 0.4], dtype='float32'), [1.0, 3.0]),
+    ],
+)
+def test_holdout_matches_the_encoded_tabular_key(client, ids, kept):
+    client, endpoint = client
+    context = frame().assign(id=ids[:3])
+    opening = request(context, pd.DataFrame({'id': ids[3:], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=[ids[1]]):
+        table = endpoint.created[0]['context']['instance_table']
+        x = table['columns'].index('x')
+        assert [row[x] for row in table['rows']] == kept
+
+
 def test_holdout_does_not_round_high_precision_entity_identity(client):
     from decimal import Decimal, localcontext
 
