@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import warnings
+from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -167,3 +168,77 @@ def test_nonmatching_holdout_reports_no_match(session_input):
         held = pin(request, model, [10_000, 10_001])
     assert held['context'] == baseline['context']
     assert any('matched a row' in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize(
+    'groups, key, expected',
+    [
+        (['0.2', '0.20000000298023224', 'other'], np.float32(0.2), '0.2'),
+        (
+            [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal('1E-8')],
+            np.float32(0.2),
+            '0.2',
+        ),
+        (
+            np.array([1e-8, 0.2, 0.3], dtype='float32'),
+            '1e-8',
+            float(np.float32(1e-8)),
+        ),
+        (['007', '7', 'other'], '007', '007'),
+    ],
+)
+def test_holdout_removes_exactly_the_scored_group(groups, key, expected):
+    sales = pd.DataFrame(
+        {
+            'id': range(18),
+            'cohort': np.tile(groups, 6),
+            'stamp': pd.date_range('2024-01-01', periods=6).repeat(3),
+        }
+    )
+    schema = Schema.from_data(
+        {'sales': sales},
+        primary_keys={'sales': 'id'},
+        time_columns={'sales': 'stamp'},
+    )
+    schema['sales']['cohort'].stype = 'categorical'
+    request = PredictiveQuery(
+        'PREDICT COUNT(sales.*, 0, 1, days) FOR EACH sales.cohort', schema
+    ).materialize(
+        model=KumoRelational(),
+        indices=[key],
+        context_indices=groups,
+        num_context_samples=3,
+        anchor_time=pd.Timestamp('2024-01-06'),
+        context_anchor_time=pd.Timestamp('2024-01-05'),
+    )
+    context = pin(request, 'kumo-relational', [key])['context'][
+        'instance_table'
+    ]
+    at = context['columns'].index('__kumo_entity_ref_0')
+    prediction = request.payloads[0]['predict']['instance_table']
+    assert prediction['rows'][0][at] == expected
+    original = request.payloads[0]['context']['instance_table']
+    before = {row[at] for row in original['rows']}
+    assert len(before) == 3 and expected in before
+    assert {row[at] for row in context['rows']} == before - {expected}
+
+
+def test_decimal_primary_key_keeps_its_type_only_for_local_matching():
+    ids = [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal('0.3')]
+    schema = Schema.from_data(
+        {'sales': pd.DataFrame({'id': ids, 'price': [2.0, 5.0, 7.0]})},
+        primary_keys={'sales': 'id'},
+    )
+    schema['sales']['price'].stype = 'numerical'
+    request = PredictiveQuery(
+        'PREDICT sales.price FOR EACH sales.id', schema
+    ).materialize(
+        model=KumoRelational(),
+        indices=ids[-1:],
+        context_indices=ids[:2],
+    )
+    uploaded = pin(request, 'kumo-relational', [Decimal('0.20')])
+    assert 'client_entity_key' not in uploaded
+    table = uploaded['context']['instance_table']
+    at = table['columns'].index('__kumo_entity_ref_0')
+    assert [row[at] for row in table['rows']] == [str(ids[1])]

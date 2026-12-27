@@ -62,9 +62,21 @@ pub struct SessionSendInput {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionKeyPart {
     Missing,
-    Numeric { decimal: String },
-    Boolean { value: bool },
-    Spelling { value: String },
+    Numeric {
+        decimal: String,
+    },
+    /// A floating ID retains its value and source width until the target
+    /// is known. Text keys use the shortest spelling at the source width.
+    Floating {
+        decimal: String,
+        single: bool,
+    },
+    Boolean {
+        value: bool,
+    },
+    Spelling {
+        value: String,
+    },
 }
 
 /// One ordered composite key, including all components of a single-column key.

@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -58,6 +59,25 @@ class WarehouseSessionTest {
   static MaterializeOptions.Builder asked(Object... ids) {
     return MaterializeOptions.builder().indices(ids).randomSeed(7).numContextSamples(20)
         .anchorTime(LocalDate.of(2024, 6, 1));
+  }
+
+  @Test void floatHoldoutRemovesTheSameTextGroupThatWasScored() throws Exception {
+    String wide = Double.toString(0.2f);
+    try (Connection connection = open("duckdb"); Statement sql = connection.createStatement();
+        Endpoint endpoint = new Endpoint(); SdmClient client = endpoint.client()) {
+      sql.execute("ALTER TABLE users ADD COLUMN code VARCHAR");
+      sql.execute("UPDATE users SET code = CASE user_id % 3 WHEN 0 THEN '0.2' "
+          + "WHEN 1 THEN '0.20000000298023224' ELSE 'other' END");
+      Schema schema = schema("duckdb", connection).withStype("users", "code", "categorical");
+      Request request = PredictiveQuery.parse("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.code")
+          .materialize(schema, asked(0.2f).contextIndices("0.2", wide, "other").numContextSamples(3).build());
+      client.fit(request, SdmClient.KUMO_RELATIONAL, List.of(0.2f)).close();
+      Map<String, Object> predicted = instance(payload(request, 0), "predict");
+      int key = ((List<?>) predicted.get("columns")).indexOf("__kumo_entity_ref_0");
+      assertEquals("0.2", rows(predicted).get(0).get(key));
+      var kept = rows(instance(endpoint.created.get(0), "context"));
+      assertEquals(Set.of(wide, "other"), Set.copyOf(kept.stream().map(row -> row.get(key)).toList()));
+    }
   }
 
   @ParameterizedTest @ValueSource(strings = {"duckdb", "sqlite"})

@@ -106,11 +106,19 @@ def key_part(value: Any) -> dict[str, Any]:
         missing = True
     if missing:
         return {'kind': 'missing'}
-    if isinstance(value, bool):
-        return {'kind': 'boolean', 'value': value}
-    # Short float32 text can name a different ID in a float64 column.
-    if isinstance(value, (np.float16, np.float32)):
-        value = float(value)
+    if isinstance(value, (bool, np.bool_)):
+        return {'kind': 'boolean', 'value': bool(value)}
+    if isinstance(value, (float, np.float16, np.float32)):
+        return {
+            'kind': 'floating',
+            'decimal': str(float(value)),
+            'single': isinstance(value, np.float32),
+        }
+    if isinstance(value, Decimal) and value.is_finite():
+        # Preserve the fixed-point spelling of an Arrow decimal. Never
+        # expand an arbitrary exponent supplied by a caller.
+        if value.as_tuple().exponent in range(-76, 77):
+            return {'kind': 'numeric', 'decimal': format(value, 'f')}
     if isinstance(value, (Real, Decimal)):
         return {'kind': 'numeric', 'decimal': str(value)}
     return {'kind': 'spelling', 'value': str(value)}

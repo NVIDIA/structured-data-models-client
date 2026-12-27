@@ -149,9 +149,16 @@ fn public_keys(
                     match field.column_type {
                         ColumnType::Date32 | ColumnType::Timestamp { .. } => normalize_time(part),
                         ColumnType::Float32 => keys::widen_single(part),
+                        ColumnType::Utf8
+                        | ColumnType::LargeUtf8
+                        | ColumnType::DictionaryUtf8 { .. } => keys::text_key(part),
                         _ => {}
                     }
                 }
+            }
+        } else if matches!(dtype, ColumnType::Decimal128 { .. }) {
+            for part in held.rows.iter_mut().chain(&mut context.rows).flatten() {
+                scalar_key(part, "decimal");
             }
         } else {
             // A folded date or time is already stored as t followed by UTC nanoseconds.
@@ -159,21 +166,23 @@ fn public_keys(
                 normalize_time(part);
             }
         }
-    } else {
-        match scalar_type(payload) {
-            Some("timestamp[us]") => {
-                for part in held.rows.iter_mut().chain(&mut context.rows).flatten() {
-                    normalize_time(part);
-                }
+    } else if let Some(dtype) = scalar_type(payload) {
+        if matches!(dtype, "timestamp[us]" | "decimal") {
+            // The model receives exact times and decimals as strings.
+            // Normalize those identifiers on both sides of the comparison.
+            for part in context.rows.iter_mut().flatten() {
+                scalar_key(part, dtype);
             }
-            Some("float32") => held.rows.iter_mut().flatten().for_each(keys::widen_single),
-            _ => {}
+        }
+        for part in held.rows.iter_mut().flatten() {
+            scalar_key(part, dtype);
         }
     }
     Ok(())
 }
 
-/// A value group's ID may be exact text. Its feature retains the source type.
+/// A group can carry its ID as exact text and its feature as a typed value.
+/// Never infer the ID type from a cell's contents.
 fn scalar_type(payload: &Value) -> Option<&str> {
     let (names, _) = crate::predict::instance_table(payload, "context")?;
     let reference = names.iter().find(|name| is_entity_reference(name))?;
@@ -183,11 +192,80 @@ fn scalar_type(payload: &Value) -> Option<&str> {
         .get("related_tables")?
         .get(table)?
         .get("columns")?;
-    columns
-        .get(&names::group_attribute(column))
-        .or_else(|| columns.get(column))?
-        .get("dtype")?
-        .as_text()
+    let dtype = |name: &str| columns.get(name)?.get("dtype")?.as_text();
+    match (dtype(column)?, dtype(&names::group_attribute(column))) {
+        ("string", Some("timestamp[us]")) => Some("timestamp[us]"),
+        ("string", Some("float64")) => Some("decimal"),
+        (key, _) => Some(key),
+    }
+}
+
+/// Scalar scoring casts to the target column. Tuples instead require
+/// losslessly typed components, so this conversion only applies to scalars.
+fn scalar_key(part: &mut Key, dtype: &str) {
+    match dtype {
+        "timestamp[us]" => return normalize_time(part),
+        "bool" => {
+            if let Key::Numeric { decimal } = part
+                && matches!(decimal.as_str(), "0" | "1")
+            {
+                *part = Key::Boolean {
+                    value: decimal == "1",
+                };
+            }
+            return;
+        }
+        "string" => {
+            let value = match part {
+                Key::Boolean { value } => value.to_string(),
+                Key::Numeric { decimal } => std::mem::take(decimal),
+                _ => return keys::text_key(part),
+            };
+            *part = Key::Spelling { value };
+            return;
+        }
+        "decimal" => keys::text_key(part),
+        "int32" | "int64" | "float32" | "float64" => {}
+        _ => return,
+    }
+    if let Key::Boolean { value } = part {
+        *part = Key::Numeric {
+            decimal: u8::from(*value).to_string(),
+        };
+        return;
+    }
+    // Match scalar scoring at the target width, rounding once. Exact
+    // IDs and decimal values must never pass through a binary float.
+    let value = match part {
+        Key::Floating { decimal, .. } if dtype == "float32" => {
+            decimal.parse::<f64>().map(|f| f64::from(f as f32))
+        }
+        Key::Spelling { value } | Key::Numeric { decimal: value } => match dtype {
+            "float32" => value.parse::<f32>().map(f64::from),
+            "float64" => value.parse::<f64>(),
+            _ => {
+                let numeric = if dtype == "decimal" {
+                    sdm_contract::data::written_number(value).is_some()
+                } else {
+                    value.parse::<i128>().is_ok()
+                };
+                if numeric {
+                    *part = Key::Numeric {
+                        decimal: std::mem::take(value),
+                    };
+                }
+                return;
+            }
+        },
+        _ => return,
+    };
+    if let Ok(value) = value
+        && value.is_finite()
+    {
+        *part = Key::Numeric {
+            decimal: float_text(value, false),
+        };
+    }
 }
 
 /// Remove held-out instance rows and only their associated related rows.

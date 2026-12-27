@@ -631,6 +631,7 @@ pub fn index_key(
             return Ok(instant(value).map(CanonicalSessionKey::timestamp));
         }
         (Dtype::Float32, _) => widen_single(&mut part),
+        (Dtype::String, _) => text_key(&mut part),
         _ => {}
     }
     canonical_key(&vec![part])
@@ -660,7 +661,7 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
                 KeyPart::Spelling(if *value { "True" } else { "False" }.into())
             }
             SessionKeyPart::Spelling { value } => spelling(value),
-            SessionKeyPart::Numeric { decimal } => {
+            SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
                 if let Some(number) = DecimalKey::parse(decimal) {
                     KeyPart::Decimal(number)
                 } else if matches!(
@@ -704,16 +705,32 @@ pub(crate) fn instant(value: &str) -> Option<i128> {
     Some(times.first()?.as_ref()?.nanos())
 }
 
-/// Float32 hosts send the short decimal, while model rows carry the
-/// widened value. Do not round a different, more precise caller ID to it.
+/// Use the same spelling as the engine's cast to a text key. An actual
+/// string ID must never pass through floating point.
+pub(crate) fn text_key(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Floating { decimal, single } = part
+        && let Ok(value) = decimal.parse::<f64>()
+    {
+        *part = SessionKeyPart::Spelling {
+            value: sdm_engine::keys::float_text(value, *single),
+        };
+    }
+}
+
+/// A short decimal naming a float32 key must match its widened model
+/// value. Do not round an arbitrary high-precision decimal to it.
 pub(crate) fn widen_single(part: &mut SessionKeyPart) {
-    if let SessionKeyPart::Numeric { decimal } = part
+    if let SessionKeyPart::Numeric { decimal }
+    | SessionKeyPart::Floating { decimal, .. }
+    | SessionKeyPart::Spelling { value: decimal } = part
         && let Ok(f) = decimal.parse::<f32>()
         && f.is_finite()
         && DecimalKey::parse(decimal)
             == DecimalKey::parse(&sdm_engine::keys::float_text(f64::from(f), true))
     {
-        *decimal = sdm_engine::keys::float_text(f64::from(f), false);
+        *part = SessionKeyPart::Numeric {
+            decimal: sdm_engine::keys::float_text(f64::from(f), false),
+        };
     }
 }
 
@@ -740,6 +757,7 @@ pub fn tabular_holdout(
                     }
                 }
                 (Some(Dtype::Float32), part) => widen_single(part),
+                (Some(Dtype::String), part) => text_key(part),
                 _ => {}
             }
         }

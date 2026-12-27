@@ -24,7 +24,9 @@ pub(crate) fn key(value: &Value) -> Result<TemporalKey, CoreError> {
     let key: TemporalKey = serde_json::from_slice(&value.to_bytes()).map_err(|_| invalid())?;
     key.dtype.check().map_err(|_| invalid())?;
     match &key.dtype {
-        ColumnType::Date32 | ColumnType::Timestamp { .. } => Ok(key),
+        ColumnType::Date32
+        | ColumnType::Timestamp { .. }
+        | ColumnType::Decimal128 { scale: 1.., .. } => Ok(key),
         ColumnType::Struct { fields }
             if fields.len() >= 2
                 && fields.iter().all(|f| {
@@ -73,6 +75,10 @@ pub(crate) fn restore(id: &Entity, dtype: &ColumnType) -> Result<Entity, CoreErr
     let Entity::Text(text) = id else {
         return Err(invalid());
     };
+    // Decimal IDs already have their exact public representation.
+    if matches!(dtype, ColumnType::Decimal128 { .. }) {
+        return Ok(id.clone());
+    }
     if matches!(dtype, ColumnType::Struct { .. }) {
         return Ok(Entity::Tuple(text.clone(), dtype.clone()));
     }

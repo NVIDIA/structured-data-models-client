@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/107",
+  "$id": "sdm-contract/108",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -4011,6 +4011,28 @@
           "required": [
             "kind",
             "decimal"
+          ]
+        },
+        {
+          "description": "A floating ID retains its value and source width until the target\nis known. Text keys use the shortest spelling at the source width.",
+          "type": "object",
+          "properties": {
+            "decimal": {
+              "type": "string"
+            },
+            "single": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "floating"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "decimal",
+            "single"
           ]
         },
         {
@@ -12858,7 +12880,7 @@
           }
         },
         "client_entity_key": {
-          "description": "Original temporal identity, retained locally when its model key is folded.",
+          "description": "Original identity type, retained locally when the model key is encoded.",
           "type": [
             "object",
             "null"
@@ -12910,6 +12932,30 @@
                   "required": [
                     "type",
                     "unit"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "decimal128"
+                      ]
+                    },
+                    "precision": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "scale": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "precision",
+                    "scale"
                   ],
                   "additionalProperties": false
                 },

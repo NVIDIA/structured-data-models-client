@@ -19,18 +19,32 @@ pub(super) fn retain(
         return Ok(bytes);
     };
     let dtype = if parts.is_empty() {
-        let Some(column) =
+        if let Some(column) =
             crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
-        else {
+        {
+            original_type(entity, frames, &column)?
+        } else if matches!(
+            frames.and_then(|f| f.identity_type(&entity.name, key)),
+            Some(DataType::Decimal128(_, 1..))
+        ) || entity
+            .column(key)
+            .is_some_and(|c| matches!(c.received, ColumnType::Decimal128 { scale: 1.., .. }))
+        {
+            // The model receives exact decimal IDs as strings. Keep the
+            // type locally so fit can distinguish 0.20 from the text "0.20".
+            original_type(entity, frames, key)?
+        } else {
             return Ok(bytes);
-        };
-        original_type(entity, frames, &column)?
+        }
     } else {
         composite_type(entity, frames, parts)?
     };
     if !matches!(
         dtype,
-        ColumnType::Date32 | ColumnType::Timestamp { .. } | ColumnType::Struct { .. }
+        ColumnType::Date32
+            | ColumnType::Timestamp { .. }
+            | ColumnType::Struct { .. }
+            | ColumnType::Decimal128 { scale: 1.., .. }
     ) {
         return Ok(bytes);
     }
