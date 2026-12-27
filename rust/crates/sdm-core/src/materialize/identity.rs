@@ -41,15 +41,13 @@ pub(super) fn retain(
                 None => return Ok(bytes),
             },
         };
-        // Scaled and wide whole decimals may be written as exact text.
-        // Preserve their type locally so 0.20 and 0.2 still name one ID.
+        // Decimal equality also applies to whole numbers. Scoring a
+        // decimal column with "5.00" selects 5 even on an integer wire.
         match storage {
             // Unbounded numeric columns have no fixed Arrow precision.
             // Only the provider's explicit declaration gives text numeric equality.
             DataType::Utf8 if column.is_some_and(|c| c.exact_number.is_some()) => ColumnType::Utf8,
-            DataType::Decimal128(precision, scale)
-                if scale > 0 || (scale == 0 && precision > 18) =>
-            {
+            DataType::Decimal128(precision, scale) if scale >= 0 => {
                 ColumnType::Decimal128 { precision, scale }
             }
             _ => return Ok(bytes),
@@ -116,7 +114,18 @@ pub(super) fn composite_type(
             } else {
                 original_type(entity, frames, p)?
             };
-            Ok(sdm_contract::data::field(p, part, false))
+            let mut field = sdm_contract::data::field(p, part, false);
+            // Keep the provider's numeric declaration on the individual
+            // component. Neighboring text IDs can have significant zeros.
+            if field.column_type == ColumnType::Utf8
+                && entity.column(p).is_some_and(|c| c.exact_number.is_some())
+            {
+                field.metadata.insert(
+                    crate::exact_number::MARKER.into(),
+                    crate::exact_number::MARKED.into(),
+                );
+            }
+            Ok(field)
         })
         .collect::<Result<_, CoreError>>()?;
     Ok(ColumnType::Struct { fields })

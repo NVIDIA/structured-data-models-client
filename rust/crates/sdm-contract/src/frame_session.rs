@@ -49,6 +49,10 @@ pub enum FrameSessionInput {
         outputs: Option<Vec<String>>,
         question: Option<SessionQuestion>,
         holdout: SessionKeys,
+        /// An alternative spelling observed when the host builds one
+        /// scoring column from the supplied IDs instead of scoring singly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_holdout: Option<SessionKeys>,
         windowed: bool,
         request_id: String,
         inference_asked: Vec<String>,

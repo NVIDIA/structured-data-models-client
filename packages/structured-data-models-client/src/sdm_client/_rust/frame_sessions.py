@@ -130,6 +130,24 @@ def fit(
         ]
         for key in held
     ]
+    # Scoring can infer a shared width or decimal scale. Let the core
+    # compare both observations using the target column's equality rules.
+    batch = None
+    if len(held) > 1 and not any(isinstance(k, tuple) for k in held):
+        import pyarrow as pa
+
+        from sdm_client._rust.materialize import _index_column
+
+        column = _index_column(held)
+        if (
+            pa.types.is_decimal(column.type)
+            or pa.types.is_float64(column.type)
+            or pa.types.is_string(column.type)
+            and not all(isinstance(k, str) for k in held)
+        ):
+            observed = [[sessions.key_part(k)] for k in column.to_pylist()]
+            if observed != keys:
+                batch = {'rows': observed}
     spec = client._spec(model)
     adapter = client._adapters.get(spec.model_id)
     if adapter is None:
@@ -144,6 +162,7 @@ def fit(
                 'outputs': outputs,
                 'question': sessions.question(request),
                 'holdout': {'rows': keys},
+                'batch_holdout': batch,
                 'windowed': request.target_moves_with_time,
                 'request_id': _request_id(),
                 'inference_asked': sorted(

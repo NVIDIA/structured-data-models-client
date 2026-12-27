@@ -91,7 +91,23 @@ public final class Indices {
         || value instanceof BigInteger big && big.bitLength() < 64;
   }
 
-  private static ArrowType type(List<Object> values) {
+  /** Match the scalar type chosen for a batch of scoring IDs before spelling its holdout keys. */
+  public static List<?> holdout(List<?> values) {
+    if (values.size() < 2 || values.stream().anyMatch(List.class::isInstance)
+        || values.stream().allMatch(String.class::isInstance)) {
+      return values;
+    }
+    ArrowType type = type(values);
+    if (type instanceof ArrowType.Decimal decimal) {
+      return values.stream().map(v -> v == null ? null : ((BigDecimal) v).setScale(decimal.getScale())).toList();
+    }
+    if (type == ArrowColumns.FLOAT64 || type == ArrowColumns.UTF8) {
+      return values.stream().map(v -> v == null ? null : cell(v, type)).toList();
+    }
+    return values;
+  }
+
+  private static ArrowType type(List<?> values) {
     boolean any = false;
     boolean wholes = true;
     boolean reals = true;

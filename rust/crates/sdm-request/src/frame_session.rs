@@ -84,9 +84,21 @@ fn normalize_time(key: &mut Key) {
     }
 }
 
-fn public_part(part: fold::Part, dtype: &ColumnType) -> Key {
+fn numeric_text(field: &sdm_contract::Field) -> bool {
+    use sdm_contract::data::{EXACT_NUMBER_MARKED, EXACT_NUMBER_MARKER};
+    field.column_type == ColumnType::Utf8
+        && field.metadata.get(EXACT_NUMBER_MARKER).map(String::as_str) == Some(EXACT_NUMBER_MARKED)
+}
+
+fn public_part(part: fold::Part, field: &sdm_contract::Field) -> Key {
     use fold::Part;
     match part {
+        Part::Text(value) if numeric_text(field) => {
+            // Very wide exact numbers fold to canonical text.
+            let mut part = Key::Spelling { value };
+            scalar_key(&mut part, "decimal");
+            part
+        }
         Part::Text(value) => Key::Spelling { value },
         Part::Bool(value) => Key::Boolean { value },
         Part::Time(ns) => Key::Spelling {
@@ -94,7 +106,7 @@ fn public_part(part: fold::Part, dtype: &ColumnType) -> Key {
         },
         // Whole floats fold as exact integers. Restore the host's shortest
         // floating spelling without converting actual integer keys to floats.
-        Part::Int(n) if matches!(dtype, ColumnType::Float32 | ColumnType::Float64) => {
+        Part::Int(n) if matches!(field.column_type, ColumnType::Float32 | ColumnType::Float64) => {
             Key::Numeric {
                 decimal: float_text(n as f64, false),
             }
@@ -141,7 +153,7 @@ fn public_keys(
                     *row = parts
                         .into_iter()
                         .zip(&fields)
-                        .map(|(part, field)| public_part(part, &field.column_type))
+                        .map(|(part, field)| public_part(part, field))
                         .collect();
                 }
             }
@@ -150,6 +162,7 @@ fn public_keys(
                     match field.column_type {
                         ColumnType::Date32 | ColumnType::Timestamp { .. } => normalize_time(part),
                         ColumnType::Float32 => keys::widen_single(part),
+                        ColumnType::Utf8 if numeric_text(field) => scalar_key(part, "decimal"),
                         ColumnType::Utf8
                         | ColumnType::LargeUtf8
                         | ColumnType::DictionaryUtf8 { .. } => keys::text_key(part),
@@ -274,12 +287,30 @@ fn scalar_key(part: &mut Key, dtype: &str) {
 pub fn holdout(
     payload: &Value,
     mut holdout: SessionKeys,
+    batch_holdout: Option<SessionKeys>,
 ) -> Result<(Value, usize, usize), CoreError> {
     let mut named = row_keys(payload, "context", false)?;
-    if !holdout.rows.is_empty() {
+    let count = holdout.rows.len();
+    if let Some(batch) = batch_holdout {
+        if batch.rows.len() != count {
+            return Err(invalid("holdout observations have different lengths"));
+        }
+        holdout.rows.extend(batch.rows);
+    }
+    if count != 0 {
         public_keys(payload, &mut named, &mut holdout)?;
     }
-    let selection = keys::filter_holdout(&named.rows, &holdout.rows)?;
+    // A session can score these IDs separately or together. Never choose
+    // one interpretation, or drop an unrelated row, if those disagree.
+    let (single, batch) = holdout.rows.split_at(count);
+    for (left, right) in single.iter().zip(batch) {
+        if keys::canonical_key(left)? != keys::canonical_key(right)? {
+            return Err(invalid(
+                "A holdout ID changes when scored in a batch. Supply IDs in the column's own type, using exact strings for text IDs.",
+            ));
+        }
+    }
+    let selection = keys::filter_holdout(&named.rows, single)?;
     let original = table(payload, "context")?;
     let names = columns(original)?;
     let mut context = payload
@@ -367,7 +398,7 @@ mod tests {
                 decimal: "9007199254740993".into(),
             }]],
         };
-        let (filtered, removed, named) = holdout(&original, hold).unwrap();
+        let (filtered, removed, named) = holdout(&original, hold, None).unwrap();
         assert_eq!((removed, named), (1, 1));
         assert_eq!(row_keys(&original, "context", false).unwrap().rows.len(), 2);
         assert_eq!(row_keys(&filtered, "context", false).unwrap().rows.len(), 1);

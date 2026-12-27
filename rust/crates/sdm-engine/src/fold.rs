@@ -374,11 +374,33 @@ fn decode_columns(
         let column = rows.iter().map(|row| row.as_ref().map(|parts| &parts[at]));
         let held: Vec<&Part> = column.clone().flatten().collect();
         let any = |f: fn(&Part) -> bool| held.iter().any(|p| f(p));
-        let array: ArrayRef = if any(|p| matches!(p, Part::Text(_))) {
+        let scale = || {
+            held.iter()
+                .map(|p| match p {
+                    Part::Decimal(_, s) => *s,
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        // An unbounded numeric key is stored as text. Its components can
+        // mix whole numbers, fractions and numbers too wide for Decimal128.
+        // Preserve the usual shared scale without rescaling through i128.
+        let numeric_text = matches!(types.get(at), Some(DataType::Utf8))
+            && any(|p| matches!(p, Part::Int(_) | Part::Decimal(_, _)));
+        let array: ArrayRef = if numeric_text || any(|p| matches!(p, Part::Text(_))) {
+            let scale = if numeric_text { scale() } else { 0 };
+            let number = |v: i128, from: i8| {
+                let mut digits = v.to_string();
+                digits.extend(std::iter::repeat_n('0', usize::from(scale.abs_diff(from))));
+                keys::decimal_text(&digits, scale)
+            };
             let mut b = StringBuilder::new();
             for value in column {
                 match value {
                     Some(Part::Text(t)) => b.append_value(t),
+                    Some(Part::Int(v)) if numeric_text => b.append_value(number(*v, 0)),
+                    Some(Part::Decimal(v, s)) if numeric_text => b.append_value(number(*v, *s)),
                     _ => b.append_null(),
                 }
             }
@@ -448,14 +470,7 @@ fn decode_columns(
             }
             Arc::new(b.finish())
         } else {
-            let scale = held
-                .iter()
-                .map(|p| match p {
-                    Part::Decimal(_, s) => *s,
-                    _ => 0,
-                })
-                .max()
-                .unwrap_or(0);
+            let scale = scale();
             let small = scale == 0
                 && held
                     .iter()

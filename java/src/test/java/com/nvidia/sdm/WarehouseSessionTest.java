@@ -8,6 +8,7 @@ import static com.nvidia.sdm.RelationalTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.nvidia.sdm.internal.ArrowData;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -61,22 +62,44 @@ class WarehouseSessionTest {
         .anchorTime(LocalDate.of(2024, 6, 1));
   }
 
-  @Test void floatHoldoutRemovesTheSameTextGroupThatWasScored() throws Exception {
+  @Test void textHoldoutRejectsIdsThatDependOnBatching() throws Exception {
     String wide = Double.toString(0.2f);
+    checkTextHoldout(List.of(0.2f), List.of("0.2"), wide);
+    checkTextHoldout(List.of(10_000_000_000L, 0.3), List.of("1e+10", "0.3"), "10000000000");
+    checkTextHoldout(List.of(new BigDecimal("1E+2"), "extra"), List.of("1E+2", "extra"), "100");
+    checkTextHoldout(List.of(0.2f, 0.3), List.of(wide, "0.3"), "0.2");
+    checkTextHoldout(List.of(new BigDecimal("5.0"), new BigDecimal("6.00")),
+        List.of("5.00", "6.00"), "5.0");
+  }
+
+  private static void checkTextHoldout(List<?> held, List<String> expected, String keep) throws Exception {
     try (Connection connection = open("duckdb"); Statement sql = connection.createStatement();
         Endpoint endpoint = new Endpoint(); SdmClient client = endpoint.client()) {
       sql.execute("ALTER TABLE users ADD COLUMN code VARCHAR");
-      sql.execute("UPDATE users SET code = CASE user_id % 3 WHEN 0 THEN '0.2' "
-          + "WHEN 1 THEN '0.20000000298023224' ELSE 'other' END");
+      List<String> codes = new java.util.ArrayList<>(expected);
+      codes.add(keep);
+      codes.add("other");
+      try (PreparedStatement set = connection.prepareStatement("UPDATE users SET code = ? WHERE user_id % ? = ?")) {
+        for (int i = 0; i < codes.size(); i++) {
+          set.setString(1, codes.get(i)); set.setInt(2, codes.size()); set.setInt(3, i);
+          set.executeUpdate();
+        }
+      }
       Schema schema = schema("duckdb", connection).withStype("users", "code", "categorical");
       Request request = PredictiveQuery.parse("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.code")
-          .materialize(schema, asked(0.2f).contextIndices("0.2", wide, "other").numContextSamples(3).build());
-      client.fit(request, SdmClient.KUMO_RELATIONAL, List.of(0.2f)).close();
+          .materialize(schema, asked(held.toArray()).contextIndices(codes.toArray()).numContextSamples(codes.size()).build());
+      if (held.size() > 1) {
+        StructuredDataException error = assertThrows(StructuredDataException.class,
+            () -> client.fit(request, SdmClient.KUMO_RELATIONAL, held));
+        assertTrue(error.getMessage().contains("holdout ID changes"));
+        assertTrue(endpoint.created.isEmpty());
+      }
+      client.fit(request, SdmClient.KUMO_RELATIONAL, held.size() == 1 ? held : expected).close();
       Map<String, Object> predicted = instance(payload(request, 0), "predict");
       int key = ((List<?>) predicted.get("columns")).indexOf("__kumo_entity_ref_0");
-      assertEquals("0.2", rows(predicted).get(0).get(key));
+      assertEquals(expected, rows(predicted).stream().map(row -> row.get(key)).toList());
       var kept = rows(instance(endpoint.created.get(0), "context"));
-      assertEquals(Set.of(wide, "other"), Set.copyOf(kept.stream().map(row -> row.get(key)).toList()));
+      assertEquals(Set.of(keep, "other"), Set.copyOf(kept.stream().map(row -> row.get(key)).toList()));
     }
   }
 

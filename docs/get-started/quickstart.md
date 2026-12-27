@@ -311,6 +311,11 @@ For a grouped or composite entity, use the same IDs you give to
 at every training date. Pass a timezone-aware timestamp to identify an
 instant during a repeated hour.
 
+Use exact strings for text IDs in both `holdout` and scoring calls. Mixing
+numeric types or decimal scales can change how an ID is written when calls
+are split into batches. Relational `fit` rejects a holdout if the IDs
+resolve differently when interpreted individually and as one batch.
+
 Tabular sessions store timestamps to the microsecond. Holding out a
 timestamp excludes all rows with that encoded key. This can leave no
 training rows. If two IDs differ within one microsecond, use distinct text

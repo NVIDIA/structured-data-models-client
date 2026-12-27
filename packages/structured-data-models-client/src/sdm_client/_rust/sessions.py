@@ -118,7 +118,12 @@ def key_part(value: Any) -> dict[str, Any]:
         # Preserve the fixed-point spelling of an Arrow decimal. Never
         # expand an arbitrary exponent supplied by a caller.
         if value.as_tuple().exponent in range(-76, 77):
-            return {'kind': 'numeric', 'decimal': format(value, 'f')}
+            return {
+                'kind': 'numeric',
+                'decimal': format(
+                    value.copy_abs() if value.is_zero() else value, 'f'
+                ),
+            }
     if isinstance(value, (Real, Decimal)):
         return {'kind': 'numeric', 'decimal': str(value)}
     return {'kind': 'spelling', 'value': str(value)}

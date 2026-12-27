@@ -737,7 +737,7 @@ fn within(value: i128, precision: u8) -> Result<Cast, Uncast> {
 }
 
 /// A decimal's text: `digits` (its unscaled value, signed) at `scale`.
-fn decimal_text(digits: &str, scale: i8) -> String {
+pub(crate) fn decimal_text(digits: &str, scale: i8) -> String {
     let (sign, digits) = match digits.strip_prefix('-') {
         Some(rest) => ("-", rest),
         None => ("", digits),

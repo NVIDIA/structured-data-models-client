@@ -31,6 +31,7 @@ from sdm_client import (
     PredictiveQuery,
     Relationship,
     Schema,
+    StructuredDataError,
 )
 from sdm_client.wire.keys import _named_by, keys_in
 
@@ -227,7 +228,12 @@ def test_holdout_removes_exactly_the_scored_group(groups, key, expected):
 
 @pytest.mark.parametrize(
     'storage',
-    [pa.decimal128(35, 17), pa.decimal256(50, 17), pa.decimal128(26, 0)],
+    [
+        pa.decimal128(35, 17),
+        pa.decimal256(50, 17),
+        pa.decimal128(26, 0),
+        pa.decimal128(12, 0),
+    ],
 )
 def test_decimal_primary_key_keeps_its_type_only_for_local_matching(storage):
     if storage.scale:
@@ -240,8 +246,9 @@ def test_decimal_primary_key_keeps_its_type_only_for_local_matching(storage):
         )
     else:
         # A wide whole number makes the entire batch use text keys.
-        ids = [Decimal(5), Decimal(2**63 + 5), Decimal(6)]
-        held = Decimal('5.00')
+        wide = storage.precision > 18
+        ids = [Decimal(5), Decimal(2**63 + 5 if wide else 7), Decimal(6)]
+        held = Decimal('5.00') if wide else '5.00'
         table = pa.table(
             {'id': pa.array(ids, type=storage), 'price': [2.0, 5.0, 7.0]}
         )
@@ -260,4 +267,44 @@ def test_decimal_primary_key_keeps_its_type_only_for_local_matching(storage):
     assert 'client_entity_key' not in uploaded
     table = uploaded['context']['instance_table']
     at = table['columns'].index('__kumo_entity_ref_0')
-    assert [row[at] for row in table['rows']] == [str(ids[1])]
+    assert [str(row[at]) for row in table['rows']] == [str(ids[1])]
+
+
+@pytest.mark.parametrize(
+    'held, expected, keep',
+    [
+        ([10_000_000_000, 0.3], ['1e+10', '0.3'], '10000000000'),
+        ([Decimal('1E+2'), 'other'], ['1E+2', 'other'], '100'),
+        ([Decimal('5.0'), Decimal('6.00')], ['5.00', '6.00'], '5.0'),
+        ([np.float32(0.2), 0.3], ['0.20000000298023224', '0.3'], '0.2'),
+    ],
+)
+def test_ambiguous_text_holdout_requires_the_exact_scoring_ids(
+    held, expected, keep
+):
+    sales = pd.DataFrame(
+        {'id': [*expected, keep, 'new'], 'price': [1.0, 2.0, 3.0, 4.0]}
+    )
+    schema = Schema.from_data({'sales': sales}, primary_keys={'sales': 'id'})
+    schema['sales']['price'].stype = 'numerical'
+    query = PredictiveQuery('PREDICT sales.price FOR EACH sales.id', schema)
+    request = query.materialize(
+        model=KumoRelational(),
+        indices=['new'],
+        context_indices=[*expected, keep],
+    )
+    scored = query.materialize(model=KumoRelational(), indices=held)
+    prediction = scored.payloads[0]['predict']['instance_table']
+    at = prediction['columns'].index('__kumo_entity_ref_0')
+    assert [row[at] for row in prediction['rows']] == expected
+    single = query.materialize(model=KumoRelational(), indices=held[:1])
+    assert (
+        single.payloads[0]['predict']['instance_table']['rows'][0][at] == keep
+    )
+    with pytest.raises(StructuredDataError, match='holdout ID changes'):
+        pin(request, 'kumo-relational', held)
+    context = pin(request, 'kumo-relational', expected)['context'][
+        'instance_table'
+    ]
+    at = context['columns'].index('__kumo_entity_ref_0')
+    assert [row[at] for row in context['rows']] == [keep]
