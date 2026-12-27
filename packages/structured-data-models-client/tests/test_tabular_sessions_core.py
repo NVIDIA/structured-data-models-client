@@ -292,6 +292,12 @@ def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
 @pytest.mark.parametrize(
     ('ids', 'held', 'score', 'kept'),
     [
+        (
+            [Decimal('-0.00'), '0.00', '007'],
+            Decimal('-0.00'),
+            Decimal('-0.00'),
+            ['0.00', '007'],
+        ),
         ([Decimal('1.00'), '1', '007'], '1', '1', ['1.00', '007']),
         ([Decimal('1.00'), '1', '007'], '1.00', '1.00', ['1', '007']),
         (
@@ -322,6 +328,40 @@ def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
             row[training['columns'].index('id')] for row in training['rows']
         ] == kept
         assert scoring['rows'][0][scoring['columns'].index('id')] == str(score)
+
+
+@pytest.mark.parametrize(
+    ('ids', 'scores', 'expected', 'kept'),
+    [
+        ([1.0, 2.0, 3.0], [1.0, 'A7'], '1.0', ['2.0', '3.0']),
+        (
+            [0.2, float(np.float32(0.2)), Decimal('0.3')],
+            [np.float32(0.2)],
+            str(float(np.float32(0.2))),
+            ['0.2', '0.3'],
+        ),
+        (
+            [0.2, float(np.float32(0.2)), Decimal('0.3')],
+            [np.float32(0.2), 'A7'],
+            '0.2',
+            [str(float(np.float32(0.2))), '0.3'],
+        ),
+    ],
+)
+def test_float_id_widened_to_text_is_held_by_its_transmitted_spelling(
+    client, ids, scores, expected, kept
+):
+    client, endpoint = client
+    context = frame().assign(id=ids)
+    opening = request(context, pd.DataFrame({'id': scores, 'x': 4.0}))
+    with client.fit(opening, model=KumoTabular(), holdout=scores[:1]) as fitted:
+        fitted.predict(opening)
+        training = endpoint.created[0]['context']['instance_table']
+        scoring = endpoint.scored[0][1]['predict']['instance_table']
+        assert [
+            r[training['columns'].index('id')] for r in training['rows']
+        ] == kept
+        assert scoring['rows'][0][scoring['columns'].index('id')] == expected
 
 
 @pytest.mark.parametrize(

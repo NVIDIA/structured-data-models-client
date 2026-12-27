@@ -186,52 +186,80 @@ def send(
 
 def _numeric_text_keys(
     context: Any,
+    scoring: Any,
     dtypes: dict[str, str],
     primary: list[str],
     held: list[Any],
     rows: list[list[dict[str, Any]]],
+    encoded_size: int,
 ) -> dict[int, dict[str, Any] | None]:
     """Describe native numeric cells and the text used to transmit a held ID."""
+    from decimal import Decimal
+
     import pandas as pd
 
-    from sdm_client.wire.dtypes import arrow_decimal_type
+    from sdm_client.wire.dtypes import arrow_decimal_type, serialize_cell
 
     keys: dict[int, dict[str, Any] | None] = {}
     for i, name in enumerate(primary):
         if dtypes.get(name) != 'string' or name not in context:
             continue
         column = context[name]
+        kind = (
+            pd.api.types.infer_dtype(column, skipna=True)
+            if pd.api.types.is_object_dtype(column.dtype)
+            else None
+        )
         if (
             pd.api.types.is_integer_dtype(column.dtype)
             or arrow_decimal_type(column.dtype) is not None
+            or kind in ('integer', 'decimal')
         ):
             keys[i] = None
-        elif pd.api.types.is_object_dtype(column.dtype):
-            kind = pd.api.types.infer_dtype(column, skipna=True)
-            if kind in ('integer', 'decimal'):
-                keys[i] = None
-            elif kind in ('mixed', 'mixed-integer', 'mixed-integer-float'):
-                # The same spelling can come from different types in different
-                # rows. Observe by position, independent of the frame index.
-                spellings = {}
-                for row, parts in enumerate(rows):
-                    if i >= len(parts):
-                        continue
-                    part = parts[i]
-                    if part['kind'] == 'numeric':
-                        spellings[row] = part['decimal']
-                    elif part['kind'] == 'floating':
-                        key = held[row]
-                        spellings[row] = str(
-                            key[i] if isinstance(key, tuple) else key
-                        )
-                if spellings:
-                    numbers = {}
-                    for row, value in enumerate(column):
-                        part = key_part(value)
-                        if part['kind'] in ('numeric', 'floating'):
-                            numbers[row] = part
-                    keys[i] = {'context': numbers, 'held': spellings}
+            continue
+        # A text value in the scoring frame can also widen a numeric
+        # training column to text. Use the spelling sent by this host.
+        score_type = scoring[name].dtype if name in scoring else None
+        if isinstance(score_type, pd.CategoricalDtype):
+            score_type = score_type.categories.dtype
+        float_scores = pd.api.types.is_float_dtype(score_type)
+        spellings = {}
+        for row, parts in enumerate(rows):
+            if i >= len(parts) or parts[i]['kind'] not in (
+                'numeric',
+                'floating',
+            ):
+                continue
+            key = held[row]
+            value = key[i] if isinstance(key, tuple) else key
+            # A floating column widens its cells to Python floats before
+            # encoding. An object column preserves the scalar's own spelling.
+            if float_scores and parts[i]['kind'] == 'floating':
+                value = float(value)
+            # Do not expand a caller's exponent beyond the entire
+            # encoded context. That spelling cannot occur in a row.
+            if isinstance(value, Decimal) and value.is_finite():
+                exponent = value.as_tuple().exponent
+                if isinstance(exponent, int) and (
+                    exponent < -encoded_size
+                    or (exponent > encoded_size and not value.is_zero())
+                ):
+                    continue
+            # The text encoder preserves signed zero and scale,
+            # unlike a key normalized for numeric comparison.
+            spellings[row] = serialize_cell(value, 'string')
+        numbers = {}
+        if spellings and (
+            pd.api.types.is_float_dtype(column.dtype)
+            or kind
+            in ('mixed', 'mixed-integer', 'mixed-integer-float', 'floating')
+        ):
+            # One spelling can come from different types in different rows.
+            for row, value in enumerate(column):
+                part = key_part(value)
+                if part['kind'] in ('numeric', 'floating'):
+                    numbers[row] = part
+        keys[i] = {'context': numbers, 'held': spellings}
     return keys
 
 
@@ -245,7 +273,7 @@ def fit(
 
     bound = direct.bind_request(request, model, outputs)
     _require_frames(request)
-    table, context, _scoring, resolved, native_dtypes = direct.resolve_request(
+    table, context, scoring, resolved, native_dtypes = direct.resolve_request(
         request, bound
     )
     encoded = encode_table(context, resolved['columns'], 'context')
@@ -274,10 +302,12 @@ def fit(
     if holdout_rows:
         holdout_data['numeric_text'] = _numeric_text_keys(
             context,
+            scoring,
             native_dtypes or dict(resolved['columns']['dtypes']),
             primary_key,
             held,
             holdout_rows,
+            len(encoded),
         )
     finished = direct._run(
         'prepare_tabular_fit',

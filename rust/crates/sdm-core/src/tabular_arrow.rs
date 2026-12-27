@@ -516,6 +516,55 @@ async fn session_call(
         _ => Err(internal("session call received non-model reply")),
     }
 }
+
+/// Arrow widens float32 to float64 before writing a text cell. Match that
+/// spelling, including signed zero and the exponent, even for Java Float IDs.
+fn text_holdouts(
+    at: usize,
+    dtype: &DataType,
+    keys: &sdm_contract::session::SessionKeys,
+    holdout: &sdm_contract::session::SessionKeys,
+) -> sdm_contract::session::MixedTextKeys {
+    use sdm_contract::session::{MixedTextKeys, SessionKeyPart as Part};
+    let mut facts = MixedTextKeys {
+        context: Default::default(),
+        held: Default::default(),
+    };
+    let mut need_numbers = false;
+    for (row, key) in holdout.rows.iter().enumerate() {
+        let value = match key.get(at) {
+            Some(Part::Floating { decimal, .. }) => {
+                let Ok(value) = decimal.parse::<f64>() else {
+                    continue;
+                };
+                crate::pql::float_text(value)
+            }
+            Some(Part::Numeric { decimal }) => {
+                need_numbers = true;
+                decimal.clone()
+            }
+            _ => continue,
+        };
+        facts.held.insert(row, value);
+    }
+    // An integer or decimal may name a native float at a different
+    // scale. Only those requests need fallback, never literal text IDs.
+    if need_numbers && dtype.is_floating() {
+        for (row, key) in keys.rows.iter().enumerate() {
+            if let Some(Part::Spelling { value }) = key.get(at) {
+                facts.context.insert(
+                    row,
+                    Part::Floating {
+                        decimal: value.clone(),
+                        single: *dtype == DataType::Float32,
+                    },
+                );
+            }
+        }
+    }
+    facts
+}
+
 async fn fit(
     asker: &Asker,
     input: ArrowFit,
@@ -542,7 +591,12 @@ async fn fit(
                 .dtypes
                 .iter()
                 .any(|(key, ty)| key == name && *ty == Dtype::String);
-            (text && (dtype.is_integer() || dtype.is_decimal())).then_some((at, None))
+            if !text {
+                return None;
+            }
+            let mixed = (!dtype.is_integer() && !dtype.is_decimal())
+                .then(|| text_holdouts(at, dtype, &keys, &input.holdout));
+            Some((at, mixed))
         })
         .collect();
     let selection = policy::tabular_holdout(

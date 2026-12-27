@@ -237,6 +237,38 @@ class TabularTest {
     }
   }
 
+  @Test void floatingHoldoutsUseTheTextSentToTheSession() throws Exception {
+    try (var allocator = new RootAllocator(); var endpoint = new Endpoint();
+        var client = SdmClient.connect(endpoint.url())) {
+      var id = new Float8Vector("id", allocator);
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      var scoring = new VarCharVector("id", allocator);
+      var feature = new Float8Vector("x", allocator);
+      double[] ids = {1.0, -0.0, Math.nextUp(1.0), 1e-5, 2.0};
+      for (int i = 0; i < ids.length; i++) {
+        id.setSafe(i, ids[i]); x.setSafe(i, i); y.setSafe(i, 10 + i);
+      }
+      id.setValueCount(ids.length); x.setValueCount(ids.length); y.setValueCount(ids.length);
+      var keys = List.of("1.0", "-0.0", "1e-05", "A7");
+      for (int i = 0; i < keys.size(); i++) {
+        scoring.setSafe(i, keys.get(i).getBytes(StandardCharsets.UTF_8)); feature.setSafe(i, i);
+      }
+      scoring.setValueCount(keys.size()); feature.setValueCount(keys.size());
+      try (Table context = new Table(List.of(id, x, y)); Table score = new Table(List.of(scoring, feature))) {
+        var schema = Schema.fromData(Map.of("data", context)).withPrimaryKey("data", "id");
+        var request = new Request(context, score, "y", "regression",
+            RequestOptions.builder().schema(schema).entityTable("data").build());
+        try (var fitted = client.fit(request, SdmClient.KUMO_TABULAR, List.of(1.0, -0.0, 1e-5))) {
+          var training = (Map<?, ?>) endpoint.calls.get(0).get("context");
+          var rows = (List<?>) ((Map<?, ?>) training.get("instance_table")).get("rows");
+          assertEquals(List.of("1.0000000000000002", "2.0"), rows.stream().map(row -> ((List<?>) row).get(0)).toList());
+          assertEquals(keys.size(), fitted.predict(request).rows());
+        }
+      }
+    }
+  }
+
   @Test void fitScoresWithoutResendingContextAndCleanupIsRetryable() throws Exception {
     try (RootAllocator allocator = new RootAllocator(); Table context = table(allocator, true, 1, 2);
         Table predict = table(allocator, false, 3); Endpoint endpoint = new Endpoint();
