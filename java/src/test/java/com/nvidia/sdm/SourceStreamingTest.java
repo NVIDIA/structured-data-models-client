@@ -116,8 +116,10 @@ class SourceStreamingTest {
       try (var owned = buffers) {
         assertEquals(0, owned.getAllocatedMemory(), "the Source must release all its buffers");
       }
-      assertEquals(libraryBytes, com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory(),
-          "the library must release the buffers it allocated for the read");
+      // The shared allocator can release unrelated buffers while this read runs.
+      long remaining = com.nvidia.sdm.internal.ArrowData.allocator().getAllocatedMemory();
+      assertTrue(remaining <= libraryBytes,
+          () -> "library buffers grew from " + libraryBytes + " to " + remaining + " bytes");
     }
   }
 

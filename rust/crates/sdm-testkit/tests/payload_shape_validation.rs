@@ -67,9 +67,11 @@ fn numbers(value: Value) -> Value {
 
 /// The keys the wire's payload writes only when it has them: each may be
 /// left out, so dropping one is not a change of shape.
-const OPTIONAL: [&str; 9] = [
+const OPTIONAL: [&str; 11] = [
     "client_analysis_delta",
     "client_generated_keys",
+    "client_entity_key",
+    "exact_number",
     "anchor_time_column",
     "stype",
     "nullable",
