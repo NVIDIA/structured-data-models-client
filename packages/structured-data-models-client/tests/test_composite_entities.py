@@ -483,16 +483,18 @@ def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
         assert type(ids[0][1]) is Decimal and type(ids[1]) is int
 
 
-def test_related_composite_keys_preserve_unsigned_ids_above_int64():
-    customers = pd.DataFrame({'id': range(20), 'score': range(20)})
-    orders = pd.DataFrame(
-        {
-            'buyer': customers.id,
-            'number': pd.Series(
-                [2**63 + i for i in customers.id], dtype='uint64'
-            ),
-        }
-    )
+@pytest.mark.parametrize(
+    'numbers',
+    [
+        pd.Series([0, 1, 2, 3, 4, 2**63 + 5], dtype='uint64'),
+        [Decimal(i) for i in (0, 1, 2, 3, 4, 2**63 + 5)],
+        [Decimal(f'9007199254740992.{i}') for i in range(6)],
+    ],
+    ids=['uint64', 'wide-decimal', 'fractional-decimal'],
+)
+def test_related_composite_ids_keep_one_type_across_batches(numbers):
+    customers = pd.DataFrame({'id': range(6), 'score': range(20, 26)})
+    orders = pd.DataFrame({'buyer': customers.id, 'number': numbers})
     schema = Schema.from_source(
         PartialPartnerSource(
             {'customers': arrow(customers), 'orders': arrow(orders)}
@@ -507,16 +509,21 @@ def test_related_composite_keys_preserve_unsigned_ids_above_int64():
         RelationalTask('regression', 'customers'),
         pd.DataFrame({'ENTITY': [0, 1], 'TARGET': [2, 3]}),
         pd.DataFrame({'ENTITY': [4, 5]}),
+        rows_per_call=1,
     )
     for request in (
         supplied,
-        query.materialize(indices=[4, 5], num_context_samples=8),
+        query.materialize(
+            indices=[4, 5], context_indices=[0, 1, 2, 3], rows_per_call=1
+        ),
     ):
-        rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
-        assert dict(zip(rows.buyer, rows.number, strict=True)) == {
-            4: str(2**63 + 4),
-            5: str(2**63 + 5),
-        }
+        # A fitted session pins the first batch's schema for all later IDs.
+        for payload, buyer in zip(request.payloads, [4, 5], strict=True):
+            spec = payload['schema']['related_tables']['orders']['columns']
+            assert spec['number'] == {'dtype': 'string', 'stype': 'ID'}
+            rows = frame(payload['predict']['related_tables']['orders'])
+            assert rows.buyer.tolist() == [buyer]
+            assert rows.number.tolist() == [str(orders.at[buyer, 'number'])]
 
 
 def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():

@@ -452,7 +452,10 @@ before it.
   `materialize_examples` preserves date IDs and composite ID parts.
   The example table still needs a single-column primary key.
 - **A composite link no longer changes scoring IDs or categories between batches.**
-  Only ID components can use decimal text for oversized unsigned integers.
+  The client sends unsigned 64-bit integers, fractional decimals and whole
+  decimals with over 18 digits of precision as text when they are parts
+  of a composite ID. This keeps the values exact and the schema stable
+  across batches in fitted sessions.
   For a scoring ID or category above the signed 64-bit limit, supply the
   column as text on both sides of the link. Numerical features must fit the
   wire range.
