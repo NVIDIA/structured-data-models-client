@@ -89,6 +89,21 @@ pub struct SessionKeys {
     pub rows: Vec<SessionKey>,
 }
 
+/// Native numeric parts stored as text, by primary key position. A null
+/// entry covers the entire column. For mixed object columns only the
+/// observed numeric spellings qualify. These observations stay local.
+pub type NumericTextKeys =
+    std::collections::BTreeMap<usize, Option<std::collections::BTreeSet<String>>>;
+
+/// Fit input only. The pinned session retains the original encoded keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TabularHoldout {
+    pub rows: Vec<SessionKey>,
+    #[serde(default)]
+    pub numeric_text: NumericTextKeys,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionHoldoutSelection {

@@ -531,12 +531,26 @@ async fn fit(
     let encoded =
         tabular::encode_table(&prepared.columns, &context.batches, crate::pql::float_text)?;
     let keys = policy::encoded_keys(&encoded, &prepared.keys)?;
+    let numeric_text = prepared
+        .keys
+        .iter()
+        .enumerate()
+        .filter_map(|(at, name)| {
+            let dtype = context.schema.field_with_name(name).ok()?.data_type();
+            let text = prepared
+                .columns
+                .dtypes
+                .iter()
+                .any(|(key, ty)| key == name && *ty == Dtype::String);
+            (text && (dtype.is_integer() || dtype.is_decimal())).then_some((at, None))
+        })
+        .collect();
     let selection = policy::tabular_holdout(
         &keys.rows,
         input.holdout.rows,
         &prepared.keys,
         &prepared.columns,
-        Some(&context.schema),
+        &numeric_text,
     )?;
     let keys = SessionKeys {
         rows: selection

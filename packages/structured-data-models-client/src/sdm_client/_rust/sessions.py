@@ -184,14 +184,10 @@ def send(
     return observed['reply'], observed['payload']
 
 
-def _numeric_spellings(
-    context: Any,
-    dtypes: dict[str, str],
-    primary: list[str],
-    held: list[Any],
-    rows: list[list[dict[str, Any]]],
-) -> None:
-    """Recover native numeric IDs stored as fixed-point text."""
+def _numeric_text_keys(
+    context: Any, dtypes: dict[str, str], primary: list[str]
+) -> dict[int, list[str] | None]:
+    """Report native numbers encoded as text, without matching composite IDs."""
     from decimal import Decimal
     from numbers import Integral
 
@@ -199,46 +195,33 @@ def _numeric_spellings(
 
     from sdm_client.wire.dtypes import arrow_decimal_type
 
-    if not all(name in context for name in primary):
-        return
-    text = []
+    keys: dict[int, list[str] | None] = {}
     for i, name in enumerate(primary):
-        if dtypes.get(name) != 'string':
+        if dtypes.get(name) != 'string' or name not in context:
             continue
-        dtype = context[name].dtype
+        column = context[name]
         if (
-            pd.api.types.is_integer_dtype(dtype)
-            or pd.api.types.is_object_dtype(dtype)
-            or arrow_decimal_type(dtype) is not None
+            pd.api.types.is_integer_dtype(column.dtype)
+            or arrow_decimal_type(column.dtype) is not None
         ):
-            text.append(i)
-    if not text:
-        return
-    # One numeric value can be stored at different scales for different
-    # tenants. Resolve the original spelling against the entire native key.
-    wanted: dict[tuple[Any, ...], list[Any]] = {}
-    for key, row in zip(held, rows, strict=True):
-        if len(row) == len(primary) and any(
-            row[i]['kind'] in ('numeric', 'floating') for i in text
-        ):
-            parts = key if isinstance(key, tuple) else (key,)
-            wanted.setdefault(parts, []).append(row)
-    if not wanted:
-        return
-    for values in zip(*(context[name] for name in primary), strict=True):
-        for row in wanted.pop(values, ()):
-            for i in text:
-                if row[i]['kind'] not in ('numeric', 'floating'):
-                    continue
-                value = values[i]
-                if isinstance(value, Decimal):
-                    row[i] = {'kind': 'spelling', 'value': format(value, 'f')}
-                elif isinstance(value, Integral) and not isinstance(
-                    value, bool
-                ):
-                    row[i] = {'kind': 'spelling', 'value': str(value)}
-        if not wanted:
-            break
+            keys[i] = None
+        elif pd.api.types.is_object_dtype(column.dtype):
+            kind = pd.api.types.infer_dtype(column, skipna=True)
+            if kind in ('integer', 'decimal'):
+                keys[i] = None
+            elif kind in ('mixed', 'mixed-integer'):
+                # A heterogeneous column may also contain literal IDs like "007".
+                numbers = {
+                    format(value, 'f')
+                    if isinstance(value, Decimal)
+                    else str(value)
+                    for value in column
+                    if isinstance(value, (Decimal, Integral))
+                    and not isinstance(value, bool)
+                }
+                if numbers:
+                    keys[i] = sorted(numbers)
+    return keys
 
 
 def fit(
@@ -276,13 +259,12 @@ def fit(
         [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
         for key in held
     ]
+    holdout_data: dict[str, Any] = {'rows': holdout_rows}
     if holdout_rows:
-        _numeric_spellings(
+        holdout_data['numeric_text'] = _numeric_text_keys(
             context,
             native_dtypes or dict(resolved['columns']['dtypes']),
             primary_key,
-            held,
-            holdout_rows,
         )
     finished = direct._run(
         'prepare_tabular_fit',
@@ -296,7 +278,7 @@ def fit(
             'request_id': _request_id(),
             'pinned_over_a_window': request.target_moves_with_time,
         },
-        {2: encoded, 3: codec.attachment({'rows': holdout_rows})},
+        {2: encoded, 3: codec.attachment(holdout_data)},
         context=2,
         holdout=3,
     )

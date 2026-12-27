@@ -2429,6 +2429,8 @@ pub struct Attachments {
     pub directvalue_session_reply: crate::session::SessionTransportReply,
     #[schemars(rename = "DirectValue.session_keys")]
     pub directvalue_session_keys: crate::session::SessionKeys,
+    #[schemars(rename = "PrepareTabularFit.holdout")]
+    pub prepare_tabular_fit_holdout: crate::session::TabularHoldout,
     #[schemars(rename = "DirectValue.prepared_score")]
     pub directvalue_prepared_score: crate::session::PreparedTabularScore,
     #[schemars(rename = "DirectValue.prepared_fit")]

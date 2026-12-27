@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/110",
+  "$id": "sdm-contract/111",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -513,6 +513,9 @@
         "DirectValue.session_keys": {
           "$ref": "#/$defs/SessionKeys"
         },
+        "PrepareTabularFit.holdout": {
+          "$ref": "#/$defs/TabularHoldout"
+        },
         "DirectValue.prepared_score": {
           "$ref": "#/$defs/PreparedTabularScore"
         },
@@ -764,6 +767,7 @@
         "DirectValue.session_question_difference",
         "DirectValue.session_reply",
         "DirectValue.session_keys",
+        "PrepareTabularFit.holdout",
         "DirectValue.prepared_score",
         "DirectValue.prepared_fit",
         "SendTabularSession.input",
@@ -10919,6 +10923,42 @@
       "required": [
         "status",
         "response"
+      ]
+    },
+    "TabularHoldout": {
+      "description": "Fit input only. The pinned session retains the original encoded keys.",
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SessionKeyPart"
+            }
+          }
+        },
+        "numeric_text": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rows"
       ]
     },
     "PreparedTabularScore": {

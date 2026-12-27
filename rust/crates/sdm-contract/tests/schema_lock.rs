@@ -464,7 +464,7 @@ const JSON: &[(&str, &str)] = &[
     ("Operation/close.input", "tabular_arrow_session"),
     (
         "Operation/prepare_tabular_fit.holdout",
-        "DirectValue.session_keys",
+        "PrepareTabularFit.holdout",
     ),
     (
         "Operation/count_tabular_session_overlap.pinned_keys",
@@ -544,7 +544,7 @@ const JSON: &[(&str, &str)] = &[
         "DirectValue.session_keys",
     ),
     ("PreparedTabularFit.pinned_keys", "DirectValue.session_keys"),
-    ("PrepareTabularFit.holdout", "DirectValue.session_keys"),
+    ("PrepareTabularFit.holdout", "PrepareTabularFit.holdout"),
     (
         "Operation/select_tabular_rows.input",
         "SelectTabularRows.input",

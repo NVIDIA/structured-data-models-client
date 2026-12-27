@@ -9,7 +9,7 @@ use sdm_contract::direct::{BoundDirectCall, TabularColumns};
 use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::ops::Dtype;
 use sdm_contract::session::{
-    SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
+    NumericTextKeys, SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
     SessionQuestionDifference, SessionQuestionField, TABULAR_SESSION_VERSION, TabularSessionState,
 };
 use sdm_contract::{CoreError, Sentence};
@@ -768,9 +768,17 @@ pub fn index_key(
     canonical_key(&vec![part])
 }
 
-fn spelling(value: &str) -> KeyPart {
+fn spelling(value: &str, numeric: bool) -> KeyPart {
+    // Native decimals may include a scale even when they are whole. A
+    // literal such as "002" is not a native fixed-point spelling of 2.
+    let fixed = numeric
+        && value.split_once('.').is_some_and(|(integer, fraction)| {
+            (canonical_integer(integer) || integer == "-0")
+                && !fraction.is_empty()
+                && fraction.bytes().all(|c| c.is_ascii_digit())
+        });
     match DecimalKey::parse(value) {
-        Some(decimal) if decimal.spells(value) => KeyPart::Decimal(decimal),
+        Some(decimal) if fixed || decimal.spells(value) => KeyPart::Decimal(decimal),
         _ => KeyPart::Spelling(value.into()),
     }
 }
@@ -778,6 +786,13 @@ fn spelling(value: &str) -> KeyPart {
 /// Normalize numeric identities exactly; preserve nonnumeric spellings.
 /// A missing component makes the entire key unidentifiable and unmatchable.
 pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    canonical_with_types(key, &NumericTextKeys::new())
+}
+
+fn canonical_with_types(
+    key: &SessionKey,
+    numeric_text: &NumericTextKeys,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
     if key
         .iter()
         .any(|part| matches!(part, SessionKeyPart::Missing))
@@ -785,13 +800,18 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
         return Ok(None);
     }
     let mut parts = Vec::with_capacity(key.len());
-    for part in key {
+    for (at, part) in key.iter().enumerate() {
         parts.push(match part {
             SessionKeyPart::Missing => return Ok(None),
             SessionKeyPart::Boolean { value } => {
                 KeyPart::Spelling(if *value { "True" } else { "False" }.into())
             }
-            SessionKeyPart::Spelling { value } => spelling(value),
+            SessionKeyPart::Spelling { value } => {
+                let numeric = numeric_text
+                    .get(&at)
+                    .is_some_and(|values| values.as_ref().is_none_or(|set| set.contains(value)));
+                spelling(value, numeric)
+            }
             SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
                 if let Some(number) = DecimalKey::observed(part, decimal) {
                     KeyPart::Decimal(number)
@@ -811,11 +831,14 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
     Ok(Some(CanonicalSessionKey(parts)))
 }
 
-fn key_set(keys: &[SessionKey]) -> Result<(BTreeSet<CanonicalSessionKey>, usize), CoreError> {
+fn key_set(
+    keys: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+) -> Result<(BTreeSet<CanonicalSessionKey>, usize), CoreError> {
     let mut named = BTreeSet::new();
     let mut unidentified = 0;
     for key in keys {
-        if let Some(key) = canonical_key(key)? {
+        if let Some(key) = canonical_with_types(key, numeric_text)? {
             named.insert(key);
         } else {
             unidentified += 1;
@@ -872,7 +895,7 @@ pub fn tabular_holdout(
     mut held: Vec<SessionKey>,
     primary: &[String],
     columns: &TabularColumns,
-    native: Option<&arrow_schema::Schema>,
+    numeric_text: &NumericTextKeys,
 ) -> Result<SessionHoldoutSelection, CoreError> {
     for (at, key) in primary.iter().enumerate() {
         let dtype = columns
@@ -880,14 +903,6 @@ pub fn tabular_holdout(
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, t)| t);
-        // Wide Arrow integers and whole decimals travel as fixed-point
-        // text. Real string IDs still follow their original spelling.
-        let numeric_text = dtype == Some(&Dtype::String)
-            && native
-                .and_then(|schema| schema.field_with_name(key).ok())
-                .is_some_and(|field| {
-                    field.data_type().is_integer() || field.data_type().is_decimal()
-                });
         for part in held.iter_mut().filter_map(|row| row.get_mut(at)) {
             match (dtype, part) {
                 (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
@@ -895,14 +910,17 @@ pub fn tabular_holdout(
                         *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
                     }
                 }
-                (Some(Dtype::String), part) if numeric_text => whole_float(part),
+                (Some(Dtype::String), part) if numeric_text.contains_key(&at) => {
+                    whole_float(part);
+                    text_key(part);
+                }
                 (Some(Dtype::String), part) => text_key(part),
                 (Some(dtype), part) => tabular_number(part, *dtype, true),
                 (None, _) => {}
             }
         }
     }
-    filter_holdout(context, &held)
+    filter_typed(context, &held, numeric_text)
 }
 
 /// Select surviving context row positions; source order and duplicates remain.
@@ -911,11 +929,19 @@ pub fn filter_holdout(
     context: &[SessionKey],
     holdout: &[SessionKey],
 ) -> Result<SessionHoldoutSelection, CoreError> {
-    let (wanted, unidentified) = key_set(holdout)?;
+    filter_typed(context, holdout, &NumericTextKeys::new())
+}
+
+fn filter_typed(
+    context: &[SessionKey],
+    holdout: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    let (wanted, unidentified) = key_set(holdout, numeric_text)?;
     let named_keys = wanted.len() + unidentified;
     let mut retained_rows = Vec::with_capacity(context.len());
     for (row, key) in context.iter().enumerate() {
-        if canonical_key(key)?.is_none_or(|key| !wanted.contains(&key)) {
+        if canonical_with_types(key, numeric_text)?.is_none_or(|key| !wanted.contains(&key)) {
             retained_rows.push(row);
         }
     }
@@ -928,7 +954,7 @@ pub fn filter_holdout(
 
 /// Count scoring rows whose identities were pinned, including repeated rows.
 pub fn overlap_count(pinned: &[SessionKey], scoring: &[SessionKey]) -> Result<usize, CoreError> {
-    let (pinned, _) = key_set(pinned)?;
+    let (pinned, _) = key_set(pinned, &NumericTextKeys::new())?;
     let mut count = 0;
     for key in scoring {
         if canonical_key(key)?.is_some_and(|key| pinned.contains(&key)) {

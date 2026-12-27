@@ -289,26 +289,45 @@ def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
         assert [row[x] for row in table['rows']] == [2.0, 3.0]
 
 
-def test_decimal_holdout_observes_scale_of_the_whole_key(client):
+@pytest.mark.parametrize(
+    'tenants',
+    [
+        ['a', 'b', 'b', 'b'],
+        pd.to_datetime([5000, 1, 10000, 2], unit='ns', origin='2024-01-01'),
+        list(
+            map(
+                Decimal,
+                [
+                    '0.5',
+                    '0.12345678901234567891',
+                    '0.3',
+                    '0.12345678901234567892',
+                ],
+            )
+        ),
+    ],
+)
+def test_decimal_holdout_compares_the_whole_encoded_key(client, tenants):
     client, endpoint = client
     value = 12345678901234567890
-    context = frame().assign(
-        id=[Decimal(f'{value}.0'), Decimal(f'{value}.00'), Decimal(value + 1)],
-        tenant=['a', 'b', 'a'],
-    )
+    ids = [Decimal(f'{value}.0'), Decimal(f'{value}.00'), Decimal(value + 1)]
+    context = frame().assign(id=ids, tenant=tenants[:3])
     schema = Schema.from_data(
         {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
     )
-    scores = pd.DataFrame(
-        {'id': [Decimal(value + 2)], 'tenant': ['a'], 'x': [4.0]}
-    )
+    scores = pd.DataFrame({'id': [ids[1]], 'tenant': tenants[3:], 'x': [4.0]})
     opening = Request(
         context, scores, target='y', task='regression', schema=schema
     )
-    with client.fit(opening, model=KumoTabular(), holdout=[(value, 'b')]):
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[(value, tenants[3])]
+    ) as fitted:
         table = endpoint.created[0]['context']['instance_table']
         at = table['columns'].index('x')
         assert [row[at] for row in table['rows']] == [1.0, 3.0]
+        fitted.predict(opening)
+        scored = endpoint.scored[0][1]['predict']['instance_table']
+        assert scored['rows'][0][scored['columns'].index('id')] == str(ids[1])
 
 
 def test_holdout_does_not_round_high_precision_entity_identity(client):
