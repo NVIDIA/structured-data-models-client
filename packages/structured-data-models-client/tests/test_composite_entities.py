@@ -168,13 +168,24 @@ def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
 def test_composite_sales_join_needs_both_parts_and_the_right_window(
     source, tmp_path, monkeypatch
 ):
-    if source == 'duckdb-upper':
+    snowflake_reads = source == 'duckdb-upper'
+    if snowflake_reads:
         source = 'duckdb'
-        # Like Snowflake, fold the unquoted batch alias on reads and retries.
+        # Snowflake uppercases the batch alias and returns whole numbers
+        # as int64 when every value in this particular read fits.
         read = DuckDBProvider.__call__
 
-        def uppercase_batch(provider, step, keys=None):
+        def snowflake_batch(provider, step, keys=None):
             rows = read(provider, step, keys)
+            if (
+                'Line' in rows.column_names
+                and step['request'].get('per_seed') == 1
+            ):
+                rows = rows.set_column(
+                    rows.column_names.index('Line'),
+                    'Line',
+                    rows['Line'].cast('int64'),
+                )
             return rows.rename_columns(
                 [
                     name.upper() if name == '__kumo_batch__' else name
@@ -182,7 +193,7 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
                 ]
             )
 
-        monkeypatch.setattr(DuckDBProvider, '__call__', uppercase_batch)
+        monkeypatch.setattr(DuckDBProvider, '__call__', snowflake_batch)
 
     budget = budgets()
     keys = {'Budget': ('StoreKey', 'Month'), 'Sales': ('SaleKey', 'Line')}
@@ -210,6 +221,12 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
     # A complete link and a valid date cannot make up for a missing sale ID.
     sales['Line'] = pd.Series(1, index=sales.index, dtype='Int64')
     sales.loc[sales.Amount == 101, 'Line'] = pd.NA
+    if snowflake_reads:
+        # The large ID is returned only after dropping the newest sale.
+        sales['Line'] = sales.Line.astype(object).where(
+            sales.Line.notna(), None
+        )
+        sales.loc[sales.Amount == 7, 'Line'] = Decimal(10**24 + 5)
     # Missing dates use a separate filter on the same neighbor read.
     sales.loc[sales.Amount == 89, 'Purchased'] = pd.NaT
     tables = {'Budget': budget, 'Sales': sales}
@@ -262,6 +279,8 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         )
         history = request.payloads[0]['predict']['related_tables']['Sales']
         assert frame(history).Amount.tolist() == [7.0]
+        if snowflake_reads:
+            assert frame(history).Line.tolist() == [str(10**24 + 5)]
 
 
 def rare_repeat(target: float) -> pd.DataFrame:

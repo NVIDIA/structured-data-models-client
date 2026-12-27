@@ -764,29 +764,78 @@ impl Limited {
             .first()
             .map(RecordBatch::schema)
             .ok_or_else(|| internal("a read held to a number of rows read nothing"))?;
-        let all = arrow_select::concat::concat_batches(&schema, &self.parts)
-            .map_err(|_| internal("the reads of a table do not make one batch"))?;
-        let mut starts = Vec::with_capacity(self.parts.len());
-        let mut start = 0usize;
-        for part in &self.parts {
-            starts.push(start);
-            start += part.num_rows();
+        let rows: Vec<_> = self.given.values().flatten().copied().collect();
+        let seed = batch_position(&schema)?;
+        let mut fields = schema.fields().to_vec();
+        for part in self.parts.iter().skip(1) {
+            let other = part.schema_ref();
+            if other.fields().len() != fields.len()
+                || batch_position(other)? != seed
+                || fields
+                    .iter()
+                    .enumerate()
+                    .any(|(i, f)| i != seed && other.field(i).name() != f.name())
+            {
+                return Err(crate::run::schema_mismatch(
+                    "expected",
+                    None,
+                    "neighbor retry columns differ",
+                ));
+            }
         }
-        let rows = self
-            .given
-            .values()
-            .flatten()
-            .map(|&(part, row)| {
-                u32::try_from(starts[part] + row).map_err(|_| internal("too many rows"))
-            })
-            .collect::<Result<Vec<u32>, CoreError>>()?;
-        let taken = arrow_select::take::take_record_batch(&all, &UInt32Array::from(rows))
-            .map_err(|_| internal("a read's rows cannot be taken"))?;
+        let mut columns = Vec::with_capacity(fields.len());
+        for (at, field) in fields.iter_mut().enumerate() {
+            let column = self.retry_column(at, field, &rows)?;
+            if column.data_type() != field.data_type() {
+                Arc::make_mut(field).set_data_type(column.data_type().clone());
+            }
+            columns.push(column);
+        }
+        let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        let taken = RecordBatch::try_new(schema, columns)
+            .map_err(|_| internal("the reads of a table do not make one batch"))?;
         Ok(ArrowData {
             schema: taken.schema(),
             batches: vec![taken],
             received,
         })
+    }
+
+    /// Pick only the retained rows, without concatenating discarded retries.
+    fn retry_column(
+        &self,
+        at: usize,
+        field: &Field,
+        rows: &[(usize, usize)],
+    ) -> Result<ArrayRef, CoreError> {
+        let mismatch = || {
+            crate::run::schema_mismatch(
+                "expected",
+                Some(field.name()),
+                "inconsistent neighbor retry column",
+            )
+        };
+        let mut arrays: Vec<_> = self
+            .parts
+            .iter()
+            .map(|part| Arc::clone(part.column(at)))
+            .collect();
+        // A source may narrow whole numbers per read. Widen only mixed
+        // integer columns. Normal schema checks apply to the selected rows.
+        if arrays.iter().any(|a| a.data_type() != field.data_type()) {
+            let wide = DataType::Decimal128(38, 0);
+            for array in &mut arrays {
+                let dtype = array.data_type();
+                if !dtype.is_integer() && !matches!(dtype, DataType::Decimal128(_, 0)) {
+                    return Err(mismatch());
+                }
+                if dtype != &wide {
+                    *array = crate::discover::cast_number(field.name(), array, &wide)?;
+                }
+            }
+        }
+        let sources: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+        arrow_select::interleave::interleave(&sources, rows).map_err(|_| mismatch())
     }
 }
 

@@ -460,9 +460,10 @@ before it.
   For a scoring ID or category above the signed 64-bit limit, supply the
   column as text on both sides of the link. Numerical features must fit the
   wire range.
-- **Snowflake keeps the correct neighbors after dropping invalid keys.**
-  The sampler now recognizes uppercase batch aliases when it removes
-  incomplete or repeated keys and requests replacement rows.
+- **Sampling can retry after dropping incomplete or repeated keys.**
+  Snowflake and custom sources can return uppercase batch aliases or
+  change integer widths between reads. The sampler now combines these
+  rows without losing large IDs or failing with an internal error.
 - **PostgreSQL intervals preserve microseconds and reject overflow.**
   Java now checks the normalized duration against Python's `timedelta` limits.
   The `postgres` and `all` extras require psycopg 3.3.11 or later because
