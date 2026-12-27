@@ -920,6 +920,13 @@ fn materialize(
         {
             Some(Dtype::String)
         }
+        // A wide unsigned column travels as text, but two numeric
+        // columns still identify the same row by value (5, 5.0, 5.00).
+        Some(t)
+            if key_dtype == Some(Dtype::String) && source_type.is_numeric() && t.is_numeric() =>
+        {
+            None
+        }
         _ => key_dtype,
     };
     let source = entity_keys(&data, entity, overlap_dtype)?;

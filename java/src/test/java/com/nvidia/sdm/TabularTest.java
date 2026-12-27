@@ -178,7 +178,7 @@ class TabularTest {
     }
   }
 
-  @Test void floatingIndicesAreCheckedAgainstUnsignedKeys() {
+  @Test void numericScoringRespectsUnsignedKeys() throws Exception {
     try (RootAllocator allocator = new RootAllocator();
         var id = new org.apache.arrow.vector.UInt8Vector("id", allocator);
         var x = new Float8Vector("x", allocator); var y = new Float8Vector("y", allocator)) {
@@ -188,13 +188,34 @@ class TabularTest {
         y.setSafe(row, 2 * row);
       }
       id.setValueCount(3); x.setValueCount(3); y.setValueCount(3);
-      try (Table data = new Table(List.of(id, x, y))) {
-        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+      try (Table data = new Table(List.of(id, x, y));
+          var floating = new Float8Vector("id", allocator);
+          var scaled = new org.apache.arrow.vector.DecimalVector("id", allocator, 20, 2)) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id")
+            .withStype("data", "y", "numerical");
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
         assertEquals("string", schema.table("data").column("id").dtype());
         var error = assertThrows(StructuredDataException.class,
-            () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
-                .materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
+            () -> query.materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
         assertTrue(error.getMessage().contains("unsafe float64"), error.getMessage());
+
+        // The last ID widens the column to text. Numeric 1.0 and 1.00
+        // must still exclude the first row and keep the other two.
+        floating.setSafe(0, 1.0);
+        scaled.setSafe(0, new BigDecimal("1.00"));
+        for (FieldVector key : List.of(floating, scaled)) {
+          key.setValueCount(1);
+          var feature = new Float8Vector("x", allocator);
+          feature.setSafe(0, 0.0); feature.setValueCount(1);
+          try (Table supplied = new Table(List.of(key, feature));
+              var reader = ArrowData.reader(query.materialize(schema, supplied).contextData(), allocator)) {
+            assertTrue(reader.loadNextBatch());
+            var kept = (org.apache.arrow.vector.UInt8Vector) reader.getVectorSchemaRoot().getVector("id");
+            assertEquals(2, kept.getValueCount());
+            assertEquals(2L, kept.get(0));
+            assertEquals(Long.MIN_VALUE, kept.get(1));
+          }
+        }
       }
     }
   }

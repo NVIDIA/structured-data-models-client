@@ -318,11 +318,16 @@ resolve differently when interpreted individually and as one batch.
 
 Tabular sessions store timestamps to the microsecond and fractional
 decimal IDs as double-precision numbers. Holding out an ID excludes all
-rows with that encoded key. When one ID column is decimal and the other
-is floating point, `materialize(predict=...)` also excludes every ID that
-matches at double precision. This can leave no training rows. Explicit
-`indices` and `context_indices` select the original IDs. Use distinct text
-IDs when finer precision matters.
+rows with that encoded key.
+
+For `materialize(predict=...)`, keep the ID type consistent across tables.
+When a decimal column and a floating-point column are both sent as numbers,
+the SDK excludes every ID that matches at double precision. This can leave
+no training rows. A mixed batch or a large unsigned integer can make an ID
+column travel as text. For text IDs, preserve the exact spelling, including
+leading zeros and decimal places. The strings `"5"` and `"5.00"` identify
+different rows. Explicit `indices` and `context_indices` select the original
+IDs. Use distinct text IDs when finer precision matters.
 
 ## A model served on Databricks
 
