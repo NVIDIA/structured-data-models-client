@@ -443,8 +443,7 @@ def _text_clock_replays(queries: list[str]) -> None:
     assert Counter(
         query.split('\n', 1)[0] for query in queries[:-3] if '"orders"' in query
     ) == {
-        'SELECT "ts" FROM "orders"': 2,
-        'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 2,
+        'SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL': 4,
         'SELECT s."batch" AS "__kumo_batch__", t."price", t."ts"': 2,
         'SELECT s."batch" AS "__kumo_batch__", t."order_id", t."ts", '
         't."price"': 2,
