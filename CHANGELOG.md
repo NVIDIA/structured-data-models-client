@@ -53,9 +53,9 @@ these packages. The three Python distributions share one version.
   A DataFrame whose index holds `Decimal` values raised `NativeBoundaryError` on pandas 3.1.2.
   The client now accepts 3.1.2, which changes none of the sorting code these labels rely on.
 - **Java read a PostgreSQL interval whose days sum past 2^31 as another interval.**
-  `interval '-178000000 years'` came back as -545490560 days, as psycopg before 3.3.11 read it.
-  Java now sums the days exactly and refuses one past a `timedelta`, as psycopg 3.3.11 does. Python reads it as the installed psycopg does.
-  An interval whose time of day brings it back within a `timedelta`, such as `1000000000 days -24:00:01`, is now read, where Java refused it.
+  `interval '-178000000 years'` came back as -545490560 days, as psycopg's C loader before 3.3.11 read it.
+  Java now sums the days exactly and refuses one past a `timedelta`, as psycopg 3.3.11 does. Python reads it as the installed psycopg does, so that loader still returns the wrapped value.
+  An interval whose time of day brings it back within a `timedelta`, such as `1000000000 days -00:00:01`, is now read, where Java refused it.
 
 ### Security
 

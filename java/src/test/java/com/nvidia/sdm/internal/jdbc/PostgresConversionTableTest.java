@@ -124,8 +124,8 @@ class PostgresConversionTableTest {
   /** psycopg's timedelta of each, as days, seconds and microseconds (probed). */
   @Test
   void anIntervalIsReadAsPsycopgReadsIt() throws Exception {
-    long[][] expected = {{32, 10800, 0}, {-2, 86399, 0}, {365, 0, 0}, {0, 0, 500000}, {422, 14706, 789000}, {-1, 86399, 999999}, {999999998, 86399, 0}};
-    String[] given = {"1 mon 2 days 03:00:00", "-1 days -00:00:01", "1 year", "00:00:00.5", "1 year 2 mons -3 days +04:05:06.789", "-00:00:00.000001", "1000000000 days -24:00:01"};
+    long[][] expected = {{32, 10800, 0}, {-2, 86399, 0}, {365, 0, 0}, {0, 0, 500000}, {422, 14706, 789000}, {-1, 86399, 999999}, {999999999, 86399, 0}};
+    String[] given = {"1 mon 2 days 03:00:00", "-1 days -00:00:01", "1 year", "00:00:00.5", "1 year 2 mons -3 days +04:05:06.789", "-00:00:00.000001", "1000000000 days -00:00:01"};
     for (int at = 0; at < given.length; at++) {
       long micros = (expected[at][0] * 86_400L + expected[at][1]) * 1_000_000L + expected[at][2];
       PostgresText.Delta read = PostgresText.interval(given[at], "postgres");
