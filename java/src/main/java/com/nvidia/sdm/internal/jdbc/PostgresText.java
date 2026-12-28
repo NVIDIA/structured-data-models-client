@@ -182,10 +182,9 @@ final class PostgresText {
 
   /**
    * An interval as psycopg's {@code timedelta} of it: a year as 365 days and a month as 30, summed
-   * as psycopg's C loader sums them (32-bit, so a sum past it wraps), the time of day as seconds,
-   * rounded to the microsecond as a timedelta rounds them, then normalized as a timedelta is; one
-   * past a timedelta's days refused, as psycopg refuses it. Only the {@code postgres} style is
-   * read, as psycopg reads only it.
+   * exactly, the time of day as seconds, rounded to the microsecond as a timedelta rounds them,
+   * then normalized as a timedelta is; one past a timedelta's days refused, as psycopg refuses it.
+   * Only the {@code postgres} style is read, as psycopg reads only it.
    */
   static Delta interval(String text, String style) throws SQLDataException {
     if (!"postgres".equals(style)) {
@@ -195,13 +194,13 @@ final class PostgresText {
     if (!found.matches()) {
       throw refused("an interval it cannot parse");
     }
-    int days = 0;
+    long days = 0;
     try {
       if (found.group(1) != null) {
-        days += 365 * Integer.parseInt(found.group(1));
+        days += 365L * Integer.parseInt(found.group(1));
       }
       if (found.group(2) != null) {
-        days += 30 * Integer.parseInt(found.group(2));
+        days += 30L * Integer.parseInt(found.group(2));
       }
       if (found.group(3) != null) {
         days += Integer.parseInt(found.group(3));
@@ -224,8 +223,8 @@ final class PostgresText {
               .setScale(0, RoundingMode.HALF_EVEN)
               .longValueExact();
     }
-    long total = (long) days + Math.floorDiv(micros, 86_400_000_000L);
-    if (Math.abs(days) > MOST_DAYS || Math.abs(total) > MOST_DAYS) {
+    long total = days + Math.floorDiv(micros, 86_400_000_000L);
+    if (Math.abs(total) > MOST_DAYS) {
       throw refused("an interval past a timedelta");
     }
     return new Delta((int) total, Math.floorMod(micros, 86_400_000_000L));

@@ -215,11 +215,7 @@ POSTGRES: list[tuple[str, list[str]]] = [
             )
         ],
     ),
-    # psycopg's C loader sums the days in 32 bits, so this one wraps.
-    (
-        'interval past a timedelta, wrapped',
-        [_rows('interval', "'-178000000 years'")],
-    ),
+    ('interval past 32-bit days', [_rows('interval', "'-178000000 years'")]),
     ('interval past a timedelta', [_rows('interval', "'-5000000 years'")]),
     (
         'interval, iso_8601',
@@ -588,6 +584,7 @@ REFUSED = {
     'timestamptz infinity',
     'time 24:00',
     'timetz 24:00',
+    'interval past 32-bit days',
     'interval past a timedelta',
     'interval, iso_8601',
     'interval, sql_standard',
