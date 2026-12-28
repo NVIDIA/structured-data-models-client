@@ -1,5 +1,5 @@
 {
-  "$id": "sdm-contract/107",
+  "$id": "sdm-contract/113",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ControlMessage",
   "description": "Every control message that crosses between a host and the core.",
@@ -513,6 +513,9 @@
         "DirectValue.session_keys": {
           "$ref": "#/$defs/SessionKeys"
         },
+        "PrepareTabularFit.holdout": {
+          "$ref": "#/$defs/TabularHoldout"
+        },
         "DirectValue.prepared_score": {
           "$ref": "#/$defs/PreparedTabularScore"
         },
@@ -764,6 +767,7 @@
         "DirectValue.session_question_difference",
         "DirectValue.session_reply",
         "DirectValue.session_keys",
+        "PrepareTabularFit.holdout",
         "DirectValue.prepared_score",
         "DirectValue.prepared_fit",
         "SendTabularSession.input",
@@ -4011,6 +4015,28 @@
           "required": [
             "kind",
             "decimal"
+          ]
+        },
+        {
+          "description": "A floating ID retains its value and source width until the target\nis known. Text keys use the shortest spelling at the source width.",
+          "type": "object",
+          "properties": {
+            "decimal": {
+              "type": "string"
+            },
+            "single": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "floating"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "decimal",
+            "single"
           ]
         },
         {
@@ -10493,6 +10519,17 @@
             "holdout": {
               "$ref": "#/$defs/SessionKeys"
             },
+            "batch_holdout": {
+              "description": "An alternative spelling observed when the host builds one\nscoring column from the supplied IDs instead of scoring singly.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionKeys"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "windowed": {
               "type": "boolean"
             },
@@ -10886,6 +10923,71 @@
       "required": [
         "status",
         "response"
+      ]
+    },
+    "TabularHoldout": {
+      "description": "Fit input only. The pinned session retains the original encoded keys.",
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SessionKeyPart"
+            }
+          }
+        },
+        "numeric_text": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedTextKeys"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rows"
+      ]
+    },
+    "MixedTextKeys": {
+      "description": "Mixed text columns can contain literal and numeric IDs with identical\nspellings. Row positions refer to the context and holdout independently.",
+      "type": "object",
+      "properties": {
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "$ref": "#/$defs/SessionKeyPart"
+            }
+          }
+        },
+        "held": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^\\d+$": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "context",
+        "held"
       ]
     },
     "PreparedTabularScore": {
@@ -12858,7 +12960,7 @@
           }
         },
         "client_entity_key": {
-          "description": "Original temporal identity, retained locally when its model key is folded.",
+          "description": "Original identity type, retained locally when the model key is encoded.",
           "type": [
             "object",
             "null"
@@ -12877,7 +12979,8 @@
                   "properties": {
                     "type": {
                       "enum": [
-                        "date32"
+                        "date32",
+                        "utf8"
                       ]
                     }
                   },
@@ -12910,6 +13013,30 @@
                   "required": [
                     "type",
                     "unit"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "decimal128"
+                      ]
+                    },
+                    "precision": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "scale": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "precision",
+                    "scale"
                   ],
                   "additionalProperties": false
                 },
@@ -13039,6 +13166,10 @@
                   "additionalProperties": false
                 }
               ]
+            },
+            "exact_number": {
+              "description": "The provider supplies unbounded numeric IDs as exact text.",
+              "type": "boolean"
             }
           },
           "additionalProperties": false,

@@ -190,7 +190,7 @@ async fn run(
         payload::validate_supplied_target(task, &labels, crate::pql::float_text)?;
     }
     let frames;
-    let description = match request.source {
+    let mut description = match request.source {
         ExampleSource::Frames { graph } => {
             let Some(Attachment::FrameGraph(owner)) = attachments.remove(&graph) else {
                 return Err(internal("example graph owner absent"));
@@ -211,20 +211,8 @@ async fn run(
     let reader = crate::describe::text_reader(&facts)?;
     super::composite::prepare(&asker, &description, frames.as_ref(), &reader).await?;
 
-    // Each table whose time the run derives given its hidden time column,
-    // held once times are read (below); a frame graph's has it already.
-    let (description, derived_times) = if frames.is_none() {
-        super::derived::validate_paths(&asker, &description).await?;
-        super::derived::operational(&asker, &description)?
-    } else {
-        (description, Vec::new())
-    };
-    // Each table of the source whose key repeats, kept to one row a key;
-    // each whose time column is empty in some rows, read without them.
-    if frames.is_none() {
-        crate::kept::keep_first_of(&asker, &description, &[], &derived_times);
-        crate::kept::drop_undated(&asker, &description, &derived_times);
-    }
+    let (folds, derived_times) =
+        prepare_tables(&asker, &mut description, frames.as_ref(), reader).await?;
     let _lease = frames.as_ref().map(frames::FrameGraph::lease).transpose()?;
     let graph = frames
         .as_ref()
@@ -237,6 +225,14 @@ async fn run(
         .primary_key
         .as_ref()
         .ok_or_else(|| refuse("entity_table requires a primary key"))?;
+    if folds
+        .iter()
+        .any(|fold| fold.table == entity.name && &fold.column == key && fold.parts.len() > 1)
+    {
+        return Err(refuse(
+            "supplied examples require a single-column primary key on entity_table for ENTITY",
+        ));
+    }
     let destination = call
         .task
         .link_target_table
@@ -263,7 +259,7 @@ async fn run(
         table_rows(&mut memo, &graph.tables).await?;
     }
     let mut times = Times::new(
-        crate::describe::text_reader(&facts)?,
+        reader,
         if frames.is_some() {
             Some(TextTimes::ValueByValue)
         } else {
@@ -307,8 +303,18 @@ async fn run(
             .received
             .to_arrow()
     };
-    let train_keys = keys::cast_named(named(&context, "ENTITY")?, &key_type, "context.ENTITY")?;
-    let test_keys = keys::cast_named(named(&predict, "ENTITY")?, &key_type, "predict.ENTITY")?;
+    let example_keys = |rows, field| {
+        typed_indices(
+            named(rows, "ENTITY")?,
+            entity,
+            key,
+            frames.as_ref(),
+            &key_type,
+            field,
+        )
+    };
+    let train_keys = example_keys(&context, "context.ENTITY")?;
+    let test_keys = example_keys(&predict, "predict.ENTITY")?;
     if keys::read(&train_keys)?
         .iter()
         .chain(keys::read(&test_keys)?.iter())
@@ -463,6 +469,7 @@ async fn run(
                 lookback: &lookback,
             },
             frames.as_ref(),
+            &folds,
             &all_keys,
             rows,
             Some(seed),

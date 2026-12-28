@@ -439,18 +439,23 @@ fn neighbors_keep_each_seeds_latest_rows_within_its_window() {
 
 #[test]
 fn neighbors_without_a_limit_give_every_row_of_each_seed() {
-    let seeds = seeds(&[Some(2), Some(1), None], &[0, 0, 0]);
-    let answer = fallback(neighbors(false, None, &seeds), Some(seeds.clone()))
-        .answer
-        .unwrap();
-    // The null seed matches nothing; the null key no seed.
+    let seeds = seeds(&[Some(2), Some(1), None, Some(2)], &[0; 4]);
+    let answer = run_with(
+        host(&[], Some(limits(100, 8192))),
+        neighbors(false, None, &seeds),
+        Some(seeds),
+        paged(table(), 2),
+    )
+    .answer
+    .unwrap();
+    // Each occurrence of key 2 gets both pages. Null keys never match.
     assert_eq!(
         int64(&answer, BATCH_COLUMN),
-        [Some(0), Some(0), Some(1), Some(1), Some(1)]
+        [0, 0, 1, 1, 1, 3, 3].map(Some)
     );
     assert_eq!(
         text(&answer, "v"),
-        ["d", "e", "a", "c", "b"].map(|v| Some(v.to_owned()))
+        ["d", "e", "a", "c", "b", "d", "e"].map(|v| Some(v.to_owned()))
     );
 }
 
@@ -1413,6 +1418,17 @@ fn paged_lookup_counts_every_match_and_capped_neighbors_keep_global_order() {
     assert_eq!(
         text(&answer, "v"),
         [Some("a".into()), Some("a".into()), None]
+    );
+    // Keeping all matches exceeds the same byte budget that fits the top two.
+    let all = run_with(
+        host(&[], Some(limits(2000, 8192))),
+        neighbors(true, None, &seeds),
+        Some(seeds.clone()),
+        paged(rows.clone(), 7),
+    );
+    assert_eq!(
+        field(refusal(&all), "limit"),
+        Some(&Detail::text("max_bytes"))
     );
     let request = neighbors(true, Some(2), &seeds);
     let ran = run_with(

@@ -1080,37 +1080,7 @@ fn decimal_order(value: i128, scale: i8, constant: &Constant) -> Option<std::cmp
             _ => None,
         };
     };
-    // value * 10**-scale against digits * 10**exponent: the constant at the
-    // value's scale is digits * 10**shift.
-    let shift = exponent + i32::from(scale);
-    // Past every value a 38-digit decimal holds.
-    let beyond = || {
-        Some(match digits.signum() {
-            1 => Ordering::Less,
-            -1 => Ordering::Greater,
-            _ => value.cmp(&0),
-        })
-    };
-    if shift >= 0 {
-        return match 10_i128
-            .checked_pow(shift as u32)
-            .and_then(|unit| digits.checked_mul(unit))
-        {
-            Some(scaled) => Some(value.cmp(&scaled)),
-            None => beyond(),
-        };
-    }
-    // The constant at the value's scale lies in [floor, floor + 1), at floor
-    // exactly when nothing is left over.
-    let (floor, exact) = match 10_i128.checked_pow(shift.unsigned_abs()) {
-        Some(unit) => (digits.div_euclid(unit), digits.rem_euclid(unit) == 0),
-        // A unit past i128: the constant's digits are all below it.
-        None => (if digits < 0 { -1 } else { 0 }, digits == 0),
-    };
-    Some(match value.cmp(&floor) {
-        Ordering::Equal if !exact => Ordering::Less,
-        other => other,
-    })
+    Some(crate::keys::scaled_order(value, scale, digits, exponent))
 }
 
 /// `= NULL` and `!= NULL` over the examples `has` says have a value: each

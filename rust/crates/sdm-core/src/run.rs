@@ -1049,6 +1049,10 @@ impl Asker {
         asked: Vec<String>,
         undated: Option<String>,
     ) -> Ask {
+        // A cached value can widen one lookup page. Assemble the bounded
+        // lookup before substitution so every row gets the same types.
+        // The inner fetch still checks each raw page against the budget.
+        let combine = read == crate::kept::Read::Lookup && self.keeps_first(&relation);
         let seen = Arc::new(Mutex::new(BTreeSet::new()));
         let asker = self.clone();
         let keep = move |data: ArrowData| -> Pin<Box<dyn Future<Output = Reply> + Send>> {
@@ -1066,11 +1070,13 @@ impl Asker {
             })
         };
         match budget {
-            Some(budget) => self.map_pages(inner, *budget, PageMode::Single, move |data, _| {
-                let kept = keep(data);
-                Box::pin(async move { (kept.await, false) })
-            }),
-            None => Ask {
+            Some(budget) if !combine => {
+                self.map_pages(inner, *budget, PageMode::Single, move |data, _| {
+                    let kept = keep(data);
+                    Box::pin(async move { (kept.await, false) })
+                })
+            }
+            budget => Ask {
                 shared: Arc::clone(&self.shared),
                 state: AskState::Fallback(Box::pin(async move {
                     match inner.await {
@@ -1078,7 +1084,7 @@ impl Asker {
                         other => other,
                     }
                 })),
-                budget: None,
+                budget,
                 raw: false,
             },
         }

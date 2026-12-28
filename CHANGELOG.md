@@ -448,6 +448,60 @@ before it.
 
 ### Fixed
 
+- **Calendar windows keep their actual dates.** When a query combines months
+  with days, the SDK now checks each window at the date of the example.
+  This can change automatic training dates, lag values and the prediction
+  period shown in the result. A nested filter no longer turns a calendar
+  month into 30 days. The default date for `labels()` also accounts for
+  longer `ASSUMING` windows.
+- **Equal timestamps use the smaller key.** In-memory sampling compares
+  decimal keys exactly, including each part of a composite key.
+- **Relational sampling respects the order of supplied training IDs.**
+  With `context_indices`, a seeded draw starts from the same ordered IDs
+  or groups even if a connector returns rows in a different order.
+- **Java Tabular excludes known scoring IDs from training** even when the
+  same batch includes new IDs. Timestamp selection uses the original column
+  and its full precision. Float32 IDs work in both scoring and training lists.
+- **Fitted sessions exclude named groups.** Use the same tuple or timestamp
+  IDs as in the request. Matching removes every training occurrence and
+  its related rows. Tabular timestamp keys match at microsecond precision.
+  In Tabular sessions, pass exact strings for text IDs. Holding out
+  `1.0` no longer removes the distinct text ID `"1"`.
+- **Tabular scoring excludes IDs widened to text.** A mixed batch or
+  an integer outside the signed 64-bit range can make an ID column
+  travel as text. With supplied rows, Tabular matches the spelling
+  sent for scoring. In Python and Java, the text ID `"5"` is distinct
+  from `"5.00"`. Use the same spelling in both tables.
+- **Date and timestamp groups work across Sources.** Supplied context
+  values use the same type as the group index. Zoned group keys read
+  through pushdown keep their UTC instant. Group IDs finer than a
+  microsecond stay distinct, even when the model sees the same timestamp
+  feature for both.
+- **Custom Sources retain matching rows in batches.** For reads without
+  a ranking limit, the SDK copies each matching row once per page and
+  reuses it across examples. Every match counts toward the byte limit.
+
+- **Supplied examples now sample related tables with composite keys.**
+  `materialize_examples` preserves date IDs and composite ID parts.
+  The example table still needs a single-column primary key.
+- **Related composite IDs keep a stable type in fitted sessions.**
+  For composite ID features received as unsigned 64-bit integers or as
+  fractional or wide (over 18 digits) Arrow decimals, the client sends
+  exact digits as text. This conversion leaves scoring IDs and categories
+  alone. If the source reads decimal IDs as floats, expose them as text
+  before the client reads them.
+  For a scoring ID or category above the signed 64-bit limit, supply the
+  column as text on both sides of the link. Numerical features must fit the
+  wire range.
+- **Sampling can retry after dropping incomplete or repeated keys.**
+  The sampler handles uppercase batch aliases, changes in integer width
+  and columns containing only nulls across reads. When a later lookup
+  returns a different duplicate in a narrower integer type, the model
+  still receives the original row with its values intact.
+- **PostgreSQL intervals preserve microseconds and reject overflow.**
+  Java now checks the normalized duration against Python's `timedelta` limits.
+  The `postgres` and `all` extras require psycopg 3.3.11 or later because
+  earlier binary drivers could silently wrap large intervals.
 - **A source reads a key set as often as it needs.**
   A key set (a `KeyIn` filter's keys, or a `neighbors` or `lookup` request's seeds) could be read only once: a second read failed in Java and read no keys in Python, so a source that read the keys again, such as one testing each row against them, failed or kept no rows.
   Each read of Python's `KeySet.reader` is now a new stream of every key, from the first, independent of any other. Java's `reader()` retains its existing reader identity so existing batch loops continue advancing; `openReader()` explicitly opens an independent replay. Close each acquired replay after use.

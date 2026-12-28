@@ -150,7 +150,7 @@
       }
     },
     "client_entity_key": {
-      "description": "Original temporal identity, retained locally when its model key is folded.",
+      "description": "Original identity type, retained locally when the model key is encoded.",
       "type": [
         "object",
         "null"
@@ -169,7 +169,8 @@
               "properties": {
                 "type": {
                   "enum": [
-                    "date32"
+                    "date32",
+                    "utf8"
                   ]
                 }
               },
@@ -202,6 +203,30 @@
               "required": [
                 "type",
                 "unit"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "decimal128"
+                  ]
+                },
+                "precision": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "scale": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "type",
+                "precision",
+                "scale"
               ],
               "additionalProperties": false
             },
@@ -331,6 +356,10 @@
               "additionalProperties": false
             }
           ]
+        },
+        "exact_number": {
+          "description": "The provider supplies unbounded numeric IDs as exact text.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

@@ -18,25 +18,45 @@ pub(super) fn retain(
     let Some(key) = &entity.primary_key else {
         return Ok(bytes);
     };
-    let dtype = if parts.is_empty() {
-        let Some(column) =
-            crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
-        else {
-            return Ok(bytes);
-        };
-        original_type(entity, frames, &column)?
-    } else {
+    let dtype = if !parts.is_empty() {
         composite_type(entity, frames, parts)?
+    } else if let Some(column) =
+        crate::folding::folded_from(key, entity.columns.iter().map(|c| c.name.as_str()))
+    {
+        let dtype = original_type(entity, frames, &column)?;
+        if !matches!(dtype, ColumnType::Date32 | ColumnType::Timestamp { .. }) {
+            return Ok(bytes);
+        }
+        dtype
+    } else {
+        // Use the same admitted storage type that scoring casts IDs to.
+        // For example a Decimal256 frame can be stored as Decimal128.
+        let column = entity.column(key);
+        let storage = match frames {
+            Some(f) if f.identity_type(&entity.name, key).is_some() => {
+                f.column_type(&entity.name, key)?
+            }
+            _ => match column {
+                Some(c) => c.received.to_arrow(),
+                None => return Ok(bytes),
+            },
+        };
+        // Decimal equality also applies to whole numbers. Scoring a
+        // decimal column with "5.00" selects 5 even on an integer wire.
+        match storage {
+            // Unbounded numeric columns have no fixed Arrow precision.
+            // Only the provider's explicit declaration gives text numeric equality.
+            DataType::Utf8 if column.is_some_and(|c| c.exact_number.is_some()) => ColumnType::Utf8,
+            DataType::Decimal128(precision, scale) if scale >= 0 => {
+                ColumnType::Decimal128 { precision, scale }
+            }
+            _ => return Ok(bytes),
+        }
     };
-    if !matches!(
-        dtype,
-        ColumnType::Date32 | ColumnType::Timestamp { .. } | ColumnType::Struct { .. }
-    ) {
-        return Ok(bytes);
-    }
     let key = TemporalKey {
         table: entity.name.clone(),
         column: key.clone(),
+        exact_number: matches!(dtype, ColumnType::Utf8),
         dtype,
     };
     let mut payload =
@@ -94,7 +114,18 @@ pub(super) fn composite_type(
             } else {
                 original_type(entity, frames, p)?
             };
-            Ok(sdm_contract::data::field(p, part, false))
+            let mut field = sdm_contract::data::field(p, part, false);
+            // Keep the provider's numeric declaration on the individual
+            // component. Neighboring text IDs can have significant zeros.
+            if field.column_type == ColumnType::Utf8
+                && entity.column(p).is_some_and(|c| c.exact_number.is_some())
+            {
+                field.metadata.insert(
+                    crate::exact_number::MARKER.into(),
+                    crate::exact_number::MARKED.into(),
+                );
+            }
+            Ok(field)
         })
         .collect::<Result<_, CoreError>>()?;
     Ok(ColumnType::Struct { fields })

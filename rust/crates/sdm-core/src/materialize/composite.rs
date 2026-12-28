@@ -254,8 +254,8 @@ pub(super) fn indices(
     )?))
 }
 
-/// A tuple's folded ID is already exact. Represent an additional model feature
-/// containing its unsigned component as digits if the wire cannot hold it.
+/// Sessions pin one schema across batches. Use text for ID components
+/// that could overflow int64 or lose decimal precision as floats.
 pub(super) fn wire_parts(
     tables: &mut [payload::SampledTable],
     folds: &[sdm_contract::graph::FoldedKey],
@@ -265,22 +265,20 @@ pub(super) fn wire_parts(
             let payload::SampledColumn::Arrow(values) = column else {
                 continue;
             };
-            if values.data_type() != &DataType::UInt64
-                || !folds.iter().any(|fold| {
-                    fold.table == table.name && fold.parts.len() > 1 && fold.parts.contains(name)
-                })
-            {
-                continue;
-            }
-            if values
-                .as_primitive::<arrow_array::types::UInt64Type>()
+            // Scalar scoring keys are not features. Changing the type of a
+            // categorical component would change the order of its codes.
+            if matches!(
+                values.data_type(),
+                DataType::UInt64 | DataType::Decimal128(19.., 0) | DataType::Decimal128(_, 1..)
+            ) && folds.iter().any(|fold| {
+                fold.table == table.name && fold.parts.len() > 1 && fold.parts.contains(name)
+            }) && table
+                .stypes
                 .iter()
-                .flatten()
-                .any(|v| i64::try_from(v).is_err())
+                .any(|(feature, stype)| feature == name && *stype == Stype::Id)
             {
-                *values = arrow_cast::cast(values, &DataType::Utf8).map_err(|_| {
-                    internal("an unsigned tuple component cannot be written as digits")
-                })?;
+                *values = arrow_cast::cast(values, &DataType::Utf8)
+                    .map_err(|_| internal("a tuple ID component cannot be written as digits"))?;
             }
         }
     }

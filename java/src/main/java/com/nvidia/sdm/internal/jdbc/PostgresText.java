@@ -4,8 +4,6 @@
 
 package com.nvidia.sdm.internal.jdbc;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.sql.SQLDataException;
 import java.time.DateTimeException;
 import java.time.LocalDate;
@@ -172,7 +170,7 @@ final class PostgresText {
           "(?:([-+]?\\d+)\\s+years?\\s*)?"
               + "(?:([-+]?\\d+)\\s+mons?\\s*)?"
               + "(?:([-+]?\\d+)\\s+days?\\s*)?"
-              + "(?:([-+])?(\\d+):(\\d+):(\\d+(?:\\.\\d+)?))?");
+              + "(?:([-+])?" + TIME.pattern() + ")?");
 
   /** The most days a {@code timedelta} holds, either way. */
   private static final int MOST_DAYS = 999_999_999;
@@ -181,11 +179,8 @@ final class PostgresText {
   record Delta(int days, long micros) {}
 
   /**
-   * An interval as psycopg's {@code timedelta} of it: a year as 365 days and a month as 30, summed
-   * as psycopg's C loader sums them (32-bit, so a sum past it wraps), the time of day as seconds,
-   * rounded to the microsecond as a timedelta rounds them, then normalized as a timedelta is; one
-   * past a timedelta's days refused, as psycopg refuses it. Only the {@code postgres} style is
-   * read, as psycopg reads only it.
+   * Convert years and months to days as psycopg does. PostgreSQL stores months and days as
+   * signed 32-bit fields, so the day count needs a long until the time has been normalized.
    */
   static Delta interval(String text, String style) throws SQLDataException {
     if (!"postgres".equals(style)) {
@@ -195,40 +190,37 @@ final class PostgresText {
     if (!found.matches()) {
       throw refused("an interval it cannot parse");
     }
-    int days = 0;
+    long days = 0;
+    long micros = 0;
     try {
       if (found.group(1) != null) {
-        days += 365 * Integer.parseInt(found.group(1));
+        days += 365L * Integer.parseInt(found.group(1));
       }
       if (found.group(2) != null) {
-        days += 30 * Integer.parseInt(found.group(2));
+        days += 30L * Integer.parseInt(found.group(2));
       }
       if (found.group(3) != null) {
         days += Integer.parseInt(found.group(3));
       }
+      if (found.group(5) != null) {
+        // Split off whole days first so even the largest time keeps every microsecond.
+        int sign = "-".equals(found.group(4)) ? -1 : 1;
+        long hours = Long.parseLong(found.group(5));
+        days += sign * (hours / 24);
+        long seconds =
+            3600 * (hours % 24)
+                + 60L * Integer.parseInt(found.group(6))
+                + Integer.parseInt(found.group(7));
+        micros = sign * (seconds * 1_000_000L + fraction(found.group(8)));
+      }
     } catch (NumberFormatException e) {
       throw refused("an interval past a timedelta");
     }
-    long micros = 0;
-    if (found.group(5) != null) {
-      double seconds =
-          3600.0 * Long.parseLong(found.group(5))
-              + 60.0 * Long.parseLong(found.group(6))
-              + Double.parseDouble(found.group(7));
-      if ("-".equals(found.group(4))) {
-        seconds = -seconds;
-      }
-      micros =
-          new BigDecimal(seconds)
-              .movePointRight(6)
-              .setScale(0, RoundingMode.HALF_EVEN)
-              .longValueExact();
-    }
-    long total = (long) days + Math.floorDiv(micros, 86_400_000_000L);
-    if (Math.abs(days) > MOST_DAYS || Math.abs(total) > MOST_DAYS) {
+    days += Math.floorDiv(micros, 86_400_000_000L);
+    if (Math.abs(days) > MOST_DAYS) {
       throw refused("an interval past a timedelta");
     }
-    return new Delta((int) total, Math.floorMod(micros, 86_400_000_000L));
+    return new Delta((int) days, Math.floorMod(micros, 86_400_000_000L));
   }
 
   // --- Python's text of a value --------------------------------------------------------

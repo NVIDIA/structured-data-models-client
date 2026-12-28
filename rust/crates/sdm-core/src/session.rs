@@ -68,8 +68,14 @@ pub(crate) fn prepare_fit(
         policy::pinned_metadata(&request.bound, &request.columns, &request.primary_key)?;
     let context = take_value(&mut attached, request.context)?;
     let keys = policy::encoded_keys(&context, &request.primary_key)?;
-    let holdout: SessionKeys = take_json(&mut attached, request.holdout)?;
-    let selected = policy::filter_holdout(&keys.rows, &holdout.rows)?;
+    let holdout: sdm_contract::session::TabularHoldout = take_json(&mut attached, request.holdout)?;
+    let selected = policy::tabular_holdout(
+        &keys.rows,
+        holdout.rows,
+        &request.primary_key,
+        &request.columns,
+        &holdout.numeric_text,
+    )?;
     let surviving = SessionKeys {
         rows: selected
             .retained_rows

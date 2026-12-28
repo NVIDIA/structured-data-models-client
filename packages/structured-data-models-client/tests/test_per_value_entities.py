@@ -965,6 +965,65 @@ def test_a_date_column_gives_the_same_groups_and_labels_on_duckdb_as_on_frames()
     assert found[0] == found[1]
 
 
+def test_grouped_timestamps_keep_their_utc_instant_on_pushdown():
+    # The two local 1:30 times during the daylight saving transition.
+    data = customers()
+    times = pd.date_range(
+        '2023-11-05 08:30:00.123456', periods=2, freq='h', tz='UTC'
+    )
+    data['cohort'] = times.tz_convert('America/Los_Angeles').take(
+        data.index % 2
+    )
+    ids = list(times.tz_localize(None))
+    for graph in (schema(customers=data), duckdb_schema(frame=data)):
+        request, _ = materialize(
+            f'{SUM_PER_CITY}customers.cohort WHERE customers.cohort > 2023-11-05',
+            graph,
+            ids[::-1],
+            context_indices=ids,
+        )
+        assert sorted_rows(labels_of(request)) == [
+            ('2023-11-05T08:30:00.123456Z', ANCHOR, 249.0),
+            ('2023-11-05T09:30:00.123456Z', ANCHOR, 192.0),
+        ]
+
+
+def test_group_ids_finer_than_microseconds_stay_distinct():
+    data = customers()
+    times = pd.to_datetime([-2, -1, 0], unit='ns')
+    data['cohort'] = times.take(data.index % len(times))
+    graph = schema(customers=data)
+
+    def batch(ids):
+        return materialize(
+            f'{SUM_PER_CITY}customers.cohort',
+            graph,
+            ids,
+            context_indices=[times[2]],
+        )[0]
+
+    # Fitting with an aligned ID must give the same schema as scoring finer IDs.
+    aligned = batch([times[2]])
+    request = batch([times[1], times[0]])
+    assert aligned.payloads[0]['schema'] == request.payloads[0]['schema']
+    expected_ids = [
+        '1969-12-31T23:59:59.999999999Z',
+        '1969-12-31T23:59:59.999999998Z',
+    ]
+    assert (
+        instances(request, 'predict')['__kumo_entity_ref_0'].tolist()
+        == expected_ids
+    )
+    name, key = value_table(request)
+    groups = related(request, 'predict', name)
+    assert groups[key].tolist() == expected_ids
+    # Only the identifier needs the extra precision. The feature stays a timestamp.
+    assert (
+        groups['__kumo_group_cohort'].tolist()
+        == ['1969-12-31T23:59:59.999999Z'] * 2
+    )
+
+
 #: Sources the core reads by its in-memory fallback.
 FALLBACK_SOURCES = ['custom', 'partner', 'partial']
 
@@ -1026,6 +1085,8 @@ def test_a_date_group_is_materialized_on_a_fallback_source_as_on_frames(
     asked = [pd.Timestamp('2024-01-01')]
     with described(source, data, options, tmp_path) as held:
         labels = labels_of(materialize(query, held, asked)[0])
+        selected, _ = materialize(query, held, asked, context_indices=asked)
+    assert labels_of(selected).label.tolist() == [126.0]
     groups = pd.to_datetime(labels.entity, utc=True).dt.tz_localize(None)
 
     assert sorted(zip(groups, labels.anchor, labels.label, strict=True)) == [
@@ -1099,11 +1160,37 @@ def test_tables_left_out_are_told_apart_as_the_schema_links_them():
     )
 
 
-def context_draw(described: Schema, seed: int) -> list[tuple[Any, Any]]:
+def test_selected_groups_are_sampled_in_the_same_order_on_sources(tmp_path):
+    from test_linked_dates import described
+
+    data = {'customers': customers(), 'transactions': transactions()}
+    graph = dict(relationships=[LINK], primary_keys=KEYS, time_columns=TIMES)
+    ids = ['Rome', 'Paris', 'paris', 'Rome', 'Lyon', 'Nice', 'Nice ']
+    with described('partial', data, graph, tmp_path) as source:
+        for clause in (
+            '',
+            " WHERE customers.city IN ('Rome', 'Paris', 'paris', 'Lyon')",
+        ):
+            actual = context_draw(source, 4, ids, clause)
+            assert actual == context_draw(schema(), 4, ids, clause)
+            assert len({key for key, _ in actual}) == 4
+            if clause:
+                assert {key for key, _ in actual} == {
+                    'Rome',
+                    'Paris',
+                    'paris',
+                    'Lyon',
+                }
+
+
+def context_draw(
+    described: Schema, seed: int, ids: list[str] | None = None, clause: str = ''
+) -> list[tuple[Any, Any]]:
     request, _ = materialize(
-        SUM_PER_CITY + CITY,
+        SUM_PER_CITY + CITY + clause,
         described,
         ['Paris'],
+        context_indices=ids,
         num_context_samples=4,
         random_seed=seed,
     )

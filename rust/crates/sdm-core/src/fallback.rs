@@ -1397,6 +1397,11 @@ async fn stream_neighbors(
     }
     let mut rows: BTreeMap<u64, SharedRow> = BTreeMap::new();
     let mut groups: BTreeMap<Vec<u8>, BTreeMap<Rank, u64>> = BTreeMap::new();
+    // Without a rank limit every match survives. Pack those rows once per
+    // page, retaining one copy even when several seeds need the same row.
+    let mut selected = Vec::new();
+    let mut pairs = Vec::new();
+    let mut retained = 0usize;
     let mut empty = None;
     let mut offset = 0u64;
     let (read, by_key) = native.map(|native| (native.read, native.by_key)).unzip();
@@ -1450,6 +1455,8 @@ async fn stream_neighbors(
         } else {
             None
         };
+        let page_start = pairs.len();
+        let fixed = fixed_row_bytes(&scanned.batch);
         let mut visit = |seed: u32, row: u32| {
             if let Some(times) = &times {
                 let Some(time) = times[row as usize] else {
@@ -1477,6 +1484,16 @@ async fn stream_neighbors(
             }
             let batch_row = batches.row(seed as usize);
             let batch = batch_row.as_ref();
+            let Some((limit, _)) = limited else {
+                // Charge every match before recording it, including repeats.
+                let bytes = match fixed {
+                    Some(bytes) => bytes,
+                    None => crate::memory::batch_bytes(&scanned.batch.slice(row as usize, 1))?,
+                };
+                held.reserve(bytes.saturating_add(batch.len() as u64 + 128))?;
+                pairs.push((seed, row));
+                return Ok(());
+            };
             let rank = (
                 ordering
                     .as_ref()
@@ -1485,9 +1502,7 @@ async fn stream_neighbors(
                 offset + u64::from(row),
             );
             let group = groups.entry(batch.to_vec()).or_default();
-            if let Some((limit, _)) = limited
-                && group.len() as u64 >= limit
-            {
+            if group.len() as u64 >= limit {
                 if group
                     .last_key_value()
                     .is_some_and(|(last, _)| last <= &rank)
@@ -1537,6 +1552,18 @@ async fn stream_neighbors(
         } else {
             visit_joined(request, &scanned, key, seeds, visit)?;
         }
+        let page = &mut pairs[page_start..];
+        if !page.is_empty() {
+            let mut indices: Vec<_> = page.iter().map(|&(_, row)| row).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            for (_, row) in page {
+                let at = indices.partition_point(|v| *v < *row);
+                *row = position(retained + at);
+            }
+            retained += indices.len();
+            selected.push(scanned.take(indices)?);
+        }
         offset += scanned.batch.num_rows() as u64;
         Ok(())
     };
@@ -1544,18 +1571,20 @@ async fn stream_neighbors(
         Some(ask) => held.reduce_ask(ask, Vec::new(), consume).await?,
         None => held.reduce(table, asked, filters, None, consume).await?,
     }
-    let (positions, selected): (BTreeMap<_, _>, Vec<_>) = rows
-        .into_iter()
-        .enumerate()
-        .map(|(at, (ordinal, kept))| ((ordinal, position(at)), kept.row))
-        .unzip();
-    let mut pairs: Vec<_> = groups
-        .into_values()
-        .flat_map(BTreeMap::into_keys)
-        .map(|(_, seed, ordinal)| (seed, positions[&ordinal]))
-        .collect();
     if limited.is_none() {
         pairs.sort_unstable();
+    } else {
+        let mut positions = BTreeMap::new();
+        for (ordinal, kept) in rows {
+            positions.insert(ordinal, position(selected.len()));
+            selected.push(kept.row);
+        }
+        pairs.extend(
+            groups
+                .into_values()
+                .flat_map(BTreeMap::into_keys)
+                .map(|(_, seed, ordinal)| (seed, positions[&ordinal])),
+        );
     }
     let scanned = combine(selected, empty)?;
     let mut out = Out::default();
@@ -1916,14 +1945,29 @@ fn seeds_of(held: &mut Held<'_>, seeds: Option<ArrowData>) -> Result<RecordBatch
     Ok(batch)
 }
 
+/// Without validity buffers or variable-width columns, every one-row
+/// slice costs exactly the sum of its physical widths.
+fn fixed_row_bytes(batch: &RecordBatch) -> Option<u64> {
+    batch.columns().iter().try_fold(0u64, |bytes, column| {
+        if column.nulls().is_some() {
+            return None;
+        }
+        Some(bytes.saturating_add(column.data_type().primitive_width()? as u64))
+    })
+}
+
 /// Conservative live workspace for row encoding, safe numeric key widening,
 /// time vectors and a page's join index. Measuring each logical row includes
 /// repeated dictionary values rather than only the shared dictionary buffer.
 fn row_work(batch: &RecordBatch) -> Result<u64, CoreError> {
-    let mut expanded = 0u64;
-    for at in 0..batch.num_rows() {
-        expanded = expanded.saturating_add(crate::memory::batch_bytes(&batch.slice(at, 1))?);
-    }
+    let expanded = match fixed_row_bytes(batch) {
+        Some(bytes) => bytes.saturating_mul(batch.num_rows() as u64),
+        None => (0..batch.num_rows()).try_fold(0u64, |bytes, at| {
+            Ok::<_, CoreError>(
+                bytes.saturating_add(crate::memory::batch_bytes(&batch.slice(at, 1))?),
+            )
+        })?,
+    };
     Ok(expanded.saturating_mul(2).saturating_add(
         (batch.num_rows() as u64).saturating_mul(16 * batch.num_columns() as u64 + 24),
     ))
@@ -2344,9 +2388,12 @@ impl Scanned {
     }
 
     fn one(&self, row: u32) -> Result<Self, CoreError> {
-        let batch =
-            arrow_select::take::take_record_batch(&self.batch, &UInt32Array::from(vec![row]))
-                .map_err(|_| internal("a retained source row cannot be taken"))?;
+        self.take(vec![row])
+    }
+
+    fn take(&self, rows: Vec<u32>) -> Result<Self, CoreError> {
+        let batch = arrow_select::take::take_record_batch(&self.batch, &UInt32Array::from(rows))
+            .map_err(|_| internal("a retained source row cannot be taken"))?;
         Ok(Self {
             batch,
             received: Arc::clone(&self.received),

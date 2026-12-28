@@ -90,6 +90,12 @@ Dates start at midnight and timestamps without a zone keep their clock time.
 SQL transports that store microsecond timestamps cannot recover nanoseconds
 discarded before the client reads them.
 
+The model reads timestamp features at microsecond precision. When a
+timestamp group ID needs finer precision, the request carries the key and
+its references as exact UTC text. Two groups within the same microsecond
+then have distinct prediction IDs even though their timestamp features
+match.
+
 ## Rows with no date
 
 A row of a dated table whose date is empty is left out of the labels and of

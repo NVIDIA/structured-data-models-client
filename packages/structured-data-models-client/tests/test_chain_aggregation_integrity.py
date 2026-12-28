@@ -48,6 +48,13 @@ LINKS = [
     Relationship('Sales', 'ProductKey', 'Products', 'ProductKey'),
     Relationship('Products', 'CategoryKey', 'Categories', 'CategoryKey'),
 ]
+BRIDGE_LINKS = [
+    LINKS[0],
+    Relationship('ProductCategories', 'ProductKey', 'Products', 'ProductKey'),
+    Relationship(
+        'ProductCategories', 'CategoryKey', 'Categories', 'CategoryKey'
+    ),
+]
 
 
 def tables(*, bridge=False, amount_type='float64'):
@@ -120,17 +127,7 @@ def materialized(schema, neighbors, query=QUERY):
 def test_complete_totals_ignore_feature_limits_and_duplicate_links(
     source, bridge, amount_type, tmp_path
 ):
-    links = LINKS
-    if bridge:
-        links = [
-            LINKS[0],
-            Relationship(
-                'ProductCategories', 'ProductKey', 'Products', 'ProductKey'
-            ),
-            Relationship(
-                'ProductCategories', 'CategoryKey', 'Categories', 'CategoryKey'
-            ),
-        ]
+    links = BRIDGE_LINKS if bridge else LINKS
     # Hand totals: each sale once per category, including both equal sales.
     want = {10: 39.0, 20: 65.0 if bridge else 39.0, 30: 52.0, 40: 0.0}
     sampled = []
@@ -172,6 +169,48 @@ def test_past_anchors_use_supplied_product_mappings(source, tmp_path):
                 30: 65.0,
                 40: 0.0,
             }
+
+
+def test_paged_parent_lookup_keeps_one_type_across_pages():
+    from test_groups_across_tables import FullSource
+
+    reads = []
+
+    class Source(FullSource):
+        def capabilities(self):
+            # Read dates from a scan, then look up the same keys in small pages.
+            caps = super().capabilities()
+            return replace(
+                caps, optional=caps.optional - {OptionalRequest.TIME_BOUNDS}
+            )
+
+        def lookup(self, request):
+            rows = super().lookup(request)
+            if request.table.table != 'Products':
+                return rows
+            reads.append(rows.num_rows)
+            name = 'ProductKey'
+            rows = rows.set_column(
+                rows.column_names.index(name), name, rows[name].cast('int8')
+            )
+            return rows.to_reader(max_chunksize=1)
+
+    data = tables(bridge=True)
+    data['Products'] = pd.DataFrame(
+        {
+            'ProductKey': [*range(1, 601), 1],
+            'Introduced': ANCHOR - pd.Timedelta(days=3),
+        }
+    )
+    schema = Schema.from_source(
+        Source(data),
+        primary_keys=KEYS,
+        time_columns={'Sales': 'PurchasedAt', 'Products': 'Introduced'},
+        relationships=BRIDGE_LINKS,
+    )
+    context = materialized(schema, [2], BRIDGE_QUERY).payloads[0]['context']
+    assert max(reads) > 1
+    assert sorted(frame(context['instance_table']).TARGET) == [0, 39, 52, 65]
 
 
 @pytest.mark.parametrize('budget', ['rows', 'bytes'])

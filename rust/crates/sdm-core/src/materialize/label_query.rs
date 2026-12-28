@@ -196,46 +196,8 @@ pub(crate) async fn extract(
             }
         }
     }
-    // Each key of several columns folded into one hidden column, which
-    // every read of a source folds alike (`composite-keys.md`). A part the
-    // source stores as text, and the run reads as a time, is folded as that
-    // time. A key of one column holding a declared time as text is read by
-    // key sets of times. A frame graph's description was folded as the
-    // graph was prepared.
-    let mut folds = match &frames {
-        Some(frames) => frames.folds().to_vec(),
-        None => {
-            super::derived::validate_paths(asker, &inputs.description).await?;
-            let folded = sdm_schema::fold::operational(&inputs.description);
-            let reader = crate::describe::text_reader(&inputs.facts)?;
-            let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-            asker.fold(
-                crate::folding::Folds::new(&folded.folds, &folded.description)
-                    .times_of(
-                        &folded.description,
-                        &crate::folding::timed_keys(&folded.folds, &folded.description),
-                        reader,
-                        utc,
-                    )
-                    .with_time_keys(&folded.description, reader, utc),
-            );
-            inputs.description = folded.description;
-            folded.folds
-        }
-    };
-    let derived_times = if frames.is_none() {
-        let (operational, derived) = super::derived::operational(asker, &inputs.description)?;
-        inputs.description = operational;
-        derived
-    } else {
-        Vec::new()
-    };
-    // Each table of the source whose key repeats, kept to one row a key;
-    // each whose time column is empty in some rows, read without them.
-    if frames.is_none() {
-        crate::kept::keep_first_of(asker, &inputs.description, &folds, &derived_times);
-        crate::kept::drop_undated(asker, &inputs.description, &derived_times);
-    }
+    let (mut folds, derived_times) =
+        prepare_tables(asker, &mut inputs.description, frames.as_ref(), reader).await?;
     let mut graph = match &frames {
         Some(frame) => frame.graph(),
         None => Graph::new(&inputs.description)?,
@@ -547,21 +509,25 @@ pub(crate) async fn extract(
             // Far enough back that every window a label reads, nested ones
             // too, ends inside the data.
             let latest = bounds.as_ref().map_or(TIME_MIN, |b| b.max);
-            match asked.reach {
-                Some(end) => Offset {
-                    count: end
-                        .count
-                        .checked_mul(
-                            i64::try_from(forecast_steps)
-                                .map_err(|_| sample::out_of_range("anchor_time"))?,
-                        )
-                        .ok_or_else(|| sample::out_of_range("anchor_time"))?,
-                    unit: end.unit,
-                }
-                .negated()
-                .add_to(latest, "anchor_time")?,
-                None => latest,
-            }
+            asked
+                .reach
+                .iter()
+                .chain(&asked.assumed)
+                .try_fold(latest, |cutoff, end| {
+                    let back = Offset {
+                        count: end
+                            .count
+                            .checked_mul(
+                                i64::try_from(forecast_steps)
+                                    .map_err(|_| sample::out_of_range("anchor_time"))?,
+                            )
+                            .ok_or_else(|| sample::out_of_range("anchor_time"))?,
+                        unit: end.unit,
+                    }
+                    .negated()
+                    .add_to(latest, "anchor_time")?;
+                    Ok::<_, CoreError>(cutoff.min(back))
+                })?
         }
     };
     let anchor = match scoring {
@@ -769,13 +735,16 @@ pub(crate) async fn extract(
     // A window ending after the data, at an anchor not after it: its
     // labels count only the data up to the latest time. A forecast's last
     // step ends last.
-    if let (Some(b), Some(reach), Some(&last), None) = (
-        &bounds,
-        asked.reach,
-        examples.anchors.iter().max(),
-        after_data,
-    ) {
-        let end = reach.add_to(last, "anchor_time")?;
+    if let (Some(b), Some(&last), None) = (&bounds, examples.anchors.iter().max(), after_data)
+        && !(asked.reach.is_empty() && asked.assumed.is_empty())
+    {
+        let end = asked
+            .reach
+            .iter()
+            .chain(&asked.assumed)
+            .try_fold(last, |latest, offset| {
+                Ok::<_, CoreError>(latest.max(offset.add_to(last, "anchor_time")?))
+            })?;
         if end > b.max {
             warn_times(
                 asker,

@@ -13,7 +13,7 @@
 //!
 //! Each column's wire dtype comes from the Arrow type sampled, by the
 //! reference's rule for that type (`_dtype_name`): integers as `int64`,
-//! floats at their width, text as `string`, booleans, times with no zone
+//! floats at their width, text as `string`, booleans, timestamps at UTC
 //! as `timestamp[us]` (a time of day too, each cell null, as the
 //! reference's engine reads it as no time), and a `DECIMAL(38, s)` by what it holds
 //! (`_decimal_dtype_name`): a fraction's scale as `float64`, whole numbers
@@ -321,10 +321,9 @@ fn type_dtype(data_type: &DataType) -> Result<Dtype, CoreError> {
         // A time of day is a timestamp column the reference's engine reads
         // as holding no time: every cell null ([`cell`]). A date is the
         // timestamp of its midnight, as frames hold it.
-        DataType::Timestamp(_, None)
-        | DataType::Date32
-        | DataType::Time32(_)
-        | DataType::Time64(_) => Dtype::TimestampMicros,
+        DataType::Timestamp(..) | DataType::Date32 | DataType::Time32(_) | DataType::Time64(_) => {
+            Dtype::TimestampMicros
+        }
         _ => return Err(sdm_engine::not_yet("wire_dtype")),
     })
 }
@@ -541,7 +540,9 @@ fn cell(array: &ArrayRef, row: usize, column: &str, dtype: Dtype) -> Result<Valu
         DataType::Float64 => float_cell(array.as_primitive::<Float64Type>().value(row), column),
         DataType::Utf8 => Ok(Value::text(array.as_string::<i32>().value(row))),
         DataType::Boolean => Ok(Value::Bool(array.as_boolean().value(row))),
-        DataType::Timestamp(unit, None) => {
+        // Arrow stores zoned timestamps as UTC ticks. A pushed group key
+        // may still carry its zone here. Applying its offset would shift it.
+        DataType::Timestamp(unit, _) => {
             let value = match unit {
                 TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(row),
                 TimeUnit::Millisecond => {

@@ -252,7 +252,7 @@ fn split(value: &str) -> Result<Vec<String>, CoreError> {
 }
 
 /// What one part of a folded key holds, read back.
-enum Part {
+pub enum Part {
     Int(i128),
     Decimal(i128, i8),
     Float(f64),
@@ -282,6 +282,11 @@ fn part(text: &str) -> Result<Part, CoreError> {
     })
 }
 
+/// Decode one identity without coercing the parts to a shared Arrow type.
+pub fn parts(value: &str) -> Result<Vec<Part>, CoreError> {
+    split(value)?.iter().map(|p| part(p)).collect()
+}
+
 impl Part {
     /// This part against `other`, a part of the same place, by value:
     /// numbers whatever their kind, times by their instant, text by its
@@ -292,18 +297,21 @@ impl Part {
             (Part::Text(a), Part::Text(b)) => a.cmp(b),
             (Part::Bool(a), Part::Bool(b)) => a.cmp(b),
             (a, b) => match (a.number(), b.number()) {
-                (Some(a), Some(b)) => a.total_cmp(&b),
+                (Some(a), Some(b)) => a.value_order(&b),
                 _ => std::cmp::Ordering::Equal,
             },
         }
     }
 
-    /// A number's value, as a double.
-    fn number(&self) -> Option<f64> {
+    /// Restore a numeric key without rounding its digits.
+    fn number(&self) -> Option<Key> {
         match self {
-            Part::Int(value) => Some(*value as f64),
-            Part::Decimal(value, scale) => Some(*value as f64 / 10f64.powi(i32::from(*scale))),
-            Part::Float(value) => Some(*value),
+            Part::Int(value) => Some(Key::Int(*value)),
+            Part::Decimal(value, scale) => Some(Key::Decimal {
+                value: *value,
+                scale: *scale,
+            }),
+            Part::Float(value) => Some(Key::Float(value.to_bits())),
             _ => None,
         }
     }
@@ -355,10 +363,7 @@ fn decode_columns(
             rows.push(None);
             continue;
         }
-        let parts = split(values.value(row))?
-            .iter()
-            .map(|p| part(p))
-            .collect::<Result<Vec<_>, _>>()?;
+        let parts = parts(values.value(row))?;
         if parts.len() != width {
             return Err(broken());
         }
@@ -369,11 +374,33 @@ fn decode_columns(
         let column = rows.iter().map(|row| row.as_ref().map(|parts| &parts[at]));
         let held: Vec<&Part> = column.clone().flatten().collect();
         let any = |f: fn(&Part) -> bool| held.iter().any(|p| f(p));
-        let array: ArrayRef = if any(|p| matches!(p, Part::Text(_))) {
+        let scale = || {
+            held.iter()
+                .map(|p| match p {
+                    Part::Decimal(_, s) => *s,
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        // An unbounded numeric key is stored as text. Its components can
+        // mix whole numbers, fractions and numbers too wide for Decimal128.
+        // Preserve the usual shared scale without rescaling through i128.
+        let numeric_text = matches!(types.get(at), Some(DataType::Utf8))
+            && any(|p| matches!(p, Part::Int(_) | Part::Decimal(_, _)));
+        let array: ArrayRef = if numeric_text || any(|p| matches!(p, Part::Text(_))) {
+            let scale = if numeric_text { scale() } else { 0 };
+            let number = |v: i128, from: i8| {
+                let mut digits = v.to_string();
+                digits.extend(std::iter::repeat_n('0', usize::from(scale.abs_diff(from))));
+                keys::decimal_text(&digits, scale)
+            };
             let mut b = StringBuilder::new();
             for value in column {
                 match value {
                     Some(Part::Text(t)) => b.append_value(t),
+                    Some(Part::Int(v)) if numeric_text => b.append_value(number(*v, 0)),
+                    Some(Part::Decimal(v, s)) if numeric_text => b.append_value(number(*v, *s)),
                     _ => b.append_null(),
                 }
             }
@@ -443,14 +470,7 @@ fn decode_columns(
             }
             Arc::new(b.finish())
         } else {
-            let scale = held
-                .iter()
-                .map(|p| match p {
-                    Part::Decimal(_, s) => *s,
-                    _ => 0,
-                })
-                .max()
-                .unwrap_or(0);
+            let scale = scale();
             let small = scale == 0
                 && held
                     .iter()

@@ -97,7 +97,7 @@ use sdm_contract::data::{
     MATCHES_COLUMN, NullOrder, OptionalRequest, ProviderChoice, SEED_STORED_TIME, TableColumn,
     TextTimes,
 };
-use sdm_contract::graph::GraphLink;
+use sdm_contract::graph::{FoldedKey, GraphLink};
 use sdm_contract::names;
 use sdm_contract::ops::{
     ColumnRef, ForecastStep, Materialized, MemoBounds, MemoRows, MemoStoredTime, OperationResult,
@@ -125,6 +125,7 @@ use sdm_engine::time::offset::{Offset, timeframe};
 use sdm_engine::time::text::{Reader, Unread};
 use sdm_request::options::{self, AskedAnchor, AskedSeed, Kind as Task};
 use sdm_request::payload::{self, Sampled};
+use sdm_schema::derive::Derived;
 
 use crate::describe::{ask, describe};
 use crate::profiles::{Profile, Rule};
@@ -552,16 +553,9 @@ struct Asked {
     /// counts, whose length steps the context's dates back. None for a
     /// static target.
     range: Option<sdm_contract::pql::Window>,
-    /// How far after its anchor an example's label reads rows: the end of
-    /// the target's window merged with every window nested in its filters
-    /// (`target_ast.date_offset_range`). The context's latest date and the
-    /// lags keep this far before the predictions' anchor, so no label reads
-    /// a row past it.
-    reach: Option<Offset>,
-    /// How far after its anchor the assumption (`ASSUMING`) reads rows: the
-    /// end of its windows merged. The context's latest date keeps this far
-    /// before the predictions' anchor too; the lags do not.
-    assumed: Option<Offset>,
+    /// Actual window ends. Both constrain context. Only targets drive lags.
+    reach: Vec<Offset>,
+    assumed: Vec<Offset>,
     task: Task,
     /// The conditions that choose the examples, each over the entity's row
     /// and its windowed aggregations: the entity filter (`WHERE`), then
@@ -644,22 +638,17 @@ fn asked(query: &CheckedQuery, plan: &Plan) -> Result<Asked, CoreError> {
     };
     let mut windows = Vec::new();
     target.windowed(&mut windows);
-    let (range, reach) = match (
-        windows.is_empty(),
-        crate::pql::own_window(&query.target)?,
-        query.target.range,
-    ) {
-        (true, ..) => (None, None),
-        (false, Some(range), Some(merged)) => {
-            (Some(range), Some(Offset::of(merged.end, merged.unit)))
-        }
-        (false, ..) => return Err(internal("a windowed target spans no window")),
+    let range = match (windows.is_empty(), crate::pql::own_window(&query.target)?) {
+        (true, _) => None,
+        (false, Some(range)) => Some(range),
+        (false, None) => return Err(internal("a windowed target spans no window")),
     };
+    let reach = crate::pql::window_ends(&query.target);
     let assumed = query
         .assuming
         .as_ref()
-        .and_then(|condition| condition.range)
-        .map(|merged| Offset::of(merged.end, merged.unit));
+        .map(crate::pql::window_ends)
+        .unwrap_or_default();
     Ok(Asked {
         entity_table: entity.table.clone(),
         entity_column: entity.column.clone(),
@@ -1427,10 +1416,10 @@ pub(crate) fn mask_future_end_times(
     Ok(())
 }
 
-/// A time column's values in nanoseconds, a zone-less timestamp's only; a
-/// time past what they hold is refused (DT-14).
+/// A typed time column in nanoseconds. A time past what they hold is
+/// refused (DT-14).
 fn times_ns(array: &ArrayRef, column: &str) -> Result<Vec<Option<i64>>, CoreError> {
-    held_times(array)?
+    held_times(array, column)?
         .into_iter()
         .map(|time| match time {
             TimeRead::None => Ok(None),
@@ -1469,7 +1458,7 @@ impl TimeRead {
 /// `array`, a zone-less timestamp, with each time too far to hold given
 /// none and its row pushed to `far`; none where it holds no such time.
 fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>, CoreError> {
-    let read = held_times(array)?;
+    let read = held_times(array, "")?;
     if !read.contains(&TimeRead::Far) {
         return Ok(None);
     }
@@ -1484,9 +1473,21 @@ fn blank_far(array: &ArrayRef, far: &mut Vec<usize>) -> Result<Option<ArrayRef>,
         .map_err(|_| internal("times too far could not be left with none"))
 }
 
-/// A zone-less timestamp's values as [`TimeRead`]s.
-fn held_times(array: &ArrayRef) -> Result<Vec<TimeRead>, CoreError> {
-    let DataType::Timestamp(unit, None) = array.data_type() else {
+/// Arrow dates represent midnight and zoned timestamps already hold UTC ticks.
+/// Pushed group keys may retain either type when evaluated in a condition.
+fn held_times(array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
+    if array.data_type() == &DataType::Date32 {
+        return Ok(array
+            .as_primitive::<Date32Type>()
+            .iter()
+            .map(|d| {
+                d.map_or(TimeRead::None, |d| {
+                    TimeRead::of(Instant::from_days(d), column)
+                })
+            })
+            .collect());
+    }
+    let DataType::Timestamp(unit, _) = array.data_type() else {
         return Err(not_yet("time_type"));
     };
     let per: i64 = match unit {
@@ -1987,36 +1988,8 @@ impl Times {
     /// reading takes refused by name ([`text_unread`]). A time past what
     /// nanoseconds hold is [`TimeRead::Far`], which the bounds leave out.
     fn bounds(&self, array: &ArrayRef, column: &str) -> Result<Vec<TimeRead>, CoreError> {
-        macro_rules! unzoned {
-            ($t:ty) => {
-                Arc::new(
-                    array
-                        .as_primitive::<$t>()
-                        .clone()
-                        .with_timezone_opt::<Arc<str>>(None),
-                ) as ArrayRef
-            };
-        }
         match array.data_type() {
-            DataType::Timestamp(_, None) => held_times(array),
-            DataType::Timestamp(unit, Some(_)) => {
-                let unzoned = match unit {
-                    ArrowUnit::Second => unzoned!(TimestampSecondType),
-                    ArrowUnit::Millisecond => unzoned!(TimestampMillisecondType),
-                    ArrowUnit::Microsecond => unzoned!(TimestampMicrosecondType),
-                    ArrowUnit::Nanosecond => unzoned!(TimestampNanosecondType),
-                };
-                held_times(&unzoned)
-            }
-            DataType::Date32 => Ok(array
-                .as_primitive::<Date32Type>()
-                .iter()
-                .map(|d| {
-                    d.map_or(TimeRead::None, |d| {
-                        TimeRead::of(Instant::from_days(d), column)
-                    })
-                })
-                .collect()),
+            DataType::Timestamp(..) | DataType::Date32 => held_times(array, column),
             _ if array.null_count() == array.len() => Ok(vec![TimeRead::None; array.len()]),
             DataType::Utf8 => {
                 let values: Vec<Option<&str>> = array.as_string::<i32>().iter().collect();
@@ -2702,13 +2675,12 @@ fn class_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Labelled, Co
 
 /// A condition's column at `rows` of `array` (an entity's static column,
 /// or a column of the rows a filter tests), as the executor reads it: as
-/// [`static_column`] reads a target; a time too, which the reads have
-/// made a zone-less timestamp ([`Times::read`]), in nanoseconds; and an
+/// [`static_column`] reads a target, a typed time in nanoseconds, and an
 /// unsigned 64-bit column whole, past int64 too, which a condition
 /// compares without the target's signed reading.
 fn condition_column(array: &ArrayRef, rows: &[usize]) -> Result<labels::Column, CoreError> {
     match array.data_type() {
-        DataType::Timestamp(_, None) => {
+        DataType::Timestamp(..) | DataType::Date32 => {
             let all = times_ns(array, "")?;
             Ok(labels::Column::Time(rows.iter().map(|&r| all[r]).collect()))
         }
@@ -4792,6 +4764,33 @@ async fn sampler_metadata(
     table_rows(memo, &graph.tables[..source_tables]).await
 }
 
+/// Prepare keys and time columns for labels, queries and supplied examples.
+/// Frames already carry them. Sources must be asked for the physical key parts.
+async fn prepare_tables(
+    asker: &Asker,
+    description: &mut SourceDescription,
+    frames: Option<&frames::FrameGraph>,
+    reader: Reader,
+) -> Result<(Vec<FoldedKey>, Vec<Derived>), CoreError> {
+    if let Some(frames) = frames {
+        return Ok((frames.folds().to_vec(), Vec::new()));
+    }
+    derived::validate_paths(asker, description).await?;
+    let folded = sdm_schema::fold::operational(description);
+    let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
+    let timed = crate::folding::timed_keys(&folded.folds, &folded.description);
+    asker.fold(
+        crate::folding::Folds::new(&folded.folds, &folded.description)
+            .times_of(&folded.description, &timed, reader, utc)
+            .with_time_keys(&folded.description, reader, utc),
+    );
+    let (operational, derived_times) = derived::operational(asker, &folded.description)?;
+    *description = operational;
+    crate::kept::keep_first_of(asker, description, &folded.folds, &derived_times);
+    crate::kept::drop_undated(asker, description, &derived_times);
+    Ok((folded.folds, derived_times))
+}
+
 /// One question gathered: the body of `materialize` before fix 21.
 pub(crate) async fn one(
     asker: &Asker,
@@ -5020,50 +5019,8 @@ pub(crate) async fn one(
             }
         }
     }
-    // Each key of several columns, and each foreign key of several, folded
-    // into one hidden column of its table, which the graph, the query and
-    // the labels read as any other key; a source's rows are read with the
-    // key's columns and folded alike (`composite-keys.md`). A part the
-    // source stores as text, and the run reads as a time, is folded as that
-    // time. A key of one column holding a declared time as text is read by
-    // key sets of times. A frame graph's description was folded as the
-    // graph was prepared.
-    let mut folds = if let Some(frames) = &frames {
-        frames.folds().to_vec()
-    } else {
-        derived::validate_paths(asker, &description).await?;
-        let folded = sdm_schema::fold::operational(&description);
-        let reader = crate::describe::text_reader(&facts)?;
-        let utc = asker.capabilities()?.text_times == Some(TextTimes::ClientRules);
-        asker.fold(
-            crate::folding::Folds::new(&folded.folds, &folded.description)
-                .times_of(
-                    &folded.description,
-                    &crate::folding::timed_keys(&folded.folds, &folded.description),
-                    reader,
-                    utc,
-                )
-                .with_time_keys(&folded.description, reader, utc),
-        );
-        description = folded.description;
-        folded.folds
-    };
-    // Each table whose time the run derives given its hidden time column,
-    // computed and held once the run reads times (below); a frame graph's
-    // tables were given it as the graph was prepared.
-    let derived_times = if frames.is_none() {
-        let (operational, derived) = derived::operational(asker, &description)?;
-        description = operational;
-        derived
-    } else {
-        Vec::new()
-    };
-    // Each table of the source whose key repeats, kept to one row a key;
-    // each whose time column is empty in some rows, read without them.
-    if frames.is_none() {
-        crate::kept::keep_first_of(asker, &description, &folds, &derived_times);
-        crate::kept::drop_undated(asker, &description, &derived_times);
-    }
+    let (mut folds, derived_times) =
+        prepare_tables(asker, &mut description, frames.as_ref(), reader).await?;
 
     // Normal host admission narrows text that fits small offsets. A retained
     // large physical representation can be described without copying, but is
@@ -5562,8 +5519,8 @@ pub(crate) async fn one(
             &mut memo,
             &read_times,
             &bounded,
-            asked.reach,
-            asked.assumed,
+            &asked.reach,
+            &asked.assumed,
             anchor_time,
             &context_anchor,
             confirmed_coverage,
@@ -5571,7 +5528,7 @@ pub(crate) async fn one(
         .await?
     };
     let earliest = bounds.as_ref().map(|b| b.min);
-    let prediction_window = span.map(|(start, end)| {
+    let prediction_window = span.map(|_| {
         let inferred_from = if inferred {
             bounds.as_ref().and_then(|b| b.latest).map(|index| {
                 let table = bounded[index];
@@ -5585,8 +5542,14 @@ pub(crate) async fn one(
         // Diagnostics must never reject a valid request near a timestamp limit.
         Box::new(PredictionWindow {
             anchor_ns: anchor,
-            start_exclusive_ns: start.add_to(anchor, "anchor_time").ok(),
-            end_inclusive_ns: end.add_to(anchor, "anchor_time").ok(),
+            // Report the actual outer target windows, not a 30-day
+            // approximation or the windows used to select training rows.
+            start_exclusive_ns: windows.iter().try_fold(i64::MAX, |first, w| {
+                Some(first.min(w.start?.add_to(anchor, "anchor_time").ok()?))
+            }),
+            end_inclusive_ns: windows.iter().try_fold(i64::MIN, |last, w| {
+                Some(last.max(w.end.add_to(anchor, "anchor_time").ok()?))
+            }),
             inferred_from,
         })
     });
@@ -5797,9 +5760,12 @@ pub(crate) async fn one(
                     group_written.as_deref(),
                 );
             }
-            let held = match &frames {
-                Some(frames) => frames.column_type(&entity.name, &key)?,
-                None => entity
+            let held = match (values_entity, &frames) {
+                // A fallback can normalize the source date or timestamp
+                // before it builds the group index. Match that index.
+                (Some(built), _) => built.key_type()?,
+                (None, Some(frames)) => frames.column_type(&entity.name, &key)?,
+                (None, None) => entity
                     .column(&key)
                     .map(|column| column.received.to_arrow())
                     .ok_or_else(|| internal("the entity key is absent"))?,
@@ -5812,13 +5778,6 @@ pub(crate) async fn one(
                 &held,
                 "context_indices",
             )
-        })
-        .transpose()?;
-    let allowed_context = context_indices
-        .as_ref()
-        .map(|indices| {
-            crate::subgraph::key_values(entity, &key, indices)
-                .map(|keys| keys.into_iter().collect::<BTreeSet<_>>())
         })
         .transpose()?;
     // The draw, its examples and their labels; drawn again, larger, while
@@ -5837,7 +5796,17 @@ pub(crate) async fn one(
     // The time is the host's, told with its replies.
     let drawing_since = asker.elapsed();
     let mut answering: usize;
-    let mut selected_context: Option<RecordBatch> = None;
+    // Use the existing group index on every backend. As with ordinary
+    // explicit IDs, apply WHERE when labelling, after the seeded shuffle.
+    let mut selected_context = match (values_entity, &context_indices, &original_context) {
+        (Some(built), Some(context), Some(original)) => {
+            let mut positions = built.positions(context, original, "context_indices")?;
+            let mut seen = BTreeSet::new();
+            positions.retain(|at| seen.insert(*at));
+            Some(built.take(&columns, &positions)?)
+        }
+        _ => None,
+    };
     let mut skipped_coverage_windows = 0;
     // When each value of a table of values first has a member row, read
     // for the values drawn: a value is an example at an anchor only where
@@ -5858,9 +5827,6 @@ pub(crate) async fn one(
                     original: original_context.as_ref().expect("context supplied"),
                     field: "context_indices",
                 };
-                if let Some(built) = values_entity {
-                    built.absent(context, requested.original, requested.field)?;
-                }
                 let mut missing = keys::MissingEntities::default();
                 let rows = if let Some(frames) = &frames {
                     frames
@@ -5874,14 +5840,6 @@ pub(crate) async fn one(
                                 })
                                 .expect("missing frame rows")
                         })?
-                } else if let Some(built) = value_entity {
-                    built.draw(
-                        &columns,
-                        &filters,
-                        usize::MAX,
-                        seed.to_u128()
-                            .ok_or_else(|| internal("a values seed exceeds u128"))?,
-                    )?
                 } else {
                     let (rows, far) = read_times.read_lookup(
                         asker,
@@ -5910,14 +5868,22 @@ pub(crate) async fn one(
                     }
                     rows
                 };
-                // Enforce membership even when a provider over-returns rows.
-                let allowed = allowed_context.as_ref().expect("context keys are admitted");
+                // A lookup can return matching rows in any order.
+                // Keep only requested keys, once each in the caller's order, so
+                // a seeded draw does not depend on how the rows were read.
+                let mut positions = BTreeMap::new();
+                let keys = crate::subgraph::key_values(entity, &key, context)?;
+                for (at, id) in keys.into_iter().enumerate() {
+                    positions.entry(id).or_insert(at);
+                }
+                let mut selected = vec![None; context.len()];
                 let keys = crate::subgraph::key_values(entity, &key, named(&rows, &key)?)?;
-                let selected: Vec<_> = keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(row, key)| allowed.contains(key).then_some(row))
-                    .collect();
+                for (row, id) in keys.into_iter().enumerate() {
+                    if let Some(at) = positions.remove(&id) {
+                        selected[at] = Some(row);
+                    }
+                }
+                let selected: Vec<_> = selected.into_iter().flatten().collect();
                 let selected = take_batch(&rows, &selected)?;
                 selected_context = Some(selected.clone());
                 selected
@@ -6131,6 +6097,10 @@ pub(crate) async fn one(
                 )?,
             }
         };
+
+        if explicit_context_anchor && !confirmed_coverage && context_anchor <= anchor {
+            warn_clamped_context(asker, &asked, &examples.anchors, context_anchor, anchor)?;
+        }
 
         // A NaN key a source hands over, which the reference reads as missing
         // where it reads floats into NumPy-backed pandas (Postgres's rows), is
@@ -6392,17 +6362,11 @@ pub(crate) async fn one(
     };
     // Validate value entities before a lag can look them up in the folded graph.
     if let Some(built) = values_entity {
-        built.absent(&indices, &original_indices, "indices")?;
+        built.positions(&indices, &original_indices, "indices")?;
     }
     let lag = match steps {
         0 => None,
         steps => {
-            // Each step moves by the target's window's end
-            // (`target_timeframe.end_date_offset`), its nested windows' too:
-            // no lag reads a row past its example's anchor.
-            let end = asked
-                .reach
-                .ok_or_else(|| internal("a lag without its target's window"))?;
             let context: Vec<usize> = labelled_rows[..gathered]
                 .iter()
                 .map(|&row| examples.index[row])
@@ -6417,16 +6381,15 @@ pub(crate) async fn one(
                 .map(|&row| examples.anchors[row])
                 .collect();
             lag_anchors.extend(std::iter::repeat_n(anchor, indices.len()));
-            let back = crate::lag::shifted(steps, end, &lag_anchors)?;
-            // Each table read once from the moved anchors, over its pooled
-            // window stretched by the steps (`sample_lagged_target`'s
-            // `time_offset_dict`).
+            let lagged = lag_anchors.len();
+            let dates = crate::lag::Dates::new(steps, &asked.reach, lag_anchors)?;
+            // One read per table covers every lag in its pooled window.
             let mut fetched = BTreeMap::new();
             for fetch in &fetches {
                 // Only the target's windows are lagged, and validation
                 // refuses a target's window with no start.
                 let start = fetch.start.ok_or_else(|| assumed(Rule::PastWindow))?;
-                let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
+                let (starts, ends) = dates.bounds(start, fetch.end)?;
                 let rows = fetch_rows(
                     asker,
                     &read_times,
@@ -6454,7 +6417,7 @@ pub(crate) async fn one(
                 asker,
                 times: &read_times,
             };
-            let masks = inner.lagged(&shape, &fetched, steps, end, &back).await?;
+            let masks = inner.lagged(&shape, &fetched, &dates).await?;
             keep_stored_times(&mut memo, &read_times);
             // Each column of the entity's row the target reads, for each
             // lagged example's entity, as it is now.
@@ -6486,11 +6449,8 @@ pub(crate) async fn one(
                     .map_err(|_| internal("an entity's column could not be taken"))?;
                 statics.insert(column, values);
             }
-            let lagged = lag_anchors.len();
             Some(crate::lag::Lag {
-                steps,
-                end,
-                shifted: back,
+                dates,
                 target: Box::new(move |anchors: &[i64]| {
                     temporal_target(
                         &shape,
@@ -6860,7 +6820,7 @@ pub(crate) async fn one(
         .map_err(|_| internal("the entity rows do not make one batch"))?;
 
         // The neighbors of each example's entity, hop by hop.
-        let walked = walk_examples(
+        let mut walked = walk_examples(
             crate::subgraph::Walk {
                 link_entity: match &asked.target {
                     Shape::Links(window) => graph.edges.iter().find_map(|edge| {
@@ -6882,15 +6842,12 @@ pub(crate) async fn one(
                 lookback: &lookback,
             },
             frames.as_ref(),
+            &folds,
             &all_keys,
             entity_rows,
             (!unseeded).then(|| seed.to_u128()).flatten(),
         )
         .await?;
-        let mut walked = walked;
-        if !composite_parts.is_empty() {
-            composite::wire_parts(&mut walked.tables, &folds)?;
-        }
         if let Some(values) = &values {
             values.attributed(&graph, &mut walked.tables)?;
         }
@@ -7185,6 +7142,52 @@ fn shared_anchor() -> CoreError {
     .with_field("reason", Detail::text("entity_not_shared"))
 }
 
+/// With an explicit context date and unknown coverage, callers can request
+/// Jan 31 at midnight for a Feb 28 prediction. An hourly step back to Jan 30
+/// at 23:00 also clamps to Feb 28, but now ends 23 hours too late. Only
+/// dates later than the automatic cutoff can do this, newest first.
+fn warn_clamped_context(
+    asker: &Asker,
+    asked: &Asked,
+    dates: &[i64],
+    context: i64,
+    prediction: i64,
+) -> Result<(), CoreError> {
+    for end in asked.reach.iter().chain(&asked.assumed) {
+        if end.fixed_nanos().is_some()
+            || end.count <= 0
+            || reaches(*end, context)? > i128::from(prediction)
+        {
+            continue;
+        }
+        let safe = end.negated().add_to(prediction, "anchor_time")?;
+        if context <= safe {
+            continue;
+        }
+        let mut previous = context;
+        for &at in dates.iter().take_while(|&&at| at > safe) {
+            if at == previous {
+                continue;
+            }
+            if reaches(*end, at)? > i128::from(prediction) {
+                asker.warn(
+                    CoreWarning::new(
+                        Sentence::ContextLeaks,
+                        "the context's window reaches past the predictions' anchor time",
+                    )
+                    .with_fields([
+                        ("context_anchor", coverage::at_detail(at)),
+                        ("anchor", coverage::at_detail(prediction)),
+                    ]),
+                );
+                return Ok(());
+            }
+            previous = at;
+        }
+    }
+    Ok(())
+}
+
 /// The anchor and the context's anchor, in nanoseconds, checked against
 /// the times of the tables that bound them (`bounded`, `_validate_time`):
 /// the anchor given, or the latest time of those tables; the context's
@@ -7203,8 +7206,8 @@ async fn anchors_checked(
     memo: &mut Memo<'_>,
     read_times: &Times,
     bounded: &[&Table],
-    end: Option<Offset>,
-    assumed: Option<Offset>,
+    ends: &[Offset],
+    assumed: &[Offset],
     anchor_time: Option<Scalar>,
     context_given: &AskedAnchor,
     confirmed_coverage: bool,
@@ -7239,17 +7242,12 @@ async fn anchors_checked(
     let context_anchor = match context_given {
         AskedAnchor::Entity => return Err(shared_anchor()),
         AskedAnchor::At(at) => *at,
-        AskedAnchor::Absent => {
-            let target = match end {
-                Some(end) => end.negated().add_to(anchor, "anchor_time")?,
-                None => anchor,
-            };
-            // No assumption's window ends after the anchor either.
-            match assumed {
-                Some(assumed) => target.min(assumed.negated().add_to(anchor, "anchor_time")?),
-                None => target,
-            }
-        }
+        AskedAnchor::Absent => ends
+            .iter()
+            .chain(assumed)
+            .try_fold(anchor, |latest, offset| {
+                Ok::<_, CoreError>(latest.min(offset.negated().add_to(anchor, "anchor_time")?))
+            })?,
     };
     let bounds = match bounds {
         Some(bounds) => Some(bounds),
@@ -7329,24 +7327,30 @@ async fn anchors_checked(
         };
         // Whether a window ending `end` after the context's anchor ends
         // after the predictions' anchor: the target's, or the assumption's.
-        let passes = |end: Option<Offset>| -> Result<bool, CoreError> {
-            Ok(match end {
-                Some(end) => reaches(end, context_anchor)? > i128::from(anchor),
-                None => false,
-            })
+        let passes = || {
+            for offset in ends.iter().chain(assumed) {
+                if reaches(*offset, context_anchor)? > i128::from(anchor) {
+                    return Ok::<_, CoreError>(true);
+                }
+            }
+            Ok(false)
         };
         if context_anchor > anchor {
             anchored(
                 Sentence::ContextAfterAnchor,
                 "the context's anchor time is after the predictions' anchor time",
             );
-        } else if passes(end)? || passes(assumed)? {
+        } else if passes()? {
             anchored(
                 Sentence::ContextLeaks,
                 "the context's window reaches past the predictions' anchor time",
             );
-        } else if let Some(end) = end
-            && let back = reaches(end.negated(), context_anchor)?
+        } else if !ends.is_empty()
+            && let back = ends
+                .iter()
+                .try_fold(i128::from(context_anchor), |earliest, offset| {
+                    Ok::<_, CoreError>(earliest.min(reaches(offset.negated(), context_anchor)?))
+                })?
             && back < i128::from(bounds.min)
         {
             // How far back the context reaches, and the earliest time of
@@ -10208,6 +10212,7 @@ fn label_examples(
 async fn walk_examples(
     walk: crate::subgraph::Walk<'_>,
     frames: Option<&frames::FrameGraph>,
+    folds: &[FoldedKey],
     keys: &ArrayRef,
     entity_rows: RecordBatch,
     seed: Option<u128>,
@@ -10230,6 +10235,9 @@ async fn walk_examples(
         walk.run(entity_rows).await?
     };
     mask_future_end_times(graph, &mut sampled, anchors)?;
+    if !folds.is_empty() {
+        composite::wire_parts(&mut sampled.tables, folds)?;
+    }
     Ok(sampled)
 }
 

@@ -7,8 +7,9 @@
 
 use sdm_contract::direct::{BoundDirectCall, TabularColumns};
 use sdm_contract::names::INSTANCE_TABLE;
+use sdm_contract::ops::Dtype;
 use sdm_contract::session::{
-    SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
+    NumericTextKeys, SessionHoldoutSelection, SessionKey, SessionKeyPart, SessionQuestion,
     SessionQuestionDifference, SessionQuestionField, TABULAR_SESSION_VERSION, TabularSessionState,
 };
 use sdm_contract::{CoreError, Sentence};
@@ -545,6 +546,21 @@ impl DecimalKey {
         })
     }
 
+    /// A host can spell the same binary double differently from the wire.
+    /// Only floating observations round-trip through f64, never exact IDs.
+    fn observed(part: &SessionKeyPart, decimal: &str, exact_whole: bool) -> Option<Self> {
+        if matches!(part, SessionKeyPart::Floating { .. })
+            && let Ok(value) = decimal.parse::<f64>()
+            && value.is_finite()
+        {
+            if exact_whole && value.fract() == 0.0 {
+                return Self::parse(&exact_float(value));
+            }
+            return Self::parse(&sdm_engine::keys::float_text(value, false));
+        }
+        Self::parse(decimal)
+    }
+
     /// Does text already have the legacy canonical spelling for this number?
     /// Check the required length first, so an exponent cannot cause an
     /// allocation proportional to its magnitude merely to compare a short key.
@@ -604,6 +620,7 @@ impl DecimalKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum KeyPart {
+    Instant(i128),
     Decimal(DecimalKey),
     Spelling(String),
 }
@@ -612,9 +629,165 @@ enum KeyPart {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CanonicalSessionKey(Vec<KeyPart>);
 
-fn spelling(value: &str) -> KeyPart {
+impl CanonicalSessionKey {
+    /// Arrow row selection precedes the microsecond encoding of a session.
+    pub fn timestamp(nanos: i128) -> Self {
+        Self(vec![KeyPart::Instant(nanos)])
+    }
+}
+
+/// A double's shortest spelling can point to a different decimal ID.
+/// Only expand binary fractions when comparing to an exact decimal column.
+fn exact_float(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        // The smallest binary64 subnormal needs 1074 places.
+        format!("{value:.1074}")
+    }
+}
+
+/// Preserve native decimal IDs during row selection, with the same precision
+/// checks as the request encoder. A decimal can arrive on either side.
+pub fn decimal_key(
+    values: &arrow_array::ArrayRef,
+    row: usize,
+    column: &str,
+    key_dtype: Option<Dtype>,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    use sdm_contract::Scalar;
+    let (digits, scale) = match super::raw(values, row)? {
+        Scalar::Null => return Ok(None),
+        Scalar::Decimal128 { value, scale, .. } => (value.to_string(), scale),
+        Scalar::Decimal256 { value, scale, .. } => (value.to_string(), scale),
+        _ => return Err(malformed("expected a decimal Arrow key")),
+    };
+    if scale > 0 {
+        super::decimal::encode(&digits, scale, Dtype::Float64, column)?;
+    }
+    index_key(
+        SessionKeyPart::Numeric {
+            decimal: format!("{digits}e{}", -i16::from(scale)),
+        },
+        key_dtype,
+    )
+}
+
+// A whole float's shortest round-trip spelling can name a different
+// integer. Keep that value exact. A fraction must still match by value
+// when its shortest spelling uses an exponent and the column has a scale.
+fn fixed_point_float(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Floating { decimal, single } = part
+        && let Ok(value) = decimal.parse::<f64>()
+        && value.is_finite()
+    {
+        *part = SessionKeyPart::Numeric {
+            decimal: if value.fract() == 0.0 {
+                exact_float(value)
+            } else {
+                sdm_engine::keys::float_text(value, *single)
+            },
+        };
+    }
+}
+
+/// Selection uses source precision. A fitted session only knows the encoded
+/// column, so its holdout must exclude all aliases at that precision.
+fn tabular_number(part: &mut SessionKeyPart, dtype: Dtype, encoded: bool) {
+    let floating = matches!(dtype, Dtype::Float | Dtype::Float32 | Dtype::Float64);
+    let integer = matches!(
+        dtype,
+        Dtype::Int | Dtype::Byte | Dtype::Int16 | Dtype::Int32 | Dtype::Int64
+    );
+    if integer {
+        fixed_point_float(part);
+    }
+    if let SessionKeyPart::Boolean { value } = part
+        && (floating || integer)
+    {
+        *part = SessionKeyPart::Numeric {
+            decimal: u8::from(*value).to_string(),
+        };
+        return;
+    }
+    if !floating {
+        return;
+    }
+    if let SessionKeyPart::Numeric { decimal } = part
+        && let Ok(value) = decimal.parse::<f64>()
+        && value.is_finite()
+        && let Some(input) = DecimalKey::parse(decimal)
+    {
+        // Beyond 2^53, even a whole double's shortest spelling can name
+        // another integer. An unrepresentable integer cannot identify a row.
+        if input.exponent >= 0 {
+            if value.abs() >= 2f64.powi(53) {
+                *part = if input.spells(&format!("{value:.0}")) {
+                    SessionKeyPart::Numeric {
+                        decimal: sdm_engine::keys::float_text(value, false),
+                    }
+                } else {
+                    SessionKeyPart::Missing
+                };
+            }
+            return;
+        }
+        // A decimal column with fractions is encoded as binary64. Mirror
+        // that rounding only for holdout, never to select an adjacent ID.
+        if encoded && dtype == Dtype::Float64 && value.abs() < 2f64.powi(53) {
+            *decimal = sdm_engine::keys::float_text(value, false);
+            return;
+        }
+        // An exact fractional decimal can also name a binary float. The
+        // longest exact binary64 fraction has 1074 decimal places.
+        if DecimalKey::parse(&exact_float(value)).as_ref() == Some(&input) {
+            *decimal = sdm_engine::keys::float_text(value, false);
+            return;
+        }
+    }
+    if dtype == Dtype::Float32 {
+        widen_single(part);
+    }
+}
+
+/// Match one requested Tabular ID at source precision. Native decimals
+/// have no corresponding exact schema dtype.
+pub fn index_key(
+    mut part: SessionKeyPart,
+    dtype: Option<Dtype>,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    match (dtype, &part) {
+        (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
+            return Ok(instant(value).map(CanonicalSessionKey::timestamp));
+        }
+        (Some(Dtype::String), _) => text_key(&mut part),
+        (Some(dtype), _) => tabular_number(&mut part, dtype, false),
+        (None, SessionKeyPart::Floating { decimal, .. }) => {
+            if let Ok(value) = decimal.parse::<f64>()
+                && value.is_finite()
+            {
+                part = SessionKeyPart::Numeric {
+                    decimal: exact_float(value),
+                };
+            }
+        }
+        (None, _) => {}
+    }
+    canonical_key(&vec![part])
+}
+
+fn spelling(value: &str, numeric: bool) -> KeyPart {
+    // Native decimals may include a scale even when they are whole. A
+    // literal such as "002" is not a native fixed-point spelling of 2.
+    let fixed = numeric
+        && (value == "-0"
+            || value.split_once('.').is_some_and(|(integer, fraction)| {
+                (canonical_integer(integer) || integer == "-0")
+                    && !fraction.is_empty()
+                    && fraction.bytes().all(|c| c.is_ascii_digit())
+            }));
     match DecimalKey::parse(value) {
-        Some(decimal) if decimal.spells(value) => KeyPart::Decimal(decimal),
+        Some(decimal) if fixed || decimal.spells(value) => KeyPart::Decimal(decimal),
         _ => KeyPart::Spelling(value.into()),
     }
 }
@@ -622,6 +795,13 @@ fn spelling(value: &str) -> KeyPart {
 /// Normalize numeric identities exactly; preserve nonnumeric spellings.
 /// A missing component makes the entire key unidentifiable and unmatchable.
 pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, CoreError> {
+    canonical_with_types(key, &NumericTextKeys::new())
+}
+
+fn canonical_with_types(
+    key: &SessionKey,
+    numeric_text: &NumericTextKeys,
+) -> Result<Option<CanonicalSessionKey>, CoreError> {
     if key
         .iter()
         .any(|part| matches!(part, SessionKeyPart::Missing))
@@ -629,15 +809,21 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
         return Ok(None);
     }
     let mut parts = Vec::with_capacity(key.len());
-    for part in key {
+    for (at, part) in key.iter().enumerate() {
+        let native = numeric_text.get(&at);
         parts.push(match part {
             SessionKeyPart::Missing => return Ok(None),
             SessionKeyPart::Boolean { value } => {
                 KeyPart::Spelling(if *value { "True" } else { "False" }.into())
             }
-            SessionKeyPart::Spelling { value } => spelling(value),
-            SessionKeyPart::Numeric { decimal } => {
-                if let Some(number) = DecimalKey::parse(decimal) {
+            SessionKeyPart::Spelling { value } => match native {
+                Some(Some(_)) => KeyPart::Spelling(value.clone()),
+                _ => spelling(value, native.is_some()),
+            },
+            SessionKeyPart::Numeric { decimal } | SessionKeyPart::Floating { decimal, .. } => {
+                if let Some(number) =
+                    DecimalKey::observed(part, decimal, matches!(native, Some(Some(_))))
+                {
                     KeyPart::Decimal(number)
                 } else if matches!(
                     decimal.as_str(),
@@ -655,11 +841,14 @@ pub fn canonical_key(key: &SessionKey) -> Result<Option<CanonicalSessionKey>, Co
     Ok(Some(CanonicalSessionKey(parts)))
 }
 
-fn key_set(keys: &[SessionKey]) -> Result<(BTreeSet<CanonicalSessionKey>, usize), CoreError> {
+fn key_set(
+    keys: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+) -> Result<(BTreeSet<CanonicalSessionKey>, usize), CoreError> {
     let mut named = BTreeSet::new();
     let mut unidentified = 0;
     for key in keys {
-        if let Some(key) = canonical_key(key)? {
+        if let Some(key) = canonical_with_types(key, numeric_text)? {
             named.insert(key);
         } else {
             unidentified += 1;
@@ -668,17 +857,198 @@ fn key_set(keys: &[SessionKey]) -> Result<(BTreeSet<CanonicalSessionKey>, usize)
     Ok((named, unidentified))
 }
 
+/// Hosts spell temporal IDs as ISO dates or timestamps. Four-digit years
+/// never use the reader's two-digit year pivot.
+pub(crate) fn instant(value: &str) -> Option<i128> {
+    if value.as_bytes().get(4) != Some(&b'-') || value.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let times = sdm_engine::time::text::Reader::new(1970)
+        .each(&[Some(value)])
+        .ok()?;
+    Some(times.first()?.as_ref()?.nanos())
+}
+
+/// Use the same spelling as the engine's cast to a text key. An actual
+/// string ID must never pass through floating point.
+pub(crate) fn text_key(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Floating { decimal, single } = part
+        && let Ok(value) = decimal.parse::<f64>()
+    {
+        *part = SessionKeyPart::Spelling {
+            value: sdm_engine::keys::float_text(value, *single),
+        };
+    }
+}
+
+/// A short decimal naming a float32 key must match its widened model
+/// value. Do not round an arbitrary high-precision decimal to it.
+pub(crate) fn widen_single(part: &mut SessionKeyPart) {
+    if let SessionKeyPart::Numeric { decimal }
+    | SessionKeyPart::Floating { decimal, .. }
+    | SessionKeyPart::Spelling { value: decimal } = &*part
+        && let Ok(f) = decimal.parse::<f32>()
+        && f.is_finite()
+        && DecimalKey::observed(part, decimal, false)
+            == DecimalKey::parse(&sdm_engine::keys::float_text(f64::from(f), true))
+    {
+        *part = SessionKeyPart::Numeric {
+            decimal: sdm_engine::keys::float_text(f64::from(f), false),
+        };
+    }
+}
+
+/// Match only the primary key components, at the precision sent to a
+/// tabular session. Keep date-like strings and exact decimal IDs intact.
+pub fn tabular_holdout(
+    context: &[SessionKey],
+    mut held: Vec<SessionKey>,
+    primary: &[String],
+    columns: &TabularColumns,
+    numeric_text: &NumericTextKeys,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    for (at, key) in primary.iter().enumerate() {
+        let dtype = columns
+            .dtypes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, t)| t);
+        for part in held.iter_mut().filter_map(|row| row.get_mut(at)) {
+            match (dtype, part) {
+                (Some(Dtype::Time | Dtype::Date), SessionKeyPart::Spelling { value }) => {
+                    if let Some(ns) = instant(value) {
+                        *value = crate::payload::iso_microsecond_count(ns.div_euclid(1_000));
+                    }
+                }
+                (Some(Dtype::String), part) => match numeric_text.get(&at) {
+                    Some(Some(_)) => {} // Resolve both sides from native cells below.
+                    Some(None) => fixed_point_float(part),
+                    None => text_key(part),
+                },
+                (Some(dtype), part) => tabular_number(part, *dtype, true),
+                (None, _) => {}
+            }
+        }
+    }
+    if numeric_text.values().any(Option::is_some) {
+        return mixed_holdout(context, &mut held, numeric_text);
+    }
+    filter_typed(context, &held, numeric_text)
+}
+
+/// A numeric request for a mixed text key can name an exact wire ID
+/// (1 vs "1.0"), or a native number written at another scale. Prefer
+/// the complete wire key. Only unmatched numbers need a native lookup.
+fn mixed_holdout(
+    context: &[SessionKey],
+    held: &mut [SessionKey],
+    types: &NumericTextKeys,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    let mut unresolved = BTreeMap::new();
+    for (row, key) in held.iter_mut().enumerate() {
+        let Some(native) = canonical_with_types(key, types)? else {
+            continue;
+        };
+        let mut columns = Vec::new();
+        for (&at, cells) in types {
+            if let Some(value) = cells.as_ref().and_then(|c| c.held.get(&row))
+                && let Some(part) = key.get_mut(at)
+            {
+                *part = SessionKeyPart::Spelling {
+                    value: value.clone(),
+                };
+                columns.push(at);
+            }
+        }
+        if !columns.is_empty()
+            && let Some(wire) = canonical_with_types(key, types)?
+        {
+            unresolved
+                .entry(wire)
+                .or_insert_with(Vec::new)
+                .push((columns, native));
+        }
+    }
+    let (mut wanted, unidentified) = key_set(held, types)?;
+    let named_keys = wanted.len() + unidentified;
+    for key in context {
+        if unresolved.is_empty() {
+            break;
+        }
+        if let Some(wire) = canonical_with_types(key, types)? {
+            unresolved.remove(&wire);
+        }
+    }
+    // Group by numeric components so a literal in another component is
+    // always compared as text. Never infer a cell's type from another row.
+    let mut groups = BTreeMap::new();
+    for (columns, key) in unresolved.into_values().flatten() {
+        groups
+            .entry(columns)
+            .or_insert_with(BTreeSet::new)
+            .insert(key);
+    }
+    for (columns, keys) in groups {
+        // Only rows with native numbers in every requested slot qualify.
+        let candidates = columns
+            .iter()
+            .filter_map(|at| types[at].as_ref())
+            .min_by_key(|cells| cells.context.len());
+        let Some(candidates) = candidates else {
+            continue;
+        };
+        'rows: for &row in candidates.context.keys() {
+            let Some(key) = context.get(row) else {
+                continue;
+            };
+            let mut observed = key.clone();
+            for &at in &columns {
+                let Some(part) = types[&at].as_ref().and_then(|c| c.context.get(&row)) else {
+                    continue 'rows;
+                };
+                let Some(cell) = observed.get_mut(at) else {
+                    continue 'rows;
+                };
+                *cell = part.clone();
+            }
+            if canonical_with_types(&observed, types)?.is_some_and(|id| keys.contains(&id))
+                && let Some(wire) = canonical_with_types(key, types)?
+            {
+                wanted.insert(wire);
+            }
+        }
+    }
+    select_rows(context, types, &wanted, named_keys)
+}
+
 /// Select surviving context row positions; source order and duplicates remain.
 /// The caller applies these positions to the encoded context and pinned keys.
 pub fn filter_holdout(
     context: &[SessionKey],
     holdout: &[SessionKey],
 ) -> Result<SessionHoldoutSelection, CoreError> {
-    let (wanted, unidentified) = key_set(holdout)?;
+    filter_typed(context, holdout, &NumericTextKeys::new())
+}
+
+fn filter_typed(
+    context: &[SessionKey],
+    holdout: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+) -> Result<SessionHoldoutSelection, CoreError> {
+    let (wanted, unidentified) = key_set(holdout, numeric_text)?;
     let named_keys = wanted.len() + unidentified;
+    select_rows(context, numeric_text, &wanted, named_keys)
+}
+
+fn select_rows(
+    context: &[SessionKey],
+    numeric_text: &NumericTextKeys,
+    wanted: &BTreeSet<CanonicalSessionKey>,
+    named_keys: usize,
+) -> Result<SessionHoldoutSelection, CoreError> {
     let mut retained_rows = Vec::with_capacity(context.len());
     for (row, key) in context.iter().enumerate() {
-        if canonical_key(key)?.is_none_or(|key| !wanted.contains(&key)) {
+        if canonical_with_types(key, numeric_text)?.is_none_or(|key| !wanted.contains(&key)) {
             retained_rows.push(row);
         }
     }
@@ -691,7 +1061,7 @@ pub fn filter_holdout(
 
 /// Count scoring rows whose identities were pinned, including repeated rows.
 pub fn overlap_count(pinned: &[SessionKey], scoring: &[SessionKey]) -> Result<usize, CoreError> {
-    let (pinned, _) = key_set(pinned)?;
+    let (pinned, _) = key_set(pinned, &NumericTextKeys::new())?;
     let mut count = 0;
     for key in scoring {
         if canonical_key(key)?.is_some_and(|key| pinned.contains(&key)) {

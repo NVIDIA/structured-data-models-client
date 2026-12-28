@@ -111,6 +111,7 @@ fn full() -> StatePayload {
             table: "snapshots".into(),
             column: "snapshot_key".into(),
             dtype: sdm_contract::ColumnType::Date32,
+            exact_number: false,
         }),
         client_analysis_delta: None,
         client_generated_keys: Default::default(),

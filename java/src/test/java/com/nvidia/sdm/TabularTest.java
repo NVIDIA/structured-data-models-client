@@ -9,8 +9,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.nvidia.sdm.internal.ArrowData;
 import com.nvidia.sdm.internal.Json;
 import com.sun.net.httpserver.HttpServer;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -136,6 +138,26 @@ class TabularTest {
     }
   }
 
+  @Test void floatIndexSelectsItsExactValueInADoubleColumn() throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      var id = new Float8Vector("id", allocator);
+      var y = new Float8Vector("y", allocator);
+      id.allocateNew(4); y.allocateNew(4);
+      id.setSafe(0, 0.2); id.setSafe(1, 0.2f); id.setSafe(2, 0.3); id.setSafe(3, 0.4);
+      for (int i = 0; i < 4; i++) y.setSafe(i, i + 0.5);
+      id.setValueCount(4); y.setValueCount(4);
+      try (Table data = new Table(List.of(id, y))) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+        var request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+            .materialize(schema, MaterializeOptions.builder().indices(0.2f).build());
+        try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals((double) 0.2f, ((Float8Vector) reader.getVectorSchemaRoot().getVector("id")).get(0));
+        }
+      }
+    }
+  }
+
   @Test void floatingIndicesMustIdentifyOneIntegerBeforeLookup() {
     try (RootAllocator allocator = new RootAllocator();
         Table data = table(allocator, true, 1, 2, 16777216, 9007199254740992L)) {
@@ -156,7 +178,7 @@ class TabularTest {
     }
   }
 
-  @Test void floatingIndicesAreCheckedAgainstUnsignedKeys() {
+  @Test void numericScoringRespectsUnsignedKeys() throws Exception {
     try (RootAllocator allocator = new RootAllocator();
         var id = new org.apache.arrow.vector.UInt8Vector("id", allocator);
         var x = new Float8Vector("x", allocator); var y = new Float8Vector("y", allocator)) {
@@ -166,13 +188,34 @@ class TabularTest {
         y.setSafe(row, 2 * row);
       }
       id.setValueCount(3); x.setValueCount(3); y.setValueCount(3);
-      try (Table data = new Table(List.of(id, x, y))) {
-        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id");
+      try (Table data = new Table(List.of(id, x, y));
+          var floating = new Float8Vector("id", allocator);
+          var scaled = new org.apache.arrow.vector.DecimalVector("id", allocator, 20, 2)) {
+        var schema = Schema.fromData(Map.of("data", data)).withPrimaryKey("data", "id")
+            .withStype("data", "y", "numerical");
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
         assertEquals("string", schema.table("data").column("id").dtype());
         var error = assertThrows(StructuredDataException.class,
-            () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
-                .materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
+            () -> query.materialize(schema, MaterializeOptions.builder().indices(1.0e19).build()));
         assertTrue(error.getMessage().contains("unsafe float64"), error.getMessage());
+
+        // The last ID widens the column to text. Numeric 1.0 and 1.00
+        // must still exclude the first row and keep the other two.
+        floating.setSafe(0, 1.0);
+        scaled.setSafe(0, new BigDecimal("1.00"));
+        for (FieldVector key : List.of(floating, scaled)) {
+          key.setValueCount(1);
+          var feature = new Float8Vector("x", allocator);
+          feature.setSafe(0, 0.0); feature.setValueCount(1);
+          try (Table supplied = new Table(List.of(key, feature));
+              var reader = ArrowData.reader(query.materialize(schema, supplied).contextData(), allocator)) {
+            assertTrue(reader.loadNextBatch());
+            var kept = (org.apache.arrow.vector.UInt8Vector) reader.getVectorSchemaRoot().getVector("id");
+            assertEquals(2, kept.getValueCount());
+            assertEquals(2L, kept.get(0));
+            assertEquals(Long.MIN_VALUE, kept.get(1));
+          }
+        }
       }
     }
   }
@@ -212,6 +255,65 @@ class TabularTest {
       assertEquals(2, client.predict(request, SdmClient.KUMO_TABULAR).rows());
       endpoint.wrongId = true;
       assertThrows(StructuredDataException.class, () -> client.predict(request, SdmClient.KUMO_TABULAR));
+    }
+  }
+
+  @Test void floatingHoldoutsUseTheTextSentToTheSession() throws Exception {
+    try (var allocator = new RootAllocator()) {
+      var floats = new Float8Vector("id", allocator);
+      double[] ids = {1.0, -0.0, Math.nextUp(1.0), 1e-5, 2.0};
+      for (int i = 0; i < ids.length; i++) floats.setSafe(i, ids[i]);
+      floats.setValueCount(ids.length);
+      checkTextHoldout(allocator, floats, List.of(1.0, -0.0, 1e-5),
+          List.of("1.0", "-0.0", "1e-05", "A7"), List.of("1.0000000000000002", "2.0"));
+
+      var decimals = new org.apache.arrow.vector.DecimalVector("id", allocator, 20, 2);
+      decimals.setSafe(0, new BigDecimal("12345678901.50"));
+      decimals.setSafe(1, new BigDecimal("12345678901.51"));
+      decimals.setSafe(2, new BigDecimal("3.00"));
+      decimals.setValueCount(3);
+      checkTextHoldout(allocator, decimals, List.of(12345678901.5),
+          List.of("12345678901.50", "A7"), List.of("12345678901.51", "3.00"));
+    }
+  }
+
+  private static void checkTextHoldout(RootAllocator allocator, FieldVector id, List<Double> held,
+      List<String> keys, List<String> expected) throws Exception {
+    try (var endpoint = new Endpoint(); var client = SdmClient.connect(endpoint.url())) {
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      var scoring = new VarCharVector("id", allocator);
+      var feature = new Float8Vector("x", allocator);
+      for (int i = 0; i < id.getValueCount(); i++) {
+        x.setSafe(i, i); y.setSafe(i, 10 + i);
+      }
+      x.setValueCount(id.getValueCount()); y.setValueCount(id.getValueCount());
+      for (int i = 0; i < keys.size(); i++) {
+        scoring.setSafe(i, keys.get(i).getBytes(StandardCharsets.UTF_8)); feature.setSafe(i, i);
+      }
+      scoring.setValueCount(keys.size()); feature.setValueCount(keys.size());
+      try (Table context = new Table(List.of(id, x, y)); Table score = new Table(List.of(scoring, feature))) {
+        var schema = Schema.fromData(Map.of("data", context)).withPrimaryKey("data", "id")
+            .withStype("data", "y", "numerical");
+        var request = new Request(context, score, "y", "regression",
+            RequestOptions.builder().schema(schema).entityTable("data").build());
+        try (var fitted = client.fit(request, SdmClient.KUMO_TABULAR, held)) {
+          var training = (Map<?, ?>) endpoint.calls.get(0).get("context");
+          var rows = (List<?>) ((Map<?, ?>) training.get("instance_table")).get("rows");
+          assertEquals(expected, rows.stream().map(row -> ((List<?>) row).get(0)).toList());
+          assertEquals(keys.size(), fitted.predict(request).rows());
+        }
+        Request supplied = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+            .materialize(schema, score);
+        try (var reader = ArrowData.reader(supplied.contextData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var kept = reader.getVectorSchemaRoot().getVector("id");
+          assertEquals(expected.size(), kept.getValueCount());
+          for (int i = 0; i < expected.size(); i++) {
+            assertEquals(expected.get(i), kept.getObject(i).toString());
+          }
+        }
+      }
     }
   }
 
@@ -307,6 +409,78 @@ class TabularTest {
     }
   }
 
+  @Test void suppliedIntegerIdsMatchFloatingKeysOnlyWithoutPrecisionLoss() {
+    try (RootAllocator allocator = new RootAllocator();
+        Table exact = table(allocator, false, 1L << 60, 9);
+        Table rounded = table(allocator, false, 1152921504606847000L)) {
+      var id = new Float8Vector("id", allocator);
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      for (int i = 0; i < 4; i++) {
+        id.setSafe(i, i == 0 ? 0x1p60 : i);
+        x.setSafe(i, i + 0.5);
+        y.setSafe(i, i + 10.5);
+      }
+      id.setValueCount(4); x.setValueCount(4); y.setValueCount(4);
+      try (Table all = new Table(List.of(id, x, y))) {
+        Schema schema = Schema.fromData(Map.of("data", all)).withPrimaryKey("data", "id");
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+        assertEquals(3, query.materialize(schema, exact).contextRows());
+        assertThrows(StructuredDataException.class, () -> query.materialize(schema, rounded));
+      }
+    }
+  }
+
+  @Test void suppliedRowsHoldOutEveryKnownIdEvenAlongsideNewIds() throws Exception {
+    try (RootAllocator allocator = new RootAllocator(); Table all = table(allocator, true, 1, 2, 3, 4);
+        Table scoring = table(allocator, false, 2, 9, 2)) {
+      Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
+          .materialize(Schema.fromData(Map.of("data", all)), scoring);
+      try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+        assertTrue(reader.loadNextBatch());
+        BigIntVector ids = (BigIntVector) reader.getVectorSchemaRoot().getVector("id");
+        assertEquals(3, ids.getValueCount());
+        assertArrayEquals(new long[] {2, 9, 2}, new long[] {ids.get(0), ids.get(1), ids.get(2)});
+        assertNull(reader.getVectorSchemaRoot().getVector("y"));
+      }
+      try (ArrowReader reader = ArrowData.reader(request.contextData(), allocator)) {
+        assertTrue(reader.loadNextBatch());
+        BigIntVector ids = (BigIntVector) reader.getVectorSchemaRoot().getVector("id");
+        assertEquals(3, ids.getValueCount());
+        assertArrayEquals(new long[] {1, 3, 4}, new long[] {ids.get(0), ids.get(1), ids.get(2)});
+      }
+    }
+  }
+
+  @Test void timestampIndicesMatchNativeRowsBeforeSessionEncoding() throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      var id = new org.apache.arrow.vector.TimeStampNanoVector("at", allocator);
+      var x = new Float8Vector("x", allocator);
+      var y = new Float8Vector("y", allocator);
+      long[] times = {-1, 0, 1, 1000, 2000, 3000};
+      id.allocateNew(times.length); x.allocateNew(times.length); y.allocateNew(times.length);
+      for (int i = 0; i < times.length; i++) {
+        id.setSafe(i, times[i]); x.setSafe(i, i); y.setSafe(i, i + 0.5);
+      }
+      id.setValueCount(times.length); x.setValueCount(times.length); y.setValueCount(times.length);
+      try (Table all = new Table(List.of(id, x, y))) {
+        Schema schema = Schema.fromData(Map.of("data", all)).withPrimaryKey("data", "at");
+        Instant zero = Instant.EPOCH;
+        Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.at").materialize(schema,
+            MaterializeOptions.builder().indices(zero.plusNanos(1), zero)
+                .contextIndices(zero.minusNanos(1), zero, zero.plusNanos(1000), zero.plusNanos(2000)).build());
+        assertEquals(3, request.contextRows());
+        try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var ids = (org.apache.arrow.vector.TimeStampNanoVector) reader.getVectorSchemaRoot().getVector("at");
+          assertEquals(2, ids.getValueCount());
+          assertEquals(1, ids.get(0));
+          assertEquals(0, ids.get(1));
+        }
+      }
+    }
+  }
+
   @Test void suppliedPqlScoringAndClientSessionCleanup() throws Exception {
     try (RootAllocator allocator = new RootAllocator(); Table all = table(allocator, true, 1, 2, 3);
         Table scoring = table(allocator, false, 8, 9); Endpoint endpoint = new Endpoint()) {
@@ -330,14 +504,19 @@ class TabularTest {
   @Test void pqlRetainsLogicalTimestampAndExactDecimalKeys() throws Exception {
     for (boolean large : new boolean[] {true, false}) {
     try (RootAllocator allocator = new RootAllocator()) {
-      var id = new org.apache.arrow.vector.DecimalVector("id", allocator, 30, 2);
+      var id = new org.apache.arrow.vector.DecimalVector("id", allocator, 38, large ? 2 : 26);
       var amount = new org.apache.arrow.vector.DecimalVector("amount", allocator, 30, 2);
       var time = new org.apache.arrow.vector.TimeStampMicroVector("when", allocator);
       var target = new Float8Vector("y", allocator);
       id.allocateNew(3); amount.allocateNew(3); time.allocateNew(3); target.allocateNew(3);
+      // A float's exact value and its shortest double spelling are distinct IDs.
+      var exact = new BigDecimal("0.20000000298023223876953125");
+      var ids = List.of(BigDecimal.valueOf((double) 0.2f), exact, BigDecimal.ONE);
       for (int i = 0; i < 3; i++) {
-        id.setSafe(i, new java.math.BigDecimal(large ? "9007199254740993.25" : "100.25").add(java.math.BigDecimal.valueOf(i)));
-        amount.setSafe(i, new java.math.BigDecimal("3.25"));
+        id.setSafe(i, large
+            ? new BigDecimal("9007199254740993.25").add(BigDecimal.valueOf(i))
+            : ids.get(i).setScale(26));
+        amount.setSafe(i, new BigDecimal("3.25"));
         time.setSafe(i, 1_700_000_000_123456L + i); target.setSafe(i, i * 10.5);
       }
       id.setValueCount(3); amount.setValueCount(3); time.setValueCount(3); target.setValueCount(3);
@@ -347,14 +526,35 @@ class TabularTest {
           StructuredDataException precision = assertThrows(StructuredDataException.class,
               () -> PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
                   .materialize(Schema.fromData(Map.of("data", all)), MaterializeOptions.builder()
-                      .indices(new java.math.BigDecimal("9007199254740994.25")).build()));
+                      .indices(new BigDecimal("9007199254740994.25")).build()));
           assertTrue(precision.getMessage().contains("without losing precision"));
           continue;
         }
-        Request request = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id")
-            .materialize(Schema.fromData(Map.of("data", all)), MaterializeOptions.builder()
-                .indices(new java.math.BigDecimal("101.25")).build());
+        var query = PredictiveQuery.parse("PREDICT data.y FOR EACH data.id");
+        var schema = Schema.fromData(Map.of("data", all));
+        Request request = query.materialize(schema, MaterializeOptions.builder()
+            .indices((double) 0.2f).build());
         assertEquals(1, request.predictRows());
+        assertEquals(1, query.materialize(schema, MaterializeOptions.builder()
+            .indices(exact).build()).predictRows());
+        // A supplied double, unlike an explicit index, cannot disambiguate
+        // the two decimals. Neither answer should reach the model.
+        var scoreId = new Float8Vector("id", allocator);
+        scoreId.setSafe(0, (double) 0.2f);
+        scoreId.setValueCount(1);
+        var scoreAmount = new org.apache.arrow.vector.DecimalVector("amount", allocator, 30, 2);
+        scoreAmount.setSafe(0, new BigDecimal("3.25"));
+        scoreAmount.setValueCount(1);
+        var scoreTime = new org.apache.arrow.vector.TimeStampMicroVector("when", allocator);
+        scoreTime.setSafe(0, 1_700_000_000_123457L);
+        scoreTime.setValueCount(1);
+        try (Table supplied = new Table(List.of(scoreId, scoreAmount, scoreTime));
+            ArrowReader reader = ArrowData.reader(query.materialize(schema, supplied).contextData(), allocator)) {
+          assertTrue(reader.loadNextBatch());
+          var rows = reader.getVectorSchemaRoot();
+          assertEquals(1, rows.getRowCount());
+          assertEquals(BigDecimal.ONE.setScale(26), rows.getVector("id").getObject(0));
+        }
         assertEquals(1, client.predict(request, SdmClient.KUMO_TABULAR).rows());
         assertTrue(new String(Json.write(endpoint.calls.get(0)), StandardCharsets.UTF_8).contains("3.25"));
         try (ArrowReader reader = ArrowData.reader(request.predictData(), allocator)) {

@@ -13,6 +13,8 @@ In a forecast, lag *k* of step *s* is the one period that ends *k* × *s* period
 
 With a window in months, a prediction date on the 29th, 30th or 31st can move a lag's period up to three days early, since the lags are counted back through shorter months. Which periods move depends on the number of lags. A date up to the 28th is exact.
 
+When a target combines months with fixed durations, each lag steps back far enough for both windows to finish by the previous cutoff. For example, combine windows of 0 to 1 month and 0 to 30 days for a June 1 prediction. The latest lag starts May 1. Its 30-day window ends May 31 and its month ends June 1. The preceding lag starts April 1.
+
 ## Defaults
 
 | Setting | Model | Default | Larger values |
@@ -152,6 +154,11 @@ and 333.
 Snowflake samples rows without a warehouse seed.
 `random_seed` is optional, and setting it does not make Snowflake's warehouse row sample reproducible.
 Repeated predictions can therefore differ even with the same seed.
+
+The same history rows can arrive in a different order in memory and through
+a connector. The model can return different scores for those orders. To
+compare results, keep the data source, context IDs, seed and anchor times
+fixed.
 
 ## What a deployment serves
 

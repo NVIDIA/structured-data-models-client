@@ -146,12 +146,24 @@ def _status(keys, statuses):
             stacklevel=3,
         )
     rows = rows.sort_values('ValidFrom')
-    if rows.ValidFrom.ge(rows.ValidTo).any():
-        raise ValueError('ValidTo must be later than ValidFrom.')
     next_start = rows.groupby('EntityId').ValidFrom.shift(-1)
     still_active = rows.ValidTo.isna() | (rows.ValidTo > next_start)
     if (next_start.notna() & still_active).any():
         raise ValueError('Status intervals for one entity overlap.')
+    return _current_status(
+        keys,
+        rows,
+        'ValidFrom',
+        'ValidTo',
+        'KnownAt',
+        'ValidToKnownAt',
+        'Status',
+    )
+
+
+def _current_status(keys, rows, *values):
+    if rows.ValidFrom.ge(rows.ValidTo).any():
+        raise ValueError('ValidTo must be later than ValidFrom.')
     if (rows.ValidTo.notna() & rows.ValidToKnownAt.isna()).any():
         raise ValueError('Supply ValidToKnownAt for each recorded status end.')
     rows['Available'] = rows.ValidFrom.where(
@@ -161,20 +173,61 @@ def _status(keys, statuses):
     rows['Expires'] = rows.ValidTo.where(
         ~rows.ValidToKnownAt.gt(rows.ValidTo), rows.ValidToKnownAt
     )
-    rows = rows.sort_values(['Available', 'ValidFrom'])
+    rows = rows.sort_values(['Available', 'ValidFrom', 'KnownAt'])
     # An older status learned late cannot replace a more recent one.
     current = rows.ValidFrom.eq(rows.groupby('EntityId').ValidFrom.cummax())
-    return _latest(
-        keys,
-        rows[current],
-        'Available',
-        'ValidFrom',
-        'ValidTo',
-        'KnownAt',
-        'ValidToKnownAt',
-        'Expires',
-        'Status',
+    return _latest(keys, rows[current], 'Available', 'Expires', *values)
+
+
+def profiles_by_cutoff(
+    cutoffs: pd.DataFrame, profiles: pd.DataFrame, *, customer_ids: pd.Index
+) -> pd.DataFrame:
+    """Select one tier per example from a confirmed customer change log."""
+    fields = ['EntityId', 'Tier', 'ValidFrom', 'KnownAt']
+    fields.extend(c for c in ('ValidTo', 'ValidToKnownAt') if c in profiles)
+    keys = _dated(cutoffs[['ExampleID', 'EntityId', 'AsOf']], 'AsOf')
+    if (
+        keys.AsOf.hasnans
+        or keys.ExampleID.hasnans
+        or not keys.ExampleID.is_unique
+    ):
+        raise ValueError('Supply a unique ExampleID and AsOf for each cutoff.')
+    if customer_ids.hasnans or not customer_ids.is_unique:
+        raise ValueError('Supply unique non-missing customer IDs.')
+    rows = _dated(
+        profiles[fields], 'ValidFrom', 'KnownAt', 'ValidTo', 'ValidToKnownAt'
     )
+    if rows.empty:
+        rows['EntityId'] = keys.EntityId.iloc[:0]
+    for ids in (keys.EntityId, rows.EntityId):
+        if (
+            ids.dtype != customer_ids.dtype
+            or (customer_ids.get_indexer(ids) < 0).any()
+        ):
+            raise ValueError(
+                'Check customer ID types and unmatched references.'
+            )
+    if rows.ValidFrom.hasnans or rows.KnownAt.hasnans:
+        raise ValueError('Supply ValidFrom and KnownAt for each tier change.')
+    if (rows.ValidTo.isna() & rows.ValidToKnownAt.notna()).any():
+        raise ValueError('Supply both ValidTo and ValidToKnownAt or neither.')
+    version = ['EntityId', 'ValidFrom', 'KnownAt']
+    if rows.duplicated(version).any():
+        rows = rows.drop_duplicates()
+        if rows.duplicated(version).any():
+            raise ValueError(
+                'Resolve conflicting tiers for the same change and publication.'
+            )
+
+    # A missing match would otherwise promote integer codes to floats.
+    if pd.api.types.is_integer_dtype(rows.Tier):
+        rows['Tier'] = rows.Tier.convert_dtypes()
+    ordered = keys.sort_values('AsOf')
+    state = _current_status(ordered, rows, 'Tier')
+    tier = state.Tier.where(~state.AsOf.ge(state.Expires))
+    if tier.dtype == object and tier.isna().all():
+        tier = tier.astype('string')
+    return keys[['ExampleID']].assign(Tier=tier.set_axis(ordered.index))
 
 
 def prepare_features(

@@ -11,7 +11,7 @@ import pytest
 from customer_journeys import ANCHOR, SOURCES, frame, purchases
 from test_linked_dates import described
 
-from sdm_client import KumoRelational, PredictiveQuery, Relationship
+from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
 from sdm_client.errors import StructuredDataError
 
 INNER = "COUNT(OrderItems.* WHERE OrderItems.ProductKey = 'X', -INF, 0)"
@@ -112,6 +112,22 @@ def test_nested_count_matches_items_within_each_paid_order(source, tmp_path):
             1: 26.0,
             2: 39.0,
         }
+
+
+def test_nested_days_keep_the_outer_calendar_month():
+    """A March 1 cutoff excludes February 1 even in a leap year."""
+    data, options = shop()
+    orders = data['Orders']
+    orders.loc[orders.OrderKey == 12, 'OrderDate'] = pd.Timestamp('2024-02-01')
+    text = (
+        'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Customers.CustomerKey '
+        'WHERE COUNT(Orders.* WHERE COUNT(OrderItems.*, -14, 0, days) > 0, '
+        '-1, 0, months) > 0'
+    )
+    query = PredictiveQuery(text, Schema.from_data(data, **options))
+    labels = query.labels(100, anchor_time=ANCHOR)
+    assert set(labels.ENTITY) == {0, 2, 4}
+    assert query.validate().resolved_text == text
 
 
 @pytest.mark.parametrize('source', ['frames', 'partial'])

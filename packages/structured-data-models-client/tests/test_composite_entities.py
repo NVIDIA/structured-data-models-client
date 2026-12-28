@@ -19,12 +19,14 @@ from sdm_client import (
     KumoTabular,
     PredictionResult,
     PredictiveQuery,
+    RelationalTask,
     Relationship,
     Request,
     Schema,
     SDMClient,
     StructuredDataError,
 )
+from sdm_client._rust.providers.duckdb import DuckDBProvider
 
 ENTITY = 'Budget.(StoreKey, Month)'
 QUERY = f'PREDICT Budget.Target FOR EACH {ENTITY}'
@@ -160,11 +162,45 @@ def test_a_tuple_entity_in_another_order_answers_in_the_declared_order():
 
 
 @pytest.mark.parametrize(
-    'source', ['frames', 'partial', 'duckdb', 'sqlite', 'postgres']
+    'source',
+    ['frames', 'partial', 'duckdb', 'duckdb-upper', 'sqlite', 'postgres'],
 )
 def test_composite_sales_join_needs_both_parts_and_the_right_window(
-    source, tmp_path
+    source, tmp_path, monkeypatch
 ):
+    snowflake_reads = source == 'duckdb-upper'
+    if snowflake_reads:
+        source = 'duckdb'
+        # Snowflake uppercases the batch alias and returns whole numbers
+        # as int64 when every value in this particular read fits.
+        read = DuckDBProvider.__call__
+        line_types = set()
+
+        def snowflake_batch(provider, step, keys=None):
+            rows = read(provider, step, keys)
+            if (
+                'Line' in rows.column_names
+                and step['request'].get('per_seed') == 1
+            ):
+                rows = rows.set_column(
+                    rows.column_names.index('Line'),
+                    'Line',
+                    rows['Line'].cast('int64'),
+                )
+            if (
+                'Line' in rows.column_names
+                and '__kumo_batch__' in rows.column_names
+            ):
+                line_types.add(rows['Line'].type)
+            return rows.rename_columns(
+                [
+                    name.upper() if name == '__kumo_batch__' else name
+                    for name in rows.column_names
+                ]
+            )
+
+        monkeypatch.setattr(DuckDBProvider, '__call__', snowflake_batch)
+
     budget = budgets()
     keys = {'Budget': ('StoreKey', 'Month'), 'Sales': ('SaleKey', 'Line')}
     anchor = pd.Timestamp('2024-06-01')
@@ -191,6 +227,12 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
     # A complete link and a valid date cannot make up for a missing sale ID.
     sales['Line'] = pd.Series(1, index=sales.index, dtype='Int64')
     sales.loc[sales.Amount == 101, 'Line'] = pd.NA
+    if snowflake_reads:
+        # The large ID is returned only after dropping the newest sale.
+        sales['Line'] = sales.Line.astype(object).where(
+            sales.Line.notna(), None
+        )
+        sales.loc[sales.Amount == 7, 'Line'] = Decimal(10**24 + 5)
     # Missing dates use a separate filter on the same neighbor read.
     sales.loc[sales.Amount == 89, 'Purchased'] = pd.NaT
     tables = {'Budget': budget, 'Sales': sales}
@@ -243,6 +285,154 @@ def test_composite_sales_join_needs_both_parts_and_the_right_window(
         )
         history = request.payloads[0]['predict']['related_tables']['Sales']
         assert frame(history).Amount.tolist() == [7.0]
+        if snowflake_reads:
+            assert len(line_types) == 2
+            assert frame(history).Line.tolist() == [str(10**24 + 5)]
+
+
+@pytest.mark.parametrize('composite', [False, True])
+def test_repeated_parent_keeps_its_value_across_narrower_lookups(composite):
+    from test_groups_across_tables import FullSource
+
+    amounts = []
+
+    class Source(FullSource):
+        def lookup(self, request):
+            rows = super().lookup(request)
+            if 'amount' not in rows.column_names:
+                return rows
+            # A lookup may return either duplicate. As in SQLite, the fee
+            # reads as integers until a batch includes a fractional value.
+            if not amounts:
+                self.tables['parents'] = self.tables['parents'].sort_by(
+                    [('amount', 'ascending')]
+                )
+                column, dtype = 'fee', 'int64'
+            else:
+                column, dtype = ('amount' if composite else 'id'), 'int8'
+            rows = rows.set_column(
+                rows.column_names.index(column),
+                column,
+                rows[column].cast(dtype),
+            )
+            amounts.append(max(rows['amount'].to_pylist()))
+            return rows
+
+    source = Source(
+        {
+            'parents': pd.DataFrame(
+                {
+                    'id': [*range(600), 5],
+                    'branch': 0,
+                    'amount': [777 if i == 5 else 1 for i in range(600)] + [7],
+                    'fee': [2.5 if i == 4 else 1.0 for i in range(600)] + [1.0],
+                }
+            ),
+            'orders': pd.DataFrame(
+                {'key': range(6), 'buyer': range(6), 'area': 0}
+            ),
+        }
+    )
+    schema = Schema.from_source(
+        source,
+        primary_keys={
+            'parents': ('id', 'branch') if composite else 'id',
+            'orders': 'key',
+        },
+        relationships=[
+            Relationship('orders', {'buyer': 'id', 'area': 'branch'}, 'parents')
+            if composite
+            else Relationship('orders', 'buyer', 'parents', 'id')
+        ],
+    )
+    request = schema.materialize_examples(
+        RelationalTask('regression', 'orders'),
+        pd.DataFrame({'ENTITY': [0, 5], 'TARGET': [1.0, 2.0]}),
+        pd.DataFrame({'ENTITY': [1, 4]}),
+        rows_per_call=1,
+        num_neighbors=[2],
+    )
+    assert amounts == [777, 7]
+    for payload in request.payloads:
+        parents = frame(payload['context']['related_tables']['parents'])
+        assert sorted(parents.amount.tolist()) == [1, 777]
+    scored = frame(request.payloads[1]['predict']['related_tables']['parents'])
+    assert scored.fee.tolist() == [2.5]
+
+
+@pytest.mark.parametrize('source', ['sqlite', 'custom'])
+def test_neighbor_retry_with_only_missing_attributes(source, tmp_path):
+    import pyarrow as pa
+    from test_groups_across_tables import FullSource
+
+    missing = []
+
+    class Source(FullSource):
+        def neighbors(self, request):
+            rows = super().neighbors(request)
+            for name in ('fee', 'note'):
+                if rows[name].null_count == rows.num_rows:
+                    missing.append(name)
+                    rows = rows.set_column(
+                        rows.column_names.index(name),
+                        name,
+                        pa.nulls(rows.num_rows),
+                    )
+            return rows
+
+    # SQLite infers integers for fees on the first read and notes on
+    # the retry. A duplicate elsewhere enables comparison across reads.
+    orders = pd.DataFrame(
+        [
+            (i, j, 'gift' if i != 5 else None)
+            for i in range(60)
+            for j in range(2)
+        ]
+        + [(5, None, None), (45, 1, 'gift')],
+        columns=['buyer', 'number', 'note'],
+    )
+    orders['number'] = orders.number.astype('Int64')
+    day = pd.Timestamp('2024-01-04')
+    orders['date'] = day - pd.to_timedelta(
+        3 - orders.number.fillna(2), unit='D'
+    )
+    orders.loc[(orders.buyer == 5) & (orders.number == 0), 'fee'] = 5.5
+    tables = {
+        'buyers': pd.DataFrame({'id': range(60), 'age': range(20, 80)}),
+        'orders': orders,
+    }
+    opened_db = (
+        nullcontext(Source(tables))
+        if source == 'custom'
+        else opened(source, tables, tmp_path)
+    )
+    with opened_db as db:
+        schema = Schema.from_source(
+            db,
+            time_columns={'orders': 'date'},
+            primary_keys={'buyers': 'id', 'orders': ('buyer', 'number')},
+            relationships=[Relationship('orders', 'buyer', 'buyers', 'id')],
+        )
+        request = schema.materialize_examples(
+            RelationalTask('regression', 'buyers'),
+            pd.DataFrame(
+                {'ENTITY': [0, 1], 'TARGET': [1, 2], 'ANCHOR_TIMESTAMP': day}
+            ),
+            pd.DataFrame({'ENTITY': [4, 5], 'ANCHOR_TIMESTAMP': day}),
+            num_neighbors=[2],
+        )
+    if source == 'custom':
+        assert missing == ['fee', 'note']
+    rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
+    assert sorted(zip(rows.buyer, rows.number, strict=True)) == [
+        (4, 0),
+        (4, 1),
+        (5, 0),
+        (5, 1),
+    ]
+    assert rows.loc[rows.buyer == 4, 'note'].tolist() == ['gift', 'gift']
+    assert rows.loc[rows.buyer == 5, 'note'].isna().all()
+    assert rows.fee.dropna().tolist() == [5.5]
 
 
 def rare_repeat(target: float) -> pd.DataFrame:
@@ -482,6 +672,49 @@ def test_merge_preserves_composite_and_scalar_id_types(requests_mock):
         assert type(ids[0][1]) is Decimal and type(ids[1]) is int
 
 
+@pytest.mark.parametrize(
+    'numbers',
+    [
+        pd.Series([0, 1, 2, 3, 4, 2**63 + 5], dtype='uint64'),
+        [Decimal(i) for i in (0, 1, 2, 3, 4, 2**63 + 5)],
+        [Decimal(f'9007199254740992.{i}') for i in range(6)],
+    ],
+    ids=['uint64', 'wide-decimal', 'fractional-decimal'],
+)
+def test_related_composite_ids_keep_one_type_across_batches(numbers):
+    customers = pd.DataFrame({'id': range(6), 'score': range(20, 26)})
+    orders = pd.DataFrame({'buyer': customers.id, 'number': numbers})
+    schema = Schema.from_source(
+        PartialPartnerSource(
+            {'customers': arrow(customers), 'orders': arrow(orders)}
+        ),
+        primary_keys={'customers': 'id', 'orders': ('buyer', 'number')},
+        relationships=[Relationship('orders', 'buyer', 'customers', 'id')],
+    )
+    query = PredictiveQuery(
+        'PREDICT customers.score FOR EACH customers.id', schema
+    )
+    supplied = schema.materialize_examples(
+        RelationalTask('regression', 'customers'),
+        pd.DataFrame({'ENTITY': [0, 1], 'TARGET': [2, 3]}),
+        pd.DataFrame({'ENTITY': [4, 5]}),
+        rows_per_call=1,
+    )
+    for request in (
+        supplied,
+        query.materialize(
+            indices=[4, 5], context_indices=[0, 1, 2, 3], rows_per_call=1
+        ),
+    ):
+        # A fitted session pins the first batch's schema for all later IDs.
+        for payload, buyer in zip(request.payloads, [4, 5], strict=True):
+            spec = payload['schema']['related_tables']['orders']['columns']
+            assert spec['number'] == {'dtype': 'string', 'stype': 'ID'}
+            rows = frame(payload['predict']['related_tables']['orders'])
+            assert rows.buyer.tolist() == [buyer]
+            assert rows.number.tolist() == [str(orders.at[buyer, 'number'])]
+
+
 def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():
     data = budgets()
     data['Unrelated'] = pd.Series(
@@ -497,3 +730,90 @@ def test_tuple_entity_keeps_the_wire_limit_for_an_unrelated_unsigned_feature():
         PredictiveQuery(QUERY, schema).materialize(
             indices=[('S1', 1)], num_context_samples=8
         )
+
+
+@pytest.mark.parametrize('role', ['primary_key', 'numerical', 'categorical'])
+def test_tuple_link_does_not_retype_scoring_ids_or_features_per_batch(role):
+    entity_key = 'buyer' if role == 'primary_key' else 'id'
+    customers = pd.DataFrame(
+        {
+            'id': range(4),
+            'buyer': pd.Series([0, 1, 2, 2**63], dtype='uint64'),
+            'region': range(4),
+        }
+    )
+    orders = customers[['buyer', 'region']]
+    schema = Schema.from_source(
+        PartialPartnerSource(
+            {'customers': arrow(customers), 'orders': arrow(orders)}
+        ),
+        primary_keys={'customers': entity_key, 'orders': ('buyer', 'region')},
+        relationships=[
+            Relationship(
+                'customers', {'buyer': 'buyer', 'region': 'region'}, 'orders'
+            )
+        ],
+    )
+    if entity_key != 'buyer':
+        schema['customers']['buyer'].stype = role
+    ids = customers[entity_key]
+    with pytest.raises(StructuredDataError, match='outside the range int64'):
+        schema.materialize_examples(
+            RelationalTask('regression', 'customers'),
+            pd.DataFrame({'ENTITY': ids[:2], 'TARGET': [2, 3]}),
+            pd.DataFrame({'ENTITY': ids.iloc[[2, 3, 2]]}),
+            rows_per_call=2,
+        )
+
+
+def test_supplied_examples_require_a_single_column_entity_key():
+    schema = Schema.from_source(
+        PartialPartnerSource({'Budget': arrow(budgets())}),
+        primary_keys={'Budget': ('StoreKey', 'Month')},
+    )
+    with pytest.raises(StructuredDataError, match='single-column') as caught:
+        schema.materialize_examples(
+            RelationalTask('regression', 'Budget'),
+            pd.DataFrame({'ENTITY': ['S1', 'S2'], 'TARGET': [2, 3]}),
+            pd.DataFrame({'ENTITY': ['S3']}),
+        )
+    assert caught.value.code == 'INVALID_REQUEST'
+
+
+@pytest.mark.parametrize('key', ['number', ('buyer', 'number')])
+def test_same_time_neighbors_keep_the_smaller_decimal_key(key):
+    """Each pair rounds to one float, including the negative and whole keys."""
+    base = Decimal('9007199254740992')
+    orders = pd.DataFrame(
+        {
+            'buyer': [0, 0, 1, 1, 2, 2, 3],
+            'number': [
+                base + Decimal('.3'),
+                base + Decimal('.2'),
+                -base - Decimal('.21'),
+                -base - Decimal('.2'),
+                base + Decimal('.1'),
+                base,
+                Decimal(4),
+            ],
+            'amount': range(7),
+            'stamp': pd.to_datetime(['2024-05-04'] * 6 + ['2024-06-02']),
+        }
+    )
+    schema = Schema.from_data(
+        {'buyers': pd.DataFrame({'id': range(4)}), 'orders': orders},
+        primary_keys={'buyers': 'id', 'orders': key},
+        time_columns={'buyers': None, 'orders': 'stamp'},
+        relationships=[Relationship('orders', 'buyer', 'buyers', 'id')],
+    )
+    request = PredictiveQuery(
+        'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH buyers.id', schema
+    ).materialize(
+        indices=[0, 1, 2],
+        anchor_time=pd.Timestamp('2024-06-01'),
+        num_neighbors=[1],
+        num_context_samples=4,
+        random_seed=3,
+    )
+    rows = frame(request.payloads[0]['predict']['related_tables']['orders'])
+    assert rows.set_index('buyer').amount.to_dict() == {0: 1, 1: 2, 2: 5}

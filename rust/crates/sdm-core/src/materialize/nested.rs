@@ -140,16 +140,12 @@ impl<'a> Inner<'a> {
     }
 
     /// The masks of each aggregation of `shape` whose filter nests one, by
-    /// its form, over the rows the lags read (`fetched`) at the anchors of
-    /// each of `steps` steps from the moved anchors `shifted`: each lag's
-    /// anchor is its cutoff ([`crate::lag::stepped`]).
+    /// its form over the rows the lags read, at each lag's own cutoff.
     pub(super) async fn lagged(
         &self,
         shape: &Shape,
         fetched: &BTreeMap<ReadKey, Fetched>,
-        steps: u64,
-        end: Offset,
-        shifted: &[i64],
+        dates: &crate::lag::Dates,
     ) -> Result<BTreeMap<String, Masks>, CoreError> {
         let mut windows = Vec::new();
         shape.windowed(&mut windows);
@@ -158,9 +154,7 @@ impl<'a> Inner<'a> {
         if windows.is_empty() {
             return Ok(masks);
         }
-        let at = (0..steps)
-            .map(|step| crate::lag::stepped(step, end, shifted))
-            .collect::<Result<Vec<_>, _>>()?;
+        let at = dates.newest_first().collect::<Result<Vec<_>, _>>()?;
         let at: Vec<&[i64]> = at.iter().map(Vec::as_slice).collect();
         for windowed in windows {
             let rows = fetched
@@ -1149,7 +1143,8 @@ mod tests {
                 Arc::new(Int64Array::from_iter_values(examples.iter().map(|e| e.0)));
             let anchors: Vec<i64> = examples.iter().map(|e| e.1 * DAY).collect();
             let end = Offset::of(30, TimeUnit::Days);
-            let back = crate::lag::shifted(steps, end, &anchors)?;
+            let lagged = anchors.len();
+            let dates = crate::lag::Dates::new(steps, &[end], anchors)?;
             let mut windows = Vec::new();
             target.windowed(&mut windows);
             let mut fetched = BTreeMap::new();
@@ -1157,7 +1152,7 @@ mod tests {
                 let start = fetch
                     .start
                     .ok_or_else(|| internal("a lagged window has no start"))?;
-                let (starts, ends) = crate::lag::reach(steps, start, fetch.end, &back)?;
+                let (starts, ends) = dates.bounds(start, fetch.end)?;
                 let rows = fetch_rows(
                     &asker,
                     &times,
@@ -1175,12 +1170,9 @@ mod tests {
                 asker: &asker,
                 times: &times,
             };
-            let masks = inner.lagged(&target, &fetched, steps, end, &back).await?;
-            let lagged = back.len();
+            let masks = inner.lagged(&target, &fetched, &dates).await?;
             let lag = crate::lag::Lag {
-                steps,
-                end,
-                shifted: back,
+                dates,
                 target: Box::new(move |anchors: &[i64]| {
                     let statics = BTreeMap::new();
                     temporal_target(
@@ -1486,8 +1478,8 @@ mod tests {
                 &mut memo,
                 &times,
                 &bounded,
-                asked.reach,
-                asked.assumed,
+                &asked.reach,
+                &asked.assumed,
                 None,
                 &AskedAnchor::Absent,
                 false,

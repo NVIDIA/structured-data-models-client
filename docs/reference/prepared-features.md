@@ -101,3 +101,181 @@ data versions. Keep the audit and original reports outside the model schema.
 Save the snapshot IDs with the data. Rebuild when the inputs, cutoff set or
 score policy change. At warehouse scale, compute running totals and backward
 time joins in the source and expose the saved tables with `Schema.from_source`.
+
+## Keep every requested account
+
+Confirm who needs a prediction. For all accounts, start with Accounts.
+Link People and Businesses for details. A missing profile does not establish
+an account's type. For a people-only task, confirm membership independently
+and state that business accounts are excluded.
+
+| Account | People.Region | Businesses.Industry | March 1 orders |
+| --- | --- | --- | --- |
+| A | West | | $20 + $30 |
+| B | | Retail | $10 |
+| C | | | $5 |
+
+With People as the population, only A gets a prediction. Even a table with
+three rows could contain A, B and X instead of C. Compare the complete
+keys once per snapshot using the [population example](../../examples/local/prepared_population.py).
+Here the profile attributes are static and known throughout the history.
+
+```python
+import pandas as pd
+from examples.local.prepared_population import Population
+from sdm_client import PredictiveQuery, Relationship, Schema
+
+population = Population(
+    accounts.ID,
+    profiles={'People': people.AccountRef, 'Businesses': businesses.AccountRef},
+)
+indices = population.indices(pd.Series(['C', 'A', 'A', 'B', 'C']))
+schema = Schema.from_data(
+    {'Accounts': accounts, 'People': people, 'Businesses': businesses,
+     'Orders': orders},
+    primary_keys={'Accounts': 'ID', 'People': 'AccountRef',
+                  'Businesses': 'AccountRef', 'Orders': 'ID'},
+    time_columns={'Orders': 'Sold'},
+    relationships=[
+        Relationship('People', 'AccountRef', 'Accounts', 'ID'),
+        Relationship('Businesses', 'AccountRef', 'Accounts', 'ID'),
+        Relationship('Orders', 'Buyer', 'Accounts', 'ID'),
+    ],
+)
+query = PredictiveQuery(
+    'PREDICT SUM(Orders.Amount, 0, 1, days) FOR EACH Accounts.ID', schema
+)
+```
+
+Pass `indices` to `query.materialize` to keep the requested order and repeats.
+Read only key columns for the comparison. Use matching types, including
+integer signedness. For composite IDs, pass the columns in the same order.
+Rebuild the comparison when the data, population or filters change.
+
+`population.coverage` reports missing and extra IDs for each profile.
+Before switching to a richer table, confirm its meaning and links, then
+pass its name as `replace_with` to `population.indices`. This checks that
+every ID occurs exactly once on both sides. It does not change the schema
+or query. A missing profile is fine. A null or duplicate ID in an existing
+row stops preparation. For changing profiles,
+[choose one version per cutoff](#keep-one-tier-per-prediction-date) using
+both effective and publication dates before linking.
+
+## Choose tables for customer spending
+
+Start with the catalog, including disconnected tables. For an existing schema,
+`schema.metadata_report()` and `schema.link_report()` show columns, keys and
+links without reading rows. Building a new schema can itself read data.
+Use [cached statistics and a shared read budget](prepared-event-history.md#check-coverage-before-counting-a-day-of-sales)
+for any previews. A sample can disprove a link but cannot establish uniqueness
+or prove two tables are copies.
+
+Here is a review of an existing `catalog` schema after checking the definitions
+and lineage with its owner. Supply the reasons for this particular snapshot.
+A new table requires review even when it has no links.
+
+```python
+keep = {
+    'Customers': 'Who to score, including customers without profiles',
+    'Orders': 'Purchases linked by buyer give the amounts and dates',
+    'Profiles': 'Tier history, owner confirmed AccountRef means Customers.ID',
+}
+skip = {
+    'ImportLog': 'Job IDs and run status only matter for pipeline tasks',
+    'TempOrders': 'Staging copy verified against the order records',
+    'Inventory': 'No verified path from SKU to these orders',
+    'CustomerVectors': 'Embedding export with unverified inputs and model support',
+}
+
+print(catalog.link_report().to_text())
+for table in catalog.metadata_report().tables:
+    print(table.to_text())
+    if table.name in keep:
+        print('Use', keep[table.name])
+    elif table.name in skip:
+        print('Skip', skip[table.name])
+    else:
+        raise ValueError(f'Review {table.name} with the data owner.')
+```
+
+[Compare staged orders](prepared-event-history.md#choose-one-copy-of-each-event)
+before leaving them out. Ask about order lines that could link inventory.
+For a vector export, check its origin, the availability of original records,
+their dates and whether the model accepts those inputs.
+
+If the meaning of a key is unclear, ask before joining. If a source is
+filtered, verify its scope. Fetch only the required IDs, columns and changes
+for the requested customers up to the last cutoff. Include the state in
+effect before the first cutoff. Use source constraints or exact key checks
+for that selection. Keep the review with the snapshot and revisit it when
+the question, source or filters change.
+
+### Keep one tier per prediction date
+
+A customer changed from Bronze to Gold on March 1. A direct link to all
+profile changes can show both tiers in March. Reducing the neighbor count
+to one would also remove eligible orders. Instead, give each customer and
+cutoff its own `ExampleID` and attach the tier to that example.
+
+| Prediction date | Change known March 1 | Change known March 3 |
+| --- | --- | --- |
+| February 29 | Bronze | Bronze |
+| March 1 | Gold | Bronze |
+| March 3 | Gold | Gold |
+
+Use a complete change log where each new tier replaces the previous one.
+The latest `ValidFrom` wins among changes already effective and known.
+For corrections to that date, the latest `KnownAt` wins. Exact copies count
+once. Conflicts at the same two instants stop preparation. A missing profile,
+a cleared tier or a known expiry leaves the tier missing. Supply both
+`ValidTo` and `ValidToKnownAt` for an expiry. Use one consistent ID type.
+
+Profile selection uses `ExampleID`, `EntityId` and `AsOf` from `cutoffs`.
+`events_by_cutoff` also checks `Complete` for order history.
+Use the [same cutoff for each order](prepared-event-history.md#keep-corrections-out-of-earlier-examples).
+Keep the customer mapping and raw change log outside the prediction schema.
+Linking back through a shared customer can expose other examples.
+
+```python
+import pandas as pd
+from examples.local.prepared_event_sources import events_by_cutoff
+from examples.local.prepared_features import profiles_by_cutoff
+from sdm_client import RelationalTask, Relationship, Schema
+
+examples = profiles_by_cutoff(
+    cutoffs, profiles.rename(columns={'AccountRef': 'EntityId'}),
+    customer_ids=pd.Index(customers.ID),
+)
+history = events_by_cutoff(
+    {'Orders': orders.rename(columns={'Buyer': 'EntityId'})}, cutoffs,
+    key=['OrderID'], customer='EntityId', date='Sold',
+    known_at='Published', amount='Amount',
+)
+schema = Schema.from_data(
+    {'Examples': examples,
+     'Orders': history[['ExampleID', 'OrderID', 'Sold', 'Amount']]},
+    primary_keys={'Examples': 'ExampleID', 'Orders': ('ExampleID', 'OrderID')},
+    time_columns={'Orders': 'Sold'},
+    relationships=[Relationship('Orders', 'ExampleID', 'Examples', 'ExampleID')],
+)
+schema['Examples']['Tier'].stype = 'categorical'
+```
+
+Calculate targets on the original orders with
+`PREDICT SUM(Orders.Amount, 0, 1, days) FOR EACH Customers.ID`.
+Map completed answers to their example IDs in `training` with columns
+`ENTITY` and `TARGET`. Use just `ENTITY` in `scoring`. Only include training
+answers available by the scoring date.
+
+```python
+anchors = cutoffs.set_index('ExampleID').AsOf
+request = schema.materialize_examples(
+    RelationalTask('regression', 'Examples'),
+    training.assign(ANCHOR_TIMESTAMP=anchors.loc[training.ENTITY].array),
+    scoring.assign(ANCHOR_TIMESTAMP=anchors.loc[scoring.ENTITY].array),
+)
+```
+
+Reuse the prepared tables for the same snapshot and cutoffs. Compare
+held-out predictions and runtime on the intended workload before adopting
+a different set of features.

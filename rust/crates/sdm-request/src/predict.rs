@@ -314,7 +314,10 @@ fn classifies(kind: &str) -> bool {
 }
 
 /// One half's instance table: its column names and its rows.
-fn instance_table<'a>(payload: &'a Value, half: &str) -> Option<(Vec<&'a str>, &'a [Value])> {
+pub(crate) fn instance_table<'a>(
+    payload: &'a Value,
+    half: &str,
+) -> Option<(Vec<&'a str>, &'a [Value])> {
     let table = payload.get(half)?.get(INSTANCE_TABLE)?;
     let Some(Value::Array(columns)) = table.get("columns") else {
         return None;
@@ -2209,7 +2212,7 @@ fn key_dtype(payload: &Value, reference: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn key_column<'a>(payload: &'a Value, reference: &str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn key_column<'a>(payload: &'a Value, reference: &str) -> Option<(&'a str, &'a str)> {
     let schema = payload.get("schema")?;
     let Some(Value::Array(links)) = schema.get("relationships") else {
         return None;

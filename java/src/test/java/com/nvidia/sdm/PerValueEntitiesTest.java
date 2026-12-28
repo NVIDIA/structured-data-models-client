@@ -600,6 +600,18 @@ class PerValueEntitiesTest {
     assertTrue(want.stream().anyMatch(v -> v > 0), "nothing was reached");
   }
 
+  @Test
+  void fitHoldsOutTheRequestedBirthTime() throws Exception {
+    Request request = PredictiveQuery.parse(SUM_PER + "customers.born").materialize(shop(),
+        MaterializeOptions.builder().model(SdmClient.KUMO_RELATIONAL).indices(BIRTHS[1])
+            .anchorTime(days(90)).contextAnchorTime(ANCHOR).build());
+    try (var endpoint = new RelationalTest.Endpoint(); var client = endpoint.client()) {
+      client.fit(request, SdmClient.KUMO_RELATIONAL, List.of(BIRTHS[0])).close();
+      var context = RelationalTest.instance(endpoint.created.get(0), "context");
+      assertEquals(request.contextRows() - 1, RelationalTest.rows(context).size());
+    }
+  }
+
   /**
    * -0.0 and 0.0 of the score are one value, written 0.0.
    *

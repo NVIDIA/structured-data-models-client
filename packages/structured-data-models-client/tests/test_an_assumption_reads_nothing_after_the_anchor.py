@@ -213,3 +213,118 @@ def test_a_context_date_whose_assumption_reads_past_the_prediction_date_leaks(
 
     assert any(day == '2024-05-25' for _, day in examples)
     assert any(words.startswith('[CONTEXT_LEAKS]') for words in said)
+
+
+@pytest.mark.parametrize('as_target', [True, False])
+def test_calendar_month_and_week_end_by_prediction_date(
+    as_target: bool,
+) -> None:
+    """May has 31 days. Of users 0 and 1 only user 1 had a coupon by June 1."""
+    schema = Schema.from_data(shop([(0, 153), (1, 152), (2, 110)]), **OPTIONS)
+    weekly = 'COUNT(orders.*, 0, 7, days)'
+    condition = f'{weekly} >= 0 AND COUNT(coupons.*, 0, 1, months) > 0'
+    query = PredictiveQuery(
+        f'PREDICT {condition} FOR EACH users.user_id'
+        if as_target
+        else f'PREDICT {weekly} FOR EACH users.user_id ASSUMING {condition}',
+        schema,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        payload = query.materialize(
+            indices=[0, 1],
+            anchor_time=ANCHOR,
+            lag_timesteps=1,
+            num_context_samples=100,
+        ).payloads[0]
+    context = payload['context']['instance_table']
+    latest = max(pd.Timestamp(row[2]) for row in context['rows'])
+    assert latest == pd.Timestamp('2024-05-01', tz='UTC')
+    if as_target:
+        scores = payload['predict']['instance_table']
+        lag = scores['columns'].index('__kumo_arl0__')
+        assert [row[lag] for row in scores['rows']] == [False, True]
+    else:
+        assert {
+            row[1] for row in context['rows'] if pd.Timestamp(row[2]) == latest
+        } == {1}
+    (window,) = query.materialize(
+        indices=[0],
+        anchor_time=pd.Timestamp('2024-05-01'),
+    ).prediction_windows
+    # The assumption constrains training dates, never the prediction period.
+    expected = '2024-06-01' if as_target else '2024-05-08'
+    assert window.end_inclusive == pd.Timestamp(expected, tz='UTC')
+    with pytest.warns(OWN, match='CONTEXT_LEAKS'):
+        query.materialize(
+            indices=[0],
+            anchor_time=ANCHOR,
+            context_anchor_time=pd.Timestamp('2024-05-02'),
+        )
+
+
+@pytest.mark.parametrize(
+    ('route', 'window'),
+    [('frames', '1, months'), ('duckdb', '31, days'), ('custom', '1, months')],
+)
+def test_each_lag_reads_through_its_last_required_day(
+    route: str, window: str, tmp_path: Path
+) -> None:
+    """The shorter orders window must reach May 31 in the newest lag."""
+    data = shop([(0, 121), (1, 152)])
+    data['orders']['ordered_at'] = pd.to_datetime(
+        [
+            '2024-04-02',
+            '2024-06-30',
+            '2024-05-31',
+            '2024-06-30',
+            '2024-01-01',
+            '2024-06-30',
+        ]
+    )
+    with described(route, data, OPTIONS, tmp_path) as schema:
+        query = PredictiveQuery(
+            'PREDICT COUNT(orders.*, 0, 30, days) > 0 AND '
+            f'COUNT(coupons.*, 0, {window}) > 0 FOR EACH users.user_id',
+            schema,
+        )
+        request = query.materialize(
+            indices=[0, 1], anchor_time=ANCHOR, lag_timesteps=2
+        )
+    table = request.payloads[0]['predict']['instance_table']
+    lags = [table['columns'].index(f'__kumo_arl{k}__') for k in range(2)]
+    assert [[row[k] for k in lags] for row in table['rows']] == [
+        [False, True],
+        [True, False],
+    ]
+
+
+def test_implicit_labels_wait_for_an_assumptions_whole_month() -> None:
+    schema = Schema.from_data(shop([(0, 100), (1, 170), (2, 152)]), **OPTIONS)
+    query = PredictiveQuery(
+        'PREDICT COUNT(orders.*, 0, 7, days) FOR EACH users.user_id '
+        'ASSUMING COUNT(coupons.*, 0, 1, months) = 0',
+        schema,
+    )
+    labels = query.labels(10)
+    assert list(labels.ENTITY) == [0]
+    assert labels.ANCHOR_TIMESTAMP.iloc[0] == pd.Timestamp('2024-05-30')
+    with pytest.warns(OWN, match='ANCHOR_AFTER_DATA'):
+        query.labels(10, anchor_time=pd.Timestamp('2024-06-23'))
+
+
+def test_earlier_hour_can_reach_later_when_february_clamps_two_dates() -> None:
+    # Jan 31 midnight reaches Feb 29 midnight. Jan 30 at 23:00 reaches
+    # Feb 29 at 23:00, after the prediction cutoff.
+    query = PredictiveQuery(
+        'PREDICT COUNT(orders.*, 0, 1, months) FOR EACH users.user_id',
+        Schema.from_data(shop(MIXED), **OPTIONS),
+    )
+    with pytest.warns(OWN, match='CONTEXT_LEAKS'):
+        query.materialize(
+            indices=[0],
+            anchor_time=pd.Timestamp('2024-02-29'),
+            context_anchor_time=pd.Timestamp('2024-01-31'),
+            context_step={'hours': 1},
+            num_context_samples=9,
+        )

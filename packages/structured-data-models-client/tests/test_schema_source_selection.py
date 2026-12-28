@@ -10,9 +10,11 @@ import os
 import uuid
 import warnings
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 import pytest
+from test_a_session_can_hold_back_what_it_will_score import pin
 from test_schema_copy_provenance import (
     ANCHOR,
     QUERY,
@@ -23,6 +25,7 @@ from test_schema_copy_provenance import (
 
 from sdm_client import (
     Column,
+    KumoRelational,
     PostgresSource,
     PredictiveQuery,
     Relationship,
@@ -236,3 +239,52 @@ def test_postgres_numeric_keys_stay_exact_through_copies_and_edits(
         Relationship('orders', 'user_id', 'users', 'user_id')
     ]
     check()
+
+
+def test_postgres_numeric_holdout_keeps_the_adjacent_large_id(numeric_source):
+    query = PredictiveQuery(
+        'PREDICT users.age FOR EACH users.user_id', _described(numeric_source)
+    )
+    request = query.materialize(
+        model=KumoRelational(),
+        indices=[NUMERIC_IDS[1] + 1],
+        context_indices=list(NUMERIC_IDS),
+    )
+    held = Decimal(f'{NUMERIC_IDS[0]}.00')
+    context = pin(request, 'kumo-relational', [held])['context'][
+        'instance_table'
+    ]
+    at = context['columns'].index('__kumo_entity_ref_0')
+    assert [row[at] for row in context['rows']] == [str(NUMERIC_IDS[1])]
+
+
+def test_postgres_composite_holdout_compares_only_numeric_parts_by_value(
+    numeric_source,
+):
+    numeric_source.connection.execute(
+        'CREATE TABLE sales (code NUMERIC, tenant TEXT, price DOUBLE PRECISION, '
+        'PRIMARY KEY (code, tenant))'
+    )
+    numeric_source.connection.execute(
+        "INSERT INTO sales VALUES (5, '007', 1), (5, '7', 2), (0.25, '007', 3), "
+        "(repeat('9', 46)::numeric, '007', 4), (8, '007', 5)"
+    )
+    schema = Schema.from_source(
+        numeric_source,
+        {'sales': 'sales'},
+        primary_keys={'sales': ('code', 'tenant')},
+    )
+    schema['sales']['price'].stype = 'numerical'
+    query = PredictiveQuery(
+        'PREDICT sales.price FOR EACH sales.(code, tenant)', schema
+    )
+    request = query.materialize(
+        model=KumoRelational(),
+        indices=[('8', '007')],
+        num_context_samples=5,
+    )
+    held = [('5.00', '007'), ('0.250', '007'), ('9' * 46 + '.0', '007')]
+    sent = pin(request, 'kumo-relational', held)
+    context = sent['context']['instance_table']
+    at = context['columns'].index('TARGET')
+    assert [row[at] for row in context['rows']] == [2.0]

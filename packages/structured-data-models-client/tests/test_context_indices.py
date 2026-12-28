@@ -649,3 +649,34 @@ def test_explicit_temporal_context_retries_untried_earlier_anchors(
                 pd.to_datetime(context.__kumo_anchor_time, utc=True)
                 < pd.Timestamp('2024-04-05', tz='UTC')
             ).all()
+
+
+def test_seeded_context_selection_ignores_lookup_response_order():
+    from test_groups_across_tables import FullSource
+
+    class ReversedLookup(FullSource):
+        def lookup(self, request):
+            rows = super().lookup(request)
+            return rows.take(list(reversed(range(len(rows)))))
+
+    data = {'Customers': customers()}
+    options = dict(
+        primary_keys={'Customers': 'CustomerKey'},
+        time_columns={'Customers': None},
+    )
+
+    def selected(schema):
+        request = PredictiveQuery(QUERY, schema).materialize(
+            indices=SCORED,
+            context_indices=[31, 11, 8, 27, 14, 54, 29, 37],
+            num_context_samples=4,
+            random_seed=1,
+            model=KumoRelational(),
+        )
+        return request.payloads[0]['context']['instance_table']['rows']
+
+    expected = selected(Schema.from_data(data, **options))
+    assert (
+        selected(Schema.from_source(ReversedLookup(data), **options))
+        == expected
+    )

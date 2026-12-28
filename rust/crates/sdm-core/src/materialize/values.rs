@@ -594,6 +594,8 @@ pub(super) struct Built {
 /// The tables of values a run built, and the graph it reads them through.
 pub(super) struct Values {
     pub built: Vec<Built>,
+    /// Group keys requiring more than the model timestamp's six decimals.
+    exact_times: BTreeSet<String>,
     /// The frames with the tables added, where the run reads frames.
     pub frames: Option<frames::FrameGraph>,
 }
@@ -711,7 +713,19 @@ pub(super) async fn build(
         table_built.null_rows = null_rows;
         built.push(table_built);
     }
-    for value in built.iter().filter(|b| b.pushed.is_none()) {
+    // Decide from the complete group index once. A batch with only whole
+    // microseconds must use the same key type as a later, finer batch.
+    let mut exact_times = BTreeSet::new();
+    for value in &built {
+        let key = named(&value.rows, &value.table.key)?;
+        if let Some(times) = key.as_primitive_opt::<TimestampNanosecondType>()
+            && times.iter().flatten().any(|ns| ns % 1_000 != 0)
+        {
+            exact_times.insert(value.table.name.clone());
+        }
+        if value.pushed.is_some() {
+            continue;
+        }
         if frames.is_none() {
             asker.hold(
                 sdm_contract::data::Relation::named(value.table.name.clone()),
@@ -724,7 +738,11 @@ pub(super) async fn build(
     let frames = frames
         .map(|frames| frames.with_tables(graph, replaced))
         .transpose()?;
-    Ok(Values { built, frames })
+    Ok(Values {
+        built,
+        frames,
+        exact_times,
+    })
 }
 
 /// A table of values the provider builds by `relation`, as the run reads
@@ -1297,6 +1315,17 @@ async fn combined(
     ))
 }
 
+/// Retain the usual UTC spelling for aligned IDs, including before 1970.
+fn exact_time_id(ns: i64) -> String {
+    let mut text = sdm_request::payload::iso_microseconds(ns);
+    let remainder = ns.rem_euclid(1_000);
+    if remainder != 0 {
+        text.pop(); // trailing Z
+        text.push_str(&format!("{remainder:03}Z"));
+    }
+    text
+}
+
 impl Values {
     /// The entity's table of values `entity` names, if it is one.
     pub(super) fn of(&self, entity: &str) -> Option<&Built> {
@@ -1335,16 +1364,27 @@ impl Values {
             }
             let key = sampled
                 .columns
-                .iter()
+                .iter_mut()
                 .find_map(|(name, column)| match column {
                     sdm_request::payload::SampledColumn::Arrow(array)
                         if *name == built.table.key =>
                     {
-                        Some(Arc::clone(array))
+                        Some(array)
                     }
                     _ => None,
                 })
                 .ok_or_else(|| internal("a table of values was sent without its key"))?;
+            // Preserve the typed feature. Only the identifier and its
+            // references need more precision than the wire timestamp.
+            let feature = Arc::clone(key);
+            if self.exact_times.contains(&sampled.name) {
+                let times = key
+                    .as_primitive_opt::<TimestampNanosecondType>()
+                    .ok_or_else(|| internal("a timestamp group changed key type"))?;
+                *key = Arc::new(arrow_array::StringArray::from_iter(
+                    times.iter().map(|ns| ns.map(exact_time_id)),
+                ));
+            }
             let grouping = built
                 .table
                 .columns
@@ -1358,7 +1398,7 @@ impl Values {
             let name = names::group_attribute(&grouping.column);
             sampled.columns.push((
                 name.clone(),
-                sdm_request::payload::SampledColumn::Arrow(key),
+                sdm_request::payload::SampledColumn::Arrow(feature),
             ));
             sampled.stypes.push((name, stype));
         }
@@ -1463,23 +1503,7 @@ impl Built {
             drawn = ranked.into_iter().take(n).map(|(_, _, row)| row).collect();
             drawn.sort_unstable();
         }
-        let indices = super::take_indices(&drawn);
-        let mut fields = Vec::new();
-        let mut arrays = Vec::new();
-        for name in columns {
-            let array = named(&self.rows, name)?;
-            fields.push(arrow_schema::Field::new(
-                name,
-                array.data_type().clone(),
-                true,
-            ));
-            arrays.push(
-                arrow_select::take::take(array.as_ref(), indices.as_ref(), None)
-                    .map_err(|_| internal("a draw of values cannot be taken"))?,
-            );
-        }
-        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
-            .map_err(|_| internal("a draw of values does not make one batch"))
+        self.take(columns, &drawn)
     }
 
     /// At most `limit` of the table's values, `columns` of them, drawn as
@@ -1514,7 +1538,16 @@ impl Built {
         } else {
             (0..rows).collect()
         };
-        let indices = super::take_indices(&drawn);
+        self.take(columns, &drawn)
+    }
+
+    /// Project the selected groups in the supplied order.
+    pub(super) fn take(
+        &self,
+        columns: &[String],
+        drawn: &[usize],
+    ) -> Result<RecordBatch, CoreError> {
+        let indices = super::take_indices(drawn);
         let mut fields = Vec::new();
         let mut arrays = Vec::new();
         for name in columns {
@@ -1533,24 +1566,32 @@ impl Built {
             .map_err(|_| internal("a draw of values does not make one batch"))
     }
 
-    /// The refusal of entities to predict for that are no value of the
-    /// table: `absent`, each as the caller gave it, and the present values
-    /// that differ from one only by case or surrounding spaces.
-    pub(super) fn absent(
+    pub(super) fn key_type(&self) -> Result<DataType, CoreError> {
+        Ok(named(&self.rows, &self.table.key)?.data_type().clone())
+    }
+
+    /// Look up supplied values in order. Report missing values as the caller
+    /// gave them, with near matches differing only by case or spaces.
+    pub(super) fn positions(
         &self,
         indices: &ArrayRef,
         originals: &ArrayRef,
         field: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<usize>, CoreError> {
         let rows = self
             .converter
             .convert_columns(&[fallback::compared(indices)])
             .map_err(|_| not_yet("value_type"))?;
-        let missing: Vec<usize> = (0..indices.len())
-            .filter(|&at| !self.index.contains_key(&rows.row(at).owned()))
-            .collect();
+        let mut found = Vec::with_capacity(indices.len());
+        let mut missing = Vec::new();
+        for at in 0..indices.len() {
+            match self.index.get(&rows.row(at).owned()) {
+                Some(&position) => found.push(position),
+                None => missing.push(at),
+            }
+        }
         if missing.is_empty() {
-            return Ok(());
+            return Ok(found);
         }
         let mut keys = Vec::new();
         for &at in &missing {

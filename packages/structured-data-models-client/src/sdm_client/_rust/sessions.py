@@ -97,6 +97,7 @@ def key_part(value: Any) -> dict[str, Any]:
     from decimal import Decimal
     from numbers import Real
 
+    import numpy as np
     import pandas as pd
 
     try:
@@ -105,8 +106,24 @@ def key_part(value: Any) -> dict[str, Any]:
         missing = True
     if missing:
         return {'kind': 'missing'}
-    if isinstance(value, bool):
-        return {'kind': 'boolean', 'value': value}
+    if isinstance(value, (bool, np.bool_)):
+        return {'kind': 'boolean', 'value': bool(value)}
+    if isinstance(value, (float, np.float16, np.float32)):
+        return {
+            'kind': 'floating',
+            'decimal': str(float(value)),
+            'single': isinstance(value, np.float32),
+        }
+    if isinstance(value, Decimal) and value.is_finite():
+        # Preserve the fixed-point spelling of an Arrow decimal. Never
+        # expand an arbitrary exponent supplied by a caller.
+        if value.as_tuple().exponent in range(-76, 77):
+            return {
+                'kind': 'numeric',
+                'decimal': format(
+                    value.copy_abs() if value.is_zero() else value, 'f'
+                ),
+            }
     if isinstance(value, (Real, Decimal)):
         return {'kind': 'numeric', 'decimal': str(value)}
     return {'kind': 'spelling', 'value': str(value)}
@@ -167,6 +184,97 @@ def send(
     return observed['reply'], observed['payload']
 
 
+def _numeric_text_keys(
+    context: Any,
+    scoring: Any,
+    dtypes: dict[str, str],
+    primary: list[str],
+    held: list[Any],
+    rows: list[list[dict[str, Any]]],
+    encoded_size: int,
+) -> dict[int, dict[str, Any] | None]:
+    """Describe native numeric cells and the text used to transmit a held ID."""
+    from decimal import Decimal
+
+    import pandas as pd
+
+    from sdm_client.wire.dtypes import arrow_decimal_type, serialize_cell
+
+    keys: dict[int, dict[str, Any] | None] = {}
+    for i, name in enumerate(primary):
+        if dtypes.get(name) != 'string' or name not in context:
+            continue
+        column = context[name]
+        kind = (
+            pd.api.types.infer_dtype(column, skipna=True)
+            if pd.api.types.is_object_dtype(column.dtype)
+            else None
+        )
+        fixed_point = (
+            pd.api.types.is_integer_dtype(column.dtype)
+            or arrow_decimal_type(column.dtype) is not None
+            or kind in ('integer', 'decimal')
+        )
+        # A text value in the scoring frame can also widen a numeric
+        # training column to text. Use the spelling sent by this host.
+        score_type = scoring[name].dtype if name in scoring else None
+        if isinstance(score_type, pd.CategoricalDtype):
+            score_type = score_type.categories.dtype
+        float_scores = pd.api.types.is_float_dtype(score_type)
+        needs_cells = not fixed_point
+        spellings = {}
+        for row, parts in enumerate(rows):
+            if i >= len(parts) or parts[i]['kind'] not in (
+                'numeric',
+                'floating',
+            ):
+                continue
+            key = held[row]
+            value = key[i] if isinstance(key, tuple) else key
+            # A floating column widens its cells to Python floats before
+            # encoding. An object column preserves the scalar's own spelling.
+            if float_scores and parts[i]['kind'] == 'floating':
+                value = float(value)
+            # Do not expand a caller's exponent beyond the entire
+            # encoded context. That spelling cannot occur in a row.
+            if isinstance(value, Decimal) and value.is_finite():
+                exponent = value.as_tuple().exponent
+                if isinstance(exponent, int) and (
+                    exponent < -encoded_size
+                    or (exponent > encoded_size and not value.is_zero())
+                ):
+                    continue
+            # The text encoder preserves signed zero and scale,
+            # unlike a key normalized for numeric comparison.
+            text = serialize_cell(value, 'string')
+            spellings[row] = text
+            if fixed_point and parts[i]['kind'] == 'floating':
+                if not float(value).is_integer():
+                    parts[i] = {'kind': 'numeric', 'decimal': text}
+                elif 'e' not in text.lower() and Decimal(text) != int(value):
+                    # A narrow float can print as a different whole ID.
+                    # Prefer an exact text key in this group, then fall
+                    # back to the original integer if no such key exists.
+                    needs_cells = True
+        if not needs_cells:
+            keys[i] = None
+            continue
+        numbers = {}
+        if spellings and (
+            fixed_point
+            or pd.api.types.is_float_dtype(column.dtype)
+            or kind
+            in ('mixed', 'mixed-integer', 'mixed-integer-float', 'floating')
+        ):
+            # One spelling can come from different types in different rows.
+            for row, value in enumerate(column):
+                part = key_part(value)
+                if part['kind'] in ('numeric', 'floating'):
+                    numbers[row] = part
+        keys[i] = {'context': numbers, 'held': spellings}
+    return keys
+
+
 def fit(
     client: Any, request: Any, model: Any, outputs: Any, holdout: Any
 ) -> Any:
@@ -177,7 +285,7 @@ def fit(
 
     bound = direct.bind_request(request, model, outputs)
     _require_frames(request)
-    table, context, _scoring, resolved, _native_dtypes = direct.resolve_request(
+    table, context, scoring, resolved, native_dtypes = direct.resolve_request(
         request, bound
     )
     encoded = encode_table(context, resolved['columns'], 'context')
@@ -202,6 +310,17 @@ def fit(
         [key_part(part) for part in (key if isinstance(key, tuple) else [key])]
         for key in held
     ]
+    holdout_data: dict[str, Any] = {'rows': holdout_rows}
+    if holdout_rows:
+        holdout_data['numeric_text'] = _numeric_text_keys(
+            context,
+            scoring,
+            native_dtypes or dict(resolved['columns']['dtypes']),
+            primary_key,
+            held,
+            holdout_rows,
+            len(encoded),
+        )
     finished = direct._run(
         'prepare_tabular_fit',
         {
@@ -214,7 +333,7 @@ def fit(
             'request_id': _request_id(),
             'pinned_over_a_window': request.target_moves_with_time,
         },
-        {2: encoded, 3: codec.attachment({'rows': holdout_rows})},
+        {2: encoded, 3: codec.attachment(holdout_data)},
         context=2,
         holdout=3,
     )

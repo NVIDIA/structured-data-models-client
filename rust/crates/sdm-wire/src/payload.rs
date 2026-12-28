@@ -81,7 +81,7 @@ pub struct StatePayload<K = Task, C = InferenceConfig, R = Vec<Vec<Value>>> {
     /// Client-only generated keys, stripped before sending to a model.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub client_generated_keys: std::collections::BTreeMap<String, String>,
-    /// Original temporal identity, retained locally when its model key is folded.
+    /// Original identity type, retained locally when the model key is encoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_entity_key: Option<TemporalKey>,
     /// The model the request was laid out for.
@@ -104,6 +104,9 @@ pub struct TemporalKey {
     pub column: String,
     #[schemars(schema_with = "temporal_dtype_schema")]
     pub dtype: sdm_contract::ColumnType,
+    /// The provider supplies unbounded numeric IDs as exact text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_number: bool,
 }
 
 fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -145,11 +148,21 @@ fn temporal_dtype_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema 
         "anyOf": [
             {
                 "type": "object",
-                "properties": {"type": {"enum": ["date32"]}},
+                "properties": {"type": {"enum": ["date32", "utf8"]}},
                 "required": ["type"],
                 "additionalProperties": false
             },
             timestamp,
+            {
+                "type": "object",
+                "properties": {
+                    "type": {"enum": ["decimal128"]},
+                    "precision": {"type": "integer", "minimum": 1},
+                    "scale": {"type": "integer", "minimum": 0}
+                },
+                "required": ["type", "precision", "scale"],
+                "additionalProperties": false
+            },
             {
                 "type": "object",
                 "required": ["type", "fields"],
