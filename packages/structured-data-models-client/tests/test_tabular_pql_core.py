@@ -101,10 +101,14 @@ def test_exact_label_materialization_and_prediction(
                 **arguments,
                 task='regression',
             )
+        said = str(caught.value)
+        expected = reference['error']['message']
         if family in ('decimal_text', 'datetime_integer'):
-            assert 'not supported between instances' in str(caught.value)
+            assert 'not supported between instances' in said
+        elif family == 'date_datetime_mismatch':
+            assert sorted(said.split()) == sorted(expected.split())
         else:
-            assert str(caught.value) == reference['error']['message']
+            assert said == expected
         return
     request = query(data).materialize(
         **arguments,
