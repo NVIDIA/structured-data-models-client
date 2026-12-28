@@ -1299,6 +1299,7 @@ impl Asker {
         let own = match request {
             DataRequest::Scan { table, .. }
             | DataRequest::Lookup { table, .. }
+            | DataRequest::SampleEntities { table, .. }
             | DataRequest::Neighbors { table, .. } => shared.derived.get(table).cloned(),
             _ => None,
         };
@@ -1335,15 +1336,22 @@ impl Asker {
             // is the source's, as the core sends no such filter on a time
             // it derives.
             (DataRequest::Scan { .. }, None) => Ok(None),
-            (DataRequest::Lookup { columns, .. }, Some(time)) => {
-                Ok(columns.iter().any(|c| c == time.column()).then(|| {
-                    answer(Box::pin(crate::materialize::derived::lookup(
-                        self.clone(),
-                        time,
-                        request.clone(),
-                    )))
-                }))
+            // A native draw keeps the provider's reservoir and order.
+            (DataRequest::SampleEntities { filters, .. }, Some(time))
+                if !time.native_sample(self, filters)? =>
+            {
+                self.fallback(request).map(Some)
             }
+            (
+                DataRequest::Lookup { columns, .. } | DataRequest::SampleEntities { columns, .. },
+                Some(time),
+            ) => Ok(columns.iter().any(|c| c == time.column()).then(|| {
+                answer(Box::pin(crate::materialize::derived::project(
+                    self.clone(),
+                    time,
+                    request.clone(),
+                )))
+            })),
             (
                 DataRequest::Neighbors {
                     columns,
@@ -1520,7 +1528,7 @@ impl Asker {
 
     /// `request` answered by the in-memory fallback, whatever the provider
     /// declares.
-    fn fallback(&self, request: &DataRequest) -> Result<Ask, CoreError> {
+    pub(crate) fn fallback(&self, request: &DataRequest) -> Result<Ask, CoreError> {
         let seeds = match request {
             DataRequest::Neighbors { seeds, .. } | DataRequest::Lookup { seeds, .. } => {
                 Some(self.take_attached(seeds.attachment)?)
@@ -1554,12 +1562,21 @@ impl Asker {
         Ok(self.remaining_limits(limits))
     }
 
-    fn remaining_limits(
-        &self,
-        mut limits: sdm_contract::data::FallbackLimits,
-    ) -> sdm_contract::data::FallbackLimits {
+    /// A byte refusal may be retried on a smaller batch only when
+    /// host memory is tighter than the provider's remaining allowance.
+    pub(crate) fn host_limits_fallback(&self) -> Result<bool, CoreError> {
+        let Some(host) = lock(&self.shared).memory else {
+            return Ok(false);
+        };
+        // Enclosing reads subtract the same retained bytes from both.
+        Ok(self.capabilities()?.fallback.is_none_or(|limits| {
+            limits.max_bytes.saturating_sub(self.cached_key_bytes()) > host.available
+        }))
+    }
+
+    fn cached_key_bytes(&self) -> u64 {
         let shared = lock(&self.shared);
-        let cached = shared
+        shared
             .repeated_keys
             .values()
             .chain(
@@ -1577,9 +1594,14 @@ impl Asker {
                     .repeated
                     .values()
                     .fold(0u64, |bytes, kept| bytes.saturating_add(kept.bytes())),
-            );
-        drop(shared);
-        limits.max_bytes = limits.max_bytes.saturating_sub(cached);
+            )
+    }
+
+    fn remaining_limits(
+        &self,
+        mut limits: sdm_contract::data::FallbackLimits,
+    ) -> sdm_contract::data::FallbackLimits {
+        limits.max_bytes = limits.max_bytes.saturating_sub(self.cached_key_bytes());
         if self.retained_memory != 0 {
             limits.max_bytes = limits.max_bytes.saturating_sub(self.retained_memory);
             if let Some(memory) = self.memory() {

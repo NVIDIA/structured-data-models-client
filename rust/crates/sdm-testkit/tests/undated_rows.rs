@@ -327,37 +327,33 @@ fn a_forecast_says_the_rows_with_no_date_once() {
     assert_eq!(dropped(&observed), [&json!(LEFT_OUT)]);
 }
 
-/// On SQLite, which compares times as stored text, a windowed read spells
-/// its bounds as a stored value of the window's column, read of any row,
-/// one with no date too.
-///
-/// Assumptions:
-/// - [`orders`] where orders 0, 3 and 6 hold no day ordered, on SQLite,
-///   keys checked; order 0 is the first row SQLite returns, its
-///   `shipped_at` stored as `2024-03-05 00:00:00`.
-/// - By hand, as in
-///   [`a_window_on_a_later_date_leaves_out_rows_with_no_first_date`]:
-///   order 0 (store 1) shipped 03-05 is left out too, so store 1 counts 2
-///   and store 2 counts 3.
+/// SQLite stores the later date as text. Read by store and apply the
+/// window after parsing. Orders 0, 3 and 6 have no primary date and
+/// cannot contribute, even though order 0 shipped inside the window.
 #[test]
-fn a_window_spells_its_bounds_by_a_row_with_no_date_too() {
+fn a_later_text_date_is_read_by_key_without_a_raw_time_window() {
     let (labels, observed) = shipped(orders("0, 3, 6"), true, Some(&repository()));
     assert_eq!(labels, [(1, 2.0), (2, 3.0)]);
     assert_eq!(
         dropped(&observed),
         [&json!("[orders: 3 of 10 rows dropped (3 with no time)]")]
     );
-    let spelled: Vec<&Value> = observed
-        .fetches
-        .iter()
-        .filter(|f| f["request"]["request"] == "neighbors")
-        .flat_map(|f| f["request"]["seeds"]["columns"].as_array().unwrap())
-        .filter_map(|column| column["metadata"].get("sdm:stored_time"))
-        .collect();
-    assert_eq!(
-        spelled,
-        [&json!("2024-03-05 00:00:00"), &json!("2024-03-05 00:00:00")]
-    );
+    let mut reads = 0;
+    for fetch in &observed.fetches {
+        let request = &fetch["request"];
+        if request["request"] == "neighbors" {
+            reads += 1;
+            assert!(!request["seeds"].is_null());
+            assert!(request["window"].is_null());
+            assert!(
+                request["columns"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("shipped_at"))
+            );
+        }
+    }
+    assert!(reads > 0);
 }
 
 /// A table whose rows all hold a date is read as before: the description

@@ -83,6 +83,10 @@ impl CompositionRoot {
 }
 
 impl DataAccess {
+    pub(crate) fn iso_membership_windows(&self) -> bool {
+        self.layer.iso_membership_windows(&self.capabilities)
+    }
+
     /// The source's meaning of an accepted negative neighbor bound.
     pub(crate) fn negative_neighbors_unbounded(&self) -> bool {
         self.layer.negative_neighbors_unbounded(&self.capabilities)

@@ -788,14 +788,21 @@ buy infrequently. Databricks and Snowflake apply each customer's time cutoff
 before selecting the most recent rows up to the requested limit. A busy
 table can have years of gaps for an individual customer.
 
-For `compares_stored_times` sources, including SQLite, the client parses text
-clocks before time bounds, windows or ordering can discard rows. The parsed
-clock is used for these operations; an original inline timestamp feature
-remains the model feature (unless excluded), without a duplicate hidden
-timestamp feature. Original key identity stays intact.
-This permits supported slash-date formats and reports invalid text instead
-of silently omitting it. It can transfer more rows than a source-side time
-window. Raw scans are bounded by the source's fallback row and byte limits,
+For every source, the client parses text dates before applying time
+bounds, window filters or ordering. A purchase at `2024-01-31 20:00-05:00`
+belongs to February in UTC. The parsed copy stays out of the model when
+the original date is a feature, even if you exclude that feature. Keys
+keep their original values.
+
+On large tables, use a native date or timestamp column to keep time
+filters at the source. Parsing text, including a declared format, can
+require extra reads and transfer more rows. The `compares_stored_times`
+flag controls how the client spells a bound for a source that compares
+stored values. For grouped queries, the client can verify the date
+column one page at a time and let DuckDB or SQLite compare uniform ISO
+dates without offsets. Other text dates use local comparisons.
+
+Raw scans are bounded by the source's fallback row and byte limits,
 or by available host memory when no explicit limits are declared. The byte
 allowance includes concatenation and parsing, and accounts for data already
 held by the surrounding fallback request. A refused scan reports the limit

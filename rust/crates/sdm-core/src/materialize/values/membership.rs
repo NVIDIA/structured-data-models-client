@@ -243,18 +243,98 @@ pub(in crate::materialize) async fn serve(
                 .cloned()
                 .collect();
         }
-        let readable = relation(graph, table, group, &table.parts)?.is_some_and(|(_, answer)| {
-            table
-                .parts
-                .iter()
-                .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)))
-        });
-        table.served = once && readable && can_push(graph, group, asker).await?;
+        if once
+            && let Some((_, answer)) = relation(graph, table, group, &table.parts)?
+            && stored_parts(table, &answer)
+            && can_push(graph, group, asker).await?
+        {
+            table.served = ordered_clock(asker, &answer).await?;
+        }
         if !table.served {
             table.paths.clear();
         }
     }
     Ok(())
+}
+
+/// Each group key must compare as stored.
+fn stored_parts(table: &ValueTable, answer: &Table) -> bool {
+    table
+        .parts
+        .iter()
+        .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)))
+}
+
+/// A provider comparing stored strings can still group and bound its
+/// membership reads for uniform, zone-free ISO dates. Verify just the raw
+/// clock, one page at a time. A single sample cannot rule out a later offset.
+async fn ordered_clock(asker: &Asker, answer: &Table) -> Result<bool, CoreError> {
+    use sdm_engine::time::text_shapes::{Lead, shape};
+
+    if !text_clock(answer) {
+        return Ok(true);
+    }
+    let Some(members) = &answer.source.membership else {
+        return Ok(false);
+    };
+    let Some(column) = &members.time else {
+        return Ok(false);
+    };
+    if !asker
+        .data()
+        .is_some_and(|data| data.iso_membership_windows())
+        || answer
+            .column(column)
+            .is_some_and(|c| c.timestamp_format.is_some())
+    {
+        return Ok(false);
+    }
+    let limits = asker.fallback_limits()?;
+    let request = DataRequest::Scan {
+        table: members.summed.clone(),
+        columns: vec![column.clone()],
+        filters: vec![],
+        limit: limits.max_rows.checked_add(1),
+    };
+    let mut budget = Budget {
+        rows: limits.max_rows,
+        bytes: limits.max_bytes,
+        copies: 1,
+        per_row: 0,
+        past_rows: crate::fallback::over(&request, "max_rows", limits.max_rows),
+        past_bytes: crate::fallback::over(&request, "max_bytes", limits.max_bytes),
+    };
+    let mut scan = asker.fetch_within(request, budget.clone())?;
+    let mut layout = None;
+    while let Some(page) = scan.next_page(budget.clone()).await {
+        for batch in crate::describe::data(page, "scan")?.batches {
+            budget.rows = budget.rows.saturating_sub(batch.num_rows() as u64);
+            let Some(values) = named(&batch, column)?.as_string_opt::<i32>() else {
+                return Ok(false);
+            };
+            for raw in values.iter().flatten() {
+                let Some(date) = shape(raw) else {
+                    return Ok(false);
+                };
+                // Leave boundary years to the common reader, which checks
+                // the exact range of a signed nanosecond timestamp.
+                let pattern = (raw.len(), date.time.map(|t| t.separator));
+                if date.lead != Lead::Year
+                    || !("1678"..="2261").contains(&date.fields[0])
+                    || date.separators != ['-', '-']
+                    || date.time.is_some_and(|t| {
+                        t.zone.is_some() || t.fraction.is_some_and(|f| f.len() > 9)
+                    })
+                    || layout
+                        .replace(pattern)
+                        .is_some_and(|previous| previous != pattern)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A membership request filters the summed row's date but cannot check the
@@ -578,15 +658,11 @@ impl Membership<'_> {
     /// it, a time not read from text.
     fn groups_itself(&self, answer: &Table) -> Result<bool, CoreError> {
         let can = self.asker.capabilities()?;
-        let as_held = self
-            .table
-            .parts
-            .iter()
-            .all(|part| answer.column(part).is_some_and(|c| !read_as_times(c)));
         Ok(can.group_member_reads
             && can.grouped_relations
             && (!self.table.several() || can.grouped_parts)
-            && as_held)
+            && !text_clock(answer)
+            && stored_parts(self.table, answer))
     }
 
     /// The group's table as the source groups `members`, the membership
@@ -749,19 +825,24 @@ impl Membership<'_> {
         relation: Relation,
         answer: &Table,
     ) -> Result<Option<Reached>, CoreError> {
-        let rows = one_batch(
-            &ask(
-                self.asker,
-                DataRequest::Scan {
-                    table: relation,
-                    columns: answer.columns.iter().map(|c| c.name.clone()).collect(),
-                    filters: Vec::new(),
-                    limit: None,
-                },
-            )
-            .await?,
-        )?;
-        let rows = self.times.read(self.asker, answer, rows)?;
+        let local = text_clock(answer);
+        // Request one extra row to distinguish an exact fit from truncation.
+        let request = DataRequest::Scan {
+            table: relation,
+            columns: answer.columns.iter().map(|c| c.name.clone()).collect(),
+            filters: Vec::new(),
+            limit: if local {
+                self.asker.fallback_limits()?.max_rows.checked_add(1)
+            } else {
+                None
+            },
+        };
+        let data = if local {
+            route_rows(self.asker, request).await?
+        } else {
+            ask(self.asker, request).await?
+        };
+        let rows = self.times.read(self.asker, answer, one_batch(&data)?)?;
         let keys = Arc::clone(named(&rows, names::MEMBER_ROW)?);
         let dates = match &answer.time_column {
             Some(time) => Some(times_ns(named(&rows, time)?, time)?),

@@ -362,14 +362,14 @@ Day-first inference can emit `DATES_READ_DAY_FIRST`, using `%y` for a two-digit 
 
 | Reading | Behavior |
 |---|---|
-| `TextTimes::ValueByValue` materialization | Fixed format list; mixed offsets or mixed zoned/unzoned values are refused with `text_time_zones`. |
+| `TextTimes::ValueByValue` materialization | Different explicit offsets preserve their instants. Mixing zoned and unzoned values is refused with `text_time_zones`. |
 | `TextTimes::ClientRules` and in-memory frame materialization | Same formats and order rules, but normalize mixed offsets to UTC. |
 | Time-column selection | Preview normalized to UTC; invalid/ambiguous text is refused when the selection needs that column's first time. |
 | Inference score | 0.3 for a time-like name plus the readable share of nonempty text values within the first 100 sampled rows; timestamp threshold 1.0. |
 
 Inference compares the least-readable date ordering with the share readable in either ordering; a difference that changes the type decision is refused rather than guessed.
 Values outside the supported formats do not contribute to the readable share.
-They can therefore leave a column as ordinary text; mixed offsets are refused in this score path.
+They can therefore leave a column as ordinary text. Mixing zoned and unzoned values is refused in this score path.
 Under a name that does not suggest time, unshaped text such as a part code is not counted as a timestamp.
 Materialization reports unsupported formats as `text_time`, ambiguous order as `text_time_order`, and incompatible offsets as `text_time_zones`, using `UNSUPPORTED_REQUEST`.
 Unread blank time rows may be dropped with `TIME_VALUES_UNREAD`; null-key/time sanitization is a separate graph-preparation policy.

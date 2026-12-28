@@ -372,8 +372,11 @@ async fn run(
     };
     // The columns the model does not read, which the endpoint refuses, are
     // left out of every call, as `materialize` leaves them out.
-    let unread = unread_columns(&graph, &[]);
-    let names = crate::subgraph::sample_columns(&graph, entity, &unread);
+    let mut excluded = Vec::new();
+    super::exclude_clock_copies(&graph, &derived_times, &mut excluded);
+    let unread = unread_columns(&graph, &excluded);
+    excluded.extend(unread.iter().cloned());
+    let names = crate::subgraph::sample_columns(&graph, entity, &excluded);
     let per_call = if forecasting {
         1
     } else {
@@ -465,7 +468,7 @@ async fn run(
                 nulls,
                 entity,
                 neighbors: &hops,
-                excluded: &unread,
+                excluded: &excluded,
                 lookback: &lookback,
             },
             frames.as_ref(),

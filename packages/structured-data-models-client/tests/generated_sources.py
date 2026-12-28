@@ -22,6 +22,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,22 @@ def stored(source: str, frame: pd.DataFrame) -> pd.DataFrame:
                 lambda v: None if v is None else v.isoformat()
             ).astype('string')
     return out
+
+
+class LimitedSource(Source):
+    """Delegate reads but apply a custom Source's fallback limits."""
+
+    def __init__(self, db: Source, fallback: Fallback):
+        self.db = db
+        self.fallback = fallback
+
+    def capabilities(self) -> Capabilities:
+        return replace(
+            self.db.capabilities(), engine=None, fallback=self.fallback
+        )
+
+    def answer(self, request: Any, expected: Any) -> Any:
+        return self.db.answer(request, expected)
 
 
 class InMemorySource(Source):

@@ -2908,7 +2908,7 @@ fn keep_far_checked(memo: &mut Memo<'_>, times: &Times) {
 }
 
 /// Keep the batched bounds request for unaffected tables. Only read dates
-/// locally when incomplete keys could change a table's time range.
+/// locally for derived clocks or when incomplete keys could affect the range.
 async fn read_bounds(
     asker: &Asker,
     times: &Times,
@@ -2916,7 +2916,7 @@ async fn read_bounds(
 ) -> Result<Vec<(Option<i64>, Option<i64>)>, CoreError> {
     if tables
         .iter()
-        .all(|(t, _)| asker.required_key(&t.source).is_none())
+        .all(|(t, _)| !asker.derives(&t.source) && asker.required_key(&t.source).is_none())
     {
         return source_bounds(asker, times, tables).await;
     }
@@ -2924,7 +2924,9 @@ async fn read_bounds(
     let mut pushed = Vec::new();
     let mut positions = Vec::new();
     for (at, (table, column)) in tables.iter().enumerate() {
-        if composite::needs_filtered_bounds(asker, table, column).await? {
+        if asker.derives(&table.source)
+            || composite::needs_filtered_bounds(asker, table, column).await?
+        {
             times.far.check(&table.name, column);
             bounds[at] = in_range_bounds(asker, times, table, column).await?;
         } else {
@@ -6666,38 +6668,7 @@ pub(crate) async fn one(
         });
     }
     excluded_by_caller(&graph, &exclude_cols, &mut excluded)?;
-    // A formatted clock is a normalized operational copy of a public column.
-    // It remains available to eligibility and window reads even when the
-    // model-facing feature was excluded.
-    for table in &graph.tables {
-        if let Some(clock) = table.time_column.as_deref()
-            && sdm_contract::names::derived_time_written(clock).is_some()
-            && table
-                .column(clock)
-                .is_some_and(|c| c.timestamp_format.is_some())
-        {
-            excluded.push((table.name.clone(), clock.to_owned()));
-        }
-    }
-    // An inline text clock's parsed copy is operational only. Its original
-    // timestamp feature is still normalized by Times::read, unless the caller
-    // excluded it; never send a second copy that bypasses that exclusion.
-    if asker.compares_stored_times() {
-        for clock in &derived_times {
-            if clock.steps.is_empty()
-                && graph.table(&clock.table).is_some_and(|table| {
-                    table.column(&clock.read).is_some_and(|column| {
-                        matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8)
-                    }) && graph
-                        .features(table)
-                        .iter()
-                        .any(|(name, _)| *name == clock.read)
-                })
-            {
-                excluded.push((clock.table.clone(), clock.column.clone()));
-            }
-        }
-    }
+    exclude_clock_copies(&graph, &derived_times, &mut excluded);
     // Then the columns the model does not read, which the endpoint refuses
     // (`_with_unread_columns`), after the query's and the caller's.
     let unread = unread_columns(&graph, &excluded);
@@ -7378,6 +7349,46 @@ async fn anchors_checked(
         }
     }
     Ok((anchor, context_anchor, bounds))
+}
+
+/// Keep operational copies out of both predicted and supplied examples.
+fn exclude_clock_copies(
+    graph: &Graph,
+    derived_times: &[Derived],
+    excluded: &mut Vec<(String, String)>,
+) {
+    // A formatted clock is a normalized operational copy of a public column.
+    // It remains available to eligibility and window reads even when the
+    // model-facing feature was excluded.
+    for table in &graph.tables {
+        if let Some(clock) = table.time_column.as_deref()
+            && sdm_contract::names::derived_time_written(clock).is_some()
+            && table
+                .column(clock)
+                .is_some_and(|c| c.timestamp_format.is_some())
+        {
+            excluded.push((table.name.clone(), clock.to_owned()));
+        }
+    }
+    // Only suppress an inline text copy when the original is a feature.
+    // A key can have a clock as its only timestamp feature.
+    for clock in derived_times {
+        if clock.steps.is_empty()
+            && let Some(table) = graph.table(&clock.table)
+            && table
+                .column(&clock.column)
+                .is_some_and(|c| c.timestamp_format.is_none())
+            && table
+                .column(&clock.read)
+                .is_some_and(|c| matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8))
+            && graph
+                .features(table)
+                .iter()
+                .any(|(name, _)| *name == clock.read)
+        {
+            excluded.push((clock.table.clone(), clock.column.clone()));
+        }
+    }
 }
 
 /// The feature columns of `graph` typed text that `excluded` does not
@@ -8145,6 +8156,16 @@ fn fetches<'g>(
         }
     }
     Ok(out)
+}
+
+/// A projected clock (a later ON date or a membership date) can still
+/// name source text even when the primary clock is already normalized.
+fn text_clock(table: &Table) -> bool {
+    table
+        .time_column
+        .as_deref()
+        .and_then(|name| table.column(name))
+        .is_some_and(|c| matches!(c.received, ColumnType::Utf8 | ColumnType::LargeUtf8))
 }
 
 /// `table` as a window counting by `time` reads it: that date its time.
@@ -9434,46 +9455,79 @@ async fn windowed_rows(
         .time_column
         .clone()
         .ok_or_else(|| internal("the aggregated table has no time column"))?;
-    let bounded = starts.is_some();
-    let mut seed_times = vec![(SEED_END, ends)];
-    seed_times.extend(starts.map(|starts| (SEED_START, starts)));
-    let seeds = sample::seeds(keys, seed_times)?;
     let joined = fetch.joined(0, true)?;
-    let request = times
-        .windowed(
-            asker,
+    // A later ON date can still be stored as text. Keep key pruning at
+    // the source and let chunk_rows apply the windows after parsing.
+    let local = text_clock(table);
+    let request = if local {
+        sample::by_link(
             table,
-            sample::by_time(
-                table,
-                &joined,
-                table.ordered(&fetch.columns),
-                key_set(asker, seeds)?,
-                bounded,
-            )?,
+            &joined,
+            table.ordered(&fetch.columns),
+            key_set(asker, sample::seeds(keys, vec![])?)?,
         )
-        .await?;
+    } else {
+        let bounded = starts.is_some();
+        let mut seed_times = vec![(SEED_END, ends)];
+        seed_times.extend(starts.map(|starts| (SEED_START, starts)));
+        let seeds = sample::seeds(keys, seed_times)?;
+        times
+            .windowed(
+                asker,
+                table,
+                sample::by_time(
+                    table,
+                    &joined,
+                    table.ordered(&fetch.columns),
+                    key_set(asker, seeds)?,
+                    bounded,
+                )?,
+            )
+            .await?
+    };
     let answered = match asker.memory() {
-        None => ask(asker, request).await?,
-        Some(memory) => {
-            // Held, as its pages arrive, to the memory the run may take,
-            // counting what the label read goes on to hold for each row.
+        None if !local => ask(asker, request).await?,
+        memory => {
+            // Split on host pressure. An unwindowed read must also respect
+            // any tighter source limit, even for native neighbor requests.
             let past = CoreError::new(Sentence::StepTooLarge, "past the memory the run may take");
-            let budget = Budget {
+            let mut budget = Budget {
                 rows: u64::MAX,
-                bytes: memory.available,
+                bytes: memory.map_or(u64::MAX, |m| m.available),
                 copies: HELD_COPIES,
                 per_row: HELD_PER_ROW,
                 past_rows: past.clone(),
                 past_bytes: past,
             };
+            if local {
+                let limits = asker.fallback_limits()?;
+                budget.rows = limits.max_rows;
+                budget.past_rows = crate::fallback::over(&request, "max_rows", budget.rows);
+                if limits.max_bytes < budget.bytes {
+                    budget.bytes = limits.max_bytes;
+                    budget.past_bytes = crate::fallback::over(&request, "max_bytes", budget.bytes);
+                }
+            }
             let name = request.name();
             match crate::describe::data(asker.fetch_within(request, budget)?.await, name) {
                 Err(error) if error.sentence == Sentence::StepTooLarge => return Ok(None),
+                // Derived clocks can reach the host budget inside fallback
+                // before this read gets its rows. Retry fewer keys.
+                Err(error)
+                    if error.sentence == Sentence::FallbackLimit
+                        && error.fields.get("limit") == Some(&Detail::text("max_bytes"))
+                        && (local || asker.derives(&table.source))
+                        && asker.host_limits_fallback()? =>
+                {
+                    return Ok(None);
+                }
                 answered => answered?,
             }
         }
     };
-    let rows = times.read(asker, table, one_batch(&answered)?)?;
+    // ON picks the date to count by. Only the primary date can drop a
+    // row from the history when it is outside the supported range.
+    let rows = times.read(asker, fetch.tables[0], one_batch(&answered)?)?;
     Ok(Some(Read {
         seed: batches(&rows, seeds_asked)?,
         times: times_ns(named(&rows, &time_column)?, &time_column)?,

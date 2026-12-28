@@ -2253,6 +2253,12 @@ impl FetchPlan {
 /// too; everything else the core reads of a provider is what the provider
 /// declared. `sdm_host::default_root` plugs in the built-in databases'.
 pub trait DataLayer: Send + Sync {
+    /// Whether membership windows can compare uniform, zone-free ISO
+    /// strings with timestamp bounds, including fractional seconds.
+    fn iso_membership_windows(&self, _capabilities: &ProviderCapabilities) -> bool {
+        false
+    }
+
     /// Whether accepted negative neighbor bounds mean no row limit in
     /// this database. The source still validates the bound itself. False
     /// by default: a custom source keeps the fallback's row-position rule.

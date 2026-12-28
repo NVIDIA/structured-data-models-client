@@ -176,6 +176,14 @@ impl Databases {
 }
 
 impl DataLayer for Databases {
+    fn iso_membership_windows(&self, capabilities: &ProviderCapabilities) -> bool {
+        // Both dialects convert text to an instant in window comparisons.
+        matches!(
+            capabilities.database.as_deref(),
+            Some(duckdb::NAME | sqlite::NAME)
+        )
+    }
+
     fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
         view_dialect(capabilities).is_some_and(SqlDialect::negative_neighbors_unbounded)
     }
