@@ -19,12 +19,13 @@ from customer_journeys import (
     described,
     purchases,
 )
-from generated_sources import arrow, opened
+from generated_sources import LimitedSource, arrow, opened
 from test_context_time_cut import ANCHOR, QUERY, world
 
 from sdm_client import (
     KumoRelational,
     PredictiveQuery,
+    RelationalTask,
     Relationship,
     Schema,
     Source,
@@ -87,6 +88,108 @@ def source_schema(source, tables, tmp_path):
             ],
         )
         assert 'scan' in db.asked
+
+
+@pytest.mark.parametrize(
+    ('source', 'offset'),
+    [('duckdb', '-05:00'), ('partial', '-05:00'), ('sqlite', '-0500')],
+)
+def test_text_offset_is_applied_before_window_selection(
+    source, offset, tmp_path
+):
+    # 20:00 at UTC-5 belongs to the next day. Comparing wall time would
+    # put the first hour of the answer window into the model's history.
+    tables = purchases()
+    sales = tables['Sales']
+    instants = sales.PurchasedAt + pd.Timedelta(hours=1)
+    sales.loc[instants == PREDICT_AT + pd.Timedelta(hours=1), 'Amount'] += 1000
+    sales['PurchasedAt'] = (instants - pd.Timedelta(hours=5)).dt.strftime(
+        f'%Y-%m-%d %H:%M:%S{offset}'
+    )
+    with described(
+        source, tables, tmp_path, expect_time_bounds=False
+    ) as schema:
+        query = PredictiveQuery(SUM + 'Customers.CustomerKey', schema)
+        labels = query.labels(96, anchor_time=PREDICT_AT)
+        request = query.materialize(
+            indices=[0, 1], anchor_time=PREDICT_AT, model=KumoRelational()
+        )
+        grouped = PredictiveQuery(
+            SUM + 'Customers.Preference, Products.Kind', schema
+        ).labels(96, anchor_time=PREDICT_AT)
+        supplied = schema.materialize_examples(
+            RelationalTask('regression', 'Customers'),
+            pd.DataFrame(
+                {
+                    'ENTITY': [0, 1],
+                    'TARGET': [3, 4],
+                    'ANCHOR_TIMESTAMP': [PREDICT_AT - pd.Timedelta(days=30)]
+                    * 2,
+                }
+            ),
+            pd.DataFrame(
+                {'ENTITY': [2, 3], 'ANCHOR_TIMESTAMP': [PREDICT_AT] * 2}
+            ),
+        )
+    assert len(labels) == 24
+    for row in labels.itertuples():
+        selected = sales[
+            (sales.CustomerKey == row.ENTITY)
+            & (instants > PREDICT_AT)
+            & (instants <= PREDICT_AT + pd.Timedelta(days=30))
+        ]
+        assert row.TARGET == selected.Amount.sum()
+    assert sorted(grouped.TARGET) == sorted(
+        labels.groupby(labels.ENTITY % 3).TARGET.sum()
+    )
+    for result in (request, supplied):
+        assert_past_only(result)
+        columns = result.payloads[0]['predict']['related_tables']['Sales'][
+            'columns'
+        ]
+        assert not any(c.startswith('__kumo_time_') for c in columns)
+
+
+@pytest.mark.parametrize('grouped', [True, False])
+def test_check_source_limits_before_parsing_text_dates(grouped, tmp_path):
+    tables = purchases()
+    del tables['CustomerDetails']
+    sales = tables['Sales']
+    clock = 'PurchasedAt' if grouped else 'ShippedAt'
+    sales[clock] = sales.PurchasedAt.dt.strftime('%Y-%m-%d')
+    sales.loc[4, clock] = 'invalid'
+    with opened('duckdb', tables, tmp_path) as db:
+        schema = Schema.from_source(
+            LimitedSource(db, Fallback(max_rows=32, max_bytes=2**25)),
+            primary_keys={
+                'Customers': 'CustomerKey',
+                'Sales': 'SaleKey',
+                'Products': 'ProductKey',
+            },
+            time_columns={
+                'Sales': 'PurchasedAt'
+                if grouped
+                else ['PurchasedAt', 'ShippedAt']
+            },
+            relationships=[
+                Relationship('Sales', key, name, key)
+                for key, name in [
+                    ('CustomerKey', 'Customers'),
+                    ('ProductKey', 'Products'),
+                ]
+            ],
+        )
+        query = (
+            SUM + 'Customers.Preference, Products.Kind'
+            if grouped
+            else 'PREDICT SUM(Sales.Amount, 0, 30, days ON Sales.ShippedAt) FOR EACH Customers.CustomerKey'
+        )
+        with pytest.raises(StructuredDataError) as refused:
+            PredictiveQuery(query, schema).labels(96, anchor_time=PREDICT_AT)
+        assert refused.value.details['limit'] == 'max_rows'
+        assert refused.value.details['request'] == (
+            'scan' if grouped else 'neighbors'
+        )
 
 
 @pytest.mark.parametrize('format', ['%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d'])

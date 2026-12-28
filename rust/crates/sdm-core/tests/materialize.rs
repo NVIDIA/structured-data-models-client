@@ -2006,6 +2006,12 @@ fn times_to_the_end(
                 data(answer)
             };
             let answer = match &asked.request {
+                // For text clocks the client computes the same bounds as
+                // catalog() from the stored dates before asking for orders.
+                DataRequest::Scan { columns, .. } if columns == &["ts"] => data(vec![(
+                    "ts",
+                    Arc::new(StringArray::from(vec!["2023-01-01", "2024-07-07"])) as ArrayRef,
+                )]),
                 DataRequest::Describe { .. } => indexes(&[]),
                 DataRequest::TimeBounds { .. } => catalog(&asked.request).unwrap(),
                 DataRequest::SampleEntities { columns, .. } => {

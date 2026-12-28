@@ -191,25 +191,19 @@ fn base_regression_s_journey_reads_a_fixed_budget_on_sqlite() {
             .filter(|f| wanted(&f["request"]))
             .collect::<Vec<_>>()
     };
-    for (filters, sql) in [
-        (json!([]), r#"SELECT "ts" FROM "orders""#),
-        (
-            json!([{"filter": "not_null", "column": "ts"}]),
-            r#"SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL"#,
-        ),
-    ] {
-        // The clock's scans of `ts`, not the report's reads of the link.
-        let scans = fetched(&|r| {
-            r["request"] == "scan" && r["filters"] == filters && r["columns"] == json!(["ts"])
-        });
-        assert_eq!(scans.len(), 2, "clock inference and its replay");
-        assert_eq!(scans[0], scans[1], "replay the same clock scope");
-        assert_eq!(scans[0]["request"]["table"]["source"], json!(["orders"]));
-        assert_eq!(scans[0]["request"]["columns"], json!(["ts"]));
-        assert!(scans[0]["request"]["limit"].is_null());
+    // Both clock reads and their replays project only the non-null dates.
+    let scans = fetched(&|r| r["request"] == "scan" && r["columns"] == json!(["ts"]));
+    assert_eq!(scans.len(), 4);
+    for scan in scans {
+        assert_eq!(scan["request"]["table"]["source"], json!(["orders"]));
+        assert!(scan["request"]["limit"].is_null());
         assert_eq!(
-            scans[0]["plan"]["statements"],
-            json!([{"dialect": "sqlite", "text": sql, "params": []}])
+            scan["request"]["filters"],
+            json!([{"filter": "not_null", "column": "ts"}])
+        );
+        assert_eq!(
+            scan["plan"]["statements"],
+            json!([{"dialect": "sqlite", "text": r#"SELECT "ts" FROM "orders" WHERE "ts" IS NOT NULL"#, "params": []}])
         );
     }
     assert_eq!(fetched(&|r| r["request"] == "sample_entities").len(), 1);

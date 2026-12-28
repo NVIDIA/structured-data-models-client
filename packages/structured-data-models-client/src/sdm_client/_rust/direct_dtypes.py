@@ -149,9 +149,8 @@ def check_integer_ids(name: str, values: pd.Series | list[Any]) -> None:
             if not isinstance(value, (float, np.floating)) or np.isnan(value):
                 continue
             dtype = np.dtype(type(value))
-            if not value.is_integer() or abs(float(value)) >= 1 << (
-                np.finfo(dtype).nmant + 1
-            ):
+            limit = 1 << (np.finfo(dtype).nmant + 1)
+            if np.trunc(value) != value or abs(float(value)) >= limit:
                 break
         else:
             return

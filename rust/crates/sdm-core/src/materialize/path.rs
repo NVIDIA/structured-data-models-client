@@ -56,7 +56,10 @@ pub(super) async fn in_one(
     times: &Times,
     fetch: &Fetch<'_>,
 ) -> Result<bool, CoreError> {
-    if times.frames.is_some() || !asker.capabilities()?.join_paths {
+    if times.frames.is_some()
+        || super::text_clock(&fetch.table)
+        || !asker.capabilities()?.join_paths
+    {
         return Ok(false);
     }
     let hops = fetch.hops()?;

@@ -389,6 +389,28 @@ impl DerivedTime {
         Ok(PageMode::Lookup { parent_scan_bytes })
     }
 
+    /// Only a presence check on the clock can use its raw value. Other
+    /// source-supported filters can run before the draw as usual.
+    pub(crate) fn native_sample(
+        &self,
+        asker: &Asker,
+        filters: &[Filter],
+    ) -> Result<bool, CoreError> {
+        let can = asker.capabilities()?;
+        // Providers that compare stored text already sample parsed rows.
+        Ok(!asker.compares_stored_times()
+            && self.derived.steps.is_empty()
+            && self.text_source()
+            && can.optional.contains(&OptionalRequest::SampleEntities)
+            && filters.iter().all(|f| {
+                matches!(f, Filter::NotNull { .. })
+                    || (f.taken_by(&can.filters)
+                        && f.columns()
+                            .iter()
+                            .all(|&name| name != self.column() && name != self.raw()))
+            }))
+    }
+
     fn text_source(&self) -> bool {
         if self
             .table
@@ -870,36 +892,34 @@ pub(crate) fn operational(
     // Stored text does not order as the instants it names. Keep its original
     // column (especially when it is a key), and derive a separate clock with
     // the common reader before any bounds, window or ordering can discard it.
-    if asker.compares_stored_times() {
-        for table in &mut run.tables {
-            let Some(time) = table.time_column.clone() else {
-                continue;
-            };
-            let Some(column) = table.columns.iter().find(|column| column.name == time) else {
-                continue;
-            };
-            if !matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8) {
-                continue;
-            }
-            let mut clock = column.clone();
-            clock.name = sdm_contract::names::derived_time(&time);
-            clock.received = ColumnType::Timestamp {
-                unit: Unit::Ns,
-                zone: None,
-            };
-            clock.dtype = sdm_contract::ops::Dtype::Time;
-            clock.declared_type = None;
-            clock.catalog = None;
-            clock.unique = false;
-            table.time_column = Some(clock.name.clone());
-            derived.push(Derived {
-                table: table.name.clone(),
-                column: clock.name.clone(),
-                steps: Vec::new(),
-                read: time,
-            });
-            table.columns.push(clock);
+    for table in &mut run.tables {
+        let Some(time) = table.time_column.clone() else {
+            continue;
+        };
+        let Some(column) = table.columns.iter().find(|column| column.name == time) else {
+            continue;
+        };
+        if !matches!(column.received, ColumnType::Utf8 | ColumnType::LargeUtf8) {
+            continue;
         }
+        let mut clock = column.clone();
+        clock.name = sdm_contract::names::derived_time(&time);
+        clock.received = ColumnType::Timestamp {
+            unit: Unit::Ns,
+            zone: None,
+        };
+        clock.dtype = sdm_contract::ops::Dtype::Time;
+        clock.declared_type = None;
+        clock.catalog = None;
+        clock.unique = false;
+        table.time_column = Some(clock.name.clone());
+        derived.push(Derived {
+            table: table.name.clone(),
+            column: clock.name.clone(),
+            steps: Vec::new(),
+            read: time,
+        });
+        table.columns.push(clock);
     }
     if !asker.capabilities()?.derived_times {
         return Ok((run, derived));
@@ -1605,59 +1625,78 @@ async fn scan_page(
     Ok((ArrowData::new(rows.schema(), vec![rows]), done))
 }
 
-/// The answer to a lookup naming a derived clock among its columns.
-pub(crate) async fn lookup(asker: Asker, time: Arc<DerivedTime>, request: DataRequest) -> Reply {
-    refused(looked_up(&asker, &time, request).await)
+/// Project a computed clock onto a source lookup or a seeded entity sample.
+pub(crate) async fn project(asker: Asker, time: Arc<DerivedTime>, request: DataRequest) -> Reply {
+    refused(projected(&asker, &time, request).await)
 }
 
 fn refused(answer: Result<Reply, CoreError>) -> Reply {
     answer.unwrap_or_else(|error| Reply::Fetch(FetchResult::Refused(error)))
 }
 
-async fn looked_up(
+async fn projected(
     asker: &Asker,
     time: &DerivedTime,
     request: DataRequest,
 ) -> Result<Reply, CoreError> {
-    let DataRequest::Lookup {
-        table,
-        key,
-        columns,
-        seeds,
-    } = request
-    else {
-        return Err(internal("a derived time's lookup is not a lookup"));
-    };
     let hidden = time.column();
-    let mut asked: Vec<String> = columns.iter().filter(|c| *c != hidden).cloned().collect();
-    asked.push(time.raw.clone());
-    let asked = unique(asked);
+    let mut raw = request.clone();
+    let mut require_date = false;
+    let asked = match &mut raw {
+        DataRequest::Lookup { columns, .. } => columns,
+        DataRequest::SampleEntities {
+            columns, filters, ..
+        } => {
+            for filter in filters {
+                if let Filter::NotNull { column } = filter
+                    && column == hidden
+                {
+                    *column = time.raw.clone();
+                    require_date = true;
+                }
+            }
+            columns
+        }
+        _ => return Err(internal("expected a lookup or an entity sample")),
+    };
+    let columns = std::mem::take(asked);
+    asked.extend(columns.iter().filter(|c| *c != hidden).cloned());
+    if !asked.contains(&time.raw) {
+        asked.push(time.raw.clone());
+    }
     let width = asked.len();
-    let reply = asker
-        .fetch(DataRequest::Lookup {
-            table,
-            key,
-            columns: asked,
-            seeds,
-        })?
-        .await;
+    let reply = asker.fetch(raw)?.await;
     let Reply::Fetch(FetchResult::Data(data)) = reply else {
         return Ok(reply);
     };
-    let rows = time.derive(asker, &one_batch(&data)?).await?;
+    // A sample can miss the rows that decide day/month order, or draw
+    // blanks that pass NOT NULL. Sample the parsed population in either case.
+    let rows = match time.derive(asker, &one_batch(&data)?).await {
+        Err(e)
+            if matches!(request, DataRequest::SampleEntities { .. })
+                && (e.sentence == Sentence::FrameTimeOrder
+                    || e.fields.get("rule") == Some(&Detail::text("text_time_order"))) =>
+        {
+            return Ok(asker.fallback(&request)?.await);
+        }
+        result => result?,
+    };
+    if require_date && named(&rows, hidden)?.null_count() > 0 {
+        return Ok(asker.fallback(&request)?.await);
+    }
     // The seed's batch position and its count lead, as the source gave
     // them; then the columns asked, in order.
     let leading = rows
         .num_columns()
         .checked_sub(width + 1)
-        .ok_or_else(|| internal("a lookup's answer lacks its columns"))?;
+        .ok_or_else(|| internal("a projected answer lacks its columns"))?;
     let schema = rows.schema();
     let mut indices: Vec<usize> = (0..leading).collect();
     for name in &columns {
         indices.push(
             schema
                 .index_of(name)
-                .map_err(|_| internal("a derived time's lookup lacks a column it asked for"))?,
+                .map_err(|_| internal("a derived time's projection lacks a requested column"))?,
         );
     }
     let rows = rows

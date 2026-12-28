@@ -448,6 +448,12 @@ before it.
 
 ### Fixed
 
+- Text timestamps keep their UTC offsets when selecting history and computing
+  grouped or `ON` labels. DuckDB now accepts unambiguous US dates and
+  reports malformed text as `UNSUPPORTED_REQUEST`. Declare a format for
+  ambiguous dates. Reading text dates can exceed fallback limits on large
+  tables. Use native timestamps to keep time filters at the source.
+
 - **Calendar windows keep their actual dates.** When a query combines months
   with days, the SDK now checks each window at the date of the example.
   This can change automatic training dates, lag values and the prediction

@@ -29,9 +29,11 @@ from typing import Any
 
 import pandas as pd
 import pytest
-from generated_sources import opened
+from generated_sources import LimitedSource, opened
+from test_label_reads_within_memory import held_to
 
 from sdm_client import KumoRelational, PredictiveQuery, Relationship, Schema
+from sdm_client.provider import Fallback
 
 ANCHOR = pd.Timestamp('2024-01-01')
 TIMES = {'sales': ['sold_at', 'shipped_at']}
@@ -90,6 +92,44 @@ def counted(schema: Schema, date: str) -> dict[int, float]:
         int(e): float(t)
         for e, t in zip(labels.ENTITY, labels.TARGET, strict=True)
     }
+
+
+@pytest.mark.parametrize(
+    ('clock', 'budget', 'fallback', 'expected'),
+    [
+        ('sold_at', 400_000, None, {1: 600, 2: 300, 3: 0}),
+        (
+            'sold_at',
+            400_000,
+            Fallback(max_rows=200_000, max_bytes=2**31),
+            {1: 600, 2: 300, 3: 0},
+        ),
+        ('shipped_at', 110_000, None, {1: 300, 2: 300, 3: 0}),
+    ],
+)
+def test_on_applies_text_offsets_under_memory_pressure(
+    clock: str,
+    budget: int,
+    fallback: Fallback | None,
+    expected: dict[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables = shop()
+    sales = tables['sales']
+    sales.loc[0, ['sold_at', 'shipped_at']] = ANCHOR + pd.Timedelta(hours=1)
+    sales[clock] = (sales[clock] - pd.Timedelta(hours=5)).dt.strftime(
+        '%Y-%m-%d %H:%M:%S-05:00'
+    )
+    # The buyers fit in separate reads under this budget.
+    sales = pd.concat([sales] * 300, ignore_index=True)
+    sales['sale_id'] = range(len(sales))
+    tables['sales'] = sales
+    with opened('duckdb', tables, tmp_path) as db:
+        source = LimitedSource(db, fallback) if fallback else db
+        schema = Schema.from_source(source, **GIVEN)
+        held_to(monkeypatch, budget)
+        assert counted(schema, f'sales.{clock}') == expected
 
 
 @pytest.mark.parametrize('source', ['frames', 'duckdb'])

@@ -101,8 +101,20 @@ def test_exact_label_materialization_and_prediction(
                 **arguments,
                 task='regression',
             )
-        if family in ('decimal_text', 'datetime_integer'):
-            assert 'not supported between instances' in str(caught.value)
+        if family in (
+            'date_datetime_mismatch',
+            'decimal_text',
+            'datetime_integer',
+        ):
+            # NumPy versions can compare the same two types in opposite
+            # orders. Require the exact native diagnostic for either order.
+            left, right = data.index[:2]
+            messages = set()
+            for a, b in ((left, right), (right, left)):
+                with pytest.raises(TypeError) as native:
+                    _ = a < b
+                messages.add(str(native.value))
+            assert str(caught.value) in messages
         else:
             assert str(caught.value) == reference['error']['message']
         return
