@@ -37,6 +37,7 @@ pub enum Operation {
     AnalyzeColumns(crate::columns::AnalyzeColumns),
     LabelsFrames(crate::labels::LabelsFrames),
     LabelsSource(crate::labels::LabelsSource),
+    TabularSource(crate::tabular_source::TabularSource),
     AddSqlColumn(crate::sql_column::SqlColumn),
     RebindSource(crate::rebind::RebindSource),
     MaterializeExamples(crate::examples::MaterializeExamples),
@@ -129,6 +130,7 @@ impl Operation {
             Operation::PrepareTimeSeries(_) => "prepare_time_series",
             Operation::LabelsFrames(_) => "labels_frames",
             Operation::LabelsSource(_) => "labels_source",
+            Operation::TabularSource(_) => "tabular_source",
             Operation::AddSqlColumn(_) => "add_sql_column",
             Operation::RebindSource(_) => "rebind_source",
             Operation::MaterializeExamples(_) => "materialize_examples",
@@ -269,6 +271,11 @@ impl Operation {
                 vec![(v.graph, AttachmentKind::FrameGraph), (v.input, Bytes)]
             }
             Operation::LabelsSource(v) => vec![(v.schema, Bytes), (v.input, Bytes)],
+            Operation::TabularSource(v) => {
+                let mut ids = vec![(v.schema, Bytes), (v.input, Bytes)];
+                ids.extend(v.scored.map(|id| (id, Arrow)));
+                ids
+            }
             Operation::MaterializeExamples(v) => {
                 let mut parts = vec![(v.input, Bytes), (v.context, Arrow), (v.predict, Arrow)];
                 match &v.source {
@@ -429,6 +436,7 @@ impl Operation {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperationResult {
     Labels(crate::labels::LabelRows),
+    TabularSource(crate::tabular_source::TabularSourceRows),
     ResultItems(crate::result::ResultItems),
     RequestSplit(crate::split::RequestSplit),
     PreparedFrameGraph(crate::frames::PreparedFrameGraph),
@@ -2070,6 +2078,8 @@ pub struct Attachments {
     pub frame_tables_names: Vec<String>,
     #[schemars(rename = "Labels.input")]
     pub labels_input: crate::labels::LabelsCall,
+    #[schemars(rename = "TabularSource.input")]
+    pub tabular_source_input: crate::tabular_source::TabularSourceCall,
     pub sql_column_input: crate::sql_column::SqlColumnCall,
     pub example_input: crate::examples::ExampleCall,
     #[schemars(rename = "MaterializeFrames.input")]

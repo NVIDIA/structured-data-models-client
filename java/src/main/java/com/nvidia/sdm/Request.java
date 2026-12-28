@@ -74,6 +74,19 @@ public final class Request {
     return input;
   }
 
+  /** This request's context and question, asked of the rows of {@code predict} instead. */
+  Request scoring(byte[] predict) {
+    return new Request(
+        contextData,
+        predict,
+        ArrowTabular.request(
+            (String) direct.get("target"),
+            (String) direct.get("task"),
+            (String) direct.get("entity_table"),
+            direct.get("schema")),
+        query);
+  }
+
   Request(byte[] context, byte[] predict, Map<String, Object> request, String query) {
     this.sanitizationReport = SanitizationReport.notApplicable();
     this.contextData = context;

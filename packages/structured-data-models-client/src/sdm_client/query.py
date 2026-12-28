@@ -157,6 +157,11 @@ class PredictiveQuery:
         single-table path samples the context down to what the endpoint
         accepts, and says so when it does.
 
+        One table left in its source and asked of the tabular model is
+        gathered there: the rows to score are looked up by key, and the
+        source filters and reduces the context, so the table is not read
+        whole. ``docs/reference/limits.md`` gives the rows read.
+
         ``model`` chooses between the last two. Left unsaid, the schema's shape
         decides, and the shape that counts is the one
         :attr:`~sdm_client.Request.is_relational` reports: a relationship sends
@@ -164,7 +169,8 @@ class PredictiveQuery:
         that points at itself is gathered as the graph it is. Name a model when
         that default is not what you want. A single table with no
         relationships is a graph of one node, and the relational model answers
-        it.
+        it. A schema over tables in their source goes to the relational model
+        whatever its shape, unless the tabular model is named.
 
         Args:
             indices: Keys of rows already present in the tables. Mutually
@@ -175,14 +181,16 @@ class PredictiveQuery:
                 call per part and is refused rather than batched.
             predict: Rows supplied directly for scoring. Supported for
                 single-table schemas and mutually exclusive with ``indices``.
-            num_context_samples: For ``indices`` requests, the maximum number
-                of labelled context rows to use. Capped at what the endpoint
+            num_context_samples: For ``indices`` requests, and for ``predict``
+                over a table in its source, the maximum number of labelled
+                context rows to use. Capped at what the endpoint
                 accepts. When omitted, a single-table request uses every
                 eligible row up to that cap, and a relational one uses up to
                 1,000.
             model: The model this request is being gathered for, as a handle
                 such as ``KumoRelational`` or a model id. Defaults to the
-                schema's shape.
+                schema's shape, and to the relational model for a schema
+                over tables in their source.
             candidates: The rows a ranking is over. A ranking is answered as
                 one question per candidate, so the set has to be named rather
                 than assumed, and one call is made for each.
@@ -223,17 +231,24 @@ class PredictiveQuery:
         if in_place and predict is not None and relational:
             raise StructuredDataError(
                 'predict= carries rows, and a schema over tables in their '
-                'source is sampled there instead; name the entities to score '
-                'with indices=',
+                'source is sampled there instead. Name the entities to score '
+                'with indices=, or name model=KumoTabular() to score rows '
+                'over one table',
                 code='INVALID_REQUEST',
             )
-        if in_place and not relational:
+        if (
+            in_place
+            and not relational
+            and len(self.schema.tables) != 1
+            and getattr(self.schema.source, '_view', None) is not None
+        ):
             raise StructuredDataError(
-                'a schema over tables in their source is sampled with SQL, '
-                'which only the relational model reads; the tabular model '
-                'takes rows in memory. Use model=KumoRelational() with '
-                'indices=, or build the schema with Schema.from_data from the '
-                'rows you want',
+                f'this semantic model gives {len(self.schema.tables)} tables '
+                f'and how they join, which the relational model reads, and '
+                f'the tabular model reads one table. Use '
+                f'model=KumoRelational() with indices=, or keep one table '
+                f'with Schema.from_source(schema.source, '
+                f'{{name: schema[name].source_name}})',
                 code='INVALID_REQUEST',
             )
         self._validate_materialize_args(
@@ -246,6 +261,7 @@ class PredictiveQuery:
             num_context_samples=num_context_samples,
             options=options,
             bounded_by_the_core=relational,
+            in_place=in_place,
         )
         asked = self._resolve(RELATIONAL if relational else TABULAR)
         if relational:
@@ -268,9 +284,14 @@ class PredictiveQuery:
                     '"RANK TOP k", which is the question they are for',
                     code='INVALID_REQUEST',
                 )
-            from sdm_client._rust.tabular_materialize import materialize
+            from sdm_client._rust import tabular_materialize
 
-            return materialize(
+            gather = (
+                tabular_materialize.from_source
+                if in_place
+                else tabular_materialize.materialize
+            )
+            return gather(
                 self.schema,
                 asked,
                 indices=indices,
@@ -291,6 +312,7 @@ class PredictiveQuery:
         num_context_samples: int | None,
         options: dict[str, Any] | None,
         bounded_by_the_core: bool = False,
+        in_place: bool = False,
     ) -> None:
         r"""Refuse a call that cannot be gathered, in an order that advises.
 
@@ -324,10 +346,16 @@ class PredictiveQuery:
             )
 
         if not relational and len_schema != 1:
+            way_out = (
+                'Pass model=KumoRelational() with indices= to gather them as '
+                'a graph, or keep one table with Schema.from_source('
+                'schema.source, {name: schema[name].source_name})'
+                if in_place
+                else 'Pass model=KumoRelational() to gather them as a graph'
+            )
             raise StructuredDataError(
                 f'{model_id} answers from a single table, and this schema has '
-                f'{len_schema}. Pass model=KumoRelational() to gather them as '
-                f'a graph',
+                f'{len_schema}. {way_out}',
                 code='INVALID_REQUEST',
             )
 
@@ -370,7 +398,7 @@ class PredictiveQuery:
                     f'or {instead}',
                     code='INVALID_REQUEST',
                 )
-            if num_context_samples is not None:
+            if num_context_samples is not None and not in_place:
                 raise StructuredDataError(
                     'num_context_samples cannot be used with '
                     'predict=<frame>: the schema table is the context. To '

@@ -17,6 +17,8 @@ the Python provider's, its schema's metadata included, or both must fail.
 Postgres runs in a database of its own.
 Zoned values carried as text are canonical UTC on both hosts, independent
 of the connection's timezone; ordinary timestamps retain their Arrow semantics.
+Its intervals are psycopg 3.3.11's, which sums the days exactly where the
+C loader before it wrapped a sum past 32 bits.
 
 It needs the JAR under test (``SDM_JAVA_JAR``, ``SDM_JAVA_NATIVE``) and, for
 Postgres, ``SDM_POSTGRES_TEST_DSN``; without them it returns without
@@ -210,16 +212,13 @@ POSTGRES: list[tuple[str, list[str]]] = [
                 'interval',
                 "'1 year 2 mons -3 days 04:05:06.789'",
                 "'-1 days -00:00:01'",
+                "'1000000000 days -00:00:01'",
                 "'00:00:00.000001'",
                 'NULL',
             )
         ],
     ),
-    # psycopg's C loader sums the days in 32 bits, so this one wraps.
-    (
-        'interval past a timedelta, wrapped',
-        [_rows('interval', "'-178000000 years'")],
-    ),
+    ('interval past 32-bit days', [_rows('interval', "'-178000000 years'")]),
     ('interval past a timedelta', [_rows('interval', "'-5000000 years'")]),
     (
         'interval, iso_8601',
@@ -588,6 +587,7 @@ REFUSED = {
     'timestamptz infinity',
     'time 24:00',
     'timetz 24:00',
+    'interval past 32-bit days',
     'interval past a timedelta',
     'interval, iso_8601',
     'interval, sql_standard',

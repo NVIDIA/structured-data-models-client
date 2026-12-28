@@ -64,8 +64,8 @@ def _asking(request: Request, query: Any) -> Request:
 def _rows(table: Table | SourceTable) -> pd.DataFrame:
     r"""The rows of a table the tabular model reads, which it holds in memory.
 
-    `PredictiveQuery.materialize` sends a schema over tables in their source to
-    the relational model, so only a hand-built route reaches here with one.
+    `PredictiveQuery.materialize` gathers a schema over tables in their source
+    where they are, so only a hand-built route reaches here with one.
     """
     if isinstance(table, SourceTable):
         raise StructuredDataError(

@@ -872,10 +872,12 @@ class RepeatedKey(_Request):
 class SampleEntities(_Request):
     r"""A sample of ``n`` entities of ``table`` by ``key``, drawn with
     ``seed``: ``columns`` in order, from the rows meeting every filter.
-    ``rows`` is the table's row count, where the core counted it
-    (``Capabilities.sample_by_row_count``); ``key_dtype`` the schema's data
-    type of a key of one column, where the source samples by it
-    (``Capabilities.sample_by_key_type``)."""
+    ``rows`` is the row count to size the draw by, where the source asks
+    for one (``Capabilities.sample_by_row_count``): the table's rows, or
+    the rows meeting the filters where the core counted those, and fewer
+    when a draw that came back short is asked again. ``key_dtype`` is the
+    schema's data type of a key of one column, where the source samples by
+    it (``Capabilities.sample_by_key_type``)."""
 
     table: Relation
     key: tuple[str, ...]

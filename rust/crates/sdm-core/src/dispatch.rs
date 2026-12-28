@@ -79,6 +79,9 @@ pub fn start(
         Operation::LabelsSource(request) => {
             crate::materialize::label_query::source(root, request, attachments, facts, zones)?
         }
+        Operation::TabularSource(request) => {
+            crate::materialize::tabular_source::source(root, request, attachments, facts, zones)?
+        }
         Operation::PrepareTimeSeries(request) => {
             let input: sdm_contract::frames::TimeSeriesOptions =
                 take_json(&mut attachments, request.input)?;

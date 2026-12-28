@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -132,23 +131,28 @@ def _indices(indices: Sequence[Any]) -> Any:
     infers none, as when numbers and text are mixed or an integer is past
     int64, each value as its text (``_text``: ``str``, a boolean as
     ``true`` or ``false``, as Arrow writes one, and a float as the core
-    writes a float entity), a missing one (``None``, ``pd.NA``,
-    ``pd.NaT`` or a float NaN) null, and missing values alone a column of
+    writes a float entity), a missing one (``None``, ``pd.NA``, or a NaN
+    or a NaT of any type) null, and missing values alone a column of
     Arrow's null type. A float NaN pyarrow infers stays a NaN, which the
     core reads as missing, as it reads this null. The core casts the
     column to the key's type under its own rule table, and refuses an
     entity that does not cast; this host decides nothing of it."""
     import pyarrow as pa
 
+    from sdm_client.wire.dtypes import _is_missing
+
     values = list(indices)
     try:
         column = pa.array(values)
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
-        if all(_missing(value) for value in values):
+        if all(_is_missing(value) for value in values):
             column = pa.nulls(len(values))
         else:
             column = pa.array(
-                [None if _missing(value) else _text(value) for value in values],
+                [
+                    None if _is_missing(value) else _text(value)
+                    for value in values
+                ],
                 pa.string(),
             )
     return pa.table({'indices': column})
@@ -263,18 +267,6 @@ def _text(value: Any) -> str:
 
         return str(pa.array([value]).cast(pa.string())[0].as_py())
     return str(value)
-
-
-def _missing(value: Any) -> bool:
-    r"""Whether ``value`` is a missing value of Python, pandas or a float."""
-    import pandas as pd
-
-    return (
-        value is None
-        or value is pd.NA
-        or value is pd.NaT
-        or (isinstance(value, float) and math.isnan(value))
-    )
 
 
 def gather(

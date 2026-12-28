@@ -40,6 +40,7 @@ pub mod session;
 pub mod sql_column;
 pub mod tabular;
 pub mod tabular_arrow;
+pub mod tabular_source;
 #[cfg(feature = "test-ops")]
 pub mod test_ops;
 pub mod types;
@@ -57,7 +58,7 @@ pub use scalar::Scalar;
 pub use types::{ColumnType, Field, Unit};
 
 /// The contract version this build speaks.
-pub const CONTRACT_VERSION: u32 = 76;
+pub const CONTRACT_VERSION: u32 = 77;
 
 /// The JSON Schema of [`ControlMessage`], as committed: pretty-printed, with
 /// a trailing newline. Its `$defs` hold [`ops::Attachments`] too, the JSON

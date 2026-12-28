@@ -20,11 +20,12 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * The entities a call names, as one Arrow column {@code indices}, of the type their Java values
  * are, as the Python host builds it of the type pyarrow infers from the values ({@code
  * _rust/materialize.py}'s {@code _indices}): whole numbers an {@code int64}, with a {@code Double}
- * among them a {@code double}, text {@code utf8}, booleans {@code bool}, decimals a {@code
- * decimal128} as wide as the widest needs, nulls alone the null type; values of more than one
- * kind, or a whole number past 64 bits, each as its text ({@link #text}), a null null. The core
- * casts the column to the key's type by its own rule table and refuses an entity that does not
- * cast; this decides nothing of it. Not part of the API.
+ * among them a {@code double} where none of them is further from zero than 2^53, text {@code
+ * utf8}, booleans {@code bool}, decimals a {@code decimal128} as wide as the widest needs, nulls
+ * alone the null type; values of more than one kind, a whole number further from zero than 2^53
+ * beside a {@code Double}, or a whole number past 64 bits, each as its text ({@link #text}); a
+ * null or a float NaN null. The core casts the column to the key's type by its own rule table and
+ * refuses an entity that does not cast; this decides nothing of it. Not part of the API.
  */
 public final class Indices {
   private Indices() {}
@@ -34,7 +35,7 @@ public final class Indices {
     ArrowType type = type(values);
     List<Object> written = new ArrayList<>();
     for (Object value : values) {
-      written.add(value == null ? null : cell(value, type));
+      written.add(missing(value) ? null : cell(value, type));
     }
     Field field = ArrowColumns.field("indices", type, null);
     Schema schema = new Schema(List.of(field));
@@ -42,10 +43,26 @@ public final class Indices {
     return ArrowData.reader(schema, List.of(batch), allocator);
   }
 
+  /** Whether a value names no entity: a null or a float NaN, as the Python host reads one. */
+  private static boolean missing(Object value) {
+    return value == null
+        || value instanceof Double real && real.isNaN()
+        || value instanceof Float single && single.isNaN();
+  }
+
   private static boolean whole(Object value) {
     return value instanceof Long || value instanceof Integer || value instanceof Short
         || value instanceof Byte
         || value instanceof BigInteger big && big.bitLength() < 64;
+  }
+
+  /** Whether a whole number is one pyarrow reads beside a float: no further from zero than 2^53. */
+  private static boolean counted(Object value) {
+    if (!whole(value)) {
+      return false;
+    }
+    long held = ((Number) value).longValue();
+    return -(1L << 53) <= held && held <= 1L << 53;
   }
 
   private static ArrowType type(List<Object> values) {
@@ -64,7 +81,7 @@ public final class Indices {
       }
       any = true;
       wholes &= whole(value);
-      reals &= whole(value) || value instanceof Double || value instanceof Float;
+      reals &= counted(value) || value instanceof Double || value instanceof Float;
       real |= value instanceof Double || value instanceof Float;
       texts &= value instanceof String;
       flags &= value instanceof Boolean;
