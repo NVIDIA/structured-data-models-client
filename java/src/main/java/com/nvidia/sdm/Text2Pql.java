@@ -109,6 +109,14 @@ final class Text2Pql {
 
   static String withoutLiterals(String text) { return LITERAL.matcher(text).replaceAll(" "); }
 
+  // Words inside qualified identifiers cannot reject a link.
+  private static final Pattern NEGATIVE = Pattern.compile(
+      "(?iU)(?<!\\w\\.)\\b(?:cannot|not|never|without|except|other than|instead of|rather than|"
+          + "avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|"
+          + "(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\\b(?!\\.\\w)|n['’]t\\b");
+
+  static boolean negated(String clause) { return NEGATIVE.matcher(clause).find(); }
+
   static boolean quoted(String question, String term) {
     return question.contains("'" + term + "'") || question.contains("\"" + term + "\"")
         || question.contains("‘" + term + "’") || question.contains("“" + term + "”");
@@ -127,6 +135,21 @@ final class Text2Pql {
         return turn.get("answer").strip().toLowerCase(Locale.ROOT).replaceFirst("[.?!]+$", "");
     }
     return "";
+  }
+
+  private static List<String> namesIn(List<String> names, String question, String context,
+      List<Map<String, String>> turns) {
+    // A clarification can select a table. A quoted filter value cannot.
+    List<String> evidence = new ArrayList<>();
+    for (int i = turns.size() - 1; i >= 0; i--) evidence.add(turns.get(i).get("answer"));
+    evidence.add(question);
+    evidence.add(context);
+    for (String text : evidence) {
+      String unquoted = withoutLiterals(text);
+      var matched = names.stream().filter(n -> mentions(unquoted, n)).toList();
+      if (!matched.isEmpty()) return matched;
+    }
+    return List.of();
   }
 
   static boolean mentions(String text, String phrase) {
@@ -339,8 +362,7 @@ final class Text2Pql {
     }
     for (var names : tables.values()) {
       if (names.size() < 2 || !names.contains(plan.event())) continue;
-      var named = names.stream().filter(n -> mentions(question, n)).toList();
-      if (named.isEmpty()) named = names.stream().filter(n -> mentions(context, n)).toList();
+      var named = namesIn(names, question, context, turns);
       if (!named.equals(List.of(plan.event())))
         return stop("clarify", "Which table should supply the data for this prediction?");
     }
@@ -364,7 +386,7 @@ final class Text2Pql {
     evidence = new Text2PqlEvidence(schema, plan.filters(), question);
     var proposal = new LinkedHashMap<String, Object>();
     proposal.put("action", "plan");
-    String target = plan.count() ? plan.event() + ".*" : plan.target();
+    String target = plan.draftTarget(schema);
     proposal.put("target", target);
     proposal.put("aggregate", plan.aggregate());
     proposal.put("group_by", plan.groups());

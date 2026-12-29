@@ -7,9 +7,11 @@ package com.nvidia.sdm;
 import com.nvidia.sdm.QueryValidationResult.Expression;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -17,7 +19,7 @@ import java.util.regex.Pattern;
 
 /** Per-turn evidence. Never retry a denied column or treat a sampled value as a user choice. */
 final class Text2PqlEvidence {
-  private static final Pattern NUMBER = Pattern.compile("(?U)(?<![\\w.])-?\\d+(?:\\.\\d+)?(?!\\w|\\.\\d)");
+  private static final Pattern NUMBER = Pattern.compile("(?U)(?<![\\w.])-?\\d+(?:,\\d{3})*+(?:\\.\\d+)?(?!\\w|\\.\\d)");
 
   private record Lookup(String name, String equals) {}
 
@@ -102,32 +104,74 @@ final class Text2PqlEvidence {
     if (!spellings.isEmpty()) task.put("stored_spellings", spellings);
   }
 
-  private static final Pattern EXCLUSION = Pattern.compile(
-      "(?iU)\\b(?:exclud(?:e|ing)|except|without|omit(?:ting)?)\\s+(?:\\w+\\s+)?(?:(?:with|where|whose)\\s+)?$");
   private static final Map<String, String> INVERSE = Map.of(
       "=", "!=", "!=", "=", ">", "<=", "<", ">=", ">=", "<", "<=", ">");
+  private static final Map<String, String> OPERATORS = Map.of(
+      "above", ">", "below", "<", "greater than", ">", "more than", ">", "less than", "<",
+      "at least", ">=", "at most", "<=");
+  private static final String BOUND = "(" + String.join("|", OPERATORS.keySet()) + ")\\s+(" + NUMBER.pattern() + ")";
+  private static final Pattern COMPARISON = Pattern.compile(
+      "(?iU)\\b(?:(no|not|never|\\w+n['’]t)\\s+(?:(?:be|ever)\\s+)?)?" + BOUND
+          + "(?:\\s+(and|or)\\s+" + BOUND + ")?");
 
-  private String requestedOperator(String phrase) {
-    String text = Text2PqlTime.withoutPeriods(Text2Pql.withoutLiterals(question));
-    // A result threshold and an event filter can use the same number.
-    var values = NUMBER.matcher(phrase).results().map(m -> m.group()).toList();
-    if (values.size() != 1 || NUMBER.matcher(text).results().filter(m -> m.group().equals(values.get(0))).count() != 1)
-      return null;
-    var match = Pattern.compile("(?iU)\\b(?:(no|not|never|\\w+n['’]t)\\s+(?:(?:be|ever)\\s+)?)?"
-        + "(above|below|greater than|more than|less than|at least|at most)\\s+"
-        + Pattern.quote(values.get(0)) + "(?!\\w|\\.\\d)").matcher(text);
-    if (!match.find()) return null;
-    boolean negate = match.group(1) != null || EXCLUSION.matcher(text.substring(0, match.start())).find();
-    return switch (match.group(2).toLowerCase(java.util.Locale.ROOT)) {
-      case "above", "greater than", "more than" -> negate ? "<=" : ">";
-      case "below", "less than" -> negate ? ">=" : "<";
-      case "at least" -> negate ? "<" : ">=";
-      case "at most" -> negate ? ">" : "<=";
-      default -> null;
-    };
+  private static boolean excluded(String prefix) {
+    String[] clauses = prefix.split("(?iU)\\b(?:and|or|but|including)\\b|[,;?!\\n]|\\.(?=\\s)", -1);
+    return Text2Pql.negated(clauses[clauses.length - 1]);
   }
 
-  private record Test(String operation, Object value) {}
+  /** Bind a quoted number to its whole comparison, even for a two-sided range. */
+  private Set<Test> spokenTests(String phrase, String name, Expression condition) {
+    String text = Text2PqlTime.withoutPeriods(Text2Pql.withoutLiterals(question)).toLowerCase(Locale.ROOT);
+    // Never transfer an aggregate threshold onto an event with the same number.
+    Map<String, Integer> counts = new HashMap<>();
+    NUMBER.matcher(text).results().forEach(m -> counts.merge(m.group(), 1, Integer::sum));
+    var cited = NUMBER.matcher(phrase).results().map(m -> m.group())
+        .filter(n -> counts.getOrDefault(n, 0) == 1).toList();
+    var match = COMPARISON.matcher(text);
+    while (match.find()) {
+      if (!cited.contains(match.group(3)) && (match.group(6) == null || !cited.contains(match.group(6)))) continue;
+      boolean exclude = excluded(text.substring(0, match.start()));
+      String op = OPERATORS.get(match.group(2));
+      if ((match.group(1) != null) != exclude) op = INVERSE.get(op);
+      Set<Test> tests = new HashSet<>();
+      tests.add(new Test(op, decimal(match.group(3))));
+      if (match.group(4) != null) {
+        checkJoin(condition, name, name, match.group(4).toUpperCase(Locale.ROOT), exclude);
+        String other = OPERATORS.get(match.group(5));
+        tests.add(new Test(exclude ? INVERSE.get(other) : other, decimal(match.group(6))));
+      }
+      return tests;
+    }
+    return Set.of();
+  }
+
+  private static boolean containsField(Expression condition, String name) {
+    if (condition.column() != null) return name.equalsIgnoreCase(Text2Pql.name(condition.column()));
+    return condition.arguments().stream().anyMatch(arg -> containsField(arg, name));
+  }
+
+  /** Locate the connective of a pair even inside a larger filter. */
+  private static String joiningOperation(Expression condition, String first, String second) {
+    if (condition.operation().equals("AND") || condition.operation().equals("OR")) {
+      for (var child : condition.arguments()) {
+        if (containsField(child, first) && containsField(child, second)) {
+          var op = joiningOperation(child, first, second);
+          if (op != null) return op;
+        }
+      }
+      return condition.operation();
+    }
+    return condition.operation().equals("IN") ? "OR" : null;
+  }
+
+  private static void checkJoin(Expression condition, String first, String second, String join, boolean exclude) {
+    // De Morgan's law also applies to the connective of an excluded range.
+    if (exclude) join = join.equals("OR") ? "AND" : "OR";
+    Text2Pql.require(join.equals(joiningOperation(condition, first, second)),
+        "Preserve the logic between the requested filters.");
+  }
+
+  private record Test(String operation, String value) {}
 
   private static List<Expression> literals(Expression predicate) {
     var args = predicate.arguments();
@@ -135,34 +179,38 @@ final class Text2PqlEvidence {
     return args.subList(1, args.size());
   }
 
-  /** Check operator/value pairs together, including both ends of a range. */
-  private boolean matchesFilter(String name, String phrase, Expression condition, List<Expression> predicates) {
-    // Skip quoted text so a stored value cannot supply a second condition.
-    var pattern = Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])" + Pattern.quote(name)
-        + "\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
+  /** Read explicit comparisons together so AND and OR cannot be swapped. */
+  private Map<String, Set<Test>> explicitTests(Expression condition) {
+    String fields = filters.keySet().stream().map(Pattern::quote).collect(java.util.stream.Collectors.joining("|"));
+    var pattern = Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields
+        + ")\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
     var match = pattern.matcher(question);
-    Set<Test> expected = new HashSet<>();
-    int end = -1;
+    Map<String, Set<Test>> tests = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    int end = 0;
+    String previous = null;
+    boolean exclude = false;
     while (match.find()) {
-      if (match.group(1) == null) continue;
-      if (end >= 0) {
-        String join = question.substring(end, match.start()).strip();
-        if (!join.equalsIgnoreCase(condition.operation())
-            && !(join.equalsIgnoreCase("OR") && condition.operation().equals("IN"))) return false;
-      }
-      String op = match.group(1).equals("<>") ? "!=" : match.group(1);
-      String prefix = Text2Pql.withoutLiterals(question.substring(0, match.start()));
-      if (EXCLUSION.matcher(prefix).find() || Pattern.compile("(?i)\\bnot\\s+$").matcher(prefix).find())
-        op = INVERSE.get(op);
-      String token = match.group(2);
-      expected.add(new Test(op, Text2Pql.LITERAL.matcher(token).matches()
-          ? token.substring(1, token.length() - 1) : new BigDecimal(token).stripTrailingZeros()));
+      String name = match.group(1);
+      if (name == null) continue;
+      String prefix = Text2Pql.withoutLiterals(question.substring(end, match.start()));
+      String join = prefix.replace("(", " ").replace(")", " ").strip().toUpperCase(Locale.ROOT);
+      if (previous != null && (join.equals("AND") || join.equals("OR")))
+        checkJoin(condition, previous, name, join, exclude);
+      else exclude = excluded(prefix);
+      String op = match.group(2).equals("<>") ? "!=" : match.group(2);
+      if (exclude) op = INVERSE.get(op);
+      String token = match.group(3);
+      tests.computeIfAbsent(name, ignored -> new HashSet<>()).add(new Test(op, Text2Pql.LITERAL.matcher(token).matches()
+          ? token.substring(1, token.length() - 1) : decimal(token)));
       end = match.end();
+      previous = name;
     }
-    if (expected.isEmpty()) {
-      String requested = requestedOperator(phrase);
-      return requested == null || predicates.size() == 1 && requested.equals(predicates.get(0).operation());
-    }
+    return tests;
+  }
+
+  /** Check operator/value pairs together, including both ends of a range. */
+  private static boolean matchesFilter(Set<Test> expected, List<Expression> predicates) {
+    if (expected.isEmpty()) return true;
     if (expected.size() == 1 && (predicates.size() != 1 || predicates.get(0).operation().equals("IN"))) return false;
     Set<Test> actual = new HashSet<>();
     for (Expression predicate : predicates) {
@@ -171,7 +219,7 @@ final class Text2PqlEvidence {
         if (literal.value() == null) return false;
         if (literal.operation().equals("STRING")) actual.add(new Test(op, literal.value()));
         else if (NUMBER.matcher(literal.value()).matches())
-          actual.add(new Test(op, new BigDecimal(literal.value()).stripTrailingZeros()));
+          actual.add(new Test(op, decimal(literal.value())));
         else return false;
       }
     }
@@ -183,10 +231,14 @@ final class Text2PqlEvidence {
     var predicates = new LinkedHashMap<String, List<Expression>>();
     if (condition != null) collect(condition, used, predicates, context);
     Text2Pql.require(used.keySet().equals(filters.keySet()), "Keep exactly the planned event filters.");
+    if (condition == null) return;
+    var explicit = explicitTests(condition);
     filters.forEach((name, phrase) -> {
       var values = used.get(name);
       // The right value can still appear under an inverted or broader predicate.
-      Text2Pql.require(matchesFilter(name, phrase, condition, predicates.get(name)),
+      var expected = explicit.get(name);
+      if (expected == null) expected = spokenTests(phrase, name, condition);
+      Text2Pql.require(matchesFilter(expected, predicates.get(name)),
           "Preserve the explicit comparison on the requested column.");
       if (isText(name)) {
         if (exact(phrase) && !Text2Pql.cites(context, phrase))
@@ -206,7 +258,7 @@ final class Text2PqlEvidence {
   }
 
   private static String decimal(String value) {
-    return new BigDecimal(value).stripTrailingZeros().toString();
+    return new BigDecimal(value.replace(",", "")).stripTrailingZeros().toString();
   }
 
   private void collect(Expression condition, Map<String, Set<String>> used,

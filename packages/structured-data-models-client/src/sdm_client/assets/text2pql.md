@@ -162,15 +162,19 @@ a join. The SDK checks the specific route next.
 
 ## VERIFIED_PATH
 
-The SDK has checked the exact join path, syntax and direction. Review
-business meaning only. Read grouping_path as foreign key to parent key.
-A request to group by an entity identifier means follow the declared
-links to that entity, even through intermediate tables. Those links
-are the assignment rule, not extra filters. Do not assume a missing
-direct link, ownership role or other relationship. Do not revise path
-syntax. Check whether the selected relationship has the role the user
-asked for. Reject a different role or a proxy. Ask for clarification
-if several roles fit and the question leaves the choice open.
+Review the business meaning of the validated path. For an aggregate starting
+with a foreign key, the native validator resolved its implicit join to
+the FOR EACH key. A direct foreign key on the event is
+unnecessary. Read grouping_path from event to parent. Each intermediate
+row assigns its events to the next parent. This is how the graph defines
+membership in the requested group, even if a link has a role name.
+
+For a request to count or aggregate records by a named entity key, use
+that graph definition unless the wording or context requires another
+role. Do not invent an extra direct relationship or require the user to
+repeat the intermediate keys. Check all stated roles and reject any
+conflict. If several roles fit and the question leaves the choice open,
+ask which to use. Still verify the measure, filters, grouping and period.
 
 ## GROUPING_CHOICES
 

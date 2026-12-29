@@ -3158,6 +3158,8 @@ def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat, requested):
         'tomorrow',
         'today',
         'last 30 days',
+        'next half a year',
+        'a year and a half',
         "where item = '7 days'",
         'this month',
         'next calendar month',
@@ -3287,6 +3289,13 @@ def test_the_calendar_link_cannot_choose_the_grouping_role(
     review = json.loads(chat.last_request.json()['messages'][1]['content'])
     assert review['grouping_roles'] == {'orders.order_date_id': 'order date'}
     assert review['window_column'] == 'dates.date'
+
+
+def test_qualified_names_are_not_rejected_instructions():
+    from sdm_client.text2pql import _affirmed
+
+    assert _affirmed('Use drop.owner for grouping.', 'drop.owner')
+    assert not _affirmed('Drop orders.skip for grouping.', 'orders.skip')
 
 
 @pytest.mark.parametrize(
@@ -3664,6 +3673,36 @@ def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
             "!= 'b'",
         ),
         ("where orders.item <> 'b'", 'item', 'b', "= 'b'", "!= 'b'"),
+        (
+            'excluding orders with amount above 25',
+            'amount',
+            '25',
+            '> 25',
+            '<= 25',
+        ),
+        ('where amount cannot be above 25', 'amount', '25', '> 25', '<= 25'),
+        (
+            'ignoring orders where orders.amount > 25',
+            'amount',
+            '25',
+            '> 25',
+            '<= 25',
+        ),
+        ('where orders.amount > 1,000', 'amount', '1,000', '> 1', '> 1000'),
+        (
+            'where amount is at least 10 and at most 20',
+            'amount',
+            'at least 10',
+            '>= 10',
+            '>= 10 AND orders.amount <= 20',
+        ),
+        (
+            'excluding orders where orders.amount < 10 or orders.amount > 100',
+            'amount',
+            'orders.amount < 10 or orders.amount > 100',
+            '>= 10 OR orders.amount > 100',
+            '>= 10 AND orders.amount <= 100',
+        ),
         ('excluding orders above 25', 'amount', '25', '> 25', '<= 25'),
         (
             'where amount should not be above 25',
@@ -3717,6 +3756,36 @@ def test_filter_keeps_the_requested_rows(
         result.message
     )
     assert result.validation_errors == 1
+
+
+@pytest.mark.parametrize('join,other', [('AND', 'OR'), ('OR', 'AND')])
+def test_explicit_filter_connective_must_match_across_columns(
+    chat, join, other
+):
+    condition = (
+        f"orders.item = 'x' {join} (orders.amount < 10 OR orders.amount > 100)"
+    )
+    correct = PQL.replace("orders.item = 'b'", condition)
+    plan = dict(
+        PLAN,
+        filters={
+            'orders.item': 'x',
+            'orders.amount': 'orders.amount < 10 OR orders.amount > 100',
+        },
+    )
+    script(
+        chat,
+        plan,
+        dict(ANSWER, pql=correct.replace(f' {join} ', f' {other} ', 1)),
+        dict(ANSWER, pql=correct),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        f'Total amount per user in the next 30 days where {condition}.',
+        Schema.from_data(tables(), **OPTIONS),
+        max_steps=4,
+    )
+    assert result.query.text == correct and result.validation_errors == 1
 
 
 @pytest.mark.parametrize(

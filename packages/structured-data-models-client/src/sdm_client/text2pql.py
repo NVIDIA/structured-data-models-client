@@ -11,7 +11,7 @@ import json
 import os
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -188,7 +188,8 @@ _PERIOD = re.compile(
 )
 _SHIFTED = re.compile(
     r'\b(?:seconds?|minutes?|hours?|days?|weeks?|months?|quarters?|years?)\s+'
-    r'(?:after|before|starting|from (?:next|this|the next))\b',
+    r'(?:after|before|starting|from (?:next|this|the next)|and (?:a )?half)\b'
+    r'|\bhalf (?:a |an )?(?:second|minute|hour|day|week|month|quarter|year)\b',
     re.IGNORECASE,
 )
 # Calendar months cannot be converted to a fixed number of days.
@@ -1158,42 +1159,74 @@ def _exact_spelling(question: str, phrase: str) -> bool:
     )
 
 
-_NUMBER = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?(?!\w|\.\d)')
+_NUMBER = re.compile(r'(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?(?!\w|\.\d)')
 
 
 _INVERSE = {'=': '!=', '!=': '=', '>': '<=', '<': '>=', '>=': '<', '<=': '>'}
-_EXCLUSION = re.compile(
-    r'\b(?:exclud(?:e|ing)|except|without|omit(?:ting)?)\s+'
-    r'(?:\w+\s+)?(?:(?:with|where|whose)\s+)?$',
+# Words inside qualified identifiers cannot reject a link.
+_NEGATION = re.compile(
+    r'(?<!\w\.)\b(?:cannot|not|never|without|except|other than|instead of|rather than|'
+    r'avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|'
+    r"(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\b(?!\.\w)|n['’]t\b",
     re.IGNORECASE,
 )
 
 
-def _requested_operator(question: str, phrase: str) -> str | None:
+_OPERATOR = {
+    'above': '>',
+    'below': '<',
+    'greater than': '>',
+    'more than': '>',
+    'less than': '<',
+    'at least': '>=',
+    'at most': '<=',
+}
+_BOUND = rf'({"|".join(_OPERATOR)})\s+({_NUMBER.pattern})'
+_COMPARISON = re.compile(
+    rf"\b(?:(no|not|never|\w+n['’]t)\s+(?:(?:be|ever)\s+)?)?{_BOUND}"
+    rf'(?:\s+(and|or)\s+{_BOUND})?',
+    re.IGNORECASE,
+)
+
+
+def _excluded(prefix: str) -> bool:
+    clause = re.split(
+        r'\b(?:and|or|but|including)\b|[,;?!\n]|\.(?=\s)',
+        prefix,
+        flags=re.IGNORECASE,
+    )[-1]
+    return bool(_NEGATION.search(clause))
+
+
+def _spoken_tests(
+    question: str, phrase: str, name: str, condition: QueryExpression
+) -> set[tuple[str, str | Decimal]]:
+    """Bind a quoted number to its whole comparison, even for a two-sided range."""
     text = _PERIOD.sub(' ', _without_literals(question).casefold())
-    # A result threshold and an event filter can use the same number.
-    # Never transfer an operator between them.
-    numbers = _NUMBER.findall(phrase)
-    if len(numbers) != 1 or _NUMBER.findall(text).count(numbers[0]) != 1:
-        return None
-    comparison = re.search(
-        rf"\b(?:(no|not|never|\w+n['’]t)\s+(?:(?:be|ever)\s+)?)?(above|below|greater than|more than|less than|at least|at most)\s+{re.escape(numbers[0])}(?!\w|\.\d)",
-        text,
-    )
-    if not comparison:
-        return None
-    operator = {
-        'above': '>',
-        'below': '<',
-        'greater than': '>',
-        'more than': '>',
-        'less than': '<',
-        'at least': '>=',
-        'at most': '<=',
-    }[comparison[2]]
-    if comparison[1] or _EXCLUSION.search(text[: comparison.start()]):
-        return _INVERSE[operator]
-    return operator
+    # Never transfer an aggregate threshold onto an event with the same number.
+    numbers = Counter(_NUMBER.findall(text))
+    cited = {n for n in _NUMBER.findall(phrase) if numbers[n] == 1}
+    for match in _COMPARISON.finditer(text):
+        if match[3] not in cited and match[6] not in cited:
+            continue
+        exclude = _excluded(text[: match.start()])
+        op = _OPERATOR[match[2]]
+        if bool(match[1]) != exclude:
+            op = _INVERSE[op]
+        tests: set[tuple[str, str | Decimal]] = {
+            (op, Decimal(match[3].replace(',', '')))
+        }
+        if match[4]:
+            _check_join(condition, name, name, match[4].upper(), exclude)
+            other = _OPERATOR[match[5]]
+            tests.add(
+                (
+                    _INVERSE[other] if exclude else other,
+                    Decimal(match[6].replace(',', '')),
+                )
+            )
+        return tests
+    return set()
 
 
 def _predicates(condition: QueryExpression, name: str) -> list[QueryExpression]:
@@ -1209,43 +1242,89 @@ def _predicates(condition: QueryExpression, name: str) -> list[QueryExpression]:
     return []
 
 
-def _matches_filter(
-    question: str, name: str, phrase: str, condition: QueryExpression
-) -> bool:
-    """Compare explicit field tests as operator/value pairs, including both bounds."""
-    predicates = _predicates(condition, name)
-    # Skip quoted text so a stored value cannot supply a second condition.
+def _joining_operation(
+    condition: QueryExpression, first: str, second: str
+) -> str | None:
+    """Find the node joining the two fields, even inside a larger filter."""
+    if condition.operation in ('AND', 'OR'):
+        for child in condition.arguments:
+            if {first, second} <= _filter_columns(child):
+                operation = _joining_operation(child, first, second)
+                if operation:
+                    return operation
+        return condition.operation
+    return 'OR' if condition.operation == 'IN' else None
+
+
+def _check_join(
+    condition: QueryExpression,
+    first: str,
+    second: str,
+    join: str,
+    exclude: bool,
+) -> None:
+    # De Morgan's law also applies to the connective of an excluded range.
+    if exclude:
+        join = 'AND' if join == 'OR' else 'OR'
+    if join != _joining_operation(condition, first, second):
+        raise StructuredDataError(
+            'Preserve the logic between the requested filters.',
+            code='INVALID_REQUEST',
+        )
+
+
+def _explicit_tests(
+    question: str, filters: dict[str, str], condition: QueryExpression
+) -> dict[str, set[tuple[str, str | Decimal]]]:
+    """Check each explicit comparison and the AND or OR that connects it."""
+    fields = {name.casefold(): name for name in filters}
     pattern = re.compile(
-        rf'{_LITERAL.pattern}|(?<![\w.]){re.escape(name)}\s*(<=|>=|!=|<>|=|<|>)\s*'
+        rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
         rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
         re.IGNORECASE,
     )
-    matches = [m for m in pattern.finditer(question) if m[1]]
-    if not matches:
-        requested = _requested_operator(question, phrase)
-        return not requested or [p.operation for p in predicates] == [requested]
-
-    expected: set[tuple[str, str | Decimal]] = set()
-    for match in matches:
-        op = '!=' if match[1] == '<>' else match[1]
-        prefix = _without_literals(question[: match.start()])
-        if _EXCLUSION.search(prefix) or re.search(
-            r'\bnot\s+$', prefix, re.IGNORECASE
-        ):
+    tests: dict[str, set[tuple[str, str | Decimal]]] = defaultdict(set)
+    end, previous = 0, ''
+    exclude = False
+    for match in pattern.finditer(question):
+        if not match[1]:  # Text inside a quoted value is not a condition.
+            continue
+        name = fields[match[1].casefold()]
+        prefix = _without_literals(question[end : match.start()])
+        join = prefix.strip(' ()\t\n').upper()
+        if previous and join in ('AND', 'OR'):
+            _check_join(condition, previous, name, join, exclude)
+        else:
+            exclude = _excluded(prefix)
+        op = '!=' if match[2] == '<>' else match[2]
+        if exclude:
             op = _INVERSE[op]
-        token = match[2]
-        expected.add(
-            (op, token[1:-1] if _LITERAL.fullmatch(token) else Decimal(token))
+        token = match[3]
+        tests[name].add(
+            (
+                op,
+                token[1:-1]
+                if _LITERAL.fullmatch(token)
+                else Decimal(token.replace(',', '')),
+            )
         )
-    if len(matches) > 1:
-        joins = {
-            question[a.end() : b.start()].strip().upper()
-            for a, b in zip(matches, matches[1:], strict=False)
-        }
-        if joins != {condition.operation} and not (
-            joins == {'OR'} and condition.operation == 'IN'
-        ):
-            return False
+        end, previous = match.end(), name
+    return tests
+
+
+def _matches_filter(
+    question: str,
+    name: str,
+    phrase: str,
+    condition: QueryExpression,
+    expected: set[tuple[str, str | Decimal]],
+) -> bool:
+    """Compare explicit field tests as operator/value pairs, including both bounds."""
+    if not expected:
+        expected = _spoken_tests(question, phrase, name, condition)
+    if not expected:
+        return True
+    predicates = _predicates(condition, name)
     actual: set[tuple[str, str | Decimal]] = set()
     for predicate in predicates:
         op = predicate.operation
@@ -1265,7 +1344,7 @@ def _matches_filter(
             else:
                 return False
     return actual == expected and (
-        len(matches) > 1
+        len(expected) > 1
         or len(predicates) == 1
         and predicates[0].operation != 'IN'
     )
@@ -1362,11 +1441,20 @@ class _Evidence:
     ) -> None:
         """Check literal values on the planned column, including numeric thresholds."""
         required: set[tuple[str, str | Decimal]] = set()
+        explicit = (
+            _explicit_tests(question, self.filters, condition)
+            if condition
+            else {}
+        )
         for name, phrase in self.filters.items():
             # Matching a value alone would allow inverting or broadening an
             # explicit comparison, even after a positive model review.
             if condition and not _matches_filter(
-                question, name, phrase, condition
+                question,
+                name,
+                phrase,
+                condition,
+                explicit.get(name, set()),
             ):
                 raise StructuredDataError(
                     'Preserve the explicit comparison on the requested column.',
@@ -1376,7 +1464,7 @@ class _Evidence:
             if query.schema[table].columns[column].dtype != 'string':
                 numbers = _NUMBER.findall(phrase)
                 if len(numbers) == 1:
-                    required.add((name, Decimal(numbers[0])))
+                    required.add((name, Decimal(numbers[0].replace(',', ''))))
                 continue
             exact = _exact_spelling(question, phrase)
             matches = self._matches(name)
@@ -1679,13 +1767,6 @@ def _role_choices(query: PredictiveQuery) -> dict[str, list[str]]:
     }
 
 
-_NEGATIVE_LINK = re.compile(
-    r'\b(?:not|never|without|except|other than|instead of|rather than|'
-    r'avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|'
-    r"(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\b|n['’]t\b"
-)
-
-
 def _link_clauses(question: str) -> list[str]:
     return re.split(
         r'[;!?\n]|\.(?=\s|$)|(?=\b(?:rather than|instead of)\b)',
@@ -1696,7 +1777,7 @@ def _link_clauses(question: str) -> list[str]:
 def _affirmed(question: str, phrase: str) -> bool:
     """A quoted value or a rejected alternative cannot select a relationship."""
     return any(
-        _cites(clause, phrase.casefold()) and not _NEGATIVE_LINK.search(clause)
+        _cites(clause, phrase.casefold()) and not _NEGATION.search(clause)
         for clause in _link_clauses(question)
     )
 
@@ -1737,7 +1818,7 @@ def _date_question(
         for clause in clauses:
             if not _cites(clause, key.casefold()):
                 continue
-            negative = bool(_NEGATIVE_LINK.search(clause))
+            negative = bool(_NEGATION.search(clause))
             if not negative:
                 named.add(key)
             for match in pattern.finditer(clause):

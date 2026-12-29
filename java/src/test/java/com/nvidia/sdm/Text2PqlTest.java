@@ -159,6 +159,13 @@ class Text2PqlTest {
   @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
       "excluding sales where promotions.name = 'spring'|promotions.name|spring|= 'spring'|!= 'spring'",
       "where promotions.name <> 'spring'|promotions.name|spring|= 'spring'|!= 'spring'",
+      "excluding sales with amount above 25|sales.amount|25|> 25|<= 25",
+      "where amount cannot be above 25|sales.amount|25|> 25|<= 25",
+      "ignoring sales where sales.amount > 25|sales.amount|25|> 25|<= 25",
+      "where sales.amount > 1,000|sales.amount|1,000|> 1|> 1000",
+      "where amount is at least 10 and at most 20|sales.amount|at least 10|>= 10|>= 10 AND sales.amount <= 20",
+      "excluding sales where sales.amount < 10 or sales.amount > 100|sales.amount|sales.amount < 10 or sales.amount > 100|"
+          + ">= 10 OR sales.amount > 100|>= 10 AND sales.amount <= 100",
       "excluding sales above 25|sales.amount|25|> 25|<= 25",
       "where amount should not be above 25|sales.amount|25|> 25|<= 25",
       "where amount above 30|sales.amount|30|< 30|> 30",
@@ -178,6 +185,21 @@ class Text2PqlTest {
       assertEquals("ready", result.status(), result.message());
       assertEquals(pattern.formatted(correct), result.query().text());
       assertEquals(1, result.validationErrors());
+    }
+  }
+
+  @Test
+  void keepExplicitConjunctionAcrossFields() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String condition = "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)";
+      String plan = PLAN.replace("\"spring\"", "\"spring\",\"sales.amount\":\"sales.amount < 10 OR sales.amount > 100\"");
+      String query = QUERY.replace("promotions.name = 'spring'", condition);
+      String question = QUESTION.replace("for spring", "where " + condition);
+      var wrong = new Script(plan, draft(query.replace(" AND ", " OR ")), ACCEPT);
+      assertNull(new Text2Pql(question, null, 3, List.of(), wrong).run(schema).query());
+      var correct = new Script(plan, draft(query), ACCEPT);
+      assertEquals(query, new Text2Pql(question, null, 3, List.of(), correct).run(schema).query().text());
     }
   }
 
@@ -216,12 +238,13 @@ class Text2PqlTest {
     }
   }
 
-  @Test
-  void shiftedPeriodIsNotARollingForecast() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"7 days after next week", "next half a year", "a year and a half"})
+  void shiftedPeriodIsNotARollingForecast(String period) throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
       var script = new Script(PLAN, PLAN, draft(QUERY), ACCEPT);
-      var result = new Text2Pql(QUESTION.replace("next 30 days", "7 days after next week"),
+      var result = new Text2Pql(QUESTION.replace("next 30 days", period),
           null, 4, List.of(), script).run(schema);
       assertEquals("clarify", result.status());
       assertTrue(result.lookups().isEmpty());
@@ -313,6 +336,23 @@ class Text2PqlTest {
       assertTrue(review.contains("\"sale_promotions.sale_id\":\"sales.sale_id\""));
       assertTrue(review.contains("\"sale_promotions.promotion_id\":\"promotions.promotion_id\""));
       assertFalse(review.contains("\"sales.promotion_id\":\"promotions.promotion_id\""));
+    }
+  }
+
+  @Test
+  void filterReplyCannotDiscardAGroupingDimension() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("frames", db, false);
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["customers.gender"],"filters":{}}
+          """;
+      var script = new Script(plan, draft("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH customers.gender"), ACCEPT);
+      var turns = List.of(Map.of("prompt", "Which field should I filter on?", "answer", "gender"));
+      var result = new Text2Pql("Total amount by name and gender over the next 30 days.",
+          null, 3, turns, script).run(schema);
+      assertEquals("clarify", result.status());
+      assertEquals(1, result.calls());
+      assertNull(result.query());
     }
   }
 
@@ -541,6 +581,12 @@ class Text2PqlTest {
   @ValueSource(strings = {"shipping", "shipping within the next 30 days"})
   void aRoleQuoteCannotUseTheEventInterval(String quote) {
     assertTrue(Text2PqlTime.intervalOnly("Total amount shipping within the next 30 days per dates.id.", quote));
+  }
+
+  @Test
+  void qualifiedNamesAreNotRejectedInstructions() {
+    assertTrue(Text2PqlPaths.affirmed("Use drop.owner for grouping.", "drop.owner"));
+    assertFalse(Text2PqlPaths.affirmed("Drop orders.skip for grouping.", "orders.skip"));
   }
 
   @ParameterizedTest

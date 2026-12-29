@@ -93,7 +93,8 @@ final class Text2PqlTime {
 
   static boolean shifted(String text) {
     return Pattern.compile("(?iU)\\b(?:seconds?|minutes?|hours?|days?|weeks?|months?|quarters?|years?)\\s+"
-        + "(?:after|before|starting|from (?:next|this|the next))\\b").matcher(text).find();
+        + "(?:after|before|starting|from (?:next|this|the next)|and (?:a )?half)\\b"
+        + "|\\bhalf (?:a |an )?" + UNIT).matcher(text).find();
   }
 
   static boolean hasPeriod(String text) { return PERIOD.matcher(text).find(); }

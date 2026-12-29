@@ -55,7 +55,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     if (series != null && (!Text2PqlTime.hasCadence(series) || !hasCadence(question, groups))) series = null;
     require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
     Object top = reply.get("top_k");
-    require("LIST_DISTINCT".equals(aggregate) ? Text2PqlTime.rankingSize(question, top) : top == null,
+    require("LIST_DISTINCT".equals(aggregate) ? Text2PqlTime.rankingSize(withoutLiterals(question), top) : top == null,
         "Use the requested list size only for ranking.");
     return new Text2PqlPlan(target, aggregate, groups, filters, series, (Long) top,
         optional(reply.get("comparison")));
@@ -88,6 +88,11 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
 
   boolean count() { return "COUNT".equals(aggregate); }
 
+  String draftTarget(Schema schema) {
+    return count() && schema.table(event()).primaryKey().equals(List.of(column(target)))
+        ? event() + ".*" : target;
+  }
+
   private static final java.util.regex.Pattern GROUP = java.util.regex.Pattern.compile(
       "(?iU)\\b(per|by|for each)\\s+(\\w+(?:\\.\\w+)?)(?:\\s+(and|or)\\s+(\\w+(?:\\.\\w+)?))?"
           + "(?=[.,?!]|$|\\s+(?:in|for|over|during|next|with|where|together)\\b)");
@@ -101,6 +106,21 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     String label = first + " and " + second;
     return fields.stream().map(Column::name).filter(name -> words(name).equalsIgnoreCase(label))
         .findFirst().orElse(null);
+  }
+
+  private static List<String> requestedGroups(String first, String second, List<Map<String, String>> turns) {
+    if (second == null) return List.of(first);
+    var labels = List.of(first, second);
+    for (int i = turns.size() - 1; i >= 0; i--) {
+      var turn = turns.get(i);
+      String prompt = turn.get("prompt");
+      if (!GROUP_QUESTION.equals(prompt) && !labels.stream().allMatch(name -> mentions(prompt, column(name)))) continue;
+      String answer = turn.get("answer").strip().replaceFirst("[.?!]+$", "");
+      var chosen = labels.stream().filter(name ->
+          answer.equalsIgnoreCase(name) || answer.equalsIgnoreCase(column(name))).toList();
+      if (chosen.size() == 1) return chosen;
+    }
+    return labels;
   }
 
   String groupingQuestion(Schema schema, String question, String context, List<Map<String, String>> turns) {
@@ -165,11 +185,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
             continue;
           }
         }
-        for (String label : second == null ? List.of(first) : List.of(first, second)) {
-          if (second != null && !turns.isEmpty()) {
-            String answer = turns.get(turns.size() - 1).get("answer").trim();
-            if (answer.equalsIgnoreCase(label.equals(first) ? second : first)) continue;
-          }
+        for (String label : requestedGroups(first, second, turns)) {
           var named = schema.tables().stream().flatMap(t -> t.columns().stream()
               .filter(c -> label.equalsIgnoreCase(c.name()) || label.equalsIgnoreCase(t.name() + "." + c.name()))
               .map(c -> t.name() + "." + c.name())).toList();
@@ -262,9 +278,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       metric = args.get(0);
     }
     require(sameComparison(comparison, condition), "Keep the planned result comparison.");
-    String expected = count() && schema.table(event()).primaryKey().equals(List.of(column(target)))
-        ? event() + ".*" : target;
-    require(expected.equals(name(metric.column()))
+    require(draftTarget(schema).equals(name(metric.column()))
         && (aggregate == null ? "COLUMN" : aggregate).equals(metric.operation()),
         "Preserve the planned target and aggregation.");
     return metric;

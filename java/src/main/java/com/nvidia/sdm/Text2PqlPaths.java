@@ -189,18 +189,13 @@ final class Text2PqlPaths {
 
   record Choice(List<String> selected, Map<String, List<String>> roles) {}
 
-  private static final Pattern NEGATIVE = Pattern.compile(
-      "(?iU)\\b(?:not|never|without|except|other than|instead of|rather than|"
-          + "avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|"
-          + "(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\\b|n['’]t\\b");
-
   private static String[] linkClauses(String question) {
     return withoutLiterals(question).split("(?iU)[;!?\\n]|\\.(?=\\s|$)|(?=\\b(?:rather than|instead of)\\b)");
   }
 
   static boolean affirmed(String question, String phrase) {
     for (String clause : linkClauses(question))
-      if (mentions(clause, phrase) && !NEGATIVE.matcher(clause).find()) return true;
+      if (mentions(clause, phrase) && !negated(clause)) return true;
     return false;
   }
 
@@ -237,7 +232,7 @@ final class Text2PqlPaths {
           + "|\\b" + DATE_ROLES + "\\s+(?:follows?|uses?|using|on|by|is|are)\\s+" + Pattern.quote(key) + "(?!\\w)");
       for (String clause : clauses) {
         if (!mentions(clause, key)) continue;
-        boolean negative = NEGATIVE.matcher(clause).find();
+        boolean negative = negated(clause);
         if (!negative) named.add(key);
         var roles = pattern.matcher(clause);
         while (roles.find()) {
