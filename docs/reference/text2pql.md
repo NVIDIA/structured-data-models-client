@@ -1,10 +1,12 @@
 # Turn a question into PQL
 
-`SDMClient.text2pql` drafts a Python `PredictiveQuery` from a question and a
-configured `Schema`. Set the keys, relationships and event times before
+Use `SDMClient.text2pql` in Python or `SdmClient.text2pql` in Java to draft
+a relational `PredictiveQuery` from a question and a configured `Schema`.
+Both run locally and call your chat endpoint. Java has no Python dependency. Set the keys, relationships and event times before
 calling it. The client checks the schema metadata before contacting the
 model. An empty graph or a key, link or event time that refers to a
-missing column raises `StructuredDataError` with code `INVALID_REQUEST`. This check
+missing column raises `StructuredDataError` in Python or `StructuredDataException` in Java
+with code `INVALID_REQUEST`. This check
 cannot tell whether a valid link represents the intended business rule.
 
 The model screens the request and identifies the measure, grouping
@@ -29,7 +31,7 @@ series, the step size and number of steps. You decide whether to run the
 prediction. You can draft PQL without a prediction endpoint.
 
 All three stages use three sections of the `sdm-relational` skill
-that ship with the Python wheel. They use “Translating a question”,
+that ship in both the wheel and the JAR. They use “Translating a question”,
 “Planning a relational query” and the full “Aggregations” table.
 No remote skill download is needed.
 The agent can ask the SDK to check a possible query, including its relationship
@@ -37,13 +39,11 @@ and time choices, without sampling data or calling a prediction endpoint.
 
 ## Configure the chat model
 
-GPT-5.2 and Gemini 3.5 Flash each produced 59 expected outcomes in
-[61 synthetic trials](../../scripts/benchmarks/README.md#compare-chat-models)
-with the default five steps. The trials included questions that required
-clarification or refusal. Of 35 answerable requests, GPT-5.2 returned 34
-queries and Gemini returned 35. All matched the reference after checking
-equivalent expressions, paths and historical results. This was one run
-per model. Check your own questions and definitions before choosing a model.
+Start with GPT-5.2 or [compare models](../../scripts/benchmarks/README.md#compare-chat-models)
+using the questions and schemas you expect in production. Check which
+queries the model returned, which it declined and which needed clarification.
+Historical results can help verify the query. Assess prediction accuracy
+separately with held-out outcomes.
 
 The SDK has no built-in model choice. Use the model ID from your provider.
 The endpoint must accept `response_format={"type": "json_object"}`,
@@ -60,7 +60,8 @@ redirects or load a dotenv file.
 The endpoint receives the question, optional context, schema metadata
 including names, types, keys and links, and validation feedback. It can
 also receive sample values and counts from any column the agent selects
-as a filter. There is no separate column permission setting in Text2PQL.
+as a filter. Keys restricted to matching cannot be previewed. Other
+columns in the supplied graph can be eligible for previews.
 Remove sensitive columns and restrict rows to authorized history before
 building the graph. Use a restricted view or connector credentials for a
 Source, or filter and project your Pandas frames first. The agent applies
@@ -83,6 +84,8 @@ messages, but a model can still paraphrase data or include it in PQL.
 
 ## Ask a question
 
+### Python
+
 ```python
 import pandas as pd
 from sdm_client import SDMClient, Schema
@@ -90,7 +93,7 @@ from sdm_client import SDMClient, Schema
 sales = pd.DataFrame({
     "id": range(90),
     "day": pd.date_range("2025-01-01", periods=90),
-    "store": [1, 2, 3] * 30,
+    "store": ["East", "Central", "West"] * 30,
     "channel": ["Store", "Web"] * 45,
 })
 schema = Schema.from_data(
@@ -101,10 +104,30 @@ schema = Schema.from_data(
 question = "How many Web sales will each store have over the next 7 days?"
 result = SDMClient.text2pql(question, schema)
 if result.query is not None:
-    print(result.query.text, result.query.via, result.query.window_on)
+    print(result.query.text)
 else:
     print(result.status, result.message)
 ```
+
+### Java
+
+For the same configured sales schema, call the static method directly.
+
+```java
+String question = "How many Web sales will each store have over the next 7 days?";
+var result = SdmClient.text2pql(question, schema);
+if (result.query() != null) {
+    System.out.println(result.query().text());
+} else {
+    System.out.println(result.message());
+}
+```
+
+To pass business context and a call limit, use
+`SdmClient.text2pql(question, schema, context, 5)`. The two shorter overloads
+omit the limit or both optional arguments. Use `null` for no context.
+
+### Business context
 
 Use `context` for a short explanation of business terms, units or rules
 that the schema and data cannot establish. It is optional and grants no
@@ -125,10 +148,11 @@ PREDICT COUNT(sales.* WHERE sales.channel = 'Web', 0, 7, days) FOR EACH sales.st
 The agent infers what each prediction represents. For a specific chart,
 say which groups you want in the question. If the choice is unclear,
 the agent asks for clarification. The SDK checks the inferred grouping
-against the query, including composite key order. Keep the returned
-query object so a selected relationship (`via`) or time table (`window_on`)
-stays attached. For one prediction per entity, use its key. Asking for
-one prediction per name can combine different entities with the same name.
+against the query, including composite key order. The query text contains
+the relationship paths and any explicit choice of date. For a prediction
+per customer, use the customer primary key. A group on the foreign key
+in orders can omit customers without orders. A name can merge customers
+who share it.
 
 An order can belong to a region through the customer or through the
 store. If the question leaves that choice open, the agent should ask
@@ -151,10 +175,16 @@ time. A calendar month and 30 days can end on different dates. For a
 shifted window, a business calendar or an expression the client cannot
 verify, write the PQL directly.
 
-A `via` choice can also change the path to a filter on a related table.
-For these filters the agent asks for a revision if the graph accepts the
-query without `via`. It may stop if the intended path requires an optional
-override. Check which rows qualify before using a query with several paths.
+For example, to count orders for each recipient by shipping date, use
+the recipient link inside the aggregate and the date after `ON`.
+
+```text
+PREDICT COUNT(orders.recipient_id -> orders.*, 0, 7, days ON orders.shipped_at)
+FOR EACH customers.id
+```
+
+A filter on a related field can have its own path. Check the path
+in the filter as well as the route from the events to the group.
 
 For a general forecast, the configured timestamp sets the window. A line
 item without a date can use the date of its order. When needed, supply
@@ -173,7 +203,7 @@ The model can still make the same mistake twice.
 | `failed` | Planning, validation or review could not finish within the call limit. Inspect the question and available data. |
 
 Only `ready` carries a query. Configuration, input and endpoint errors raise
-`StructuredDataError`. The default limit is five model calls, including review.
+`StructuredDataError` in Python or `StructuredDataException` in Java. The default limit is five model calls, including review.
 Set `max_steps` from 3 to 10. Screening, drafting and review each take
 one call. Verifying an inferred measure or a count takes one extra call.
 Checking an inferred relationship can take another call. Allow extra
@@ -196,11 +226,15 @@ else:
     print(result.message)
 ```
 
+In Java, display `result.message()` when `"clarify".equals(result.status())`.
+Once your application collects the answer, call
+`result = result.clarify(userAnswer, schema)` and check the new status.
+
 For example, if the agent asks for the time period, reply “Next seven days.”
 The new result can have any of the four statuses. Each call gets the same
 `max_steps` limit and reports its own usage. An empty answer or a call on
-a result that did not ask for clarification raises `StructuredDataError`
-with code `INVALID_REQUEST`.
+a result that did not ask for clarification raises an exception with code
+`INVALID_REQUEST`.
 
 The clarification result keeps the original question, follow-up questions,
 answers and business context locally. The SDK sends that history to the
@@ -227,8 +261,9 @@ a historical anchor date. Compare the labels to your own calculation.
 Rankings need a separate check with the candidate list.
 
 If you implement the loop yourself, start with the
-[relational skill](../../skills/sdm-relational/SKILL.md) and the
-[Python implementation](../../packages/structured-data-models-client/src/sdm_client/text2pql.py).
+[relational skill](../../skills/sdm-relational/SKILL.md), the
+[Python implementation](../../packages/structured-data-models-client/src/sdm_client/text2pql.py)
+and the [Java implementation](../../java/src/main/java/com/nvidia/sdm/Text2Pql.java).
 The private helpers can change between versions. Keep access checks in
 your application, limit which values may reach the model and validate
 against the same schema you will use for prediction.
@@ -239,7 +274,7 @@ The model identifies relevant filter columns. The SDK checks them against
 the supplied graph and previews up to four before drafting. Later lookups
 are limited to filters in that plan. Grouping alone reads no values.
 
-The SDK reads one column at a time from Pandas or sends typed requests to a
+The SDK reads one column at a time from in-memory tables or sends typed requests to a
 [Source](data-providers.md). SQL connectors generate their own SQL. The model
 never supplies SQL. For custom Sources, the SDK requests a preview when
 supported and otherwise uses a bounded scan. A denied read blocks further
@@ -274,4 +309,6 @@ after `FOR EACH`. Review numeric thresholds and filtering assumptions
 before running a query.
 
 Inspect `result.lookups`, `rows_read`, `validation_errors`, `calls` and
-`tokens` to see what happened. Token usage is `None` when unavailable.
+`tokens` to see what happened. The Java equivalents are
+`lookups()`, `rowsRead()`, `validationErrors()`, `calls()` and `tokens()`.
+Token usage is `None` in Python or `null` in Java when unavailable.

@@ -30,6 +30,10 @@ def test_matching_labels_alone_cannot_clear_a_query(comparison):
         lookups=['events.tag'],
     )
     assert comparison.verdict(row) == 'pass'
+    key = 'PREDICT budget.target FOR EACH budget.(store, month)'
+    assert comparison.canonical(key) != comparison.canonical(
+        key.replace('month', 'Month')
+    )
     assert (
         comparison.verdict(
             dict(row, query=text.replace('events.tag', 'events.Tag'))
@@ -69,8 +73,6 @@ def test_partial_or_duplicate_runs_cannot_inflate_scores(comparison):
             question='Forecast ' + name,
             context=None,
             reference='clarify',
-            expected_clock=None,
-            expected_via=[],
         )
         for name in ('one', 'two')
     ]
@@ -79,8 +81,6 @@ def test_partial_or_duplicate_runs_cannot_inflate_scores(comparison):
             question='Forecast ' + name,
             context=None,
             reference='clarify',
-            expected_clock=None,
-            expected_via=[],
         )
         for name in ('one', 'two')
     }
@@ -122,7 +122,6 @@ def trial(comparison, monkeypatch):
         'Total mass of kind L by zone in the next 7 days.',
         pql,
         ('weights.kind',),
-        groups=('weights.zone',),
         broken=pql.replace('mass', 'unknown'),
     )
     plan = dict(
@@ -300,37 +299,125 @@ def test_unseen_filter_value_is_a_miss_even_if_the_right_column_was_read(trial):
     assert not row['stages']['exploration'] and not row['verified']
 
 
-def test_role_and_clock_are_scored_independently_of_the_query_text(comparison):
+@pytest.mark.parametrize('source', ['frames', 'duckdb', 'custom', 'partner'])
+def test_equal_labels_do_not_excuse_wrong_role_date_or_group(
+    comparison, source, tmp_path, monkeypatch
+):
+    import json
+
+    import pandas as pd
+
+    bench = comparison.bench
+    # The two roles, dates and groups happen to have the same values.
+    dates = pd.date_range('2024-01-01', periods=90)
+    data = {
+        'log': pd.DataFrame(
+            {
+                'id': range(90),
+                'to_id': list(range(5)) * 18,
+                'from_id': list(range(5)) * 18,
+                'arrived_at': dates,
+                'departed_at': dates,
+                'mass': range(90),
+            }
+        ),
+        'places': pd.DataFrame(
+            {'id': range(5), 'city': list('abcde'), 'area': list('abcde')}
+        ),
+    }
+    options = dict(
+        primary_keys={'log': 'id', 'places': 'id'},
+        time_columns={'log': ['departed_at', 'arrived_at']},
+        relationships=[
+            bench.Relationship('log', key, 'places', 'id')
+            for key in ('to_id', 'from_id')
+        ],
+    )
+    text = (
+        'PREDICT SUM(log.mass, 0, 7, days ON log.arrived_at) '
+        'FOR EACH log.to_id -> places.id -> places.city'
+    )
+    case = bench.Case(
+        'direction', 'Total mass arriving next week per city', text
+    )
+    with bench.opened(source, data, tmp_path) as db:
+        schema = (
+            bench.Schema.from_data(data, **options)
+            if db is None
+            else bench.Schema.from_source(db, **options)
+        )
+        for old, new in (
+            ('to_id', 'from_id'),
+            ('arrived_at', 'departed_at'),
+            ('city', 'area'),
+        ):
+            action = json.dumps(
+                dict(action='query', pql=text.replace(old, new))
+            )
+            monkeypatch.setattr(
+                bench.agent, '_chat', lambda messages, reply=action: (reply, 1)
+            )
+            row = bench.score(case, schema, 'skill')
+            assert row['history'] and row['stages']['validation']
+            assert (
+                not row['correct'] and not row['structure'] and not row['exact']
+            )
+            assert row['stages']['relationship'] == (old != 'to_id')
+            assert row['stages']['window_column'] == (old != 'arrived_at')
+
+
+@pytest.mark.parametrize(
+    'name, measure, grouping',
+    [
+        ('shipping-period', 'Sales.Amount', ['Periods.PeriodKey']),
+        ('two-groups', 'sales.amount', ['customers.gender', 'sales.promotion']),
+    ],
+)
+def test_plan_uses_the_resolved_measure_and_ordered_groups(
+    comparison, name, measure, grouping
+):
     import json
 
     bench = comparison.bench
-    text = 'PREDICT SUM(log.mass, 0, 7, days) FOR EACH places.id'
-    case = bench.Case(
-        'direction',
-        'Total mass arriving next week per place',
-        text,
-        via=('log.to_id',),
-        clock='log',
+    data, options, case = next(
+        (data, options, case)
+        for data, options, cases in bench.suites()
+        for case in cases
+        if case.name == name
     )
-    trace = bench.Trace(case, 'agent')
-    trace.observe(
-        {'plan_format': {}},
-        json.dumps(
-            dict(
-                action='plan',
-                aggregate='SUM',
-                target='other.mass',
-                group_by=['places.id'],
-                filters={},
-            )
-        ),
+    schema = bench.Schema.from_data(data, **options)
+    trace = bench.Trace(case, 'agent', schema)
+    plan = dict(
+        action='plan',
+        aggregate='SUM',
+        target=measure,
+        group_by=grouping,
+        filters={},
     )
+    trace.observe({'plan_format': {}}, json.dumps(plan))
+    assert trace.stages['columns'] and trace.stages['tables']
+    assert trace.stages['grouping']
     trace.observe(
         {'plan': {}},
-        json.dumps(
-            dict(action='query', pql=text, via=['log.from_id'], window_on='log')
-        ),
+        json.dumps(dict(action='query', pql=case.expected)),
     )
-    assert trace.stages['grouping'] and trace.stages['window_on']
-    for stage in ('tables', 'columns', 'relationship', 'first_draft'):
-        assert not trace.stages[stage]
+    trace.observe(
+        {'candidate': {'pql': case.expected}},
+        json.dumps(dict(action='accept')),
+    )
+    assert trace.stages['first_draft'] and trace.stages['final_review']
+
+    wrong = dict(plan, target='other.amount', group_by=grouping[::-1])
+    trace.observe({'plan_format': {}}, json.dumps(wrong))
+    assert not trace.stages['columns'] and not trace.stages['tables']
+    assert trace.stages['grouping'] == (len(grouping) == 1)
+
+
+def test_every_answer_has_valid_reference_and_lookup_columns(comparison):
+    bench = comparison.bench
+    for suite in (bench.suites, bench.guardrails, bench.holdout):
+        for data, options, cases in suite():
+            schema = bench.Schema.from_data(data, **options)
+            for case in cases:
+                if case.expected.startswith('PREDICT'):
+                    assert bench.check_reference(case, schema) > 0

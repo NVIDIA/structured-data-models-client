@@ -17,7 +17,6 @@ import pandas as pd
 import text2pql as bench
 from sdm_client import (
     KumoRelational,
-    PredictiveQuery,
     Schema,
     StructuredDataError,
 )
@@ -74,8 +73,6 @@ def inputs(case):
         question=case.question,
         context=case.context,
         reference=case.expected,
-        expected_via=list(case.via),
-        expected_clock=case.clock,
     )
 
 
@@ -112,15 +109,7 @@ def run(model, scratch, compare_steps=False):
             )
             if model is None:
                 if case.expected.startswith('PREDICT'):
-                    ref = PredictiveQuery(
-                        case.expected,
-                        schema,
-                        via=case.via,
-                        window_on=case.clock,
-                    )
-                    bench.agent.validate(ref, group_by=case.groups)
-                    if ref.labels(50).empty:
-                        raise ValueError(f'No reference labels for {case.name}')
+                    bench.check_reference(case, schema)
                 continue
             for steps in bench.budgets(mode, compare_steps):
                 row = bench.score(case, schema, mode, steps)
@@ -147,12 +136,12 @@ def journey(schema, client, case):
     if result.status != 'ready':
         return 'reply', result.status
     query = result.query
+    reference, facts = bench.validated_reference(case, schema)
     if (
         set(result.lookups) != set(case.lookups)
         or canonical(query.text) != canonical(case.expected)
-        or not bench.matches_history(
-            query, PredictiveQuery(case.expected, schema)
-        )
+        or query.validate() != facts
+        or not bench.matches_history(query, reference)
     ):
         return 'query', 'review'
     ids = ['promo3', 'promo0', 'promo1']

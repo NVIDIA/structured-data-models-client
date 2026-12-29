@@ -14,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 
 from sdm_client._rust.host_providers import _reader, read_request
+from sdm_client._rust.inputs import reviewed_roles
 from sdm_client.errors import StructuredDataError
 from sdm_client.provider import (
     Compare,
@@ -120,6 +121,21 @@ def explore(
         raise StructuredDataError('Unknown column', code='INVALID_REQUEST')
     selected = schema[table]
     try:
+        role = reviewed_roles(schema).get(table, {}).get(column)
+        if role == 'key':
+            raise ValueError('Keys are for matching only.')
+        if isinstance(selected, Table):
+            labels = selected.data.attrs.get('sdm_sensitivity', {})
+        elif schema.source is not None:
+            labels = schema.source.column_sensitivity().get(
+                selected.source_name, {}
+            )
+        else:
+            raise ValueError('Missing source.')
+        if 'secret' in labels.values() or (
+            column in labels and role != 'feature'
+        ):
+            raise ValueError('Column preview denied.')
         if isinstance(selected, Table):
             limit = _PREVIEW if equals is None else _SEARCH
             sample = selected.data[column].iloc[:limit]

@@ -120,7 +120,8 @@ version of one is only tested against the same version of the others:
 The import name is not the package name, and is not derived from it.
 
 Write PQL with `sdm_client.PredictiveQuery` or
-[draft it from a question](docs/reference/text2pql.md) with `SDMClient.text2pql`.
+[draft it from a question](docs/reference/text2pql.md) with `SDMClient.text2pql` in Python
+or `SdmClient.text2pql` in Java.
 We recommend starting with GPT-5.2 for drafting. You can
 [compare chat models](scripts/benchmarks/README.md#compare-chat-models)
 before choosing one for your data. The Rust core parses and validates PQL.

@@ -6540,20 +6540,37 @@
           "Text2PQLResult",
           "Text2PQLResult.clarify"
         ],
-        "java": []
+        "java": [
+          "SdmClient.text2pql",
+          "Text2PqlResult",
+          "Text2PqlResult.clarify"
+        ]
       },
       "tests": {
         "python": [
-          "packages/structured-data-models-client/tests/test_text2pql.py"
+          "packages/structured-data-models-client/tests/test_text2pql.py",
+          "packages/structured-data-models-client/tests/test_text2pql_explore.py"
         ],
-        "java": []
+        "java": [
+          "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java",
+          "java/src/test/java/com/nvidia/sdm/Text2PqlChatTest.java",
+          "java/src/test/java/com/nvidia/sdm/Text2PqlExploreTest.java"
+        ]
       },
       "gate": "local",
       "note": "Controlled chat exchanges exercise read-only source tools, clarification and correction. The separate opt-in benchmark measures live model quality.",
       "ownership": {
         "paths": [
           "packages/structured-data-models-client/src/sdm_client/text2pql.py",
-          "packages/structured-data-models-client/src/sdm_client/_explore.py"
+          "packages/structured-data-models-client/src/sdm_client/_explore.py",
+          "java/src/main/java/com/nvidia/sdm/Text2Pql.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlChat.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlEvidence.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlExplore.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlPaths.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlPlan.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlResult.java",
+          "java/src/main/java/com/nvidia/sdm/Text2PqlTime.java"
         ],
         "operations": [
           "validate_query"
@@ -6575,7 +6592,7 @@
       }
     }
   ],
-  "public_api_snapshot_sha256": "888a8d7bb289ddce3f64c048699e8f1306b54de687dc17ebffe16ce81d61c05e",
+  "public_api_snapshot_sha256": "212f818b88aa42cd0f44c80ba346bfd9206fb4b4cb6267b6811f666cff283d1e",
   "api_inventory": {
     "python": {
       "sdm_api.Endpoint": {
@@ -14697,6 +14714,123 @@
             "behavior": "Refuse each unapproved loss and produce an independent numeric column after approval."
           }
         ]
+      },
+      "com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema);": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#publicEntryPointsScreenBeforeReadingOrCallingChat",
+            "behavior": "Each overload screens direct attempts to override the instructions before chat or reads."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String);": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#publicEntryPointsScreenBeforeReadingOrCallingChat",
+            "behavior": "Each overload screens direct attempts to override the instructions before chat or reads."
+          }
+        ]
+      },
+      "com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String, int);": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#publicEntryPointsScreenBeforeReadingOrCallingChat",
+            "behavior": "Each overload screens direct attempts to override the instructions before chat or reads."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "A reviewed draft with the original requested measure and spelling yields the expected historical amount."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.PredictiveQuery query();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "The returned query gives the expected historical amount on memory, SQL and custom Sources."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.Text2PqlResult clarify(java.lang.String, com.nvidia.sdm.Schema);": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#clarificationRetainsAnswersAndContextButRechecksSchema",
+            "behavior": "Follow-ups preserve context and prior answers and recheck a new schema."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public int calls();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "Each repair consumes the original call budget, including the independent review."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public int rowsRead();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "Exactly the two promotion rows were observed across repairs."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public int validationErrors();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "A wrong literal and a missing column are rejected before returning a corrected query."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public java.lang.Long tokens();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "Reported usage accumulates across five turns."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public java.lang.String message();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#clarificationRetainsAnswersAndContextButRechecksSchema",
+            "behavior": "The application receives the clarification question verbatim."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public java.lang.String status();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#publicEntryPointsScreenBeforeReadingOrCallingChat",
+            "behavior": "Screened requests return unsupported before chat or data access."
+          }
+        ]
+      },
+      "com.nvidia.sdm.Text2PqlResult#public java.util.List<java.lang.String> lookups();": {
+        "capability": "text2pql",
+        "assertions": [
+          {
+            "test": "java/src/test/java/com/nvidia/sdm/Text2PqlTest.java#repairsWithoutReadingAgainAndChecksHistoricalAnswers",
+            "behavior": "A single lookup supplies the filter spellings across repairs."
+          }
+        ]
       }
     }
   },
@@ -14735,11 +14869,6 @@
       "capability": "schema-notebook-display",
       "language": "java",
       "reason": "Automatic notebook display and BytesIO export are Python-specific; Java provides equivalent source, HTML and explicit file exports."
-    },
-    {
-      "capability": "text2pql",
-      "language": "java",
-      "reason": "This opt-in orchestration uses Python chat and Arrow interfaces. The query validator remains shared across both languages."
     }
   ],
   "contract_changes": [
@@ -15976,39 +16105,184 @@
       "reason": "Require both relational clients to materialize the category query on the same connectors. Tabular still refuses a foreign-key target."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "api_contracts/text2pql",
-      "reason": "Cover request screening, context, local clarification history, relational query generation, source lookups and independent review."
+      "reason": "Cover both clients drafting and checking PQL using a shared skill and native schema validation."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
-      "record": "api_exceptions",
-      "reason": "Scope the optional chat adapter to Python callers in this draft."
-    },
-    {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "api_inventory",
-      "reason": "Map the new method and its typed result to their behavior tests."
+      "reason": "Add both clients, their typed results and clarification methods with direct behavior checks."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "public_api_snapshot_sha256",
-      "reason": "Record automatic grouping and filter discovery, optional context, a call limit and a method to answer clarifications."
+      "reason": "Record the Text2PQL entry point, result and follow-up method for Python."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "api_inventory/python/sdm_client.SDMClient.text2pql",
       "reason": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "api_inventory/python/sdm_client.Text2PQLResult",
       "reason": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
     },
     {
-      "base_commit": "5fd819590fce786c2398b1f180e6856fec636bb6",
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
       "record": "api_inventory/python/sdm_client.Text2PQLResult.clarify",
-      "reason": "Link clarification replies to tests for history, evidence, per-call limits and fresh verification."
+      "reason": "A reply keeps the original question and business definitions and produces a reviewed query on frames, SQL and custom Sources."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String, int);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult",
+      "reason": "A reviewed draft with the original requested measure and spelling yields the expected historical amount."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.PredictiveQuery query();",
+      "reason": "The returned query gives the expected historical amount on memory, SQL and custom Sources."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.Text2PqlResult clarify(java.lang.String, com.nvidia.sdm.Schema);",
+      "reason": "Follow-ups preserve context and prior answers and recheck a new schema."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int calls();",
+      "reason": "Each repair consumes the original call budget, including the independent review."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int rowsRead();",
+      "reason": "Exactly the two promotion rows were observed across repairs."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int validationErrors();",
+      "reason": "A wrong literal and a missing column are rejected before returning a corrected query."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.Long tokens();",
+      "reason": "Reported usage accumulates across five turns."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.String message();",
+      "reason": "The application receives the clarification question verbatim."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.String status();",
+      "reason": "Screened requests return unsupported before chat or data access."
+    },
+    {
+      "base_commit": "43c9198e781d9518c0ace200885ec0556e832caa",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.util.List<java.lang.String> lookups();",
+      "reason": "A single lookup supplies the filter spellings across repairs."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_contracts/text2pql",
+      "reason": "Cover both clients drafting and checking PQL using a shared skill and native schema validation."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/python/sdm_client.SDMClient.text2pql",
+      "reason": "A model sees categories from planned filters, repairs a missing column and returns a query that materializes on frames, SQL and custom sources."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult",
+      "reason": "A denied preview yields no sample. An exact search cannot bypass the denial and the agent cannot return an unverified value."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/python/sdm_client.Text2PQLResult.clarify",
+      "reason": "A reply keeps the original question and business definitions and produces a reviewed query on frames, SQL and custom Sources."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.SdmClient#public static com.nvidia.sdm.Text2PqlResult text2pql(java.lang.String, com.nvidia.sdm.Schema, java.lang.String, int);",
+      "reason": "Each overload screens direct attempts to override the instructions before chat or reads."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult",
+      "reason": "A reviewed draft with the original requested measure and spelling yields the expected historical amount."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.PredictiveQuery query();",
+      "reason": "The returned query gives the expected historical amount on memory, SQL and custom Sources."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public com.nvidia.sdm.Text2PqlResult clarify(java.lang.String, com.nvidia.sdm.Schema);",
+      "reason": "Follow-ups preserve context and prior answers and recheck a new schema."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int calls();",
+      "reason": "Each repair consumes the original call budget, including the independent review."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int rowsRead();",
+      "reason": "Exactly the two promotion rows were observed across repairs."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public int validationErrors();",
+      "reason": "A wrong literal and a missing column are rejected before returning a corrected query."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.Long tokens();",
+      "reason": "Reported usage accumulates across five turns."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.String message();",
+      "reason": "The application receives the clarification question verbatim."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.lang.String status();",
+      "reason": "Screened requests return unsupported before chat or data access."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "api_inventory/java/com.nvidia.sdm.Text2PqlResult#public java.util.List<java.lang.String> lookups();",
+      "reason": "A single lookup supplies the filter spellings across repairs."
     }
   ],
   "capabilities": [

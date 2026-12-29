@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package com.nvidia.sdm;
+
+import static com.nvidia.sdm.Text2Pql.*;
+
+import com.nvidia.sdm.QueryValidationResult.Expression;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/** A model proposal has no authority to add filters, reorder groups or change the output kind. */
+record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<String, String> filters,
+    String series, Long topK, String comparison) {
+  private static final Set<String> AGGREGATES = Set.of(
+      "SUM", "COUNT", "AVG", "MIN", "MAX", "FIRST", "LAST", "COUNT_DISTINCT", "LIST_DISTINCT");
+
+  static Text2PqlPlan parse(Map<String, Object> reply, Schema schema, String question) {
+    fields(reply, "action", "target", "aggregate", "group_by", "filters", "series", "top_k", "comparison");
+    require("plan".equals(reply.get("action")) && reply.containsKey("aggregate"),
+        "Return a plan or ask for clarification.");
+    String target = string(reply.get("target"));
+    String aggregate = optional(reply.get("aggregate"));
+    if (aggregate != null) {
+      aggregate = aggregate.toUpperCase(Locale.ROOT);
+      require(AGGREGATES.contains(aggregate), "Use a supported aggregation.");
+    }
+    require(reply.get("group_by") instanceof List<?>, "List the output dimensions in order.");
+    List<String> groups = ((List<?>) reply.get("group_by")).stream().map(Text2Pql::string).toList();
+    var filters = strings(reply.get("filters"));
+    require(aggregate != null || filters.isEmpty(), "Static targets cannot have event filters.");
+    Set<String> columns = new HashSet<>();
+    for (Table table : schema.tables()) {
+      for (Column column : table.columns()) columns.add(table.name() + "." + column.name());
+      List<String> keys = table.primaryKey().stream().map(k -> table.name() + "." + k).toList();
+      if (keys.size() > 1 && Set.copyOf(keys).equals(Set.copyOf(groups)))
+        require(keys.equals(groups), "Keep composite keys in declared order.");
+    }
+    require(!groups.isEmpty() && new HashSet<>(groups).size() == groups.size()
+        && columns.containsAll(groups) && columns.containsAll(filters.keySet()), "Check grouping and filters.");
+    for (String name : groups) qualified(name);
+    if (aggregate != null) checkPopulation(schema, groups, question);
+    for (String name : filters.keySet()) qualified(name);
+    qualified(target);
+    require(columns.contains(target) || ("COUNT".equals(aggregate) && target.endsWith(".*")
+        && columns.stream().anyMatch(n -> n.startsWith(table(target) + "."))), "Unknown measure.");
+    for (String value : filters.values())
+      require(cites(question, value), "Quote the phrase requesting each filter.");
+    String series = optional(reply.get("series"));
+    require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
+    if (series != null && !Text2PqlTime.hasCadence(series)) series = null;
+    Object top = reply.get("top_k");
+    require("LIST_DISTINCT".equals(aggregate) ? Text2PqlTime.rankingSize(question, top) : top == null,
+        "Use the requested list size only for ranking.");
+    return new Text2PqlPlan(target, aggregate, groups, filters, series, (Long) top,
+        optional(reply.get("comparison")));
+  }
+
+  /** A foreign key only covers observed values. A link role alone cannot redefine the population. */
+  private static void checkPopulation(Schema schema, List<String> groups, String question) {
+    String source = table(groups.get(0));
+    if (groups.stream().anyMatch(g -> !table(g).equals(source))) return;
+    var columns = Set.copyOf(groups.stream().map(Text2Pql::column).toList());
+    if (columns.equals(Set.copyOf(schema.table(source).primaryKey()))) return;
+    for (Relationship link : schema.relationships()) {
+      if (!source.equals(link.sourceTable()) || !columns.equals(link.columns().keySet())) continue;
+      String field = source + "." + (columns.size() == 1 ? link.sourceColumn()
+          : "(" + String.join(", ", link.columns().keySet()) + ")");
+      var explicit = java.util.regex.Pattern.compile("(?iU)\\b(?:per|by|for each)\\s+(?:observed values? of\\s+|(?:distinct\\s+)?"
+          + java.util.regex.Pattern.quote(field) + "(?!\\w))");
+      require(explicit.matcher(question.replaceAll("'[^']*'|\"[^\"]*\"", " ")).find(),
+          field + " only covers observed values. For each entity use the primary key of "
+              + link.targetTable() + " and use " + field + " for the relationship. "
+              + "If the intended population is unclear, ask which groups to include.");
+    }
+  }
+
+  private static void qualified(String name) {
+    require(name.indexOf('.') > 0 && name.indexOf('.') == name.lastIndexOf('.'), "Use table.column names.");
+  }
+
+  String event() { return table(target); }
+
+  boolean count() { return "COUNT".equals(aggregate); }
+
+  private static final java.util.regex.Pattern GROUP = java.util.regex.Pattern.compile(
+      "(?iU)\\b(per|by|for each)\\s+(\\w+(?:\\.\\w+)?)(?:\\s+(?:and|or)\\s+(\\w+(?:\\.\\w+)?))?"
+          + "(?=[.,?!]|$|\\s+(?:in|for|over|during|next|with|where|together)\\b)");
+
+  boolean matchesGroup(Schema schema, String question, String context, List<Map<String, String>> turns) {
+    if (groups.size() == 1) {
+      String group = groups.get(0);
+      String field = column(group);
+      boolean identity = schema.table(table(group)).primaryKey().equals(List.of(field))
+          || schema.linkReport().links().stream().anyMatch(link ->
+              (link.sourceTable() + "." + link.sourceColumn()).equals(group));
+      String label = words(field).replaceFirst(" (id|key)$", "");
+      if (!identity && !mentions(question + " " + context, field)
+          && !mentions(words(question + " " + context), label)) return false;
+    }
+    Set<String> clocks = new HashSet<>();
+    if (aggregate != null && question.toLowerCase(Locale.ROOT).contains("for each")) {
+      for (Table t : schema.tables()) {
+        var dates = new HashSet<>(t.laterTimeColumns());
+        t.timeColumn().ifPresent(dates::add);
+        for (String date : dates) {
+          String field = t.name() + "." + date;
+          if (java.util.regex.Pattern.compile("(?i)(?<!group )\\bby\\s+"
+              + java.util.regex.Pattern.quote(field) + "\\b").matcher(question).find()) {
+            if (groups.contains(field)) return false;
+            clocks.add(field);
+          }
+        }
+      }
+    }
+    var lines = question.lines().toList();
+    for (int i = lines.size() - 1; i >= 0; i--) {
+      var match = GROUP.matcher(lines.get(i));
+      if (!match.find()) continue;
+      do {
+        for (int part = 2; part <= 3; part++) {
+          String label = match.group(part);
+          if (label == null) continue;
+          if (match.group(3) != null && !turns.isEmpty()) {
+            String answer = turns.get(turns.size() - 1).get("answer").trim();
+            if (answer.equalsIgnoreCase(match.group(5 - part))) continue;
+          }
+          var named = schema.tables().stream().flatMap(t -> t.columns().stream()
+              .filter(c -> label.equalsIgnoreCase(c.name()) || label.equalsIgnoreCase(t.name() + "." + c.name()))
+              .map(c -> t.name() + "." + c.name())).toList();
+          if (named.size() != 1 || groups.contains(named.get(0))) continue;
+          if ("by".equalsIgnoreCase(match.group(1)) && (named.get(0).equals(target) || clocks.contains(named.get(0)))) continue;
+          if (schema.linkReport().links().stream().noneMatch(l ->
+              named.get(0).equals(l.sourceTable() + "." + l.sourceColumn())
+                  && groups.equals(List.of(l.targetTable() + "." + l.targetColumn())))) return false;
+        }
+      } while (match.find());
+      break;
+    }
+    return true;
+  }
+
+  private static String words(String text) {
+    return text.replaceAll("([a-z])([A-Z])", "$1 $2").replace('_', ' ').toLowerCase(Locale.ROOT);
+  }
+
+  boolean namedMeasure(Schema schema, String question) {
+    if (count()) return false;
+    String field = column(target);
+    if (mentions(question, target)) return true;
+    return mentions(question, field) && (mentions(question, event())
+        || schema.tables().stream().flatMap(t -> t.columns().stream())
+            .filter(c -> c.name().equalsIgnoreCase(field)).count() == 1);
+  }
+
+  /** Validate the plan against typed native facts, never model-provided descriptions of the PQL. */
+  Expression verify(QueryValidationResult facts, Schema schema) {
+    require(facts.valid(), String.join(" ", facts.errors()));
+    var entity = facts.entity();
+    require(entity != null && entity.condition() == null && entity.ids() == null && facts.assuming() == null,
+        "Do not add training filters, IDs or assumptions.");
+    require(entity.columns().stream().map(Text2Pql::name).toList().equals(groups),
+        "Preserve every group_by dimension in order.");
+    require((facts.forecastSteps() > 1) == (series != null), "Keep the requested number of forecast steps.");
+    require(java.util.Objects.equals(facts.topK(), topK == null ? null : topK.toString()),
+        "Preserve RANK TOP and the requested list size.");
+    var metric = facts.target();
+    String condition = null;
+    if (metric.column() == null) {
+      var args = metric.arguments();
+      require(args.size() == 2 && args.get(1).value() != null, "Keep the planned comparison.");
+      condition = metric.operation() + args.get(1).value();
+      metric = args.get(0);
+    }
+    require(sameComparison(comparison, condition), "Keep the planned result comparison.");
+    String expected = count() && schema.table(event()).primaryKey().equals(List.of(column(target)))
+        ? event() + ".*" : target;
+    require(expected.equals(name(metric.column()))
+        && (aggregate == null ? "COLUMN" : aggregate).equals(metric.operation()),
+        "Preserve the planned target and aggregation.");
+    return metric;
+  }
+
+  static boolean sameComparison(String a, String b) {
+    return java.util.Objects.equals(a == null ? null : a.replaceAll("\\s+", ""),
+        b == null ? null : b.replaceAll("\\s+", ""));
+  }
+}

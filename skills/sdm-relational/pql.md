@@ -13,7 +13,11 @@ Two entities can have the same name. Group by a name or another
 attribute only if the user requests that attribute. Quote each identifier containing spaces or punctuation
 with backticks, as in `` `table name`.`field name` ``. The output has one answer
 per distinct group value, even for a non-key on the event table itself.
-A separate entity table is unnecessary. For a complete composite primary
+If an entity table exists, use its primary key for one result per entity.
+Grouping by a foreign key on events instead gives only observed values.
+It can omit entities without events and include unrelated IDs.
+Use the foreign key in the path to select a role. When no parent table
+exists, group by the identifier on the event. For a complete composite primary
 key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
@@ -46,29 +50,33 @@ Text comparisons are case sensitive. Use `IS NULL` for missing values.
 A `WHERE` after `FOR EACH` selects training examples. Supply the entities
 to score separately.
 
-Choose the relationship and the timestamp independently. Both are options
-on `PredictiveQuery`, outside the PQL text.
+Choose the relationship and timestamp independently. Write both in PQL.
 
-- `via` selects the path using its foreign key names. Relationships can be
-  traversed in either direction across several tables. With parallel links,
-  use the requested role, for example `via=['journeys.arrival_port']`.
-  This groups by arrival port even if the only event time is departure.
-  Never infer a role from a default timestamp or the shared parent key.
-  A foreign key with a date in its name is still a join key. Choosing a
-  relationship does not request a new timestamp.
-- `window_on` selects a table by name. Its time column sets the window even
-  when the aggregate counts rows of a different table. An intermediate
-  table can supply that clock. For example, to count linked documents
-  per reader by access time, use
-  `PREDICT COUNT(documents.*, 0, 7, days) FOR EACH readers.id` with
-  `window_on='accesses'`. This works even if documents have a creation
-  time. Keep the named table in `COUNT` across any number of joins.
-  Counting rows of a linking table or distinct identifiers can give a
-  different answer.
-- Omit unnecessary options. If a join or timestamp choice is ambiguous,
-  check the options the SDK allows. Ask only when the requested role or
-  date does not distinguish them. Use the single eligible time column
-  automatically. A timestamp outside the path has no bearing on the choice.
+- Use the short column name when one path is possible. For several
+  routes, connect the exact columns with `->`. Never infer a link role
+  from the timestamp. For an aggregation start with the foreign key
+  pointing to the group and end with the measured column. For example,
+  `PREDICT SUM(stores.region -> stores.id -> sales.store -> sales.amount, 0, 7, days) FOR EACH regions.id`.
+  For parallel links use `COUNT(trips.destination -> trips.*, 0, 7, days)`.
+  For a composite link use `moves.(site, bay) -> moves.*`. A filter
+  on a related field has its own path from the event to the field.
+- A table with a single time column defaults to it. A table with several
+  dates requires an explicit choice after the unit. For example,
+  `COUNT(orders.*, 0, 7, days ON orders.shipped)`. Use a configured
+  time_column or later_time_columns on the event table. If it has none,
+  name a linked date, such as `ON orders.day_id -> days.id -> days.date`.
+  Ask about the intended event when several dates fit.
+  Separate the date used to count events from the requested dimensions.
+  When the user specifies a group and says which date to count by,
+  use the date for the window. Do not add a date to the group or produce
+  a series unless the user asks for a breakdown by date.
+  A date lookup used for grouping does not replace the event timestamp.
+  An undated detail table can count by the date of its parent on the path.
+- For several dimensions keep their order in
+  `FOR EACH (customers.segment, sales.store)`. When ambiguous, write each
+  path from the event to its grouping column, for example
+  `FOR EACH (sales.buyer -> customers.id -> customers.segment, sales.store)`.
+  Use a key for an entity. A unique attribute cannot be a non-key group.
 
 ## The shape
 

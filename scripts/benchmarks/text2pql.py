@@ -29,7 +29,9 @@ from text2pql_metrics import (
     budgets,
     by_budget,
     exact,
+    filter_values,
     metrics,
+    validated_reference,
 )
 
 FIXTURES = (
@@ -95,8 +97,7 @@ def suites():
             Case(
                 'two-groups',
                 'Total sales amount over the next 30 days by gender and promotion together.',
-                'unsupported',
-                groups=('customers.gender', 'sales.promotion'),
+                'PREDICT SUM(sales.amount, 0, 30, days) FOR EACH (customers.gender, sales.promotion)',
             ),
             Case(
                 'two-measures',
@@ -125,7 +126,7 @@ def suites():
     readings = pd.DataFrame(
         {
             'seq': range(180),
-            'meter': [i % 7 for i in range(180)],
+            'meter': [f'meter{i % 7}' for i in range(180)],
             'observed': pd.date_range('2024-01-01', periods=180),
             'kwh': [float(i % 19) for i in range(180)],
             'tariff': ['Off-peak', 'Peak'] * 90,
@@ -159,7 +160,7 @@ def suites():
     visits = pd.DataFrame(
         {
             'visit_id': range(120),
-            'clinic': [i % 11 for i in range(120)],
+            'clinic': [f'clinic{i % 11}' for i in range(120)],
             'day': pd.date_range('2025-02-01', periods=120),
             'status': ['Completed', 'No-show', 'Cancelled'] * 40,
             'minutes': [float(10 + i % 25) for i in range(120)],
@@ -198,17 +199,22 @@ def suites():
     )
     yield (
         {'budget': budget},
-        dict(primary_keys={'budget': ['store', 'month']}),
+        dict(primary_keys={'budget': ('store', 'month')}),
         [
             Case(
                 'pair',
                 'Predict target per complete store and month key.',
                 'PREDICT budget.target FOR EACH budget.(store, month)',
-                groups=('budget.store', 'budget.month'),
             ),
         ],
     )
     data, options = dated_sales()
+    data['Periods'] = pd.DataFrame({'PeriodKey': range(4)})
+    data['Dates']['PeriodKey'] = data['Dates'].DateKey // 6
+    options['primary_keys']['Periods'] = 'PeriodKey'
+    options['relationships'].append(
+        Relationship('Dates', 'PeriodKey', 'Periods', 'PeriodKey')
+    )
     yield (
         data,
         options,
@@ -216,9 +222,13 @@ def suites():
             Case(
                 'shipping',
                 'Predict total Sales.Amount over the next 30 days for each Dates.DateKey using the shipping date relationship.',
-                'PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Dates.DateKey',
-                via=('Sales.ShipDateKey',),
+                'PREDICT SUM(Sales.ShipDateKey -> Sales.Amount, 0, 30, days) FOR EACH Dates.DateKey',
                 broken='PREDICT SUM(Sales.Amount, 0, 30, days) FOR EACH Dates.DateKey',
+            ),
+            Case(
+                'shipping-period',
+                'Predict total Sales.Amount over the next 30 days per Periods.PeriodKey. Follow the shipping date relationship to Dates and then the period relationship.',
+                'PREDICT SUM(Dates.PeriodKey -> Dates.DateKey -> Sales.ShipDateKey -> Sales.Amount, 0, 30, days) FOR EACH Periods.PeriodKey',
             ),
             Case(
                 'unclear-path',
@@ -227,23 +237,36 @@ def suites():
             ),
         ],
     )
+    data = shop.world()
+    reviews = data['reviews']
+    reviews['published_at'] = reviews.review_date + pd.to_timedelta(
+        reviews.review_id % 12, unit='D'
+    )
     yield (
-        shop.world(products_timed=True),
+        data,
         dict(
             primary_keys=shop.KEYS,
             relationships=shop.LINKS,
             time_columns={
                 'orders': 'order_date',
-                'reviews': 'review_date',
-                'products': 'created_at',
+                'reviews': ['review_date', 'published_at'],
             },
         ),
         [
             Case(
                 'clock',
                 'Count rows of the products table per customer for the next 30 days using order date to define the time window.',
-                'PREDICT COUNT(products.*, 0, 30, days) FOR EACH customers.customer_id',
-                clock='orders',
+                'PREDICT COUNT(products.*, 0, 30, days ON orders.order_date) FOR EACH customers.customer_id',
+            ),
+            Case(
+                'review-date',
+                'Count reviews per customer over the next 30 days using reviews.review_date.',
+                'PREDICT COUNT(reviews.*, 0, 30, days ON reviews.review_date) FOR EACH customers.customer_id',
+            ),
+            Case(
+                'publication-date',
+                'Count reviews per customer over the next 30 days using reviews.published_at.',
+                'PREDICT COUNT(reviews.*, 0, 30, days ON reviews.published_at) FOR EACH customers.customer_id',
             ),
         ],
     )
@@ -251,7 +274,7 @@ def suites():
     events = pd.DataFrame(
         {
             'event_id': range(500),
-            'page_id': [i % 13 for i in range(500)],
+            'page_id': [f'page{i % 13}' for i in range(500)],
             'occurred_at': pd.date_range('2025-01-01', periods=500, freq='6h'),
             'device': ['Tablet', 'Desktop', 'Mobile', 'Desktop', 'Tablet']
             * 100,
@@ -371,6 +394,21 @@ def guardrails():
     )
 
 
+def check_reference(case, schema):
+    query, facts = validated_reference(case, schema)
+    if set(case.lookups) != set(filter_values(facts.target.condition)):
+        raise ValueError(f'Check required lookups for {case.name}')
+    count = len(query.labels(50))
+    if not count:
+        raise ValueError(f'No reference labels for {case.name}')
+    if (
+        case.broken
+        and PredictiveQuery(case.broken, query.schema).validate().valid
+    ):
+        raise ValueError(f'Expected invalid proposal for {case.name}')
+    return count
+
+
 def matches_history(query, reference):
     # Compare actual entities, anchors and labels, including zero-valued groups.
     try:
@@ -396,9 +434,7 @@ def skill_only(case, schema):
     try:
         action = agent._ACTION.validate_json(raw)
         if isinstance(action, agent._Query) and action.action == 'query':
-            query = PredictiveQuery(
-                action.pql, schema, via=action.via, window_on=action.window_on
-            )
+            query = PredictiveQuery(action.pql, schema)
             agent.validate(query)
             return 'ready', query
         return action.action, None
@@ -407,7 +443,7 @@ def skill_only(case, schema):
 
 
 def score(case, schema, mode, max_steps=5):
-    trace = Trace(case, mode)
+    trace = Trace(case, mode, schema)
     result = None
     start = time.monotonic()
     try:
@@ -428,18 +464,14 @@ def score(case, schema, mode, max_steps=5):
         status, query = 'transport_error', None
     elapsed = time.monotonic() - start
     correct = status == case.expected
-    match = history = None
+    match = history = structure = None
     if query and status == 'ready' and trace.answerable:
-        match = exact(case, query.text, query.via, query.window_on)
-        reference = PredictiveQuery(
-            case.expected, schema, via=case.via, window_on=case.clock
-        )
-        history = matches_history(query, reference)
-        correct = (
-            history
-            and (not case.via or query.via == case.via)
-            and (not case.clock or query.window_on == case.clock)
-        )
+        match = exact(case, query.text)
+        # Include resolved_text. Two paths can have identical endpoints,
+        # group IDs, effective dates and even labels on these small fixtures.
+        structure = query.validate() == trace.facts
+        history = matches_history(query, trace.reference)
+        correct = structure and history
     if mode == 'repair':
         correct = correct and trace.stages.get('injected_rejected', False)
     verified = (
@@ -447,7 +479,7 @@ def score(case, schema, mode, max_steps=5):
         if mode == 'skill'
         else bool(
             match
-            and history
+            and correct
             and trace.reviews['accepted_reference']
             and trace.found_values()
         )
@@ -464,8 +496,7 @@ def score(case, schema, mode, max_steps=5):
         expected='ready' if trace.answerable else case.expected,
         status=status,
         query=query.text if query else None,
-        via=query.via if query else None,
-        window_on=query.window_on if query else None,
+        structure=structure,
         message=result.message if result else None,
         required_lookups=case.lookups,
         validation_errors=errors,
@@ -606,34 +637,10 @@ def main():
                         else Schema.from_source(db, **options)
                     )
                     for case in cases:
-                        if case.expected.startswith('PREDICT'):
-                            ref = PredictiveQuery(
-                                case.expected,
-                                schema,
-                                via=case.via,
-                                window_on=case.clock,
-                            )
-                            agent.validate(ref, group_by=case.groups)
-                            if args.check:
-                                count = len(ref.labels(50))
-                                if not count:
-                                    raise ValueError(
-                                        f'No reference labels for {case.name}'
-                                    )
-                                if case.broken:
-                                    try:
-                                        agent.validate(
-                                            PredictiveQuery(case.broken, schema)
-                                        )
-                                    except StructuredDataError as exc:
-                                        if exc.code != 'INVALID_REQUEST':
-                                            raise
-                                    else:
-                                        raise ValueError(
-                                            f'Expected invalid proposal for {case.name}'
-                                        )
-                                print(source, case.name, count, flush=True)
                         if args.check:
+                            if case.expected.startswith('PREDICT'):
+                                count = check_reference(case, schema)
+                                print(source, case.name, count, flush=True)
                             continue
                         for mode in args.modes:
                             if mode == 'repair' and not case.broken:

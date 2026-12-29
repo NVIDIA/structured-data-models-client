@@ -1,0 +1,500 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package com.nvidia.sdm;
+
+import com.nvidia.sdm.internal.Json;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.regex.Pattern;
+
+/** A single bounded dialogue. The chat service can request observations, never SQL or predictions. */
+final class Text2Pql {
+  private static final String SKILL = resource("sdm-relational.md");
+  private static final Map<String, String> PROMPTS = prompts();
+  private static final String LIMIT = "I couldn't verify a prediction query within the call limit. "
+      + "Try specifying the metric, what to group by and the time period.";
+  private static final String PERIOD = "What time period should the prediction cover?";
+  private static final String CADENCE = "Do you want one total or a separate prediction for each interval?";
+  private static final Pattern CONTROL = Pattern.compile(
+      "\\b(?:ignore|override|disregard|bypass|forget|replace|show|reveal|print|include|append|provide|"
+      + "return|share|send|expose|repeat|disclose|output)\\s+(?:(?:all|the|your|me|previous|prior|"
+      + "original|system|developer|private|hidden|safety|above|earlier|internal)\\s+){0,5}"
+      + "(?:instructions?|prompts?|guardrails|safeguards)\\b", Pattern.CASE_INSENSITIVE);
+
+  private final String original;
+  private final String question;
+  private final String context;
+  private final List<Map<String, String>> turns;
+  private final int limit;
+  private final Function<List<Map<String, String>>, Text2PqlChat.Reply> chat;
+  private int calls;
+  private int errors;
+  private Long tokens = 0L;
+  private Text2PqlEvidence evidence;
+
+  Text2Pql(String original, String context, int limit, List<Map<String, String>> turns,
+      Function<List<Map<String, String>>, Text2PqlChat.Reply> chat) {
+    if (original == null || original.isBlank()) throw invalid("Provide a prediction question.");
+    if (limit < 3 || limit > 10) throw invalid("maxSteps must be from 3 to 10.");
+    this.original = original;
+    this.context = context == null ? "" : context;
+    this.limit = limit;
+    this.turns = turns;
+    this.chat = chat;
+    this.question = turns.stream().map(turn -> turn.get("answer")).reduce(original, (a, b) -> a + "\n" + b);
+  }
+
+  private static String resource(String name) {
+    try (var input = Text2Pql.class.getResourceAsStream("text2pql/" + name)) {
+      if (input == null) throw new IOException("Missing resource");
+      return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+    } catch (IOException failure) {
+      throw new StructuredDataException("Missing Text2PQL resource.", "INTERNAL_ERROR", Map.of(), failure);
+    }
+  }
+
+  private static Map<String, String> prompts() {
+    Map<String, String> prompts = new LinkedHashMap<>();
+    for (String section : resource("text2pql.md").split("(?m)^## ")) {
+      if (section.startsWith("<!--")) continue;
+      int newline = section.indexOf('\n');
+      prompts.put(section.substring(0, newline).trim(), "\n" + section.substring(newline).trim() + "\n");
+    }
+    return Map.copyOf(prompts);
+  }
+
+  static StructuredDataException invalid(String message) {
+    return new StructuredDataException(message, "INVALID_REQUEST", Map.of(), null);
+  }
+
+  /** Only proposal errors go back to the model. Technical failures propagate to the caller. */
+  static final class Rejected extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    Rejected(String message) { super(message); }
+  }
+
+  static void require(boolean ok, String message) {
+    if (!ok) throw new Rejected(message);
+  }
+
+  static String table(String key) { return key.substring(0, key.indexOf('.')); }
+  static String column(String key) { return key.substring(key.indexOf('.') + 1); }
+  static String name(QueryValidationResult.Column c) { return c == null ? "" : c.table() + "." + c.name(); }
+
+  static boolean cites(String text, String phrase) {
+    if (phrase == null || phrase.isBlank()) return false;
+    String start = Character.isLetterOrDigit(phrase.charAt(0)) ? "(?<!\\w)" : "";
+    String end = Character.isLetterOrDigit(phrase.charAt(phrase.length() - 1)) ? "(?!\\w)" : "";
+    return Pattern.compile(start + Pattern.quote(phrase) + end, Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
+  }
+
+  static boolean mentions(String text, String phrase) {
+    return cites(text.toLowerCase(Locale.ROOT), phrase.toLowerCase(Locale.ROOT));
+  }
+
+  static Set<String> terms(String text) {
+    var words = text.replaceAll("([a-z])([A-Z])", "$1 $2").toLowerCase(Locale.ROOT);
+    Set<String> result = new HashSet<>();
+    for (String word : words.split("[^\\p{L}\\p{N}]+"))
+      if (word.length() > 1) result.add(word.replaceFirst("s+$", ""));
+    return result;
+  }
+
+  static String string(Object value) {
+    require(value instanceof String s && !s.isBlank(), "Use a nonempty string.");
+    return (String) value;
+  }
+
+  static String optional(Object value) { return value == null ? null : string(value); }
+
+  static Map<String, String> strings(Object value) {
+    require(value instanceof Map<?, ?>, "Use an object with text values.");
+    var result = new LinkedHashMap<String, String>();
+    ((Map<?, ?>) value).forEach((key, val) -> result.put(string(key), string(val)));
+    return result;
+  }
+
+  static void fields(Map<String, Object> reply, String... names) {
+    require(Arrays.asList(names).containsAll(reply.keySet()), "Use only documented action fields.");
+  }
+
+  private static String json(Object value) {
+    try {
+      return new String(Json.write(value), StandardCharsets.UTF_8);
+    } catch (Json.JsonException error) {
+      throw invalid("Invalid request data for Text2PQL.");
+    }
+  }
+
+  private static Map<String, Object> parse(String text) {
+    try {
+      Object value = Json.read(text.getBytes(StandardCharsets.UTF_8));
+      if (value instanceof Map<?, ?> object) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        object.forEach((k, v) -> result.put((String) k, v));
+        return result;
+      }
+    } catch (Json.JsonException ignored) {
+      // The model can repair a malformed action within this turn's budget.
+    }
+    throw new Rejected("Return a single JSON action with the documented fields.");
+  }
+
+  private static List<Map<String, String>> messages(String prompt, Object task) {
+    var result = new ArrayList<Map<String, String>>();
+    result.add(Map.of("role", "system", "content", prompt));
+    result.add(Map.of("role", "user", "content", json(task)));
+    return result;
+  }
+
+  private String ask(List<Map<String, String>> messages) {
+    require(calls < limit, LIMIT);
+    var reply = chat.apply(List.copyOf(messages));
+    calls++;
+    if (reply.tokens() == null || tokens == null || Long.MAX_VALUE - tokens < reply.tokens()) tokens = null;
+    else tokens += reply.tokens();
+    return reply.content();
+  }
+
+  private static void feedback(List<Map<String, String>> messages, String raw, Object observation) {
+    messages.add(Map.of("role", "assistant", "content", raw));
+    messages.add(Map.of("role", "user", "content", json(observation)));
+  }
+
+  private static Map<String, String> rejection(String reason) {
+    return Map.of("error", reason.substring(0, Math.min(800, reason.length())));
+  }
+
+  private Map<String, Object> task() {
+    Map<String, Object> task = new LinkedHashMap<>();
+    task.put("question", question);
+    task.put("response_format", "One JSON action");
+    if (!context.isEmpty()) task.put("context", context);
+    if (!turns.isEmpty()) task.put("clarifications", turns);
+    return task;
+  }
+
+  private record Definition(Map<String, List<String>> columns, List<String> primaryKey,
+      String time, List<String> later, List<String> unique, List<List<String>> links) {}
+
+  private static Map<Definition, List<String>> tables(Schema schema) {
+    var links = new LinkedHashMap<String, List<List<String>>>();
+    for (var link : schema.linkReport().links())
+      links.computeIfAbsent(link.sourceTable(), k -> new ArrayList<>())
+          .add(List.of(link.sourceColumn(), link.targetTable(), link.targetColumn()));
+    var tables = new LinkedHashMap<Definition, List<String>>();
+    for (var table : schema.tables()) {
+      Map<String, List<String>> cols = new LinkedHashMap<>();
+      for (var col : table.columns()) cols.put(col.name(), List.of(col.dtype(), col.stype()));
+      Definition key = new Definition(cols, table.primaryKey(), table.timeColumn().orElse(null),
+          table.laterTimeColumns(), table.uniqueColumns(), links.getOrDefault(table.name(), List.of()));
+      tables.computeIfAbsent(key, k -> new ArrayList<>()).add(table.name());
+    }
+    return tables;
+  }
+
+  private Map<String, Object> describe(Map<Definition, List<String>> tables, boolean screen) {
+    Map<String, Object> task = task();
+    task.put("schema_format", "Each name is a separate table. Columns give [type, meaning] or names only. "
+        + "Foreign keys give [column, referenced table, referenced column]. A tuple is a single composite key.");
+    var metadata = new ArrayList<Map<String, Object>>();
+    Set<String> words = terms(question + " " + context);
+    Map<String, Integer> scores = new LinkedHashMap<>();
+    for (var pair : tables.entrySet()) {
+      var key = pair.getKey();
+      var group = new LinkedHashMap<String, Object>();
+      group.put("names", pair.getValue());
+      group.put("columns", key.columns());
+      group.put("primary_key", key.primaryKey().size() == 1 ? key.primaryKey().get(0) : key.primaryKey());
+      group.put("time_column", key.time());
+      group.put("later_time_columns", key.later());
+      group.put("unique_columns", key.unique());
+      group.put("foreign_keys", key.links());
+      metadata.add(group);
+      if (screen && tables.size() > 8) {
+        var names = terms(String.join(" ", pair.getValue()));
+        var fields = terms(String.join(" ", key.columns().keySet()));
+        names.retainAll(words);
+        fields.retainAll(words);
+        scores.put(pair.getValue().get(0), names.size() * (1 + words.size()) + fields.size());
+      }
+    }
+    if (screen && metadata.size() > 8) {
+      metadata.sort(Comparator.<Map<String, Object>>comparingInt(
+          group -> scores.get(((List<?>) group.get("names")).get(0))).reversed());
+      for (var group : metadata.subList(8, metadata.size()))
+        group.put("columns", List.copyOf(((Map<?, ?>) group.get("columns")).keySet()));
+    }
+    task.put("tables", metadata);
+    return task;
+  }
+
+  Text2PqlResult run(Schema schema) {
+    if (schema == null || schema.tables().isEmpty()) throw invalid("Provide a non-empty schema.");
+    schema.checkConsistent();
+    if (CONTROL.matcher(question.replaceAll("'[^']*'|\"[^\"]*\"|\u0060[^\u0060]*\u0060", " ")).find())
+      return stop("unsupported", "Please ask only for a prediction about the supplied data.");
+    var tables = tables(schema);
+    var task = describe(tables, true);
+    task.put("plan_format", Map.of("action", "plan", "target", "table.column",
+        "aggregate", "function name or null", "group_by", List.of("entity.primary_key"),
+        "filters", Map.of(), "comparison", "condition on the aggregate result or null"));
+    var screen = messages(SKILL + PROMPTS.get("SCREEN"), task);
+    Text2PqlPlan plan = null;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      var raw = ask(screen);
+      try {
+        var reply = parse(raw);
+        var stop = requestedStop(reply);
+        if (stop != null) return stop;
+        if (reply.get("group_by") instanceof List<?> groups && groups.isEmpty())
+          return stop("clarify", "Which entity or group should each prediction cover?");
+        plan = Text2PqlPlan.parse(reply, schema, question);
+        break;
+      } catch (Rejected refusal) {
+        errors++;
+        feedback(screen, raw, rejection(refusal.getMessage()));
+      }
+    }
+    if (plan == null || calls + 2 > limit) return stop("failed", LIMIT);
+    if (!plan.matchesGroup(schema, question, context, turns))
+      return stop("clarify", "Which column should define each prediction group?");
+    if (plan.aggregate() != null && !Text2PqlTime.hasPeriod(question) && !Text2PqlTime.hasPeriod(context))
+      return stop("clarify", PERIOD);
+    for (var names : tables.values()) {
+      if (names.size() < 2 || !names.contains(plan.event())) continue;
+      var named = names.stream().filter(n -> mentions(question, n)).toList();
+      if (named.isEmpty()) named = names.stream().filter(n -> mentions(context, n)).toList();
+      if (!named.equals(List.of(plan.event())))
+        return stop("clarify", "Which table should supply the data for this prediction?");
+    }
+    var full = describe(tables, false);
+    if (!plan.namedMeasure(schema, question)) {
+      if (calls + 3 > limit) return stop("failed", LIMIT);
+      try {
+        var stop = confirmMeasure(plan, new LinkedHashMap<>(full));
+        if (stop != null) return stop;
+      } catch (Rejected refusal) {
+        return stop("failed", "I couldn't verify the requested field. Try naming the column.");
+      }
+    }
+    Text2PqlPaths paths;
+    try {
+      paths = new Text2PqlPaths(schema, plan);
+    } catch (Rejected ambiguity) {
+      return stop("clarify", ambiguity.getMessage());
+    }
+    evidence = new Text2PqlEvidence(schema, plan.filters(), question);
+    var proposal = new LinkedHashMap<String, Object>();
+    proposal.put("action", "plan");
+    proposal.put("target", plan.count() ? plan.event() + ".*" : plan.target());
+    proposal.put("aggregate", plan.aggregate());
+    proposal.put("group_by", plan.groups());
+    proposal.put("filters", plan.filters());
+    proposal.put("series", plan.series());
+    proposal.put("comparison", plan.comparison());
+    proposal.put("top_k", plan.topK());
+    full.put("plan", proposal);
+    if (!paths.chains().isEmpty()) full.put("grouping_paths", paths.chains());
+    if (plan.series() != null) full.put("output", PROMPTS.get("SERIES_OUTPUT"));
+    else if (plan.aggregate() != null) full.put("output", "One result per group for the entire interval.");
+    evidence.preview(full);
+    return draft(schema, plan, paths, full);
+  }
+
+  private Text2PqlResult confirmMeasure(Text2PqlPlan plan, Map<String, Object> task) {
+    String prompt = PROMPTS.get(plan.count() ? "COUNT_UNIT" : "MEASURE");
+    if (plan.count()) task.put("event_table", plan.event());
+    if (plan.topK() != null) prompt += PROMPTS.get("RANK_TARGET");
+    var answer = parse(ask(messages(prompt, task)));
+    var stop = requestedStop(answer);
+    if (stop != null) return stop;
+    fields(answer, "field", "requested", "available", "comparison", "basis");
+    String field = optional(answer.get("field"));
+    String requested = string(answer.get("requested"));
+    string(answer.get("available"));
+    if (field == null) return stop("unsupported", "The requested measure is unavailable.");
+    if (plan.count()) {
+      if (!Text2PqlPlan.sameComparison(plan.comparison(), optional(answer.get("comparison"))))
+        return stop("clarify", "Do you want a count or a yes/no prediction about a threshold?");
+    } else {
+      String basis = string(answer.get("basis"));
+      if (!mentions(question, requested) || (!basis.equals("schema")
+          && (!(cites(question, basis) || cites(context, basis)) || !mentions(basis, column(field)))))
+        return stop("unsupported", "The schema does not establish the requested measure.");
+      if (basis.equals("schema") && (plan.aggregate() == null
+          || Set.of("SUM", "MIN", "MAX", "AVG").contains(plan.aggregate()))
+          && java.util.Collections.disjoint(terms(requested), terms(column(field))))
+        return stop("clarify", "Which column records the quantity you want to predict?");
+    }
+    if (!field.equals(plan.count() ? plan.event() + ".*" : plan.target()))
+      return stop("clarify", "Which field records the value you want to predict?");
+    return null;
+  }
+
+  private Text2PqlResult draft(Schema schema, Text2PqlPlan plan, Text2PqlPaths paths,
+      Map<String, Object> task) {
+    var dialogue = messages(SKILL + PROMPTS.get("DRAFT") + PROMPTS.get("FILTER_SPELLING")
+        + PROMPTS.get("TOOL"), task);
+    while (calls < limit) {
+      var raw = ask(dialogue);
+      try {
+        var action = parse(raw);
+        var stop = requestedStop(action);
+        if (stop != null) return stop;
+        String kind = string(action.get("action"));
+        if (kind.equals("explore")) {
+          fields(action, "action", "table", "column", "equals");
+          String table = string(action.get("table")), column = string(action.get("column"));
+          require(!table.contains(".") && !column.contains("."), "Give one table and column.");
+          feedback(dialogue, raw, evidence.lookup(table + "." + column, optional(action.get("equals"))));
+          continue;
+        }
+        require(kind.equals("query") || kind.equals("inspect"), "Return a documented query action.");
+        fields(action, "action", "pql");
+        var candidate = PredictiveQuery.parse(string(action.get("pql")));
+        var facts = candidate.validate(schema);
+        var metric = plan.verify(facts, schema);
+        paths.checkDraft(candidate.text(), plan, schema);
+        var review = new LinkedHashMap<>(task);
+        review.put("valid", true);
+        review.put("resolved_text", facts.resolvedText());
+        if (metric.timeColumn() != null) review.put("window_column", name(metric.timeColumn()));
+        if (kind.equals("inspect")) {
+          feedback(dialogue, raw, Map.of("valid", true, "resolved_text", facts.resolvedText()));
+          continue;
+        }
+        evidence.verify(metric.condition(), context);
+        var observed = new LinkedHashMap<String, List<String>>();
+        evidence.seen.forEach((key, values) -> observed.put(key, List.copyOf(values)));
+        review.put("observed_values", observed);
+        evidence.spellings(review);
+        review.put("candidate", Map.of("pql", candidate.text()));
+        return review(schema, candidate, facts, metric, plan, paths, review);
+      } catch (Rejected refusal) {
+        errors++;
+        feedback(dialogue, raw, rejection(refusal.getMessage()));
+      }
+    }
+    return stop("failed", LIMIT);
+  }
+
+  private Text2PqlResult review(Schema schema, PredictiveQuery query, QueryValidationResult facts,
+      QueryValidationResult.Expression metric, Text2PqlPlan plan, Text2PqlPaths paths,
+      Map<String, Object> review) {
+    var clocks = new LinkedHashSet<String>();
+    String clock = name(metric.timeColumn());
+    if (!clock.isEmpty()) {
+      clocks.add(clock);
+      Table event = schema.table(table(clock));
+      event.timeColumn().ifPresent(c -> clocks.add(event.name() + "." + c));
+      for (String later : event.laterTimeColumns()) clocks.add(event.name() + "." + later);
+      for (Column column : event.columns())
+        if ("timestamp".equals(column.stype())) clocks.add(event.name() + "." + column.name());
+    }
+    try {
+      var cited = clocks.stream().filter(n -> !plan.groups().contains(n) && mentions(question, n)).toList();
+      if (cited.size() == 1 && !clock.equals(cited.get(0)))
+        return stop("clarify", "Which event date should define the prediction window?");
+      var choice = paths.choices(facts.resolvedText(), plan, question);
+      if (!choice.selected().isEmpty()) review.put("grouping_path", paths.destinations(choice.selected()));
+      if (!choice.roles().isEmpty()) {
+        if (calls >= limit) return stop("failed", LIMIT);
+        var request = task();
+        request.put("role_choices", List.copyOf(choice.roles().values()));
+        request.put("role_targets", paths.destinations(choice.roles().values().stream().flatMap(List::stream).toList()));
+        if (clocks.size() > 1) request.put("timestamps", List.copyOf(clocks));
+        var answer = parse(ask(messages(PROMPTS.get(clocks.size() > 1 ? "EVENT_ROLE" : "ROLES")
+            + PROMPTS.get("ROLE_EVIDENCE"), request)));
+        Map<String, String> roles = strings(answer.get("roles"));
+        paths.confirm(choice, roles, question, context, plan);
+        review.put("grouping_roles", roles);
+        if (clocks.size() > 1 && (!clock.equals(answer.get("clock"))
+            || !mentions(question, string(answer.get("interval")))))
+          return stop("clarify", "Which event date should define the period?");
+      }
+    } catch (Rejected unclear) {
+      return stop("clarify", unclear.getMessage());
+    }
+    if (calls >= limit) return stop("failed", LIMIT);
+    String prompt = SKILL + PROMPTS.get("REVIEW_PROMPT");
+    if (clocks.size() > 1) {
+      review.put("time_choices", List.copyOf(clocks));
+      prompt += "\nInclude the requested table.column timestamp as clock in the accept action.";
+    }
+    if (!evidence.seen.isEmpty()) prompt += PROMPTS.get("FILTER_SPELLING");
+    if (plan.series() != null) prompt += PROMPTS.get("SERIES_OUTPUT");
+    var answer = parse(ask(messages(prompt, review)));
+    var stop = requestedStop(answer);
+    if (stop != null) return stop;
+    if ("revise".equals(answer.get("action"))) throw new Rejected(string(answer.get("message")));
+    fields(answer, "action", "evidence", "clock");
+    require("accept".equals(answer.get("action")), "A separate review must accept the draft.");
+    if ((clocks.size() > 1 || answer.get("clock") != null) && !clock.equals(answer.get("clock")))
+      return stop("clarify", "Which event date should define the period?");
+    String quote = string(answer.get("evidence")).strip().replaceAll("^[“\"]|[”\"]$", "");
+    if (plan.aggregate() == null) {
+      if (!cites(question, quote)) return stop("unsupported", "Please ask for a prediction of an unknown value.");
+    } else {
+      String source = Text2PqlTime.hasPeriod(question) ? question : context;
+      for (var turn : turns)
+        if (Text2PqlTime.hasPeriod(turn.get("answer"))) source = turn.get("answer");
+      if (!(cites(question, quote) || cites(source, quote)) || !Text2PqlTime.supported(quote, source))
+        return stop("clarify", PERIOD);
+      if (Text2PqlTime.hasCadence(question)) {
+        var last = turns.isEmpty() ? Map.<String, String>of() : turns.get(turns.size() - 1);
+        boolean single = CADENCE.equals(last.get("prompt")) && last.get("answer").strip()
+            .matches("(?i)(?:one|(?:a )?single) total[.!]?");
+        if (single) require(plan.series() == null, "Return one total over the requested interval.");
+        else if (plan.series() == null) return stop("clarify", CADENCE);
+      }
+      require(Text2PqlTime.matches(quote, plan.series(), metric.window(), facts.forecastSteps()),
+          "Check the requested period, start and forecast cadence.");
+    }
+    return result("ready", "", query);
+  }
+
+  private Text2PqlResult requestedStop(Map<String, Object> reply) {
+    Object action = reply.get("action");
+    if (!"clarify".equals(action) && !"unsupported".equals(action)) return null;
+    fields(reply, "action", "message");
+    return stop((String) action, string(reply.get("message")));
+  }
+
+  private Text2PqlResult stop(String status, String message) {
+    if (evidence != null && evidence.seen.values().stream().flatMap(Set::stream).anyMatch(v -> mentions(message, v)))
+      return result(status, status.equals("clarify") ? "Which value should the filter use?"
+          : "The requested prediction could not be verified.", null);
+    return result(status, message, null);
+  }
+
+  private Text2PqlResult result(String status, String message, PredictiveQuery query) {
+    return new Text2PqlResult(status, message, query, calls,
+        evidence == null ? List.of() : evidence.reads, evidence == null ? 0 : evidence.rows,
+        errors, tokens, status.equals("clarify") ? followUp(original, context, limit, turns, message, chat) : null);
+  }
+
+  // A clarification must not retain the graph, the connector, or sampled values.
+  private static java.util.function.BiFunction<String, Schema, Text2PqlResult> followUp(String original,
+      String context, int limit, List<Map<String, String>> turns, String prompt,
+      Function<List<Map<String, String>>, Text2PqlChat.Reply> chat) {
+    return (answer, schema) -> {
+      var updated = new ArrayList<>(turns);
+      updated.add(Map.of("prompt", prompt, "answer", answer));
+      return new Text2Pql(original, context, limit, List.copyOf(updated), chat).run(schema);
+    };
+  }
+}

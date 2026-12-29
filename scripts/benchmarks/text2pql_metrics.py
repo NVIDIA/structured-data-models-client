@@ -10,16 +10,22 @@ from contextlib import contextmanager
 from statistics import median
 from unittest.mock import patch
 
-from sdm_client import StructuredDataError
+from sdm_client import PredictiveQuery, StructuredDataError
 from sdm_client import text2pql as agent
 
 
 def canonical(text):
     """Keep quoted strings and identifiers intact, including escapes."""
     tokens = agent._TOKEN.findall(text)
+    composite = False
     for i, token in enumerate(tokens):
+        if token == '(' and i and tokens[i - 1] == '.':
+            composite = True
+        elif token == ')':
+            composite = False
         if (
-            token[0] in ("'", '"', '`')
+            composite
+            or token[0] in ("'", '"', '`')
             or (i and tokens[i - 1] == '.')
             or tokens[i + 1 : i + 2] == ['.']
         ):
@@ -28,46 +34,50 @@ def canonical(text):
     return tokens
 
 
-def exact(case, text, via, clock):
-    return (
-        canonical(text) == canonical(case.expected)
-        and tuple(via or ()) == case.via
-        and clock == case.clock
-    )
+def exact(case, text):
+    return canonical(text) == canonical(case.expected)
 
 
-def reference_fields(case):
-    """Extract a single target and the equality or IN values in the test cases."""
-    tokens = agent._TOKEN.findall(case.expected)
-    words = [t.upper() for t in tokens]
-    end = words.index('FOR')
-    aggregate = words[1] if tokens[2] == '(' else ''
-    start = 3 if aggregate else 1
-    target = agent._column(tokens[start : start + 3])
-    groups = case.groups or (agent._column(tokens[end + 2 : end + 5]),)
-    filters = {}
-    field = None
-    for i in range(start + 3, end):
-        if tokens[i] == '.':
-            field = agent._column(tokens[i - 1 : i + 2])
-            filters.setdefault(field, set())
-        elif tokens[i][0] in ("'", '"'):
-            if not field:
-                raise ValueError(
-                    f'No column for reference value in {case.name}'
-                )
-            filters[field].add(agent._literal_value(tokens[i]))
-    return aggregate, target, groups, filters
+def qualified(column):
+    return f'{column.table}.{column.name}'
 
 
-def plan_scores(case, plan):
-    aggregate, target, groups, filters = reference_fields(case)
+def filter_values(condition):
+    """Reference filters are conjunctions of equality and IN predicates."""
+    if condition is None:
+        return {}
+    if condition.operation == 'AND':
+        return {
+            name: values
+            for arg in condition.arguments
+            for name, values in filter_values(arg).items()
+        }
+    if condition.operation not in ('=', 'IN'):
+        raise ValueError(f'Unsupported reference filter: {condition.operation}')
+    field, value = condition.arguments
+    values = value.arguments if condition.operation == 'IN' else (value,)
+    return {qualified(field.column): {item.value for item in values}}
+
+
+def validated_reference(case, schema):
+    query = PredictiveQuery(case.expected, schema)
+    facts = query.validate()
+    if not facts.valid:
+        raise ValueError(f'Invalid reference for {case.name}: {facts.errors}')
+    return query, facts
+
+
+def plan_scores(facts, plan):
+    aggregate = facts.target.operation
+    target = qualified(facts.target.column)
+    groups = tuple(qualified(column) for column in facts.entity.columns)
+    filters = filter_values(facts.target.condition)
 
     def tables(fields):
         return {field.partition('.')[0] for field in fields}
 
     return dict(
-        aggregation=(plan.aggregate or '').upper() == aggregate,
+        aggregation=(plan.aggregate or 'COLUMN').upper() == aggregate,
         tables=tables([plan.target, *plan.filters, *plan.group_by])
         == tables([target, *filters, *groups]),
         columns=plan.target == target and set(plan.filters) == set(filters),
@@ -78,10 +88,14 @@ def plan_scores(case, plan):
 class Trace:
     """Retain scores and counts only. Never save messages or sampled values."""
 
-    def __init__(self, case, mode):
+    def __init__(self, case, mode, schema):
         self.case = case
         self.mode = mode
         self.answerable = case.expected.startswith('PREDICT')
+        self.missing = {}
+        if self.answerable:
+            self.reference, self.facts = validated_reference(case, schema)
+            self.missing = filter_values(self.facts.target.condition)
         self.stages = {}
         self.reviews = Counter()
         self.calls = 0
@@ -89,7 +103,6 @@ class Trace:
         self.rows = 0
         self.lookups = []
         self.observed = set()
-        self.missing = reference_fields(case)[3] if self.answerable else {}
         self.injected = False
         self.validations = 0
         self.rejections = 0
@@ -106,15 +119,10 @@ class Trace:
                 'plan' if self.answerable else self.case.expected
             )
             if self.answerable and isinstance(intent, agent._Plan):
-                self.stages.update(plan_scores(self.case, intent))
+                self.stages.update(plan_scores(self.facts, intent))
         elif 'candidate' in task:
             candidate = task['candidate']
-            match = self.answerable and exact(
-                self.case,
-                candidate['pql'],
-                candidate['via'],
-                candidate['window_on'],
-            )
+            match = self.answerable and exact(self.case, candidate['pql'])
             try:
                 verdict = agent._REVIEW.validate_json(raw)
                 accept = isinstance(verdict, agent._Accept)
@@ -138,22 +146,45 @@ class Trace:
                 action = agent._ACTION.validate_json(raw)
             except ValueError:
                 return
-            if isinstance(action, agent._Query) and action.action == 'query':
-                self.stages.setdefault(
-                    'first_draft',
-                    self.answerable
-                    and exact(
-                        self.case, action.pql, action.via, action.window_on
-                    ),
+            if (
+                isinstance(action, agent._Query)
+                and action.action == 'query'
+                and 'first_draft' not in self.stages
+            ):
+                self.stages['first_draft'] = self.answerable and exact(
+                    self.case, action.pql
                 )
-                if self.case.via:
-                    self.stages.setdefault(
-                        'relationship', tuple(action.via or ()) == self.case.via
-                    )
-                if self.case.clock:
-                    self.stages.setdefault(
-                        'window_on', action.window_on == self.case.clock
-                    )
+                if self.answerable:
+                    self.observe_choices(action.pql)
+
+    def observe_choices(self, pql):
+        """Inspect the native path and effective date even if the plan rejects the draft."""
+
+        def links(facts):
+            paths = agent._paths(self.reference, facts.resolved_text)
+            return [
+                (clause, path[:-1])
+                for clause, routes in paths.items()
+                for path in routes
+            ]
+
+        path = links(self.facts)
+        dated = ' ON ' in self.facts.resolved_text
+        if not (path or dated):
+            return
+        draft = (
+            PredictiveQuery(pql, self.reference.schema).validate()
+            if pql.strip()
+            else None
+        )
+        valid = draft is not None and draft.valid
+        if path:
+            self.stages['relationship'] = valid and links(draft) == path
+        if dated:
+            self.stages['window_column'] = (
+                valid
+                and draft.target.time_column == self.facts.target.time_column
+            )
 
     @contextmanager
     def capture(self):

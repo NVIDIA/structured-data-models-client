@@ -19,9 +19,6 @@ class Case:
     question: str
     expected: str
     lookups: tuple[str, ...] = ()
-    via: tuple[str, ...] = ()
-    clock: str | None = None
-    groups: tuple[str, ...] = ()
     broken: str = ''
     context: str | None = None
 
@@ -132,27 +129,29 @@ def holdout():
         keys = {events: 'id', groups: 'id'}
         extra = []
         if i % 4 == 0:
-            # A second time column on a different table on the same path.
+            # A dated table counts by its own dates, even on a timed path.
             resources = f'{events}_assets'
             facts['asset'] = rng.integers(0, 47, n)
             data[resources] = pd.DataFrame(
                 {
                     'id': range(47),
-                    'registered': pd.date_range(
+                    'recorded': pd.date_range(
                         '2023-01-01', periods=47, freq='5D'
+                    ),
+                    'registered': pd.date_range(
+                        '2023-01-15', periods=47, freq='6D'
                     ),
                 }
             )
             keys[resources] = 'id'
-            clocks[resources] = 'registered'
+            clocks[resources] = ['recorded', 'registered']
             links.append(Relationship(events, 'asset', resources, 'id'))
-            for table, stamp in clocks.items():
+            for stamp in clocks[resources]:
                 extra.append(
                     Case(
                         f'{events}-time-{stamp}',
-                        f'Count rows of {resources} per {entity} {when}, using {table}.{stamp} for the time window.',
-                        f'PREDICT COUNT({resources}.*, 0, {days}, days) FOR EACH {entity}',
-                        clock=table,
+                        f'Count rows of {resources} per {entity} {when}, using {resources}.{stamp} for the time window.',
+                        f'PREDICT COUNT({resources}.*, 0, {days}, days ON {resources}.{stamp}) FOR EACH {entity}',
                     )
                 )
         elif i % 4 == 1:
@@ -168,8 +167,7 @@ def holdout():
                 Case(
                     f'{events}-role',
                     f'How many {events} will each staff member approve {when}? Use the approver relationship.',
-                    f'PREDICT COUNT({events}.*, 0, {days}, days) FOR EACH staff.id',
-                    via=(f'{events}.approver',),
+                    f'PREDICT COUNT({events}.approver -> {events}.*, 0, {days}, days) FOR EACH staff.id',
                 ),
                 Case(
                     f'{events}-unspecified',
@@ -205,7 +203,7 @@ def holdout():
                     'quota': rng.uniform(1, 100, 24),
                 }
             )
-            keys['targets'] = ['zone', 'period']
+            keys['targets'] = ('zone', 'period')
             extra = [
                 Case(
                     f'{events}-tuple',
@@ -213,7 +211,6 @@ def holdout():
                     + events
                     + ' planning exercise.',
                     'PREDICT targets.quota FOR EACH targets.(zone, period)',
-                    groups=('targets.zone', 'targets.period'),
                 ),
                 Case(
                     f'{events}-disconnected',

@@ -19,7 +19,8 @@ question is about rows of one table with no links.
 
 Writing the query itself is in [`pql.md`](pql.md).
 
-`SDMClient.text2pql` uses the query guidance here and in that reference.
+Python `SDMClient.text2pql` and Java `SdmClient.text2pql` use the same
+query guidance here and in that reference.
 Configure an authorized chat endpoint before using it. That endpoint sees
 the question, optional business context, graph metadata, validation feedback
 and sampled filter values with counts. Only supply rows and columns

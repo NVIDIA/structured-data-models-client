@@ -281,6 +281,14 @@
     <resources>
       <resource>
         <directory>${project.basedir}/../packages/structured-data-models-client/src/sdm_client/assets</directory>
+        <targetPath>com/nvidia/sdm/text2pql</targetPath>
+        <includes>
+          <include>sdm-relational.md</include>
+          <include>text2pql.md</include>
+        </includes>
+      </resource>
+      <resource>
+        <directory>${project.basedir}/../packages/structured-data-models-client/src/sdm_client/assets</directory>
         <targetPath>com/nvidia/sdm/visualization</targetPath>
         <includes>
           <include>mermaid.min.js</include>

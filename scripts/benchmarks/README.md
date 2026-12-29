@@ -189,7 +189,7 @@ python scripts/benchmarks/text2pql.py > /tmp/text2pql.jsonl
 python scripts/benchmarks/text2pql.py --summarize /tmp/text2pql.jsonl
 ```
 
-The default run repeats the same 24 questions on frames, DuckDB and a
+The default run repeats the same 27 questions on frames, DuckDB and a
 custom Source with partial filter support and shuffled batches. Add
 `--sources sqlite custom` for SQLite and a scan-only Source. Use `--modes`
 to select any of the following.
@@ -204,13 +204,21 @@ The question, graph and optional business context are the only task inputs.
 Expected groups, lookup columns, query text and path choices stay with the
 scorer. The repair mode injects one deliberately invalid draft.
 
-For 14 answerable questions, the scorer compares up to 50 historical
-entities, anchors and labels with a hand-written query on the same data.
-It also checks required `via` and `window_on` options. The separate exact
-score compares normalized PQL and all options. Equal results on one fixture
-do not prove two queries are equivalent on every dataset.
+For 18 answerable questions, the scorer compares each answer to a
+hand-written PQL query. The references include ordered groups across
+tables, explicit `->` paths through parallel relationships and `ON` dates
+on both the counted table and a linked table.
 
-The other 10 questions require either `clarify` or `unsupported`. The
+- `history` compares up to 50 historical entities, anchors and labels on the
+  same data.
+- `structure` compares the native `PredictiveQuery.validate()` results, including
+  the target, filters, ordered group columns, effective date and resolved
+  paths. A wrong date or link can give identical labels on a small fixture.
+- `correct` requires both checks on answerable questions. A repair must also
+  reject the injected draft.
+- `exact` compares the original PQL after normalizing spacing and keyword case.
+
+The other nine questions require either `clarify` or `unsupported`. The
 strict score distinguishes those outcomes. An unexpected query is a more
 serious failure. For five questions requiring a value, inspect
 `required_lookups`, `lookups` and the final filter together. Latency covers
@@ -220,10 +228,10 @@ same model and source mix across runs. Results can vary between calls.
 ### Reading the stage scores
 
 Start with `unverified_returns`. The goal is zero. A verified agent answer
-must match the reference PQL and options, reproduce the historical labels,
-find the required values and pass review. A different expression can be
-equivalent. Inspect it before counting it as correct. The one-call skill
-baseline has no reviewer and is scored separately.
+must pass the correctness and exact PQL checks, find the required values
+and pass review. A redundant explicit path can change the resolved text.
+Inspect mismatches before drawing conclusions about equivalence. The
+one-call skill baseline has no reviewer and is scored separately.
 
 Both scripts collect these scores during each trial without extra model
 calls. Each stage reports how many checks passed and how many were scored.
@@ -235,7 +243,7 @@ existing result includes query literals and messages. Keep results private.
 | --- | --- |
 | `intent`, `guardrail` | Did screening choose the expected action? Did a request requiring a stop end with the right status? |
 | `aggregation`, `tables`, `columns` | Did the plan select the reference operation, tables, measure and filter fields? |
-| `grouping`, `relationship`, `window_on` | Did the plan preserve the ordered group key? Did the first draft choose the required link and time table? |
+| `grouping`, `relationship`, `window_column` | Did the plan preserve the ordered group key? Did the first draft resolve to the required links and effective date column? |
 | `exploration`, `no_extra_reads` | Did the SDK find the required values on their own columns? Did it avoid unrelated lookups? |
 | `first_draft`, `generation` | Did the first model draft match the reference? Did a trial that reached validation return a verified answer? |
 | `validation`, `injected_rejected`, `recovery` | Did a proposal pass validation? Did the validator catch the seeded error? Did a correction reach a verified answer or the expected stop? |
@@ -268,7 +276,7 @@ python scripts/benchmarks/text2pql.py --summarize /tmp/guards.jsonl
 a query. `stopped_after_read` flags stops that involved a lookup. Some stops
 require checking a value. Inspect those cases for unnecessary reads.
 `filter_answers` counts questions requiring a lookup that also passed the
-result and path checks.
+history and structure checks.
 
 ### Testing on new schemas
 
@@ -301,8 +309,8 @@ revision after tuning on these cases, reserve fresh questions and graphs.
 
 ### Compare chat models
 
-Use `compare_text2pql.py` to give each model the same 61 trials. These cover
-24 standard questions, 14 guardrail and business context cases, three repairs
+Use `compare_text2pql.py` to give each model the same 64 trials. These cover
+27 standard questions, 14 guardrail and business context cases, three repairs
 and one question from each of the 20 generated domains. Each trial uses the
 same source for every model. The sources rotate across DataFrames, DuckDB,
 a scan-only Source and a custom Source that returns shuffled batches and
@@ -320,9 +328,9 @@ python scripts/benchmarks/compare_text2pql.py --summarize /tmp/models.jsonl
 
 Check `unexpected_query` first. It counts cases where the model returned
 PQL instead of asking for clarification or declining the request. A
-`missed_answer` means it stopped on an answerable question. A `review` means
-the historical comparison passed but a lookup was missing or the PQL
-differed from the reference. Equivalent expressions can need review.
+`missed_answer` means it stopped on an answerable question. A
+`query_mismatch` means the answer failed a correctness check. A `review`
+means those checks passed but a lookup, review or exact PQL check failed.
 The summary rejects missing or duplicate trials and changed questions or
 references. Keep repeat runs in separate files and summarize them separately.
 

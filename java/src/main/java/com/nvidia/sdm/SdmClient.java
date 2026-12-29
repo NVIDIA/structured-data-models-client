@@ -38,6 +38,28 @@ public final class SdmClient implements AutoCloseable {
 
   private static final SecureRandom IDS = new SecureRandom();
 
+  /** Draft and validate relational PQL using the configured chat model and five calls. */
+  public static Text2PqlResult text2pql(String question, Schema schema) {
+    return text2pql(question, schema, null, 5);
+  }
+
+  /** Supply optional business definitions that the schema cannot express. */
+  public static Text2PqlResult text2pql(String question, Schema schema, String context) {
+    return text2pql(question, schema, context, 5);
+  }
+
+  /**
+   * Draft a prediction query without executing it. Only a ready result contains a query.
+   * The configured chat service receives the question, definitions, graph metadata and
+   * bounded observations of filter columns. Supply only data approved for this service.
+   *
+   * @param maxSteps maximum chat calls per turn, from 3 through 10
+   */
+  public static Text2PqlResult text2pql(
+      String question, Schema schema, String context, int maxSteps) {
+    return new Text2Pql(question, context, maxSteps, List.of(), Text2PqlChat::complete).run(schema);
+  }
+
   private final HttpTransport transport;
   private final DatabricksServing serving;
   private volatile boolean closed;
