@@ -103,8 +103,20 @@ final class Text2Pql {
     return Pattern.compile(start + Pattern.quote(phrase) + end, Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
   }
 
-  static String withoutLiterals(String text) {
-    return text.replaceAll("(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"|“[^”\\n]*”|(?<!\\w)‘[^’\\n]*’(?!\\w)", " ");
+  private static final Pattern LITERAL = Pattern.compile(
+      "(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"|“[^”\\n]*”|(?<!\\w)‘[^’\\n]*’(?!\\w)");
+
+  static String withoutLiterals(String text) { return LITERAL.matcher(text).replaceAll(" "); }
+
+  static boolean quoted(String question, String term) {
+    return question.contains("'" + term + "'") || question.contains("\"" + term + "\"")
+        || question.contains("‘" + term + "’") || question.contains("“" + term + "”");
+  }
+
+  // A plan can cite the delimiters along with the stored value.
+  static String filterTerm(String question, String term) {
+    return term.length() > 2 && LITERAL.matcher(term).matches() && !quoted(question, term)
+        ? term.substring(1, term.length() - 1) : term;
   }
 
   static boolean mentions(String text, String phrase) {
@@ -311,9 +323,10 @@ final class Text2Pql {
     if (plan == null || calls + 2 > limit) return stop("failed", LIMIT);
     String grouping = plan.groupingQuestion(schema, question, context, turns);
     if (grouping != null) return stop("clarify", grouping);
-    if (plan.aggregate() != null && (Text2PqlTime.shifted(question)
-        || (!Text2PqlTime.hasPeriod(question) && !Text2PqlTime.hasPeriod(context))))
-      return stop("clarify", PERIOD);
+    if (plan.aggregate() != null) {
+      String source = periodSource();
+      if (Text2PqlTime.shifted(source) || !Text2PqlTime.hasPeriod(source)) return stop("clarify", PERIOD);
+    }
     for (var names : tables.values()) {
       if (names.size() < 2 || !names.contains(plan.event())) continue;
       var named = names.stream().filter(n -> mentions(question, n)).toList();
@@ -526,9 +539,7 @@ final class Text2Pql {
     if (plan.aggregate() == null) {
       if (!cites(question, quote)) return stop("unsupported", "Please ask for a prediction of an unknown value.");
     } else {
-      String source = Text2PqlTime.hasPeriod(question) ? question : context;
-      for (var turn : turns)
-        if (Text2PqlTime.hasPeriod(turn.get("answer"))) source = turn.get("answer");
+      String source = periodSource();
       if (!(cites(question, quote) || cites(source, quote)) || !Text2PqlTime.supported(quote, source))
         return stop("clarify", PERIOD);
       if (Text2PqlPlan.hasCadence(question, plan.groups())) {
@@ -542,6 +553,16 @@ final class Text2Pql {
           "Check the requested period, start and forecast cadence.");
     }
     return result("ready", "", query);
+  }
+
+  /** The latest user-supplied duration supersedes earlier windows. */
+  private String periodSource() {
+    for (int i = turns.size() - 1; i >= 0; i--) {
+      String answer = withoutLiterals(turns.get(i).get("answer"));
+      if (Text2PqlTime.hasPeriod(answer)) return answer;
+    }
+    String text = withoutLiterals(question);
+    return Text2PqlTime.hasPeriod(text) ? text : withoutLiterals(context);
   }
 
   private Text2PqlResult requestedStop(Map<String, Object> reply) {

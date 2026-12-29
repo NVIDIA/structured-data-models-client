@@ -2144,7 +2144,7 @@ def test_quoted_filter_keeps_the_exact_observed_value(chat, predicate):
     data['orders']['item'] = ['bB'[i % 2] for i in range(len(data['orders']))]
     script(
         chat,
-        PLAN,
+        dict(PLAN, filters={'orders.item': '"b"'}),
         dict(ANSWER, pql=PQL.replace("= 'b'", predicate)),
         ANSWER,
         {'action': 'accept', 'evidence': '30 days'},
@@ -2155,6 +2155,7 @@ def test_quoted_filter_keeps_the_exact_observed_value(chat, predicate):
     )
     assert result.validation_errors == 1
     assert result.query.text == PQL
+    assert result.lookups == ('orders.item',)
 
 
 @pytest.mark.parametrize(
@@ -2405,15 +2406,20 @@ def test_counting_rows_cannot_replace_a_recorded_quantity(chat, target):
     assert 'plan' not in check and 'previews' not in check
 
 
-def test_total_of_named_column_conflicts_with_count_even_if_models_agree(chat):
+@pytest.mark.parametrize(
+    'field,phrase', [('count', 'count'), ('order_units', 'order units')]
+)
+def test_total_of_named_column_conflicts_with_count_even_if_models_agree(
+    chat, field, phrase
+):
     data = tables()
-    data['orders']['count'] = 4
+    data['orders'][field] = 4
     schema = Schema.from_data(data, **OPTIONS)
     plan = dict(PLAN, target='orders.*', aggregate='COUNT', filters={})
     rows = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
     script(chat, plan)
     result = SDMClient.text2pql(
-        'Forecast total count per user for the next 30 days.', schema
+        f'Forecast total {phrase} per user for the next 30 days.', schema
     )
     assert result.status == 'clarify' and result.query is None
     assert result.calls == 1 and not result.rows_read
@@ -3086,7 +3092,7 @@ def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat, requested):
         'tomorrow',
         'today',
         'last 30 days',
-        'the 7 days after next week',
+        "where item = '7 days'",
         'this month',
         'next calendar month',
         'next day',
@@ -3118,6 +3124,24 @@ def test_a_group_or_frequency_cannot_justify_a_default_window(chat, quote):
     assert bool(result.query) == (quote == 'next day')
     if quote != 'next day':
         assert result.calls == 1 and not result.lookups
+
+
+def test_a_clarification_can_replace_a_shifted_window(chat):
+    plan = dict(PLAN, filters={})
+    answer = dict(
+        ANSWER,
+        pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.user_id',
+    )
+    script(
+        chat, plan, plan, answer, dict(action='accept', evidence='next 7 days')
+    )
+    schema = Schema.from_data(tables(), **OPTIONS)
+    result = SDMClient.text2pql(
+        'Total amount per user for the 7 days after next week.', schema
+    )
+    assert result.status == 'clarify' and result.calls == 1
+    follow = result.clarify('Actually use the next 7 days.', schema)
+    assert follow.query.text == answer['pql']
 
 
 @pytest.fixture

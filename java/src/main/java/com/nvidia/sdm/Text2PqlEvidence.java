@@ -56,8 +56,7 @@ final class Text2PqlEvidence {
   }
 
   private boolean exact(String phrase) {
-    return question.contains("'" + phrase + "'") || question.contains("\"" + phrase + "\"")
-        || question.contains("‘" + phrase + "’") || question.contains("“" + phrase + "”")
+    return Text2Pql.quoted(question, phrase)
         || Pattern.compile("(?i)\\b(?:case[- ]sensitive|exact(?:ly)?)\\b").matcher(question).find();
   }
 

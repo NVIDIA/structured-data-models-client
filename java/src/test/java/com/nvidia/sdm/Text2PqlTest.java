@@ -113,11 +113,13 @@ class Text2PqlTest {
   void aVerifiedCategoryCannotReverseTheRequestedComparison() throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
-      var script = new Script(PLAN, draft(QUERY.replace("= 'spring'", "!= 'spring'")), draft(QUERY), ACCEPT);
+      var script = new Script(PLAN.replace("spring", "'spring'"),
+          draft(QUERY.replace("= 'spring'", "!= 'spring'")), draft(QUERY), ACCEPT);
       String question = QUESTION.replace("for spring", "where promotions.name = 'spring'");
       var result = new Text2Pql(question, null, 4, List.of(), script).run(schema);
       assertEquals("ready", result.status(), result.message());
       assertEquals(QUERY, result.query().text());
+      assertEquals(List.of("promotions.name"), result.lookups());
       assertEquals(1, result.validationErrors());
     }
   }
@@ -174,13 +176,26 @@ class Text2PqlTest {
   }
 
   @Test
+  void aFilterLiteralCannotSupplyThePeriod() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      var result = new Text2Pql("Predict total amount per customer for promotion '7 days'.",
+          null, 3, List.of(), new Script(PLAN.replace("spring", "7 days"))).run(schema);
+      assertEquals("clarify", result.status());
+      assertTrue(result.lookups().isEmpty());
+    }
+  }
+
+  @Test
   void shiftedPeriodIsNotARollingForecast() throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
+      var script = new Script(PLAN, PLAN, draft(QUERY), ACCEPT);
       var result = new Text2Pql(QUESTION.replace("next 30 days", "7 days after next week"),
-          null, 4, List.of(), new Script(PLAN)).run(schema);
+          null, 4, List.of(), script).run(schema);
       assertEquals("clarify", result.status());
       assertTrue(result.lookups().isEmpty());
+      assertEquals(QUERY, result.clarify("Actually use the next 30 days.", schema).query().text());
     }
   }
 
@@ -288,9 +303,11 @@ class Text2PqlTest {
     }
   }
 
-  @Test
-  void aRowCountCannotReplaceTheTotalOfANamedField() throws Exception {
-    try (var db = QueryFixtures.shop(false)) {
+  @ParameterizedTest
+  @ValueSource(strings = {"sales.amount", "order units"})
+  void aRowCountCannotReplaceTheTotalOfANamedField(String field) throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sales ADD COLUMN order_units INTEGER");
       var schema = QueryFixtures.described("duckdb", db, false);
       String plan = """
           {"action":"plan","target":"sales.*","aggregate":"COUNT",
@@ -301,7 +318,7 @@ class Text2PqlTest {
           """;
       String query = "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH customers.customer_id";
       var script = new Script(plan, plan, unit, draft(query), ACCEPT);
-      var result = new Text2Pql("Predict the sum of sales.amount per customer over the next 30 days.",
+      var result = new Text2Pql("Predict the sum of " + field + " per customer over the next 30 days.",
           null, 5, List.of(), script).run(schema);
       assertEquals("clarify", result.status());
       assertNull(result.query());

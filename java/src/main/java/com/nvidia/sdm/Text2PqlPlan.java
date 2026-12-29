@@ -50,6 +50,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
         && columns.stream().anyMatch(n -> n.startsWith(table(target) + "."))), "Unknown measure.");
     for (String value : filters.values())
       require(cites(question, value), "Quote the phrase requesting each filter.");
+    filters.replaceAll((name, term) -> filterTerm(question, term));
     String series = optional(reply.get("series"));
     require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
     if (series != null && (!Text2PqlTime.hasCadence(series) || !hasCadence(question, groups))) series = null;
@@ -211,13 +212,19 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           .matches("(?i)(?:count )?(?:individual )?(?:rows|records)[.!]?")) return !count();
     }
     if (!count()) return false;
+    String text = withoutLiterals(question);
     var total = java.util.regex.Pattern.compile(
-        "(?iU)\\b(?:sum|total)(?:\\s+of)?(?:\\s+the)?\\s+(?:(\\w+)\\.)?(\\w+)")
-        .matcher(withoutLiterals(question));
+        "(?iU)\\b(?:sum|total)(?:\\s+of)?(?:\\s+the)?\\s+(?:(\\w+)\\.)?(\\w+)").matcher(text);
     while (total.find()) {
       if (total.group(1) != null && !event().equalsIgnoreCase(total.group(1))) continue;
-      if (schema.table(event()).columns().stream().anyMatch(c -> c.name().equalsIgnoreCase(total.group(2))))
-        return true;
+      String label = words(text.substring(total.start(2))).replaceAll("\\s+", " ");
+      for (Column column : schema.table(event()).columns()) {
+        if (column.name().equalsIgnoreCase(total.group(2))) return true;
+        String field = words(column.name()).strip();
+        if (field.isEmpty()) continue;
+        if (label.startsWith(field) && (label.length() == field.length()
+            || !Character.isLetterOrDigit(label.codePointAt(field.length())))) return true;
+      }
     }
     return false;
   }

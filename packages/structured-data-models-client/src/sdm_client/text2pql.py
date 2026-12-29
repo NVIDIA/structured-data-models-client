@@ -275,13 +275,26 @@ def _has_cadence(question: str, groups: Sequence[str]) -> bool:
     return bool(_CADENCE.search(text))
 
 
+_LITERAL = re.compile(
+    r"""(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*"|“[^”\n]*”|(?<!\w)‘[^’\n]*’(?!\w)"""
+)
+
+
 def _without_literals(text: str) -> str:
     """Keep identifiers, but don't mistake quoted filter values for field names."""
-    return re.sub(
-        r"""(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*"|“[^”\n]*”|(?<!\w)‘[^’\n]*’(?!\w)""",
-        ' ',
-        text,
-    )
+    return _LITERAL.sub(' ', text)
+
+
+def _period_source(task: dict[str, Any]) -> str:
+    """The latest user-supplied duration supersedes earlier windows."""
+    for turn in reversed(task.get('clarifications', ())):
+        answer = _without_literals(turn['answer'])
+        if _PERIOD.search(answer):
+            return answer
+    question = _without_literals(task['question'])
+    if _PERIOD.search(question):
+        return question
+    return _without_literals(task.get('context', ''))
 
 
 def _ranking_sizes(question: str) -> set[int]:
@@ -368,6 +381,14 @@ class _Plan(_Action):
             raise ValueError(
                 'Quote only the text of the question for each required filter, including the name of a defined metric. Omit unrequested conditions.'
             )
+        # A plan can cite the delimiters along with the stored value.
+        for name, term in self.filters.items():
+            if (
+                len(term) > 2
+                and _LITERAL.fullmatch(term)
+                and not _quoted(question, term)
+            ):
+                self.filters[name] = term[1:-1]
         if self.aggregate is None:
             if self.filters:
                 raise ValueError('Static targets cannot have event filters.')
@@ -395,12 +416,26 @@ class _Plan(_Action):
         if (self.aggregate or '').upper() != 'COUNT':
             return False
         event = self.target.partition('.')[0]
+        text = _without_literals(task['question'])
         fields = {c.casefold() for c in schema[event].columns}
-        for table, column in re.findall(
+        for total in re.finditer(
             r'\b(?:sum|total)(?:\s+of)?(?:\s+the)?\s+(?:(\w+)\.)?(\w+)',
-            _without_literals(task['question']).casefold(),
+            text,
+            re.IGNORECASE,
         ):
-            if (not table or table == event.casefold()) and column in fields:
+            if total[1] and total[1].casefold() != event.casefold():
+                continue
+            if total[2].casefold() in fields:
+                return True
+            label = _words(text[total.start(2) :])
+            if any(
+                label.startswith(field)
+                and (
+                    len(label) == len(field) or not label[len(field)].isalnum()
+                )
+                for field in map(_words, schema[event].columns)
+                if field
+            ):
                 return True
         return False
 
@@ -1084,18 +1119,21 @@ def _literal_value(token: str) -> str:
     return value.encode('utf-16', 'surrogatepass').decode('utf-16', 'replace')
 
 
-def _exact_spelling(question: str, phrase: str) -> bool:
+def _quoted(question: str, phrase: str) -> bool:
     return (
         f'"{phrase}"' in question
         or f"'{phrase}'" in question
         or f'“{phrase}”' in question
         or f'‘{phrase}’' in question
-        or bool(
-            re.search(
-                r'\b(?:case[ -]sensitive|exact(?:ly)?)\b',
-                question,
-                re.IGNORECASE,
-            )
+    )
+
+
+def _exact_spelling(question: str, phrase: str) -> bool:
+    return _quoted(question, phrase) or bool(
+        re.search(
+            r'\b(?:case[ -]sensitive|exact(?:ly)?)\b',
+            question,
+            re.IGNORECASE,
         )
     )
 
@@ -2059,14 +2097,10 @@ class _Run:
                 )
                 if ask:
                     return self.finish('clarify', ask)
-                if intent.aggregate and (
-                    _SHIFTED.search(_without_literals(question))
-                    or not (
-                        _PERIOD.search(question)
-                        or _PERIOD.search(task.get('context', ''))
-                    )
-                ):
-                    return self.finish('clarify', _PERIOD_QUESTION)
+                if intent.aggregate:
+                    source = _period_source(task)
+                    if _SHIFTED.search(source) or not _PERIOD.search(source):
+                        return self.finish('clarify', _PERIOD_QUESTION)
                 if intent.count_conflict(schema, task):
                     return self.finish('clarify', _COUNT_QUESTION)
                 if intent.series and not (
@@ -2390,17 +2424,7 @@ class _Run:
                 )
         else:
             question = task['question']
-            source = (
-                question
-                if _PERIOD.search(question)
-                else task.get('context', '')
-            )
-            for turn in reversed(task.get('clarifications', ())):
-                if _PERIOD.search(turn['answer']):
-                    source = turn['answer']
-                    break
-            # A reviewer can quote the full exchange. Only the latest user
-            # answer specifying a duration can resolve a previous choice.
+            source = _period_source(task)
             periods = {
                 _interval(m) for m in _PERIOD.finditer(evidence.casefold())
             }
