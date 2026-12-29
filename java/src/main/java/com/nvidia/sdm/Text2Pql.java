@@ -313,7 +313,7 @@ final class Text2Pql {
     full.put("plan", proposal);
     var chains = paths.chains();
     if (!chains.isEmpty()) full.put("grouping_paths", chains);
-    var choices = Text2PqlPaths.groupingChoices(chains, plan, schema, target);
+    var choices = paths.groupingChoices(chains, plan, schema, target);
     var event = schema.table(plan.event());
     if (!choices.isEmpty() && event.laterTimeColumns().isEmpty()) {
       event.timeColumn().filter(c -> !c.contains(".")).ifPresent(c -> {

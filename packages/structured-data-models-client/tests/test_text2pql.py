@@ -2666,6 +2666,11 @@ def test_indirect_grouping_needs_a_supported_path(
         dict(action='accept', evidence='next 7 days'),
     )
     result = SDMClient.text2pql(question, schema)
+    draft = json.loads(chat.request_history[1].json()['messages'][1]['content'])
+    assert set(draft['grouping_choices']) == {
+        'users.region -> users.user_id -> orders.user_id -> orders.amount',
+        'dates.region -> dates.date_id -> orders.date_id -> orders.amount',
+    }
     if named and route == 'users':
         assert result.status == 'ready' and result.query.text == pql
         orders = data['orders']

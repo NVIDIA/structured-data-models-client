@@ -127,12 +127,21 @@ final class Text2PqlPaths {
     return written;
   }
 
-  /** Offer alternatives only for direct links to a single, complete entity key. */
-  static List<String> groupingChoices(List<List<String>> routes, Text2PqlPlan plan, Schema schema,
-      String target) {
-    if (plan.aggregate() == null || routes.size() < 2 || routes.stream().anyMatch(p -> p.size() != 1)
+  /** Graph routes run from event to group. Aggregate paths use the opposite direction. */
+  List<String> groupingChoices(List<List<String>> routes, Text2PqlPlan plan, Schema schema, String target) {
+    if (plan.aggregate() == null || routes.isEmpty() || (routes.size() == 1 && routes.get(0).size() == 1)
         || !groupsByEntity(plan, schema)) return List.of();
-    return routes.stream().map(path -> path.get(0) + " -> " + target).toList();
+    return routes.stream().map(path -> {
+      var parts = new ArrayList<String>();
+      parts.add(path.get(path.size() - 1));
+      for (int i = path.size() - 2; i >= 0; i--) {
+        String key = path.get(i);
+        parts.add(targets.get(key));
+        parts.add(key);
+      }
+      parts.add(target);
+      return String.join(" -> ", parts);
+    }).toList();
   }
 
   private static boolean groupsByEntity(Text2PqlPlan plan, Schema schema) {

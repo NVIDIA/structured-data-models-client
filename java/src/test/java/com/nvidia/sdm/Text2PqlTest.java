@@ -236,6 +236,29 @@ class Text2PqlTest {
   }
 
   @Test
+  void showsTheIntermediateKeyInAggregateOrder() throws Exception {
+    try (var db = QueryFixtures.shop(true); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sale_promotions ADD COLUMN issued TIMESTAMP");
+      sql.execute("UPDATE sale_promotions SET issued = TIMESTAMP '2024-03-01'");
+      var schema = QueryFixtures.described("duckdb", db, true).withTimeColumn("sale_promotions", "issued");
+      String plan = """
+          {"action":"plan","target":"sale_promotions.*","aggregate":"COUNT",
+           "group_by":["customers.customer_id"],"filters":{}}
+          """;
+      String path = "sales.customer_id -> sales.sale_id -> sale_promotions.sale_id -> sale_promotions.*";
+      String query = "PREDICT COUNT(" + path + ", 0, 30, days ON sale_promotions.issued) FOR EACH customers.customer_id";
+      var script = new Script(plan,
+          "{\"requested\":\"promotions\",\"available\":\"one per row\",\"field\":\"sale_promotions.*\"}",
+          draft(query), ACCEPT.replace("sales.sold_at", "sale_promotions.issued"));
+      var result = new Text2Pql("Count promotions issued per customer in the next 30 days.",
+          null, 5, List.of(), script).run(schema);
+      assertTrue(script.requests.get(2).contains(path));
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(query, result.query().text());
+    }
+  }
+
+  @Test
   void aWindowDoesNotPickTheGroupingLinkOnKeylessEvents() throws Exception {
     try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
       sql.execute("CREATE TABLE dates AS SELECT i AS id FROM range(10) t(i)");

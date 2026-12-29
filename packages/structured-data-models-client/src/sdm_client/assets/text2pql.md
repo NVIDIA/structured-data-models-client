@@ -156,7 +156,7 @@ Use one of grouping_choices inside the aggregate for the requested role.
 Each entity in plan.group_by gets a result including entities without events.
 Keep that key alone after FOR EACH. Use the configured window_column for the
 event period. If a different, unavailable clock is required, return unsupported.
-If the grouping role is unspecified, ask which link to use.
+If several paths fit and the role is unspecified, ask which link to use.
 
 ## DRAFT
 

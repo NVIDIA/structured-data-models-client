@@ -1184,10 +1184,13 @@ class _Evidence:
 
 
 def _link_targets(schema: Schema, names: Sequence[str]) -> dict[str, str]:
+    if not names:
+        return {}
+    keys = set(names)
     return {
         f'{link.source_table}.{link.source_column}': f'{link.target_table}.{link.target_column}'
         for link in schema.link_report().links
-        if f'{link.source_table}.{link.source_column}' in names
+        if f'{link.source_table}.{link.source_column}' in keys
     }
 
 
@@ -1318,8 +1321,12 @@ def _group_paths(schema: Schema, plan: _Plan) -> dict[str, list[list[str]]]:
 def _grouping_choices(
     task: dict[str, Any], schema: Schema, plan: _Plan, paths: list[list[str]]
 ) -> None:
-    """Show direct alternative roles separately from the event's configured clock."""
-    if not plan.aggregate or len(paths) < 2 or any(len(p) != 1 for p in paths):
+    """Show aggregate paths separately from the event's configured clock."""
+    if (
+        not plan.aggregate
+        or not paths
+        or (len(paths) == 1 and len(paths[0]) == 1)
+    ):
         return
     group = plan.group_by[0].partition('.')[0]
     keys = _as_key_tuple(schema[group].primary_key)
@@ -1333,7 +1340,16 @@ def _grouping_choices(
         or '.' in table.time_column
     ):
         return
-    task['grouping_choices'] = [f'{link} -> {plan.target}' for (link,) in paths]
+    # The graph runs from event to group. PQL starts at the group and
+    # crosses each intermediate table via the referenced and foreign keys.
+    targets = _link_targets(schema, [key for p in paths for key in p[:-1]])
+    choices = []
+    for path in paths:
+        parts = [path[-1]]
+        for key in reversed(path[:-1]):
+            parts.extend((targets[key], key))
+        choices.append(' -> '.join([*parts, plan.target]))
+    task['grouping_choices'] = choices
     task['window_column'] = f'{event}.{table.time_column}'
     task['instruction'] = _prompts['GROUPING_CHOICES'].strip()
 
