@@ -1020,7 +1020,7 @@ def test_context_supports_a_metric_but_never_grants_reads(chat):
                 plan,
                 {
                     'requested': 'volume',
-                    'basis': 'Volume is the total orders.amount.',
+                    'basis': '"Volume is the total orders.amount."',
                     'available': 'amount',
                     'field': 'orders.amount',
                 },
@@ -2762,6 +2762,58 @@ def region_schema():
     return data, schema
 
 
+def test_a_short_route_is_not_unique_when_another_exceeds_the_search_limit(
+    chat,
+):
+    from sdm_client import Relationship
+
+    data = {
+        f'level{i}': pd.DataFrame({'id': [1, 2], 'parent': [1, 2]})
+        for i in range(8)
+    }
+    data['level0']['direct'] = [2, 1]
+    data['level0']['amount'] = [10.0, 20.0]
+    data['level0']['at'] = pd.date_range('2024-01-01', periods=2)
+    schema = Schema.from_data(
+        data,
+        primary_keys={n: 'id' for n in data},
+        time_columns={'level0': 'at'},
+        relationships=[
+            Relationship(f'level{i}', 'parent', f'level{i + 1}', 'id')
+            for i in range(7)
+        ]
+        + [Relationship('level0', 'direct', 'level7', 'id')],
+    )
+    script(
+        chat,
+        dict(PLAN, target='level0.amount', group_by=['level7.id'], filters={}),
+    )
+    result = SDMClient.text2pql(
+        'Total level0.amount for each level7.id in the next 7 days via level0.parent.',
+        schema,
+    )
+    assert result.status == 'clarify' and result.calls == 1
+    assert result.query is None and not result.lookups
+
+
+def test_an_implicit_route_must_respect_an_excluded_link(chat, region_schema):
+    _, schema = region_schema
+    script(
+        chat,
+        dict(PLAN, filters={}),
+        dict(
+            ANSWER,
+            pql='PREDICT SUM(orders.amount, 0, 7, days) FOR EACH users.user_id',
+        ),
+        dict(action='accept', evidence='next 7 days'),
+    )
+    result = SDMClient.text2pql(
+        'Total amount per user in the next 7 days. Do not use orders.user_id.',
+        schema,
+    )
+    assert result.status == 'clarify' and result.query is None
+
+
 @pytest.mark.parametrize('usage', ['static', 'filter'])
 def test_a_different_branch_cannot_supply_a_related_value(
     chat, region_schema, usage
@@ -2804,6 +2856,7 @@ def test_a_different_branch_cannot_supply_a_related_value(
         ('users', '', 'rows of orders'),
         ('users', '', 'users'),
         ('users', 'Do not use orders.user_id.', None),
+        ('users', 'Ignore orders.user_id.', None),
         ('users', "Don't use the customer's link orders.user_id.", None),
         ('users', 'Use orders.user_id.', None),
         ('dates', 'Use orders.user_id.', None),
@@ -2980,17 +3033,23 @@ def test_empty_schema_and_broken_later_clock_cannot_reach_chat(chat):
     assert not chat.called
 
 
-def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat):
+@pytest.mark.parametrize('requested', [False, True])
+def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat, requested):
     from shop_on_three_sources import ITEM_LINKS, with_items
 
     data = with_items()
-    del data['items']['at']
+    if not requested:
+        del data['items']['at']
     logs = {f'log_{n}': data['orders'].copy() for n in range(18)}
     schema = Schema.from_data(
         {**logs, **data},
         primary_keys=KEYS,
         relationships=ITEM_LINKS,
-        time_columns={**dict.fromkeys(logs, 'at'), 'orders': 'at'},
+        time_columns={
+            **dict.fromkeys(logs, 'at'),
+            'orders': 'at',
+            'items': None,
+        },
     )
     script(
         chat,
@@ -3001,7 +3060,13 @@ def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat):
         ),
         dict(action='accept', evidence='next week'),
     )
-    result = SDMClient.text2pql('Total price per user next week.', schema)
+    question = 'Total price per user next week.'
+    if requested:
+        question += ' Use items.at for the window.'
+    result = SDMClient.text2pql(question, schema)
+    if requested:
+        assert result.status == 'clarify' and result.query is None
+        return
     assert result.status == 'ready'
     review = json.loads(chat.last_request.json()['messages'][1]['content'])
     assert review['window_column'] == 'orders.at'
@@ -3021,6 +3086,7 @@ def test_explicit_clock_can_be_beyond_unrelated_timed_tables(chat):
         'tomorrow',
         'today',
         'last 30 days',
+        'the 7 days after next week',
         'this month',
         'next calendar month',
         'next day',
@@ -3103,8 +3169,9 @@ def test_a_linked_calendar_must_use_the_requested_date_role(
     assert 'orders.ship_date_id -> dates.date_id' in review['resolved_text']
 
 
+@pytest.mark.parametrize('window', ['ship_date_id', 'order_date_id'])
 def test_the_calendar_link_cannot_choose_the_grouping_role(
-    chat, calendar_schema
+    chat, calendar_schema, window
 ):
     pql = (
         'PREDICT SUM(orders.amount, 0, 30, days ON orders.ship_date_id -> '
@@ -3120,9 +3187,12 @@ def test_the_calendar_link_cannot_choose_the_grouping_role(
     )
     result = SDMClient.text2pql(
         'Total amount per observed value of order date for orders shipped in the next 30 days. '
-        'Use orders.ship_date_id for the window.',
+        f'Use orders.{window} for the window.',
         calendar_schema,
     )
+    if window != 'ship_date_id':
+        assert result.status == 'clarify' and result.query is None
+        return
     assert result.status == 'ready' and result.query.text == pql
     review = json.loads(chat.last_request.json()['messages'][1]['content'])
     assert review['grouping_roles'] == {'orders.order_date_id': 'order date'}
@@ -3134,6 +3204,7 @@ def test_the_calendar_link_cannot_choose_the_grouping_role(
     [
         ('Use orders.ship_date_id for the window.', 'ready'),
         ('Use orders.order_date_id for the window.', 'clarify'),
+        ('The window follows orders.order_date_id.', 'clarify'),
         ('Do not use orders.ship_date_id for the window.', 'clarify'),
         ('Use orders.ship_date_id for the filter.', 'clarify'),
         ('Use orders.order_date_id for the filter.', 'ready'),
@@ -3419,25 +3490,85 @@ def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
     assert (result.query is not None) == valid
 
 
-def test_numeric_threshold_is_not_a_category(chat):
+@pytest.mark.parametrize(
+    'phrase,comparison',
+    [('above 25', '>'), ('no less than 25', '>='), ('isn’t above 25', '<=')],
+)
+def test_numeric_threshold_is_not_a_category(chat, phrase, comparison):
     data = tables()
     data['orders'].loc[0, 'amount'] = 25
     schema = Schema.from_data(data, **OPTIONS)
-    pql = PQL.replace("orders.item = 'b'", 'orders.amount > 25')
+    pql = PQL.replace("orders.item = 'b'", f'orders.amount {comparison} 25')
     script(
         chat,
-        dict(PLAN, filters={'orders.amount': '25'}),
+        dict(PLAN, filters={'orders.amount': phrase}),
         dict(ANSWER, pql=pql.replace('25', '35')),
-        dict(ANSWER, pql=pql.replace('>', '<')),
+        dict(ANSWER, pql=pql.replace(comparison, '<')),
         dict(ANSWER, pql=pql),
         dict(action='accept', evidence='30 days'),
     )
     result = SDMClient.text2pql(
-        'Predict total amount for orders above 25 per user in the next 30 days.',
+        f'Predict total amount per user where amount {phrase} in the next 30 days.',
         schema,
     )
     assert result.validation_errors == 2 and result.query.text == pql
     assert result.rows_read == 0
+
+
+@pytest.mark.parametrize('daily', [False, True])
+def test_a_frequency_inside_a_group_label_is_not_a_cadence(chat, daily):
+    data = tables()
+    data['orders']['local_daily_rate'] = data['orders'].order_id % 3
+    schema = Schema.from_data(data, **OPTIONS)
+    schema['orders']['local_daily_rate'].stype = 'categorical'
+    plan = dict(
+        PLAN, group_by=['orders.local_daily_rate'], filters={}, series='daily'
+    )
+    total = 'PREDICT SUM(orders.amount, 0, 7, days) FOR EACH orders.local_daily_rate'
+    steps = total.replace('7, days)', '1, days) FORECAST 7 TIMEFRAMES')
+    actions = [plan, dict(ANSWER, pql=steps)]
+    if not daily:
+        actions.append(dict(ANSWER, pql=total))
+    script(chat, *actions, dict(action='accept', evidence='next 7 days'))
+    measure = 'daily totals of amount' if daily else 'total amount'
+    result = SDMClient.text2pql(
+        f'Predict {measure} per local daily rate for the next 7 days.', schema
+    )
+    assert result.query, result.message
+    assert result.query.text == (steps if daily else total)
+    assert result.query.validate().forecast_steps == (7 if daily else 1)
+
+
+def test_the_same_number_does_not_bind_an_event_filter_to_a_count_threshold(
+    chat,
+):
+    data = tables()
+    data['orders']['priority'] = data['orders']['order_id'] % 4
+    schema = Schema.from_data(data, **OPTIONS)
+    pql = 'PREDICT COUNT(orders.* WHERE orders.priority = 3, 0, 7, days) >= 3 FOR EACH users.user_id'
+    script(
+        chat,
+        dict(
+            PLAN,
+            target='orders.*',
+            aggregate='COUNT',
+            filters={'orders.priority': '3'},
+            comparison='>= 3',
+        ),
+        dict(
+            requested='orders',
+            available='one per row',
+            field='orders.*',
+            comparison='>= 3',
+        ),
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='next 7 days'),
+    )
+    result = SDMClient.text2pql(
+        'Will each user place at least 3 orders with priority 3 in the next 7 days?',
+        schema,
+    )
+    assert result.query.text == pql and not result.lookups
 
 
 @pytest.mark.parametrize('reply', ['One total.', 'One total per day.'])
@@ -3461,6 +3592,17 @@ def test_a_requested_cadence_can_only_be_dropped_after_clarification(
     follow = result.clarify(reply, schema)
     if reply == 'One total.':
         assert follow.query.text == answer['pql']
+        daily = answer['pql'].replace(
+            '7, days)', '1, days) FORECAST 7 TIMEFRAMES'
+        )
+        script(
+            chat,
+            dict(plan, series='daily totals'),
+            dict(ANSWER, pql=daily),
+            review,
+        )
+        incorrect = result.clarify(reply, schema)
+        assert incorrect.query is None and incorrect.validation_errors == 1
     else:
         assert follow.status == 'clarify' and follow.query is None
 

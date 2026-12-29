@@ -104,7 +104,7 @@ final class Text2Pql {
   }
 
   static String withoutLiterals(String text) {
-    return text.replaceAll("(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"", " ");
+    return text.replaceAll("(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"|“[^”\\n]*”|(?<!\\w)‘[^’\\n]*’(?!\\w)", " ");
   }
 
   static boolean mentions(String text, String phrase) {
@@ -311,7 +311,8 @@ final class Text2Pql {
     if (plan == null || calls + 2 > limit) return stop("failed", LIMIT);
     String grouping = plan.groupingQuestion(schema, question, context, turns);
     if (grouping != null) return stop("clarify", grouping);
-    if (plan.aggregate() != null && !Text2PqlTime.hasPeriod(question) && !Text2PqlTime.hasPeriod(context))
+    if (plan.aggregate() != null && (Text2PqlTime.shifted(question)
+        || (!Text2PqlTime.hasPeriod(question) && !Text2PqlTime.hasPeriod(context))))
       return stop("clarify", PERIOD);
     for (var names : tables.values()) {
       if (names.size() < 2 || !names.contains(plan.event())) continue;
@@ -383,10 +384,13 @@ final class Text2Pql {
         return stop("clarify", "Do you want a count or a yes/no prediction about a threshold?");
     } else {
       String basis = string(answer.get("basis"));
-      if (!mentions(question, requested) || (!basis.equals("schema")
+      boolean fromSchema = basis.equals("schema");
+      if (basis.length() > 1 && basis.startsWith("\"") && basis.endsWith("\""))
+        basis = basis.substring(1, basis.length() - 1);
+      if (!mentions(question, requested) || (!fromSchema
           && (!(cites(question, basis) || cites(context, basis)) || !mentions(basis, column(field)))))
         return stop("unsupported", "The schema does not establish the requested measure.");
-      if (basis.equals("schema") && (plan.aggregate() == null
+      if (fromSchema && (plan.aggregate() == null
           || Set.of("SUM", "MIN", "MAX", "AVG").contains(plan.aggregate()))
           && java.util.Collections.disjoint(terms(requested), terms(column(field))))
         return stop("clarify", "Which column records the quantity you want to predict?");
@@ -450,13 +454,19 @@ final class Text2Pql {
       Map<String, Object> review) {
     String clock = name(metric.timeColumn());
     Set<String> clocks;
+    boolean checkPath;
     try {
       var choice = paths.choices(facts.resolvedText(), plan, question);
       clocks = paths.clocks(schema, clock, plan, choice);
       if (!clock.isEmpty()) {
-        Table event = schema.table(table(clock));
-        for (Column column : event.columns())
-          if ("timestamp".equals(column.stype())) clocks.add(event.name() + "." + column.name());
+        String clockTable = table(clock);
+        for (String table : List.of(clockTable, plan.event()).stream().distinct().toList()) {
+          for (Column column : schema.table(table).columns()) {
+            String field = table + "." + column.name();
+            if ("timestamp".equals(column.stype()) && (table.equals(clockTable) || Text2PqlPaths.affirmed(question, field)))
+              clocks.add(field);
+          }
+        }
       }
       var cited = clocks.stream().filter(n -> !plan.groups().contains(n)
           && Text2PqlPaths.affirmed(question, n)).toList();
@@ -464,7 +474,7 @@ final class Text2Pql {
           || (mentions(question, clock) && !Text2PqlPaths.affirmed(question, clock)))
         return stop("clarify", "Which event date should define the prediction window?");
       if (!choice.selected().isEmpty()) review.put("grouping_path", paths.destinations(choice.selected()));
-      if (choice.selected().size() > 1) review.put("relationship_check", PROMPTS.get("VERIFIED_PATH").strip());
+      checkPath = choice.selected().size() > 1 || !choice.roles().isEmpty();
       if (!choice.roles().isEmpty()) {
         if (calls >= limit) return stop("failed", LIMIT);
         var request = task();
@@ -495,6 +505,7 @@ final class Text2Pql {
     }
     if (calls >= limit) return stop("failed", LIMIT);
     String prompt = SKILL + PROMPTS.get("REVIEW_PROMPT");
+    if (checkPath) prompt += PROMPTS.get("VERIFIED_PATH");
     if (clocks.size() > 1) {
       review.put("time_choices", List.copyOf(clocks));
       prompt += PROMPTS.get("CLOCK_CHOICE");
@@ -520,7 +531,7 @@ final class Text2Pql {
         if (Text2PqlTime.hasPeriod(turn.get("answer"))) source = turn.get("answer");
       if (!(cites(question, quote) || cites(source, quote)) || !Text2PqlTime.supported(quote, source))
         return stop("clarify", PERIOD);
-      if (Text2PqlTime.hasCadence(question)) {
+      if (Text2PqlPlan.hasCadence(question, plan.groups())) {
         var last = turns.isEmpty() ? Map.<String, String>of() : turns.get(turns.size() - 1);
         boolean single = CADENCE.equals(last.get("prompt")) && last.get("answer").strip()
             .matches("(?i)(?:one|(?:a )?single) total[.!]?");

@@ -123,16 +123,63 @@ class Text2PqlTest {
   }
 
   @Test
-  void numericThresholdNeedsNoSamplesAndCannotReverseDirection() throws Exception {
+  void longQuotedValuesDoNotOverflowPathParsing() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String longValue = QUERY.replace("sales.amount", "sales.customer_id -> sales.amount")
+          .replace("spring", "a".repeat(7000));
+      var script = new Script(PLAN, draft(longValue), draft(QUERY), ACCEPT);
+      var result = new Text2Pql(QUESTION, null, 4, List.of(), script).run(schema);
+      assertEquals(1, result.validationErrors());
+      assertEquals(QUERY, result.query().text());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"above 25", "no less than 25", "isn't above 25"})
+  void numericThresholdNeedsNoSamplesAndCannotReverseDirection(String phrase) throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
       String plan = PLAN.replace("promotions.name", "sales.amount").replace("spring", "25");
-      String query = QUERY.replace("promotions.name = 'spring'", "sales.amount > 25");
-      var script = new Script(plan, draft(query.replace("> 25", "< 25")), draft(query), ACCEPT);
-      var result = new Text2Pql(QUESTION.replace("for spring", "for sales above 25"),
+      String sign = phrase.startsWith("no") ? ">=" : phrase.startsWith("isn't") ? "<=" : ">";
+      String query = QUERY.replace("promotions.name = 'spring'", "sales.amount " + sign + " 25");
+      var script = new Script(plan, draft(query.replace(sign + " 25", "< 25")), draft(query), ACCEPT);
+      var result = new Text2Pql(QUESTION.replace("for spring", "where amount " + phrase),
           null, 4, List.of(), script).run(schema);
       assertEquals(query, result.query().text());
       assertEquals(1, result.validationErrors());
+      assertTrue(result.lookups().isEmpty());
+    }
+  }
+
+  @Test
+  void distinguishCadenceFromWordsInAGroupName() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sales ADD COLUMN local_daily_rate VARCHAR DEFAULT 'two'");
+      var schema = QueryFixtures.described("duckdb", db, false);
+      var plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","series":"daily",
+            "group_by":["sales.local_daily_rate"],"filters":{}}
+          """;
+      String total = "PREDICT SUM(sales.amount, 0, 7, days) FOR EACH sales.local_daily_rate";
+      String series = total.replace("7, days)", "1, days) FORECAST 7 TIMEFRAMES");
+      String review = ACCEPT.replace("30 days", "7 days");
+      String question = "Predict total amount per local daily rate for the next 7 days.";
+      var one = new Script(plan, draft(series), draft(total), review);
+      assertEquals(total, new Text2Pql(question, null, 4, List.of(), one).run(schema).query().text());
+      var many = new Script(plan, draft(series), review);
+      assertEquals(series, new Text2Pql(question.replace("total", "daily total"), null, 4,
+          List.of(), many).run(schema).query().text());
+    }
+  }
+
+  @Test
+  void shiftedPeriodIsNotARollingForecast() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      var result = new Text2Pql(QUESTION.replace("next 30 days", "7 days after next week"),
+          null, 4, List.of(), new Script(PLAN)).run(schema);
+      assertEquals("clarify", result.status());
       assertTrue(result.lookups().isEmpty());
     }
   }
@@ -345,7 +392,14 @@ class Text2PqlTest {
       var facts = PredictiveQuery.parse(query).validate(schema);
       assertTrue(facts.valid(), facts.errors().toString());
       paths.choices(facts.resolvedText(), plan, "Use sales.ship_day for the window.");
+      var byOrder = new Text2PqlPlan("sales.amount", "SUM", List.of("sales.order_day"), Map.of(), null, null, null);
+      var window = PredictiveQuery.parse("PREDICT SUM(sales.amount, 0, 30, days ON sales.ship_day -> "
+          + "dates.id -> dates.day) FOR EACH sales.order_day").validate(schema);
+      assertTrue(window.valid(), window.errors().toString());
+      assertThrows(Text2Pql.Rejected.class, () -> new Text2PqlPaths(schema, byOrder)
+          .choices(window.resolvedText(), byOrder, "Use sales.order_day for the window."));
       for (var request : List.of("Use sales.order_day for the window.", "Don't use sales.ship_day.",
+          "The window follows sales.order_day.", "Ignore sales.ship_day.",
           "Use sales.ship_day for the filter."))
         assertThrows(Text2Pql.Rejected.class, () -> paths.choices(facts.resolvedText(), plan, request));
     }

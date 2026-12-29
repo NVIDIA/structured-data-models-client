@@ -52,7 +52,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       require(cites(question, value), "Quote the phrase requesting each filter.");
     String series = optional(reply.get("series"));
     require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
-    if (series != null && !Text2PqlTime.hasCadence(series)) series = null;
+    if (series != null && (!Text2PqlTime.hasCadence(series) || !hasCadence(question, groups))) series = null;
     Object top = reply.get("top_k");
     require("LIST_DISTINCT".equals(aggregate) ? Text2PqlTime.rankingSize(question, top) : top == null,
         "Use the requested list size only for ranking.");
@@ -187,6 +187,17 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     return mentions(text, field) || mentions(words(text), label);
   }
 
+  /** Frequency words inside a grouping label do not request a time series. */
+  static boolean hasCadence(String question, List<String> groups) {
+    String text = words(withoutLiterals(question));
+    for (String group : groups) {
+      String label = words(column(group));
+      if (label.contains(" ") && Text2PqlTime.hasCadence(label))
+        text = text.replaceAll("(?U)\\b(?:per|by|each)\\s+" + java.util.regex.Pattern.quote(label) + "(?!\\w)", " ");
+    }
+    return Text2PqlTime.hasCadence(text);
+  }
+
   private static String words(String text) {
     return text.replaceAll("([a-z])([A-Z])", "$1 $2").replace('_', ' ').toLowerCase(Locale.ROOT);
   }
@@ -213,6 +224,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
 
   boolean namedMeasure(Schema schema, String question) {
     if (count()) return false;
+    question = withoutLiterals(question);
     String field = column(target);
     if (mentions(question, target)) return true;
     return mentions(question, field) && (mentions(question, event())

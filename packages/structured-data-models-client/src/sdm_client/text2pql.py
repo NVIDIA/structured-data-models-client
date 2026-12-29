@@ -12,7 +12,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.resources import files
@@ -186,6 +186,11 @@ _PERIOD = re.compile(
     r'(?P<unit>second|minute|hour|day|week|month|quarter|year)s?)\b',
     re.IGNORECASE,
 )
+_SHIFTED = re.compile(
+    r'\b(?:seconds?|minutes?|hours?|days?|weeks?|months?|quarters?|years?)\s+'
+    r'(?:after|before|starting|from (?:next|this|the next))\b',
+    re.IGNORECASE,
+)
 # Calendar months cannot be converted to a fixed number of days.
 _SECONDS = {
     'second': 1,
@@ -256,19 +261,27 @@ def _check_window(
             )
 
 
-def _names_group(text: str, names: Iterable[str]) -> bool:
-    """A grouping label alone does not specify a cadence."""
-    if _CADENCE.search(text):
-        return False
-    label = re.split(r'\b(?:per|by|each)\s+', text.casefold())[-1].rstrip('s')
-    return any(
-        label == name.replace('_', ' ').casefold().rstrip('s') for name in names
-    )
+def _has_cadence(question: str, groups: Sequence[str]) -> bool:
+    """Frequency words in the name of a grouping field do not request a series."""
+    text = _words(_without_literals(question))
+    for group in groups:
+        label = _words(group.partition('.')[2])
+        if ' ' in label and _CADENCE.search(label):
+            text = re.sub(
+                rf'\b(?:per|by|each)\s+{re.escape(label)}(?!\w)',
+                ' ',
+                text,
+            )
+    return bool(_CADENCE.search(text))
 
 
 def _without_literals(text: str) -> str:
     """Keep identifiers, but don't mistake quoted filter values for field names."""
-    return re.sub(r'''(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*"''', ' ', text)
+    return re.sub(
+        r"""(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*"|“[^”\n]*”|(?<!\w)‘[^’\n]*’(?!\w)""",
+        ' ',
+        text,
+    )
 
 
 def _ranking_sizes(question: str) -> set[int]:
@@ -601,16 +614,6 @@ class _Plan(_Action):
                 return _GROUP_QUESTION
         return None
 
-    def repeated(self) -> bool:
-        """The grouping and horizon alone do not request separate steps."""
-        if not self.series:
-            return False
-        phrase = _PERIOD.sub('', self.series).strip().casefold()
-        return bool(phrase) and not _names_group(
-            phrase,
-            (name for field in self.group_by for name in field.split('.')),
-        )
-
 
 class _Measure(_Action):
     requested: str
@@ -624,8 +627,12 @@ class _Measure(_Action):
             return False
         if self.basis == 'schema':
             return True
-        return _mentions_attribute(self.basis, column) and (
-            _cites(question, self.basis) or _cites(context, self.basis)
+        # The model may wrap the verbatim definition in quotation marks.
+        basis = self.basis
+        if len(basis) > 1 and basis[0] == basis[-1] == '"':
+            basis = basis[1:-1]
+        return _mentions_attribute(basis, column) and (
+            _cites(question, basis) or _cites(context, basis)
         )
 
 
@@ -1093,33 +1100,38 @@ def _exact_spelling(question: str, phrase: str) -> bool:
     )
 
 
+_NUMBER = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?(?!\w|\.\d)')
+
+
 def _requested_operator(question: str, name: str, phrase: str) -> str | None:
+    text = _without_literals(question).casefold()
     explicit = re.search(
-        rf'(?<![\w.]){re.escape(name)}\s*(<=|>=|!=|<>|=|<|>)',
-        _without_literals(question),
-        re.IGNORECASE,
+        rf'(?<![\w.]){re.escape(name.casefold())}\s*(<=|>=|!=|<>|=|<|>)',
+        text,
     )
     if explicit:
         return explicit[1]
-    # Only infer a direction for a literal with a single, local comparison.
-    if not re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
+    # A result threshold and an event filter can use the same number.
+    # Never transfer an operator between them.
+    numbers = _NUMBER.findall(phrase)
+    if len(numbers) != 1 or _NUMBER.findall(text).count(numbers[0]) != 1:
         return None
-    matches = re.findall(
-        rf'\b((?:not )?(?:above|below|greater than|less than|at least|at most))\s+{re.escape(phrase)}(?!\w|\.\d)',
-        _without_literals(question).casefold(),
+    comparison = re.search(
+        rf"\b(?:(no|not|never|\w+n['’]t)\s+)?(above|below|greater than|more than|less than|at least|at most)\s+{re.escape(numbers[0])}(?!\w|\.\d)",
+        text,
     )
-    if len(matches) != 1:
+    if not comparison:
         return None
-    word = matches[0]
     operator = {
         'above': '>',
         'below': '<',
         'greater than': '>',
+        'more than': '>',
         'less than': '<',
         'at least': '>=',
         'at most': '<=',
-    }[word.removeprefix('not ')]
-    if word.startswith('not '):
+    }[comparison[2]]
+    if comparison[1]:
         return {'>': '<=', '<': '>=', '>=': '<', '<=': '>'}[operator]
     return operator
 
@@ -1180,9 +1192,8 @@ class _Evidence:
         for name, phrase in list(self.filters.items())[:4]:
             table, column = name.split('.')
             # A numeric cutoff comes from the question, never from sampled rows.
-            if schema[table].columns[column].dtype != 'string' and re.fullmatch(
-                r'-?\d+(?:\.\d+)?', phrase
-            ):
+            is_text = schema[table].columns[column].dtype == 'string'
+            if not is_text and _NUMBER.search(phrase):
                 continue
             action = _Explore(action='explore', table=table, column=column)
             sample = self.lookup(schema, action)
@@ -1190,7 +1201,7 @@ class _Evidence:
             exact = _exact_spelling(question, phrase)
             if (
                 'values' not in sample
-                or schema[table].columns[column].dtype != 'string'
+                or not is_text
                 or len(phrase) > 100
                 or not exact
                 and len(phrase.split()) != 1
@@ -1245,8 +1256,9 @@ class _Evidence:
                 )
             table, column = name.split('.')
             if query.schema[table].columns[column].dtype != 'string':
-                if re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
-                    required.add((name, Decimal(phrase)))
+                numbers = _NUMBER.findall(phrase)
+                if len(numbers) == 1:
+                    required.add((name, Decimal(numbers[0])))
                 continue
             exact = _exact_spelling(question, phrase)
             matches = self._matches(name)
@@ -1461,8 +1473,26 @@ def _routes(
                 paths.setdefault(parent, []).append([*path, key])
                 found += 1
             visited = seen | {parent}
-            if len(path) < 5 and not goals.issubset(visited):
+            if goals.issubset(visited):
+                continue
+            if len(path) < 5:
                 pending.append((parent, visited, [*path, key]))
+                continue
+            # At the depth limit, check reachability without enumerating
+            # longer paths. A hidden alternative invalidates a unique route.
+            remaining = goals - visited
+            frontier = [parent]
+            while frontier:
+                for _, node in links[frontier.pop()]:
+                    if node in visited:
+                        continue
+                    visits += 1
+                    if node in remaining or visits > 4096:
+                        raise ValueError(
+                            'Which relationship should I use to group these records?'
+                        )
+                    visited.add(node)
+                    frontier.append(node)
     return paths
 
 
@@ -1540,7 +1570,7 @@ def _affirmed(question: str, phrase: str) -> bool:
     return any(
         _cites(clause, phrase.casefold())
         and not re.search(
-            r"\b(?:not|never|avoid|exclude|without|except|instead of|rather than)\b|n['’]t\b",
+            r"\b(?:not|never|avoid|exclud(?:e|ing)|ignor(?:e|ing)|without|except|other than|instead of|rather than)\b|n['’]t\b",
             clause,
         )
         for clause in clauses
@@ -1550,20 +1580,32 @@ def _affirmed(question: str, phrase: str) -> bool:
 def _date_roles(
     question: str, options: list[str], clock: set[str], filters: set[str]
 ) -> bool:
-    """A shared calendar needs evidence tying a specific link to a clause."""
-    found = False
-    for key in options:
-        if not _affirmed(question, key):
-            continue
-        for role in re.findall(
-            rf'(?<!\w){re.escape(key)}\s+(?:for|as)\s+(?:the\s+)?(?:time\s+)?(window|period|clock|filter)\b',
-            _without_literals(question),
+    """Require independent evidence when a calendar has several roles."""
+    named = {key for key in options if _affirmed(question, key)}
+    window, where = clock.intersection(options), filters.intersection(options)
+    selected = window | where
+    if not named:
+        return False
+    assigned = set()
+    text = _without_literals(question)
+    for key in named:
+        field = re.escape(key)
+        for match in re.finditer(
+            rf'(?<!\w){field}\s+(?:for|as)\s+(?:the\s+)?(?:time\s+)?(window|period|clock|filter)\b'
+            rf'|\b(window|period|clock|filter)\s+(?:follows|uses|using|on|by|is)\s+{field}(?!\w)',
+            text,
             re.IGNORECASE,
         ):
-            if key not in (filters if role.lower() == 'filter' else clock):
+            role = (match[1] or match[2]).lower()
+            if key not in (where if role == 'filter' else window):
                 return False
-            found = True
-    return found
+            assigned.add(key)
+    if window and where:
+        # Two possible links and two distinct roles need one explicit assignment.
+        return bool(assigned) and (
+            len(options) == len(selected) == 2 or assigned == selected
+        )
+    return (assigned or named) == selected
 
 
 def _related_choice(
@@ -1622,25 +1664,14 @@ def _grouping(
     # Two date roles may end at the very same calendar column. Keep
     # evidence for the event and its filters separate from grouping.
     clock, filters = _path_keys(written['ON']), _path_keys(written['WHERE'])
-    for used, other in ((clock, filters), (filters, clock)):
-        if not used:
+    for chosen in sorted(clock | filters):
+        options = parallel.get(chosen)
+        if not options:
             continue
-        for chosen, options in parallel.items():
-            if chosen not in used:
-                continue
-            if _cites(question.casefold(), chosen.casefold()) and not _affirmed(
-                question, chosen
-            ):
-                return _path_question([[k] for k in options])
-            if other.intersection(options):
-                if not _date_roles(question, options, clock, filters):
-                    return _path_question([[k] for k in options])
-                if len(options) == 2 and chosen not in other:
-                    continue
-            available = [k for k in options if k not in choices]
-            named = [k for k in available if _affirmed(question, k)]
-            if len(available) > 1 and named != [chosen]:
-                return _path_question([[k] for k in options])
+        # Grouping can reuse the very same link as a filter or window.
+        # It never eliminates that link from the other role's choices.
+        if not _date_roles(question, options, clock, filters):
+            return _path_question([[k] for k in options])
     selected: list[str] = []
     # Written aggregates run from group to event. A forward FK step in
     # that spelling crosses a bridge, outside the parent-only suggestions.
@@ -1654,7 +1685,7 @@ def _grouping(
                 if not (
                     _affirmed(question, bridge) or _affirmed(question, key)
                 ):
-                    return f'Which table should connect these records? Should I use {bridge}?'
+                    return f'Which table should connect these records? Name the table, for example {bridge}.'
                 selected.extend(k for k in chain if k in links)
         if selected:
             paths = {}
@@ -1682,11 +1713,14 @@ def _grouping(
             )
             if len(options) > 1:
                 choices[key] = options
-    for key, options in list(choices.items()):
+    for key in sorted(set(selected) | groups | clock | filters):
         if _cites(question.casefold(), key.casefold()) and not _affirmed(
             question, key
         ):
-            return _path_question([[k] for k in options])
+            if key in choices:
+                return _path_question([[k] for k in choices[key]])
+            return f'Which relationship should I use instead of {key}?'
+    for key, options in list(choices.items()):
         named = [
             k
             for k in options
@@ -1760,6 +1794,8 @@ def _check_roles(
         # names the role of order_date_id even on that same table.
         if not _mentions_attribute(quote, name.partition('.')[2], group=True):
             common.update(_terms(plan.target))
+        for value in plan.filters.values():
+            common.update(_terms(value))
         words = _terms(_PERIOD.sub('', quote)) - common
         if (
             not words
@@ -1862,9 +1898,9 @@ def _review(
         'The window_column selects events in time. A grouping link independently assigns them to entities. '
         'Check each against the wording. Do not assume extra business rules.'
     )
-    if len(path) > 1:
-        task['relationship_check'] = _prompts['VERIFIED_PATH'].strip()
     instructions = _REVIEW_PROMPT
+    if len(path) > 1 or selection:
+        instructions += _prompts['VERIFIED_PATH']
     if plan.series:
         task['per_timeframe'] = True
         instructions += _SERIES_OUTPUT
@@ -2023,14 +2059,20 @@ class _Run:
                 )
                 if ask:
                     return self.finish('clarify', ask)
-                if intent.aggregate and not (
-                    _PERIOD.search(question)
-                    or _PERIOD.search(task.get('context', ''))
+                if intent.aggregate and (
+                    _SHIFTED.search(_without_literals(question))
+                    or not (
+                        _PERIOD.search(question)
+                        or _PERIOD.search(task.get('context', ''))
+                    )
                 ):
                     return self.finish('clarify', _PERIOD_QUESTION)
                 if intent.count_conflict(schema, task):
                     return self.finish('clarify', _COUNT_QUESTION)
-                if not intent.repeated():
+                if intent.series and not (
+                    _CADENCE.search(intent.series)
+                    and _has_cadence(question, intent.group_by)
+                ):
                     intent.series = None
                 if self.calls + 2 > self.limit:
                     break
@@ -2258,12 +2300,16 @@ class _Run:
         times = _time_choices(candidate, plan, selected, facts)
         timestamps = set(times)
         if times:
-            table = times[0].partition('.')[0]
-            timestamps.update(
-                f'{table}.{name}'
-                for name, meta in candidate.schema[table].columns.items()
-                if str(meta.stype) == 'timestamp'
-            )
+            clock_table = times[0].partition('.')[0]
+            event = plan.target.partition('.')[0]
+            for table in {clock_table, event}:
+                for name, meta in candidate.schema[table].columns.items():
+                    field = f'{table}.{name}'
+                    if str(meta.stype) == 'timestamp' and (
+                        table == clock_table
+                        or _affirmed(task['question'], field)
+                    ):
+                        timestamps.add(field)
         named_times = [
             name
             for name in timestamps
@@ -2367,7 +2413,7 @@ class _Run:
             ):
                 return self.finish('clarify', _PERIOD_QUESTION)
             series = plan.series
-            if _CADENCE.search(question):
+            if _has_cadence(question, plan.group_by):
                 turns = task.get('clarifications', [])
                 single = (
                     turns
@@ -2375,9 +2421,12 @@ class _Run:
                     and turns[-1]['answer'].casefold().strip().rstrip('.!')
                     in {'one total', 'a single total', 'single total'}
                 )
-                if single:
-                    series = None
-                elif not series:
+                if single and series:
+                    raise StructuredDataError(
+                        'Return one total over the requested interval.',
+                        code='INVALID_REQUEST',
+                    )
+                if not single and not series:
                     return self.finish('clarify', _CADENCE_QUESTION)
             _check_window(facts, series, horizon)
         return self.finish('ready', '', candidate)

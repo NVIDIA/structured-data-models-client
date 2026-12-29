@@ -17,6 +17,8 @@ import java.util.regex.Pattern;
 
 /** Per-turn evidence. Never retry a denied column or treat a sampled value as a user choice. */
 final class Text2PqlEvidence {
+  private static final Pattern NUMBER = Pattern.compile("(?U)(?<![\\w.])-?\\d+(?:\\.\\d+)?(?!\\w|\\.\\d)");
+
   private record Lookup(String name, String equals) {}
 
   private final Set<Lookup> attempted = new HashSet<>();
@@ -75,7 +77,7 @@ final class Text2PqlEvidence {
       if (++count > 4) break;
       String name = entry.getKey(), term = entry.getValue();
       // Numeric cutoffs are supplied by the question, never by sampled rows.
-      if (!isText(name) && term.matches("-?\\d+(?:\\.\\d+)?")) continue;
+      if (!isText(name) && NUMBER.matcher(term).find()) continue;
       Map<String, Object> sample = new LinkedHashMap<>(lookup(name, null));
       sample.put("column", name);
       previews.add(sample);
@@ -106,17 +108,20 @@ final class Text2PqlEvidence {
     var explicit = Pattern.compile("(?iU)(?<![\\w.])" + Pattern.quote(name) + "\\s*(<=|>=|!=|<>|=|<|>)")
         .matcher(text);
     if (explicit.find()) return explicit.group(1);
-    if (!phrase.matches("-?\\d+(?:\\.\\d+)?")) return null;
-    var match = Pattern.compile("(?iU)\\b((?:not )?(?:above|below|greater than|less than|at least|at most))\\s+"
-        + Pattern.quote(phrase) + "(?!\\w|\\.\\d)").matcher(text);
+    // A result threshold and an event filter can use the same number.
+    var values = NUMBER.matcher(phrase).results().map(m -> m.group()).toList();
+    if (values.size() != 1 || NUMBER.matcher(text).results().filter(m -> m.group().equals(values.get(0))).count() != 1)
+      return null;
+    var match = Pattern.compile("(?iU)\\b(?:(no|not|never|\\w+n['’]t)\\s+)?"
+        + "(above|below|greater than|more than|less than|at least|at most)\\s+"
+        + Pattern.quote(values.get(0)) + "(?!\\w|\\.\\d)").matcher(text);
     if (!match.find()) return null;
-    String word = match.group(1).toLowerCase(java.util.Locale.ROOT);
-    if (match.find()) return null;
-    return switch (word) {
-      case "above", "greater than", "not at most" -> ">";
-      case "below", "less than", "not at least" -> "<";
-      case "at least", "not below", "not less than" -> ">=";
-      case "at most", "not above", "not greater than" -> "<=";
+    boolean negate = match.group(1) != null;
+    return switch (match.group(2).toLowerCase(java.util.Locale.ROOT)) {
+      case "above", "greater than", "more than" -> negate ? "<=" : ">";
+      case "below", "less than" -> negate ? ">=" : "<";
+      case "at least" -> negate ? "<" : ">=";
+      case "at most" -> negate ? ">" : "<=";
       default -> null;
     };
   }
@@ -142,8 +147,10 @@ final class Text2PqlEvidence {
           if (matches.size() == 1)
             Text2Pql.require(values.contains(matches.get(0)), "Use the observed spelling.");
         }
-      } else if (phrase.matches("-?\\d+(?:\\.\\d+)?")) {
-        Text2Pql.require(values.contains(decimal(phrase)), "Preserve the numeric threshold.");
+      } else {
+        var numbers = NUMBER.matcher(phrase).results().map(m -> m.group()).toList();
+        if (numbers.size() == 1)
+          Text2Pql.require(values.contains(decimal(numbers.get(0))), "Preserve the numeric threshold.");
       }
     });
   }

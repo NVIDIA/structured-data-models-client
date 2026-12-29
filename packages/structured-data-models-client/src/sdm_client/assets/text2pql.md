@@ -162,17 +162,15 @@ a join. The SDK checks the specific route next.
 
 ## VERIFIED_PATH
 
-Each entry of grouping_path is a validated foreign key pointing to its
-parent. An aggregate spells the path from the group toward the event.
-When grouping by an entity key, include the linked records for that key.
-Read this mapping in the event-to-parent direction. PQL begins an
-aggregate path at the foreign key referencing the group. The parent
-key is already named in FOR EACH and must not be prepended to the path. For a request to
-group records by an entity key, following the declared links is the
-definition of the group. Intermediate keys assign records to groups,
-they do not impose a new filter. Do not assume an unstated role such
-as author or owner. If the question names a role, verify it against
-the links. If distinct roles fit, ask which one to use.
+The SDK has checked the exact join path, syntax and direction. Review
+business meaning only. Read grouping_path as foreign key to parent key.
+A request to group by an entity identifier means follow the declared
+links to that entity, even through intermediate tables. Those links
+are the assignment rule, not extra filters. Do not assume a missing
+direct link, ownership role or other relationship. Do not revise path
+syntax. Check whether the selected relationship has the role the user
+asked for. Reject a different role or a proxy. Ask for clarification
+if several roles fit and the question leaves the choice open.
 
 ## GROUPING_CHOICES
 

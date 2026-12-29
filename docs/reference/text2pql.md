@@ -162,7 +162,8 @@ path against the graph. For an inferred choice between links it asks
 the model to identify the role independently of the draft and any
 sampled values. The final review also sees the intermediate links on
 the selected path from child to parent. This check follows up to six
-links and asks for clarification when there are too many paths to compare.
+links and asks for clarification if a longer route could reach the same
+group or if there are too many paths to compare.
 
 For a chain such as orders → customers → stores → regions, try “Predict
 the total order amount per region over the next 30 days.” If the graph
@@ -316,8 +317,10 @@ The client checks each quoted comparison and each text member of an `IN`
 list against values observed in that specific column. A filter citing a
 quoted value must preserve its exact spelling unless the context defines
 it. A unique match ignoring case must use the spelling stored in the data.
-When the plan names a numeric threshold, the query must use it on the same
-column. Complex text expressions may require a manual query. The agent
+When the plan names one numeric threshold, the query must use it on the
+same column. The SDK skips the automatic preview for non-text filters
+that already specify a number. The model can still request a bounded
+lookup of a planned column. Complex text expressions may require a manual query. The agent
 supports event filters inside the aggregate. It rejects training restrictions or assumptions
 after `FOR EACH`. Review numeric thresholds and filtering assumptions
 before running a query.
