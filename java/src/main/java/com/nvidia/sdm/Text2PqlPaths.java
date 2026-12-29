@@ -127,12 +127,23 @@ final class Text2PqlPaths {
     return written;
   }
 
+  /** Offer alternatives only for direct links to a single, complete entity key. */
+  static List<String> groupingChoices(List<List<String>> routes, Text2PqlPlan plan, Schema schema,
+      String target) {
+    if (plan.aggregate() == null || routes.size() < 2 || routes.stream().anyMatch(p -> p.size() != 1)
+        || !groupsByEntity(plan, schema)) return List.of();
+    return routes.stream().map(path -> path.get(0) + " -> " + target).toList();
+  }
+
+  private static boolean groupsByEntity(Text2PqlPlan plan, Schema schema) {
+    String group = table(plan.groups().get(0));
+    return schema.table(group).primaryKey().stream().map(c -> group + "." + c).toList().equals(plan.groups());
+  }
+
   void checkDraft(String text, Text2PqlPlan plan, Schema schema) {
     if (plan.aggregate() == null || !text.contains("->")) return;
     var written = written(text, plan.event());
-    String table = table(plan.groups().get(0));
-    var keys = schema.table(table).primaryKey().stream().map(c -> table + "." + c).toList();
-    require(!keys.equals(plan.groups()) || written.groups.isEmpty(),
+    require(!groupsByEntity(plan, schema) || written.groups.isEmpty(),
         "Keep the entity primary key alone in FOR EACH. Put the relationship inside the aggregate "
             + "to include entities without events.");
   }

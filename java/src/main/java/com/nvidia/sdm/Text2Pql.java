@@ -301,7 +301,8 @@ final class Text2Pql {
     evidence = new Text2PqlEvidence(schema, plan.filters(), question);
     var proposal = new LinkedHashMap<String, Object>();
     proposal.put("action", "plan");
-    proposal.put("target", plan.count() ? plan.event() + ".*" : plan.target());
+    String target = plan.count() ? plan.event() + ".*" : plan.target();
+    proposal.put("target", target);
     proposal.put("aggregate", plan.aggregate());
     proposal.put("group_by", plan.groups());
     proposal.put("filters", plan.filters());
@@ -309,7 +310,17 @@ final class Text2Pql {
     proposal.put("comparison", plan.comparison());
     proposal.put("top_k", plan.topK());
     full.put("plan", proposal);
-    if (!paths.chains().isEmpty()) full.put("grouping_paths", paths.chains());
+    var chains = paths.chains();
+    if (!chains.isEmpty()) full.put("grouping_paths", chains);
+    var choices = Text2PqlPaths.groupingChoices(chains, plan, schema, target);
+    var event = schema.table(plan.event());
+    if (!choices.isEmpty() && event.laterTimeColumns().isEmpty()) {
+      event.timeColumn().filter(c -> !c.contains(".")).ifPresent(c -> {
+        full.put("grouping_choices", choices);
+        full.put("window_column", event.name() + "." + c);
+        full.put("instruction", PROMPTS.get("GROUPING_CHOICES").strip());
+      });
+    }
     if (plan.series() != null) full.put("output", PROMPTS.get("SERIES_OUTPUT"));
     else if (plan.aggregate() != null) full.put("output", "One result per group for the entire interval.");
     evidence.preview(full);
@@ -372,6 +383,8 @@ final class Text2Pql {
         var facts = candidate.validate(schema);
         var metric = plan.verify(facts, schema);
         var review = new LinkedHashMap<>(task);
+        review.remove("instruction");
+        review.remove("grouping_choices");
         review.put("valid", true);
         review.put("resolved_text", facts.resolvedText());
         if (metric.timeColumn() != null) review.put("window_column", name(metric.timeColumn()));

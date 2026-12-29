@@ -870,6 +870,12 @@ def test_inspect_uses_real_validator_for_parallel_links(chat):
         'Use the shipping relationship for total amount in the next 30 days.',
         schema,
     )
+    draft = json.loads(chat.request_history[1].json()['messages'][1]['content'])
+    assert set(draft['grouping_choices']) == {
+        'Sales.OrderDateKey -> Sales.Amount',
+        'Sales.ShipDateKey -> Sales.Amount',
+    }
+    assert draft['window_column'] == 'Sales.PurchasedAt'
     feedback = json.loads(
         chat.request_history[2].json()['messages'][-1]['content']
     )

@@ -234,7 +234,11 @@ class Text2PqlTest {
           {"roles":{"sales.order_day":"orders placed"},"interval":"orders placed","clock":"sales.ordered"}
           """;
       String accept = ACCEPT.replace("sales.sold_at", "sales.ordered");
-      var ambiguous = new Text2Pql(question, null, 5, List.of(), new Script(plan, proposed, role, accept)).run(schema);
+      var script = new Script(plan, proposed, role, accept);
+      var ambiguous = new Text2Pql(question, null, 5, List.of(), script).run(schema);
+      assertTrue(script.requests.get(1).contains("sales.ship_day -> sales.amount"));
+      assertTrue(script.requests.get(1).contains("sales.order_day -> sales.amount"));
+      assertFalse(script.requests.get(2).contains("grouping_choices"));
       assertEquals("clarify", ambiguous.status(), ambiguous.message());
       assertNull(ambiguous.query());
       var explicit = new Text2Pql(question + " using the order day.", null, 5, List.of(),

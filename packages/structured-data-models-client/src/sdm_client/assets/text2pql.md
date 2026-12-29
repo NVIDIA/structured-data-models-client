@@ -150,6 +150,14 @@ The aggregate covers the first step, with offsets relative to the
 prediction time. FORECAST n TIMEFRAMES produces exactly n consecutive
 results per group. Each step advances the window by its own length.
 
+## GROUPING_CHOICES
+
+Use one of grouping_choices inside the aggregate for the requested role.
+Each entity in plan.group_by gets a result including entities without events.
+Keep that key alone after FOR EACH. Use the configured window_column for the
+event period. If a different, unavailable clock is required, return unsupported.
+If the grouping role is unspecified, ask which link to use.
+
 ## DRAFT
 
 Translate one user question to relational PQL. Return exactly one JSON action.

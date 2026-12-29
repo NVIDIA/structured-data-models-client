@@ -1294,6 +1294,29 @@ def _group_paths(schema: Schema, plan: _Plan) -> dict[str, list[list[str]]]:
     return paths
 
 
+def _grouping_choices(
+    task: dict[str, Any], schema: Schema, plan: _Plan, paths: list[list[str]]
+) -> None:
+    """Show direct alternative roles separately from the event's configured clock."""
+    if not plan.aggregate or len(paths) < 2 or any(len(p) != 1 for p in paths):
+        return
+    group = plan.group_by[0].partition('.')[0]
+    keys = _as_key_tuple(schema[group].primary_key)
+    if plan.group_by != [f'{group}.{key}' for key in keys]:
+        return
+    event = plan.target.partition('.')[0]
+    table = schema[event]
+    if (
+        not table.time_column
+        or table.later_time_columns
+        or '.' in table.time_column
+    ):
+        return
+    task['grouping_choices'] = [f'{link} -> {plan.target}' for (link,) in paths]
+    task['window_column'] = f'{event}.{table.time_column}'
+    task['instruction'] = _prompts['GROUPING_CHOICES'].strip()
+
+
 def _path_question(paths: list[list[str]]) -> str:
     for keys in zip(*paths, strict=False):
         if len(set(keys)) > 1:
@@ -2087,6 +2110,7 @@ class _Run:
             task['grouping_paths'] = [
                 p for routes in paths.values() for p in routes
             ]
+            _grouping_choices(task, schema, plan, task['grouping_paths'])
         if plan.filters:
             task['population'] = (
                 'Use = for equality with one value. IN requires at least two values.'
