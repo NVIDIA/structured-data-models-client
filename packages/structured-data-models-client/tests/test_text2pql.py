@@ -3259,3 +3259,26 @@ def test_explicit_clock_cannot_be_added_as_an_extra_dimension(chat):
         and result.query is None
         and result.calls == 1
     )
+
+
+def test_measure_unit_does_not_define_an_additional_dimension(chat):
+    data = tables()
+    data['orders'] = data['orders'].rename(
+        columns={'amount': 'amount_per_order'}
+    )
+    schema = Schema.from_data(data, **OPTIONS)
+    plan = dict(
+        PLAN,
+        target='orders.amount_per_order',
+        filters={},
+        group_by=['orders.order_id', 'orders.item'],
+    )
+    script(chat, plan)
+    result = SDMClient.text2pql(
+        'Total amount per order per item next week.', schema
+    )
+    assert (
+        result.status == 'clarify'
+        and result.query is None
+        and result.calls == 1
+    )

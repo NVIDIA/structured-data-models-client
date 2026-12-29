@@ -101,6 +101,17 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       String label = words(field).replaceFirst(" (id|key)$", "");
       if (!identity && !mentions(question + " " + context, field)
           && !mentions(words(question + " " + context), label)) return false;
+    } else if (aggregate != null) {
+      // A unit in the measure name is not a second grouping request.
+      String measure = words(column(target));
+      String text = words(question.replaceAll("'[^']*'|\"[^\"]*\"", " "));
+      String outside = text.replaceAll("(?U)(?<!\\w)" + java.util.regex.Pattern.quote(measure) + "(?!\\w)", " ");
+      if (!outside.equals(text)) {
+        for (String group : groups) {
+          String label = words(column(group)).replaceFirst(" (id|key)$", "");
+          if (cites(measure, label) && !cites(outside, label)) return false;
+        }
+      }
     }
     Set<String> clocks = new HashSet<>();
     if (aggregate != null && question.toLowerCase(Locale.ROOT).contains("for each")) {

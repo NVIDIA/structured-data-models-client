@@ -282,19 +282,19 @@ def _ranking_sizes(question: str) -> set[int]:
     return {_number(n) for n in counts if n not in ('a', 'an')}
 
 
-def _mentions_attribute(text: str, column: str, *, group: bool = False) -> bool:
+def _words(value: str) -> str:
     """Allow spaces in place of underscores and camel case boundaries."""
+    split = re.sub(r'([a-z])([A-Z])', r'\1 \2', value)
+    return ' '.join(split.casefold().replace('_', ' ').split())
 
-    def words(value: str) -> str:
-        split = re.sub(r'([a-z])([A-Z])', r'\1 \2', value)
-        return ' '.join(split.casefold().replace('_', ' ').split())
 
+def _mentions_attribute(text: str, column: str, *, group: bool = False) -> bool:
     text = _without_literals(text)
-    name = words(column)
+    name = _words(column)
     if group:
         name = re.sub(r' (id|key)$', '', name)
     return _cites(text.casefold(), column.casefold()) or _cites(
-        words(text), name
+        _words(text), name
     )
 
 
@@ -454,6 +454,20 @@ class _Plan(_Action):
                 and not _link_targets(schema, self.group_by)
             ):
                 return _GROUP_QUESTION
+        elif self.aggregate:
+            # A unit in the measure name is not a second grouping request.
+            measure = _words(self.target.partition('.')[2])
+            text = _words(_without_literals(task['question']))
+            outside = re.sub(
+                r'(?<!\w)' + re.escape(measure) + r'(?!\w)', ' ', text
+            )
+            if outside != text:
+                for group in self.group_by:
+                    label = re.sub(
+                        r' (id|key)$', '', _words(group.partition('.')[2])
+                    )
+                    if _cites(measure, label) and not _cites(outside, label):
+                        return _GROUP_QUESTION
         # With a separate "for each" clause, an event date introduced by
         # "by" can describe the clock. Never silently add it as a dimension.
         clocks = set()

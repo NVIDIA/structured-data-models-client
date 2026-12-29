@@ -182,4 +182,36 @@ class Text2PqlTest {
       assertEquals(0, clock.rowsRead());
     }
   }
+
+  @Test
+  void aUnitInTheMeasureNameDoesNotAddADimension() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sales RENAME amount TO amount_per_sale");
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String proposal = """
+          {"action":"plan","target":"sales.amount_per_sale","aggregate":"SUM",
+           "group_by":["sales.sale_id","customers.gender"],"filters":{}}
+          """;
+      var result = new Text2Pql("Predict total amount per sale per gender next week.", null, 5,
+          List.of(), new Script(proposal)).run(schema);
+      assertEquals("clarify", result.status());
+      assertNull(result.query());
+    }
+  }
+
+  @Test
+  void compositeRoutePreservesStoresWithoutSales() throws Exception {
+    try (var shop = new CompositePathsTest.Shop(CompositePathsTest.SALES_DATED)) {
+      String plan = """
+          {"action":"plan","target":"Sales.Amount","aggregate":"SUM","group_by":["Stores.StoreKey"],"filters":{}}
+          """;
+      String query = "PREDICT SUM(" + CompositePathsTest.THROUGH_BUDGETS
+          + " -> Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey";
+      var script = new Script(plan, draft(query), ACCEPT.replace("sales.sold_at", "Sales.At"));
+      var result = new Text2Pql("Total Sales.Amount per store over the next 30 days.", null, 5,
+          List.of(), script).run(shop.schema("duckdb"));
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(CompositePathsTest.SUM_BY_STORE, shop.labels(result.query().text(), "duckdb"));
+    }
+  }
 }

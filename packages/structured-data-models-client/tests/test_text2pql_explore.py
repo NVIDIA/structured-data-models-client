@@ -99,3 +99,21 @@ def test_decoded_text_must_fit_the_sample_budget(backend):
         source.tables['orders'] = pa.table({'item': data})
     with pytest.raises(StructuredDataError, match='Column preview unavailable'):
         explore(schema, 'orders', 'item')
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_source_cannot_expose_rows_tagged_after_description(monkeypatch, late):
+    source = PartialPartnerSource(
+        {'orders': pa.table({'id': [1, 2], 'item': ['x', 'y']})}
+    )
+    schema = Schema.from_source(source, primary_keys={'orders': 'id'})
+    first = pa.RecordBatch.from_pydict({'item': ['x']})
+    marked = pa.schema(
+        [pa.field('item', pa.string(), metadata={'sdm_sensitivity': 'secret'})]
+    )
+    last = pa.RecordBatch.from_pydict({'item': ['private']}, schema=marked)
+    batches = [first, last] if late else [last]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    monkeypatch.setattr(source, 'answer', lambda request, expected: reader)
+    with pytest.raises(StructuredDataError, match='Column preview unavailable'):
+        explore(schema, 'orders', 'item')

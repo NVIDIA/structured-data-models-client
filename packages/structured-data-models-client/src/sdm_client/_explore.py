@@ -46,7 +46,12 @@ def _extend(rows: list[Any], values: Iterable[Any], budget: int) -> int:
 
 
 def _read(
-    schema: Schema, table: SourceTable, column: str, equals: str | None
+    schema: Schema,
+    table: SourceTable,
+    column: str,
+    equals: str | None,
+    *,
+    approved: bool,
 ) -> list[Any]:
     source = schema.source
     facts = table.columns[column]._source
@@ -93,11 +98,15 @@ def _read(
     with _reader(source.answer(request, None)) as reader:
         if reader.schema.names != [column]:
             raise ValueError('Mismatched column.')
-        if not _arrow_holds_only_scalars(reader.schema.field(0).type):
+        field = reader.schema.field(0)
+        tag = (field.metadata or {}).get(b'sdm_sensitivity')
+        if tag is not None and not (tag == b'personal' and approved):
+            raise ValueError('Column preview denied.')
+        if not _arrow_holds_only_scalars(field.type):
             raise ValueError('Expected scalar values.')
         for batch in reader:
             # A custom reader can yield batches that differ from its schema.
-            if batch.schema != reader.schema:
+            if not batch.schema.equals(reader.schema, check_metadata=True):
                 raise ValueError('Mismatched column.')
             batch = batch.slice(0, limit - len(values))
             budget -= batch.nbytes
@@ -144,7 +153,9 @@ def explore(
             rows: list[Any] = []
             _extend(rows, sample, _BYTES)
         else:
-            rows = _read(schema, selected, column, equals)
+            rows = _read(
+                schema, selected, column, equals, approved=role == 'feature'
+            )
         # A provider can return a superset even when it accepts the predicate.
         counts = Counter(
             str(v)
