@@ -236,6 +236,29 @@ class Text2PqlTest {
   }
 
   @Test
+  void clarifyWhenTwoDimensionsAlsoNameOneColumn() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sales ADD COLUMN channel VARCHAR DEFAULT 'store'");
+      sql.execute("ALTER TABLE sales ADD COLUMN region VARCHAR DEFAULT 'east'");
+      sql.execute("ALTER TABLE sales ADD COLUMN channelAndRegion VARCHAR DEFAULT 'local'");
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String split = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM",
+           "group_by":["sales.channel","sales.region"],"filters":{}}
+          """;
+      String combined = split.replace("\"sales.channel\",\"sales.region\"", "\"sales.channelAndRegion\"");
+      String query = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH sales.channelAndRegion";
+      var script = new Script(split, combined, draft(query), ACCEPT);
+      var result = new Text2Pql("Forecast total amount per channel and region for the next 30 days.",
+          null, 5, List.of(), script).run(schema);
+      assertEquals("clarify", result.status());
+      assertTrue(result.message().contains("channelAndRegion"));
+      assertEquals(1, result.calls());
+      assertEquals(query, result.clarify("Combined", schema).query().text());
+    }
+  }
+
+  @Test
   void showsTheIntermediateKeyInAggregateOrder() throws Exception {
     try (var db = QueryFixtures.shop(true); var sql = db.createStatement()) {
       sql.execute("ALTER TABLE sale_promotions ADD COLUMN issued TIMESTAMP");

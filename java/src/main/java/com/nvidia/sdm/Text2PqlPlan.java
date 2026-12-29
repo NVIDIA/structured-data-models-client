@@ -88,17 +88,28 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
   boolean count() { return "COUNT".equals(aggregate); }
 
   private static final java.util.regex.Pattern GROUP = java.util.regex.Pattern.compile(
-      "(?iU)\\b(per|by|for each)\\s+(\\w+(?:\\.\\w+)?)(?:\\s+(?:and|or)\\s+(\\w+(?:\\.\\w+)?))?"
+      "(?iU)\\b(per|by|for each)\\s+(\\w+(?:\\.\\w+)?)(?:\\s+(and|or)\\s+(\\w+(?:\\.\\w+)?))?"
           + "(?=[.,?!]|$|\\s+(?:in|for|over|during|next|with|where|together)\\b)");
 
-  boolean matchesGroup(Schema schema, String question, String context, List<Map<String, String>> turns) {
+  private static final String GROUP_QUESTION = "Which column should define each prediction group?";
+
+  private String combinedGroup(Schema schema, String first, String second) {
+    var fields = schema.table(table(groups.get(0))).columns();
+    if (fields.stream().noneMatch(c -> c.name().equalsIgnoreCase(first))
+        || fields.stream().noneMatch(c -> c.name().equalsIgnoreCase(second))) return null;
+    String label = first + " and " + second;
+    return fields.stream().map(Column::name).filter(name -> words(name).equalsIgnoreCase(label))
+        .findFirst().orElse(null);
+  }
+
+  String groupingQuestion(Schema schema, String question, String context, List<Map<String, String>> turns) {
     if (groups.size() == 1) {
       String group = groups.get(0);
       String field = column(group);
       boolean identity = schema.table(table(group)).primaryKey().equals(List.of(field))
           || schema.linkReport().links().stream().anyMatch(link ->
               (link.sourceTable() + "." + link.sourceColumn()).equals(group));
-      if (!identity && !namesAttribute(question + " " + context, field)) return false;
+      if (!identity && !namesAttribute(question + " " + context, field)) return GROUP_QUESTION;
     } else if (aggregate != null) {
       // A unit in the measure name is not a second grouping request.
       String measure = words(column(target));
@@ -107,7 +118,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       if (!outside.equals(text)) {
         for (String group : groups) {
           String label = words(column(group)).replaceFirst(" (id|key)$", "");
-          if (cites(measure, label) && !cites(outside, label)) return false;
+          if (cites(measure, label) && !cites(outside, label)) return GROUP_QUESTION;
         }
       }
     }
@@ -120,7 +131,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           String field = t.name() + "." + date;
           if (java.util.regex.Pattern.compile("(?i)(?<!group )\\bby\\s+"
               + java.util.regex.Pattern.quote(field) + "\\b").matcher(question).find()) {
-            if (groups.contains(field)) return false;
+            if (groups.contains(field)) return GROUP_QUESTION;
             clocks.add(field);
           }
         }
@@ -131,12 +142,30 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       var match = GROUP.matcher(lines.get(i));
       if (!match.find()) continue;
       do {
-        for (int part = 2; part <= 3; part++) {
-          String label = match.group(part);
-          if (label == null) continue;
-          if (match.group(3) != null && !turns.isEmpty()) {
+        String first = match.group(2), second = match.group(4);
+        if ("and".equalsIgnoreCase(match.group(3))) {
+          String combined = combinedGroup(schema, first, second);
+          if (combined != null) {
+            String prompt = "Should I use the combined column " + combined
+                + " or group by " + first + " and " + second + " separately?";
+            String answer = "";
+            for (var turn : turns) {
+              if (prompt.equals(turn.get("prompt")))
+                answer = turn.get("answer").strip().toLowerCase(Locale.ROOT).replaceFirst("[.?!]$", "");
+            }
+            String prefix = table(groups.get(0)) + ".";
+            if (answer.equals("combined") || answer.equalsIgnoreCase(combined)) {
+              if (!groups.equals(List.of(prefix + combined))) return prompt;
+            } else if (!Set.of("separate", "separately", "separate columns").contains(answer)
+                || groups.size() != 2 || !groups.get(0).equalsIgnoreCase(prefix + first)
+                || !groups.get(1).equalsIgnoreCase(prefix + second)) return prompt;
+            continue;
+          }
+        }
+        for (String label : second == null ? List.of(first) : List.of(first, second)) {
+          if (second != null && !turns.isEmpty()) {
             String answer = turns.get(turns.size() - 1).get("answer").trim();
-            if (answer.equalsIgnoreCase(match.group(5 - part))) continue;
+            if (answer.equalsIgnoreCase(label.equals(first) ? second : first)) continue;
           }
           var named = schema.tables().stream().flatMap(t -> t.columns().stream()
               .filter(c -> label.equalsIgnoreCase(c.name()) || label.equalsIgnoreCase(t.name() + "." + c.name()))
@@ -145,12 +174,12 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           if ("by".equalsIgnoreCase(match.group(1)) && (named.get(0).equals(target) || clocks.contains(named.get(0)))) continue;
           if (schema.linkReport().links().stream().noneMatch(l ->
               named.get(0).equals(l.sourceTable() + "." + l.sourceColumn())
-                  && groups.equals(List.of(l.targetTable() + "." + l.targetColumn())))) return false;
+                  && groups.equals(List.of(l.targetTable() + "." + l.targetColumn())))) return GROUP_QUESTION;
         }
       } while (match.find());
       break;
     }
-    return true;
+    return null;
   }
 
   static boolean namesAttribute(String text, String field) {

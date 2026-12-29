@@ -211,6 +211,35 @@ def test_preserves_group_order_across_tables(chat, source, tmp_path):
     assert labels.set_index('ENTITY').TARGET.to_dict() == totals.to_dict()
 
 
+@pytest.mark.parametrize('combined', [True, False])
+def test_combined_attribute_or_individual_groups_needs_a_choice(chat, combined):
+    data = tables()
+    orders = data['orders']
+    orders['zone'] = (orders.user_id % 2).map({0: 'east', 1: 'west'})
+    orders['item_and_zone'] = orders.item
+    schema = Schema.from_data(data, **OPTIONS)
+    fields = ['orders.item', 'orders.zone']
+    if combined:
+        fields = ['orders.item_and_zone']
+    plan = dict(PLAN, group_by=fields, filters={})
+    group = fields[0] if combined else 'orders.(item, zone)'
+    pql = f'PREDICT SUM(orders.amount, 0, 30, days) FOR EACH {group}'
+    script(
+        chat,
+        plan,
+        plan,
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        'Predict total amount per item and zone for the next 30 days.', schema
+    )
+    assert result.status == 'clarify' and 'item_and_zone' in result.message
+    assert result.calls == 1 and result.query is None
+    answer = 'item_and_zone' if combined else 'Separate'
+    assert result.clarify(answer, schema).query.text == pql
+
+
 def test_a_filter_reply_cannot_resolve_a_grouping_choice(chat):
     schema = Schema.from_data(tables(), **OPTIONS)
     script(
@@ -2516,6 +2545,7 @@ def test_confirmed_row_count_keeps_one_total_per_group(chat, source, tmp_path):
             PLAN,
             target='orders.order_id',
             aggregate='COUNT',
+            series='number of records per item for the next seven days',
             group_by=['orders.item'],
             filters={},
         ),

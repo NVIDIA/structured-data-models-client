@@ -271,8 +271,8 @@ final class Text2Pql {
       }
     }
     if (plan == null || calls + 2 > limit) return stop("failed", LIMIT);
-    if (!plan.matchesGroup(schema, question, context, turns))
-      return stop("clarify", "Which column should define each prediction group?");
+    String grouping = plan.groupingQuestion(schema, question, context, turns);
+    if (grouping != null) return stop("clarify", grouping);
     if (plan.aggregate() != null && !Text2PqlTime.hasPeriod(question) && !Text2PqlTime.hasPeriod(context))
       return stop("clarify", PERIOD);
     for (var names : tables.values()) {

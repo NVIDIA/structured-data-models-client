@@ -259,9 +259,9 @@ def _check_window(
 
 def _names_group(text: str, names: Iterable[str]) -> bool:
     """A grouping label alone does not specify a cadence."""
-    label = re.sub(r'^(?:per|by|for each|each)\s+', '', text.casefold()).rstrip(
-        's'
-    )
+    if _CADENCE.search(text):
+        return False
+    label = re.split(r'\b(?:per|by|each)\s+', text.casefold())[-1].rstrip('s')
     return any(
         label == name.replace('_', ' ').casefold().rstrip('s') for name in names
     )
@@ -458,6 +458,17 @@ class _Plan(_Action):
                 'If the intended population is unclear, ask which groups to include.'
             )
 
+    def _combined_group(
+        self, schema: Schema, first: str, second: str
+    ) -> str | None:
+        """A phrase can name one stored attribute or a pair of dimensions."""
+        table = self.group_by[0].partition('.')[0]
+        fields = schema[table].columns
+        if not {first, second} <= {c.casefold() for c in fields}:
+            return None
+        label = f'{first} and {second}'
+        return next((c for c in fields if _words(c) == label), None)
+
     def grouping_question(
         self, task: dict[str, Any], columns: set[str], schema: Schema
     ) -> str | None:
@@ -513,7 +524,7 @@ class _Plan(_Action):
                         clocks.add(field)
         pattern = re.compile(
             r'\b(per|by|for each)\s+(\w+(?:\.\w+)?)'
-            r'(?:\s+(?:and|or)\s+(\w+(?:\.\w+)?))?'
+            r'(?:\s+(and|or)\s+(\w+(?:\.\w+)?))?'
             r'(?=[.,?!]|$|\s+(?:in|for|over|during|next|with|where|together)\b)'
         )
         # A later clarification can replace the original grouping.
@@ -524,8 +535,35 @@ class _Plan(_Action):
         else:
             return None
 
-        for cue, first, second in matches:
+        for cue, first, conjunction, second in matches:
             labels = [first, second] if second else [first]
+            if conjunction == 'and':
+                combined = self._combined_group(schema, first, second)
+                if combined:
+                    prompt = (
+                        f'Should I use the combined column {combined} '
+                        f'or group by {first} and {second} separately?'
+                    )
+                    answer = ''
+                    for turn in task.get('clarifications', ()):
+                        if turn['prompt'] == prompt:
+                            answer = (
+                                turn['answer'].strip().rstrip('.?!').casefold()
+                            )
+                    if answer in ('combined', combined.casefold()):
+                        labels = [combined.casefold()]
+                    elif answer not in (
+                        'separate',
+                        'separately',
+                        'separate columns',
+                    ):
+                        return prompt
+                    table = self.group_by[0].partition('.')[0]
+                    if [c.casefold() for c in self.group_by] != [
+                        f'{table.casefold()}.{name}' for name in labels
+                    ]:
+                        return prompt
+                    continue
             for turn in reversed(task.get('clarifications', ())):
                 prompt = turn['prompt']
                 if prompt != _GROUP_QUESTION and not all(
