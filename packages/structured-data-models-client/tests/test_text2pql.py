@@ -3295,6 +3295,7 @@ def test_qualified_names_are_not_rejected_instructions():
     from sdm_client.text2pql import _affirmed
 
     assert _affirmed('Use drop.owner for grouping.', 'drop.owner')
+    assert _affirmed('How many rows of drop for each users.id?', 'users.id')
     assert not _affirmed('Drop orders.skip for grouping.', 'orders.skip')
 
 
@@ -3688,6 +3689,55 @@ def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
             '> 25',
             '<= 25',
         ),
+        (
+            'where amount is above 10 but below 20',
+            'amount',
+            '10',
+            '> 10',
+            '> 10 AND orders.amount < 20',
+        ),
+        (
+            'where amount is no less than 10 and no more than 20',
+            'amount',
+            '10',
+            '>= 10',
+            '>= 10 AND orders.amount <= 20',
+        ),
+        (
+            'where amount should not be below 10 or above 20',
+            'amount',
+            '10',
+            '>= 10 OR orders.amount > 20',
+            '>= 10 AND orders.amount <= 20',
+        ),
+        (
+            'instead of order count where amount above 25',
+            'amount',
+            '25',
+            '<= 25',
+            '> 25',
+        ),
+        (
+            'for users without a coupon where orders.amount > 25',
+            'amount',
+            '25',
+            '<= 25',
+            '> 25',
+        ),
+        (
+            'for users who will not churn with amount above 25',
+            'amount',
+            '25',
+            '<= 25',
+            '> 25',
+        ),
+        (
+            'where amount is more than 10 but less than 20',
+            'amount',
+            'more than 10',
+            '> 10',
+            '> 10 AND orders.amount < 20',
+        ),
         ('where orders.amount > 1,000', 'amount', '1,000', '> 1', '> 1000'),
         (
             'where amount is at least 10 and at most 20',
@@ -3758,26 +3808,48 @@ def test_filter_keeps_the_requested_rows(
     assert result.validation_errors == 1
 
 
-@pytest.mark.parametrize('join,other', [('AND', 'OR'), ('OR', 'AND')])
-def test_explicit_filter_connective_must_match_across_columns(
-    chat, join, other
+@pytest.mark.parametrize(
+    'condition,wrong,correct,filters',
+    [
+        (
+            "not orders.item = 'x' and orders.amount > 25",
+            "orders.item != 'x' OR orders.amount <= 25",
+            "orders.item != 'x' AND orders.amount > 25",
+            {'orders.item': 'x', 'orders.amount': '25'},
+        ),
+        (
+            'orders.order_id >= 100 AND (orders.amount >= 5 OR orders.user_id = 0)',
+            '(orders.order_id >= 100 AND orders.amount >= 5) OR orders.user_id = 0',
+            None,
+            {
+                'orders.order_id': '100',
+                'orders.amount': '5',
+                'orders.user_id': '0',
+            },
+        ),
+        (
+            "orders.item = 'x' AND (orders.amount < 10 OR orders.amount > 100)",
+            "orders.item = 'x' OR (orders.amount < 10 OR orders.amount > 100)",
+            None,
+            {
+                'orders.item': 'x',
+                'orders.amount': 'orders.amount < 10 OR orders.amount > 100',
+            },
+        ),
+    ],
+)
+def test_explicit_filter_logic_across_columns(
+    chat, condition, wrong, correct, filters
 ):
-    condition = (
-        f"orders.item = 'x' {join} (orders.amount < 10 OR orders.amount > 100)"
-    )
-    correct = PQL.replace("orders.item = 'b'", condition)
-    plan = dict(
-        PLAN,
-        filters={
-            'orders.item': 'x',
-            'orders.amount': 'orders.amount < 10 OR orders.amount > 100',
-        },
-    )
+    def draft(expression):
+        return dict(ANSWER, pql=PQL.replace("orders.item = 'b'", expression))
+
+    answer = draft(correct or condition)
     script(
         chat,
-        plan,
-        dict(ANSWER, pql=correct.replace(f' {join} ', f' {other} ', 1)),
-        dict(ANSWER, pql=correct),
+        dict(PLAN, filters=filters),
+        draft(wrong),
+        answer,
         dict(action='accept', evidence='30 days'),
     )
     result = SDMClient.text2pql(
@@ -3785,7 +3857,8 @@ def test_explicit_filter_connective_must_match_across_columns(
         Schema.from_data(tables(), **OPTIONS),
         max_steps=4,
     )
-    assert result.query.text == correct and result.validation_errors == 1
+    assert result.query and result.query.text == answer['pql']
+    assert result.validation_errors == 1
 
 
 @pytest.mark.parametrize(

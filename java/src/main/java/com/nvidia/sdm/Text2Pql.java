@@ -111,7 +111,7 @@ final class Text2Pql {
 
   // Words inside qualified identifiers cannot reject a link.
   private static final Pattern NEGATIVE = Pattern.compile(
-      "(?iU)(?<!\\w\\.)\\b(?:cannot|not|never|without|except|other than|instead of|rather than|"
+      "(?iU)(?<!\\bof )(?<!\\w\\.)\\b(?:cannot|not|never|without|except|other than|instead of|rather than|"
           + "avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|"
           + "(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\\b(?!\\.\\w)|n['’]t\\b");
 
@@ -383,7 +383,7 @@ final class Text2Pql {
     } catch (Rejected ambiguity) {
       return stop("clarify", ambiguity.getMessage());
     }
-    evidence = new Text2PqlEvidence(schema, plan.filters(), question);
+    evidence = new Text2PqlEvidence(schema, plan, question);
     var proposal = new LinkedHashMap<String, Object>();
     proposal.put("action", "plan");
     String target = plan.draftTarget(schema);

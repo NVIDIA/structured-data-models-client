@@ -162,6 +162,13 @@ class Text2PqlTest {
       "excluding sales with amount above 25|sales.amount|25|> 25|<= 25",
       "where amount cannot be above 25|sales.amount|25|> 25|<= 25",
       "ignoring sales where sales.amount > 25|sales.amount|25|> 25|<= 25",
+      "where amount is above 10 but below 20|sales.amount|10|> 10|> 10 AND sales.amount < 20",
+      "where amount is no less than 10 and no more than 20|sales.amount|10|>= 10|>= 10 AND sales.amount <= 20",
+      "where amount should not be below 10 or above 20|sales.amount|10|>= 10 OR sales.amount > 20|>= 10 AND sales.amount <= 20",
+      "instead of order count where amount above 25|sales.amount|25|<= 25|> 25",
+      "for users without a coupon where sales.amount > 25|sales.amount|25|<= 25|> 25",
+      "for users who will not churn with amount above 25|sales.amount|25|<= 25|> 25",
+      "where amount is more than 10 but less than 20|sales.amount|more than 10|> 10|> 10 AND sales.amount < 20",
       "where sales.amount > 1,000|sales.amount|1,000|> 1|> 1000",
       "where amount is at least 10 and at most 20|sales.amount|at least 10|>= 10|>= 10 AND sales.amount <= 20",
       "excluding sales where sales.amount < 10 or sales.amount > 100|sales.amount|sales.amount < 10 or sales.amount > 100|"
@@ -188,18 +195,29 @@ class Text2PqlTest {
     }
   }
 
-  @Test
-  void keepExplicitConjunctionAcrossFields() throws Exception {
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+      "not promotions.name = 'spring' and sales.amount > 25|promotions.name != 'spring' OR sales.amount <= 25|"
+          + "promotions.name != 'spring' AND sales.amount > 25",
+      "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)|"
+          + "promotions.name = 'spring' OR (sales.amount < 10 OR sales.amount > 100)|",
+      "sales.sale_id >= 100 AND (sales.amount >= 5 OR sales.customer_id = 0)|"
+          + "(sales.sale_id >= 100 AND sales.amount >= 5) OR sales.customer_id = 0|"
+  })
+  void keepExplicitConjunctionAcrossFields(String condition, String wrong, String correct) throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
-      String condition = "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)";
-      String plan = PLAN.replace("\"spring\"", "\"spring\",\"sales.amount\":\"sales.amount < 10 OR sales.amount > 100\"");
-      String query = QUERY.replace("promotions.name = 'spring'", condition);
+      String filters = condition.contains("sale_id")
+          ? "\"sales.sale_id\":\"100\",\"sales.amount\":\"5\",\"sales.customer_id\":\"0\""
+          : "\"promotions.name\":\"spring\",\"sales.amount\":\"" + (correct == null ? "10" : "25") + "\"";
+      String plan = PLAN.replace("\"promotions.name\":\"spring\"", filters);
+      String expected = QUERY.replace("promotions.name = 'spring'", correct == null ? condition : correct);
       String question = QUESTION.replace("for spring", "where " + condition);
-      var wrong = new Script(plan, draft(query.replace(" AND ", " OR ")), ACCEPT);
-      assertNull(new Text2Pql(question, null, 3, List.of(), wrong).run(schema).query());
-      var correct = new Script(plan, draft(query), ACCEPT);
-      assertEquals(query, new Text2Pql(question, null, 3, List.of(), correct).run(schema).query().text());
+      var script = new Script(plan, draft(QUERY.replace("promotions.name = 'spring'", wrong)), draft(expected), ACCEPT);
+      var result = new Text2Pql(question, null, 4, List.of(), script).run(schema);
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(expected, result.query().text());
+      assertEquals(1, result.validationErrors());
     }
   }
 
@@ -586,6 +604,7 @@ class Text2PqlTest {
   @Test
   void qualifiedNamesAreNotRejectedInstructions() {
     assertTrue(Text2PqlPaths.affirmed("Use drop.owner for grouping.", "drop.owner"));
+    assertTrue(Text2PqlPaths.affirmed("How many rows of drop for each users.id?", "users.id"));
     assertFalse(Text2PqlPaths.affirmed("Drop orders.skip for grouping.", "orders.skip"));
   }
 

@@ -1165,7 +1165,7 @@ _NUMBER = re.compile(r'(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?(?!\w|\.\d)')
 _INVERSE = {'=': '!=', '!=': '=', '>': '<=', '<': '>=', '>=': '<', '<=': '>'}
 # Words inside qualified identifiers cannot reject a link.
 _NEGATION = re.compile(
-    r'(?<!\w\.)\b(?:cannot|not|never|without|except|other than|instead of|rather than|'
+    r'(?<!\bof )(?<!\w\.)\b(?:cannot|not|never|without|except|other than|instead of|rather than|'
     r'avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|'
     r"(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\b(?!\.\w)|n['’]t\b",
     re.IGNORECASE,
@@ -1181,178 +1181,218 @@ _OPERATOR = {
     'at least': '>=',
     'at most': '<=',
 }
-_BOUND = rf'({"|".join(_OPERATOR)})\s+({_NUMBER.pattern})'
+_BOUND = rf"(?:(no|not|never|cannot|\w+n['’]t)\s+(?:(?:be|ever)\s+)?)?({'|'.join(_OPERATOR)})\s+({_NUMBER.pattern})"
 _COMPARISON = re.compile(
-    rf"\b(?:(no|not|never|\w+n['’]t)\s+(?:(?:be|ever)\s+)?)?{_BOUND}"
-    rf'(?:\s+(and|or)\s+{_BOUND})?',
+    rf'\b{_BOUND}(?:\s+(and|or|but)\s+{_BOUND})?', re.IGNORECASE
+)
+# Restrict inversion to the clause introducing the comparison. An unrelated
+# negation earlier in the question cannot change which records are included.
+_EXCLUSION = re.compile(
+    r'(?<![\w.])(?:exclud(?:e|ing)|ignor(?:e|ing)|except(?: for)?|without|omit(?:ting)?)\s+'
+    r'([\w.\s]*)$',
     re.IGNORECASE,
 )
 
 
-def _excluded(prefix: str) -> bool:
-    clause = re.split(
-        r'\b(?:and|or|but|including)\b|[,;?!\n]|\.(?=\s)',
-        prefix,
-        flags=re.IGNORECASE,
-    )[-1]
-    return bool(_NEGATION.search(clause))
+def _excluded(prefix: str, name: str, event: str) -> bool:
+    match = _EXCLUSION.search(prefix)
+    if not match:
+        return False
+    words = set(re.findall(r'\w+', match[1]))
+    return words <= {
+        'a',
+        'an',
+        'the',
+        'any',
+        'all',
+        'where',
+        'with',
+        'whose',
+        'is',
+        event.casefold(),
+        *name.casefold().split('.'),
+        *_words(name.replace('.', ' ')).split(),
+    }
 
 
-def _spoken_tests(
-    question: str, phrase: str, name: str, condition: QueryExpression
-) -> set[tuple[str, str | Decimal]]:
-    """Bind a quoted number to its whole comparison, even for a two-sided range."""
-    text = _PERIOD.sub(' ', _without_literals(question).casefold())
-    # Never transfer an aggregate threshold onto an event with the same number.
+@dataclass(frozen=True)
+class _Filter:
+    """Canonical comparison or set of terms sharing a logical operator."""
+
+    op: str
+    name: str = ''
+    value: str | Decimal | None = None
+    terms: frozenset[_Filter] = frozenset()
+
+
+def _join(op: str, parts: Sequence[_Filter]) -> _Filter:
+    # Associativity and order are immaterial. Never flatten across AND/OR.
+    terms = frozenset(
+        term
+        for part in parts
+        for term in (part.terms if part.op == op else (part,))
+    )
+    return next(iter(terms)) if len(terms) == 1 else _Filter(op, terms=terms)
+
+
+def _native_filter(
+    condition: QueryExpression, fields: set[str]
+) -> _Filter | None:
+    """Project the native predicate onto the fields of one explicit clause."""
+    op, args = condition.operation, condition.arguments
+    if op in ('AND', 'OR'):
+        parts = [
+            part
+            for child in args
+            if (part := _native_filter(child, fields)) is not None
+        ]
+        return _join(op, parts) if parts else None
+    if not args or (name := _qualified(args[0].column)) not in fields:
+        return None
+    values = args[1].arguments if op == 'IN' and len(args) == 2 else args[1:]
+    parts = []
+    for literal in values:
+        value = literal.value
+        if value is None:
+            return _Filter('unknown')
+        if literal.operation == 'STRING':
+            parts.append(_Filter('=' if op == 'IN' else op, name, value))
+        elif _NUMBER.fullmatch(value):
+            parts.append(
+                _Filter('=' if op == 'IN' else op, name, Decimal(value))
+            )
+        else:
+            return _Filter('unknown')
+    if not parts or op == 'IN' and len(parts) < 2:
+        return _Filter('unknown')
+    return _join('OR', parts)
+
+
+def _spoken_filter(
+    text: str, phrase: str, name: str, event: str
+) -> _Filter | None:
+    # A result threshold and an event filter can use the same number.
     numbers = Counter(_NUMBER.findall(text))
     cited = {n for n in _NUMBER.findall(phrase) if numbers[n] == 1}
-    for match in _COMPARISON.finditer(text):
-        if match[3] not in cited and match[6] not in cited:
-            continue
-        exclude = _excluded(text[: match.start()])
-        op = _OPERATOR[match[2]]
-        if bool(match[1]) != exclude:
-            op = _INVERSE[op]
-        tests: set[tuple[str, str | Decimal]] = {
-            (op, Decimal(match[3].replace(',', '')))
-        }
-        if match[4]:
-            _check_join(condition, name, name, match[4].upper(), exclude)
-            other = _OPERATOR[match[5]]
-            tests.add(
-                (
-                    _INVERSE[other] if exclude else other,
-                    Decimal(match[6].replace(',', '')),
-                )
-            )
-        return tests
-    return set()
+    if not cited:
+        return None
+    matches = list(_COMPARISON.finditer(text))
+    if len(matches) != 1:
+        return None  # Do not enforce a partial reading of separate comparisons.
+    match = matches[0]
+    if cited.difference((match[3], match[7])):
+        return None  # A fragment cannot establish the entire condition.
+    exclude = _excluded(text[: match.start()], name, event)
+    join = match[4]
+    # "not below X or above Y" excludes both tails of the range.
+    scope = bool(match[1] and join == 'or' and not match[5])
+    left = _OPERATOR[match[2]]
+    first = _Filter(
+        _INVERSE[left] if bool(match[1]) != exclude else left,
+        name,
+        Decimal(match[3].replace(',', '')),
+    )
+    if not join:
+        return first
+    right = _OPERATOR[match[6]]
+    invert = exclude != scope
+    second = _Filter(
+        _INVERSE[right] if bool(match[5]) != invert else right,
+        name,
+        Decimal(match[7].replace(',', '')),
+    )
+    return _join('OR' if (join == 'or') != invert else 'AND', [first, second])
 
 
-def _predicates(condition: QueryExpression, name: str) -> list[QueryExpression]:
-    if condition.operation in ('AND', 'OR'):
-        return [
-            p for arg in condition.arguments for p in _predicates(arg, name)
-        ]
-    if (
-        condition.arguments
-        and _qualified(condition.arguments[0].column) == name
-    ):
-        return [condition]
-    return []
-
-
-def _joining_operation(
-    condition: QueryExpression, first: str, second: str
-) -> str | None:
-    """Find the node joining the two fields, even inside a larger filter."""
-    if condition.operation in ('AND', 'OR'):
-        for child in condition.arguments:
-            if {first, second} <= _filter_columns(child):
-                operation = _joining_operation(child, first, second)
-                if operation:
-                    return operation
-        return condition.operation
-    return 'OR' if condition.operation == 'IN' else None
-
-
-def _check_join(
+def _verify_comparisons(
+    question: str,
+    filters: dict[str, str],
     condition: QueryExpression,
-    first: str,
-    second: str,
-    join: str,
-    exclude: bool,
+    event: str,
 ) -> None:
-    # De Morgan's law also applies to the connective of an excluded range.
-    if exclude:
-        join = 'AND' if join == 'OR' else 'OR'
-    if join != _joining_operation(condition, first, second):
-        raise StructuredDataError(
-            'Preserve the logic between the requested filters.',
-            code='INVALID_REQUEST',
-        )
-
-
-def _explicit_tests(
-    question: str, filters: dict[str, str], condition: QueryExpression
-) -> dict[str, set[tuple[str, str | Decimal]]]:
-    """Check each explicit comparison and the AND or OR that connects it."""
+    """Check symbolic clauses as a whole, including parentheses and precedence."""
     fields = {name.casefold(): name for name in filters}
     pattern = re.compile(
         rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
         rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
         re.IGNORECASE,
     )
-    tests: dict[str, set[tuple[str, str | Decimal]]] = defaultdict(set)
-    end, previous = 0, ''
-    exclude = False
+    explicit: set[str] = set()
+    block: set[str] = set()
+    operands: list[_Filter] = []
+    operators: list[tuple[int, str]] = []
+
+    def check(expected: _Filter, names: set[str]) -> None:
+        if _native_filter(condition, names) != expected:
+            raise StructuredDataError(
+                'Preserve the requested comparisons and their AND/OR grouping.',
+                code='INVALID_REQUEST',
+            )
+
+    def reduce_to(priority: int | None = None) -> None:
+        while operators and (priority is None or operators[-1][0] >= priority):
+            operands[-2:] = [_join(operators.pop()[1], operands[-2:])]
+        if priority is None and operands:
+            check(operands.pop(), block)
+            block.clear()
+
+    end = depth = 0
+    negated: list[int] = []
     for match in pattern.finditer(question):
-        if not match[1]:  # Text inside a quoted value is not a condition.
+        if not match[1]:  # Skip quoted values that contain a comparison.
             continue
         name = fields[match[1].casefold()]
-        prefix = _without_literals(question[end : match.start()])
-        join = prefix.strip(' ()\t\n').upper()
-        if previous and join in ('AND', 'OR'):
-            _check_join(condition, previous, name, join, exclude)
+        prefix = _without_literals(question[end : match.start()]).casefold()
+        join = re.fullmatch(r'[\s)]*(and|or)\b[\s(]*(?:not\b[\s(]*)?', prefix)
+        if operands and join:
+            depth -= prefix.count(')')
+            while negated and negated[-1] > depth:
+                negated.pop()
+            # Within a pair of parentheses AND binds more tightly than OR.
+            priority = 2 * depth + int(join[1] == 'and')
+            reduce_to(priority)
+            is_or = (join[1] == 'or') != bool(len(negated) % 2)
+            operators.append((priority, 'OR' if is_or else 'AND'))
+            prefix = prefix[join.end(1) :]
         else:
-            exclude = _excluded(prefix)
+            reduce_to()
+            depth = 0
+            negated.clear()
+            if _excluded(prefix.rstrip(' (') + ' ', name, event):
+                # Without parentheses the exclusion covers the whole clause.
+                negated.append(int(prefix.rstrip().endswith('(')))
+        for token in re.findall(r'\bnot\b\s*\(|\(', prefix):
+            depth += 1
+            if token.startswith('not'):
+                negated.append(depth)
+        local_not = bool(re.search(r'\bnot\s+$', prefix))
+        exclude = bool(len(negated) % 2)
         op = '!=' if match[2] == '<>' else match[2]
-        if exclude:
-            op = _INVERSE[op]
         token = match[3]
-        tests[name].add(
-            (
-                op,
-                token[1:-1]
-                if _LITERAL.fullmatch(token)
-                else Decimal(token.replace(',', '')),
-            )
+        value = (
+            token[1:-1]
+            if _LITERAL.fullmatch(token)
+            else Decimal(token.replace(',', ''))
         )
-        end, previous = match.end(), name
-    return tests
-
-
-def _matches_filter(
-    question: str,
-    name: str,
-    phrase: str,
-    condition: QueryExpression,
-    expected: set[tuple[str, str | Decimal]],
-) -> bool:
-    """Compare explicit field tests as operator/value pairs, including both bounds."""
-    if not expected:
-        expected = _spoken_tests(question, phrase, name, condition)
-    if not expected:
-        return True
-    predicates = _predicates(condition, name)
-    actual: set[tuple[str, str | Decimal]] = set()
-    for predicate in predicates:
-        op = predicate.operation
-        if op == 'IN':
-            op = '='
-            values = predicate.arguments[1].arguments
-        else:
-            values = predicate.arguments[1:]
-        for literal in values:
-            value = literal.value
-            if value is None:
-                return False
-            if literal.operation == 'STRING':
-                actual.add((op, value))
-            elif _NUMBER.fullmatch(value):
-                actual.add((op, Decimal(value)))
-            else:
-                return False
-    return actual == expected and (
-        len(expected) > 1
-        or len(predicates) == 1
-        and predicates[0].operation != 'IN'
-    )
+        operands.append(
+            _Filter(_INVERSE[op] if exclude != local_not else op, name, value)
+        )
+        explicit.add(name)
+        block.add(name)
+        end = match.end()
+    reduce_to()
+    text = _PERIOD.sub(' ', _without_literals(question).casefold())
+    for name, phrase in filters.items():
+        if name not in explicit and (
+            test := _spoken_filter(text, phrase, name, event)
+        ):
+            check(test, {name})
 
 
 @dataclass
 class _Evidence:
     filters: dict[str, str] = field(default_factory=dict)
+    event: str = ''
     unavailable: set[str] = field(default_factory=set)
     reads: dict[tuple[str, str | None], str] = field(default_factory=dict)
     seen: dict[str, set[str]] = field(default_factory=dict)
@@ -1441,30 +1481,13 @@ class _Evidence:
     ) -> None:
         """Check literal values on the planned column, including numeric thresholds."""
         required: set[tuple[str, str | Decimal]] = set()
-        explicit = (
-            _explicit_tests(question, self.filters, condition)
-            if condition
-            else {}
-        )
+        if condition and self.filters:
+            _verify_comparisons(question, self.filters, condition, self.event)
         for name, phrase in self.filters.items():
-            # Matching a value alone would allow inverting or broadening an
-            # explicit comparison, even after a positive model review.
-            if condition and not _matches_filter(
-                question,
-                name,
-                phrase,
-                condition,
-                explicit.get(name, set()),
-            ):
-                raise StructuredDataError(
-                    'Preserve the explicit comparison on the requested column.',
-                    code='INVALID_REQUEST',
-                )
             table, column = name.split('.')
             if query.schema[table].columns[column].dtype != 'string':
-                numbers = _NUMBER.findall(phrase)
-                if len(numbers) == 1:
-                    required.add((name, Decimal(numbers[0].replace(',', ''))))
+                for number in _NUMBER.findall(_PERIOD.sub(' ', phrase)):
+                    required.add((name, Decimal(number.replace(',', ''))))
                 continue
             exact = _exact_spelling(question, phrase)
             matches = self._matches(name)
@@ -1496,11 +1519,8 @@ class _Evidence:
                 # A sample cannot enumerate all values below a threshold.
                 phrase = self.filters.get(member, '')
                 listed = {
-                    Decimal(value)
-                    for value in re.findall(
-                        r'(?<![\w.])-?\d+(?:\.\d+)?(?!\w)',
-                        f'{phrase} {context}',
-                    )
+                    Decimal(value.replace(',', ''))
+                    for value in _NUMBER.findall(f'{phrase} {context}')
                 }
             elif op == ',':
                 name = member
@@ -2679,7 +2699,7 @@ class _Run:
         stop = self.confirm_measure(task, plan)
         if stop is not None:
             return stop
-        self.evidence = _Evidence(plan.filters)
+        self.evidence = _Evidence(plan.filters, plan.target.partition('.')[0])
         if (plan.aggregate or '').upper() == 'COUNT':
             table, _, col = plan.target.partition('.')
             if schema[table].primary_key == col:
