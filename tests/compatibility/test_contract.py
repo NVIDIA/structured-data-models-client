@@ -786,7 +786,14 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
         'primary_keys': {'users': 'id'},
         'tables': {
             'users': {
-                'columns': ['id', 'number', 'empty', 'fraction', 'time'],
+                'columns': [
+                    'id',
+                    'number',
+                    'empty',
+                    'fraction',
+                    'time',
+                    'label',
+                ],
                 'types': {'time': 'timestamp[ns,America/Los_Angeles]'},
                 'rows': [
                     [
@@ -795,6 +802,7 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
                         None,
                         '1.123456',
                         '2024-03-10T03:00:00.987654321-07:00',
+                        None,
                     ]
                 ],
             }
@@ -809,6 +817,7 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
                 None,
                 {'decimal': '1.123456'},
                 '2024-03-10T03:00:00.987654321-07:00',
+                {'float': 'nan'},
             ]
         ],
     }
@@ -821,8 +830,9 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
                     ['empty', 'null'],
                     ['fraction', 'decimal128(7, 6)'],
                     ['time', 'timestamp[ns, tz=America/Los_Angeles]'],
+                    ['label', 'string'],
                 ],
-                'raw_schema': [['preserved', 'original']],
+                'raw_schema': [['label', 'str']],
                 'data': frame,
             }
         },
@@ -844,13 +854,14 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
         *[new['semantic']['request'][x] for x in ('context', 'predict')],
     ]:
         data['rows'][0][1] = None
+        data['rows'][0][5] = None
         data['rows'][0][4] = 1710064800987654321
     untouched = copy.deepcopy((old, new))
     a, b = copy.deepcopy((old, new))
     equivalent_raw_observations(a, b, fixture)
     assert difference(a, b, {'absolute': 0, 'relative': 0}) is None
     assert (old, new) == untouched
-    assert a['reader']['users']['raw_schema'] == [['preserved', 'original']]
+    assert a['reader']['users']['raw_schema'] == [['label', 'str']]
     assert a['semantic']['results'] == [{'float': 'nan'}]
 
     for mutation in (
@@ -860,6 +871,8 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
         'precision',
         'key',
         'zone',
+        'literal_nan',
+        'object_dtype',
         'infinity',
     ):
         a, b = copy.deepcopy((old, new))
@@ -876,6 +889,11 @@ def test_raw_observation_equivalence_is_slot_typed_exact_and_detached():
             b['reader']['users']['data']['rows'][0][0] = 2
         elif mutation == 'zone':
             b['reader']['users']['schema'][4][1] = 'timestamp[ns, tz=Not/AZone]'
+        elif mutation == 'literal_nan':
+            a['reader']['users']['data']['rows'][0][5] = 'nan'
+        elif mutation == 'object_dtype':
+            for record in (a, b):
+                record['reader']['users']['raw_schema'] = [['label', 'object']]
         else:
             a['reader']['users']['data']['rows'][0][1] = {'float': 'inf'}
         equivalent_raw_observations(a, b, declared)

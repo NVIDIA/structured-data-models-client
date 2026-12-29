@@ -309,7 +309,9 @@ def source_tables(stack, connector, config, fixture):
                     'feature': 'DOUBLE',
                     'price': 'DOUBLE',
                     'class': 'TEXT',
-                    'flag': 'INTEGER',
+                    # Match the Java fixture. SQLite stores both types as
+                    # integers, but the declared type controls the SDK schema.
+                    'flag': 'BOOLEAN',
                     'event_time': 'TIMESTAMP',
                 }
                 with connection.cursor() as cursor:

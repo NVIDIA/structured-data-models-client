@@ -425,10 +425,7 @@
         "random_seed": 7
       },
       "expected": {
-        "status": "refused",
-        "stage": "materialize",
-        "code": "INVALID_REQUEST",
-        "rule": null
+        "status": "supported"
       },
       "tolerance": {
         "absolute": 0,
@@ -15867,6 +15864,26 @@
       "base_commit": "93a7092c66d76d1136dbe33f1d079ba6d8c88880",
       "record": "type_contracts/arrow-admission-and-inference",
       "reason": "Keep an Arrow Null column with no declaration as untyped. Its string placeholder preserves missing values. A prediction target still needs a known type."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "scenarios/relational.foreign-key",
+      "reason": "A single foreign key on the entity row is a categorical target. Expect classification for events.item and keep the separate refusal for temporal link prediction."
+    },
+    {
+      "base_commit": "8a14594a502d70f52599a12b3a29891d154fffb6",
+      "record": "capabilities/prediction.foreign-key",
+      "reason": "Require both relational clients to materialize the category query on the same connectors. Tabular still refuses a foreign-key target."
+    },
+    {
+      "base_commit": "b3d70d9f43eda89c2bb88929b3c41df01034811b",
+      "record": "scenarios/relational.foreign-key",
+      "reason": "A single foreign key on the entity row is a categorical target. Expect classification for events.item and keep the separate refusal for temporal link prediction."
+    },
+    {
+      "base_commit": "b3d70d9f43eda89c2bb88929b3c41df01034811b",
+      "record": "capabilities/prediction.foreign-key",
+      "reason": "Require both relational clients to materialize the category query on the same connectors. Tabular still refuses a foreign-key target."
     }
   ],
   "capabilities": [
@@ -16965,10 +16982,7 @@
             "snowflake-semantic"
           ],
           "expected": {
-            "status": "refused",
-            "stage": "materialize",
-            "code": "INVALID_REQUEST",
-            "rule": null
+            "status": "supported"
           },
           "expected_by_model": {},
           "expected_by_language": {},
