@@ -130,6 +130,20 @@ class Text2PqlTest {
   }
 
   @Test
+  void aRefusalDoesNotExposeAnUncheckedDraft() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      String stop = """
+          {"action":"unsupported","message":"Try PREDICT customers.gender FOR EACH customers.customer_id"}
+          """;
+      var result = new Text2Pql("Predict two measures", null, 5, List.of(), new Script(stop))
+          .run(QueryFixtures.described("frames", db, false));
+      assertEquals("unsupported", result.status());
+      assertNull(result.query());
+      assertFalse(result.message().contains("PREDICT"));
+    }
+  }
+
+  @Test
   void aReviewCannotOverrideThePlanOrTimeWindow() throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("frames", db, false);
@@ -196,6 +210,36 @@ class Text2PqlTest {
           List.of(), new Script(proposal)).run(schema);
       assertEquals("clarify", result.status());
       assertNull(result.query());
+    }
+  }
+
+  @Test
+  void aWindowDoesNotPickTheGroupingLinkOnKeylessEvents() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE dates AS SELECT i AS id FROM range(10) t(i)");
+      sql.execute("ALTER TABLE sales ADD COLUMN ordered TIMESTAMP");
+      sql.execute("ALTER TABLE sales ADD COLUMN order_day BIGINT");
+      sql.execute("ALTER TABLE sales ADD COLUMN ship_day BIGINT");
+      sql.execute("UPDATE sales SET ordered = sold_at - INTERVAL '1 day', order_day = sale_id, ship_day = sale_id + 1");
+      var schema = Schema.fromSource(DuckDbSource.of(db), FromSourceOptions.builder()
+          .primaryKey("dates", "id").timeColumn("sales", "ordered")
+          .relationships(List.of(new Relationship("sales", "order_day", "dates", "id"),
+              new Relationship("sales", "ship_day", "dates", "id"))).build()).withoutPrimaryKey("sales");
+      String question = "For orders placed in the next 30 days, total amount per dates.id";
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["dates.id"],"filters":{}}
+          """;
+      String proposed = draft("PREDICT SUM(sales.order_day -> sales.amount, 0, 30, days) FOR EACH dates.id");
+      String role = """
+          {"roles":{"sales.order_day":"orders placed"},"interval":"orders placed","clock":"sales.ordered"}
+          """;
+      String accept = ACCEPT.replace("sales.sold_at", "sales.ordered");
+      var ambiguous = new Text2Pql(question, null, 5, List.of(), new Script(plan, proposed, role, accept)).run(schema);
+      assertEquals("clarify", ambiguous.status(), ambiguous.message());
+      assertNull(ambiguous.query());
+      var explicit = new Text2Pql(question + " using the order day.", null, 5, List.of(),
+          new Script(plan, proposed, role.replaceFirst("orders placed", "order day"), accept)).run(schema);
+      assertEquals("ready", explicit.status(), explicit.message());
     }
   }
 

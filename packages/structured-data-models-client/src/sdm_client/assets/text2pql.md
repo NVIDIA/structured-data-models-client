@@ -166,6 +166,12 @@ combinations and can lose entities without events.
 Use an unambiguous synonym of the role directly. Ask which relationship
 to use only if the requested group fails to distinguish the links.
 The event defining the time window does not select a grouping role.
+For trips departing next week grouped by arrival hub, use
+PREDICT SUM(trips.arrival_hub -> trips.cargo, 0, 7, days ON trips.departure)
+FOR EACH hubs.id
+Here the arrival link assigns the group. Only departure controls inclusion.
+If the grouping link is unspecified and several fit, clarify.
+Keep any clarification or refusal to one sentence without query text.
 For a single result over a period, put its entire length inside the
 aggregate. Use FORECAST only when plan.series requests repeated steps.
 Never emit SQL, execute predictions or invent schema attributes.
@@ -220,6 +226,20 @@ Return one JSON action. Do not generate a query.
 - {"action":"clarify","message":"..."} for genuinely ambiguous intent.
 - {"action":"unsupported","message":"..."} if the request requires an
   absent attribute, another physical unit or several independent answers.
+
+## CLOCK_CHOICE
+
+For multiple timestamps, an acceptance requires three separate JSON fields.
+Return {"action":"accept","evidence":"verbatim period","clock":"table.column"}.
+Copy the requested timestamp from time_choices into clock. Keep evidence
+limited to the exact period phrase. A grouping role only assigns an included
+record to a group. It does not determine the time window.
+
+## SAME_TABLE_CLOCK
+
+Use the table's configured window_column for a general forecast of its
+records. Select another timestamp only when the question or context
+specifically requests a different event.
 
 ## TOOL
 

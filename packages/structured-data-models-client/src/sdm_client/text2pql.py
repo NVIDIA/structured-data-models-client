@@ -905,6 +905,22 @@ def validate(
     plan: _Plan | None = None,
 ) -> QueryValidationResult:
     """Compare the native description with the plan without inspecting any rows."""
+    # Report the population mismatch before a group path can trigger a
+    # misleading request for a primary key on the event table.
+    if (
+        plan
+        and plan.aggregate
+        and '->' in query.text
+        and _paths(query, query.text)['FOR']
+    ):
+        table = plan.group_by[0].partition('.')[0]
+        keys = _as_key_tuple(query.schema[table].primary_key)
+        if plan.group_by == [f'{table}.{k}' for k in keys]:
+            raise StructuredDataError(
+                'Keep the entity primary key alone in FOR EACH. Put the relationship '
+                'inside the aggregate to include entities without events.',
+                code='INVALID_REQUEST',
+            )
     facts = query.validate()
     entity, target = facts.entity, facts.target
     if not facts.valid or entity is None or target is None:
@@ -959,15 +975,6 @@ def validate(
             )
         if metric.condition:
             _check_filter_paths(query, plan)
-        if plan.aggregate and _paths(query, query.text)['FOR']:
-            table = plan.group_by[0].partition('.')[0]
-            keys = _as_key_tuple(query.schema[table].primary_key)
-            if plan.group_by == [f'{table}.{k}' for k in keys]:
-                raise StructuredDataError(
-                    'Keep the entity primary key alone in FOR EACH. Put the relationship '
-                    'inside the aggregate to include entities without events.',
-                    code='INVALID_REQUEST',
-                )
     if group_by and [_qualified(c) for c in entity.columns] != list(group_by):
         raise StructuredDataError(
             'Preserve every group_by dimension or return unsupported.',
@@ -1174,7 +1181,7 @@ def _composite_keys(schema: Schema) -> dict[tuple[str, frozenset[str]], str]:
 
 
 def _paths(query: PredictiveQuery, text: str) -> dict[str, list[list[str]]]:
-    """Keep each validated path with its clause, including separate ON and WHERE links."""
+    """Keep each written path with its clause, including separate ON and WHERE links."""
     tokens = _TOKEN.findall(text)
     keys = _composite_keys(query.schema)
     paths: dict[str, list[list[str]]] = {
@@ -1579,17 +1586,9 @@ assign each included record to its group. They can be different events.
 """
     if len(times) > 1:
         task['time_choices'] = sorted(times)
-        instructions += """
-Include the full table.column of the requested event timestamp from
-time_choices as "clock" in the accept action. The client checks it.
-"""
+        instructions += _prompts['CLOCK_CHOICE']
         if len({t.partition('.')[0] for t in times}) == 1:
-            instructions += """
-Use the table's configured window_column for a general forecast of its
-records. Select another timestamp only when the question or context
-specifically requests a different event. A grouping role alone cannot
-change the event.
-"""
+            instructions += _prompts['SAME_TABLE_CLOCK']
         else:
             instructions += (
                 'If the requested event is ambiguous, return clarify.'
@@ -1632,7 +1631,17 @@ class _Run:
         message: str,
         query: PredictiveQuery | None = None,
     ) -> Text2PQLResult:
-        if status in ('clarify', 'unsupported') and any(
+        # A model can include an unreviewed draft in its refusal.
+        if status != 'ready' and re.search(
+            r'(?i)\bpredict\s+(?:\w+\s*\(|(?:`[^`]+`|\w+)\s*\.\s*[\w`])',
+            message,
+        ):
+            message = (
+                'Which measure, grouping and time period should I use?'
+                if status == 'clarify'
+                else 'The requested prediction could not be verified.'
+            )
+        elif status in ('clarify', 'unsupported') and any(
             _cites(message.casefold(), value.casefold())
             for values in self.evidence.seen.values()
             for value in values

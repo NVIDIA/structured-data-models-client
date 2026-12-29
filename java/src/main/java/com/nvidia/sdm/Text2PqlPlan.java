@@ -98,9 +98,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       boolean identity = schema.table(table(group)).primaryKey().equals(List.of(field))
           || schema.linkReport().links().stream().anyMatch(link ->
               (link.sourceTable() + "." + link.sourceColumn()).equals(group));
-      String label = words(field).replaceFirst(" (id|key)$", "");
-      if (!identity && !mentions(question + " " + context, field)
-          && !mentions(words(question + " " + context), label)) return false;
+      if (!identity && !namesAttribute(question + " " + context, field)) return false;
     } else if (aggregate != null) {
       // A unit in the measure name is not a second grouping request.
       String measure = words(column(target));
@@ -153,6 +151,11 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       break;
     }
     return true;
+  }
+
+  static boolean namesAttribute(String text, String field) {
+    String label = words(field).replaceFirst(" (id|key)$", "");
+    return mentions(text, field) || mentions(words(text), label);
   }
 
   private static String words(String text) {

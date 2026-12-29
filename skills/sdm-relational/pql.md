@@ -21,6 +21,11 @@ exists, group by the identifier on the event. For a complete composite primary
 key use `FOR EACH table.(key1, key2)` in declared order. Two unrelated
 grouping dimensions cannot be substituted for that key.
 
+For a single parent entity, a direct aggregation can count events
+without an event primary key. Equal rows count separately. Put the
+link inside the aggregate. A path after `FOR EACH` groups observed
+combinations instead and can require a key on the event table.
+
 A static attribute of the group itself needs no links or time columns.
 A related static attribute can be the target directly when each entity
 links to a single value, as in `PREDICT parent.label FOR EACH child.id`.

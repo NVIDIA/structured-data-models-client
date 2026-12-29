@@ -191,30 +191,72 @@ final class Text2PqlPaths {
     return "Which relationship should I use, " + String.join(" or ", names) + "?";
   }
 
-  void confirm(Choice choice, Map<String, String> roles, String question, String context, Text2PqlPlan plan) {
+  /** Include configured clocks along the selected path, resolving linked dates to physical fields. */
+  Set<String> clocks(Schema schema, String clock, Text2PqlPlan plan, Choice choice) {
+    var result = new LinkedHashSet<String>();
+    if (clock.isEmpty()) return result;
+    result.add(clock);
+    var tables = new LinkedHashSet<String>();
+    tables.add(table(clock));
+    tables.add(plan.event());
+    for (String group : plan.groups()) tables.add(table(group));
+    for (String link : choice.selected()) tables.add(table(link));
+    for (String name : tables) {
+      var metadata = schema.table(name);
+      metadata.timeColumn().ifPresent(c -> result.add(resolveClock(name, c)));
+      for (String later : metadata.laterTimeColumns()) result.add(resolveClock(name, later));
+    }
+    return result;
+  }
+
+  private String resolveClock(String owner, String field) {
+    while (field.contains(".")) {
+      String target = targets.get(owner + "." + table(field));
+      require(target != null, "Which date should define the prediction window?");
+      owner = table(target);
+      field = column(field);
+    }
+    return owner + "." + field;
+  }
+
+  void confirm(Choice choice, Map<String, String> roles, String question, String context,
+      String interval, Text2PqlPlan plan) {
     for (var entry : choice.roles().entrySet()) {
       var key = entry.getKey();
       var quote = roles.getOrDefault(key, "").replace("\"", "").trim();
       var options = entry.getValue();
       require(!quote.isEmpty() && (mentions(question, quote) || mentions(context, quote))
           && options.stream().filter(roles::containsKey).count() == 1, ask(options));
+      // The event defining the time window does not by itself assign records to a group.
+      require(!mentions(interval, quote) || mentions(question, key), ask(options));
       var words = terms(Text2PqlTime.withoutPeriods(quote));
       words.removeAll(Set.of("the", "total", "sum", "count", "for", "each", "per", "by"));
       words.removeAll(terms(column(plan.target())));
       for (String group : plan.groups()) {
         if (options.contains(group)) continue;
-        require(!mentions(quote, group), ask(options));
+        require(!mentions(quote, group) && !mentions(group, quote), ask(options));
         words.removeAll(terms(group));
       }
-      require(!words.isEmpty(), ask(options));
-      if (parallel(key).size() > 1) {
-        var distinct = terms(column(key));
-        for (String other : parallel(key)) if (!other.equals(key)) distinct.removeAll(terms(column(other)));
-        boolean supported = distinct.stream().anyMatch(k -> words.stream().anyMatch(w ->
-            w.equals(k) || k.length() >= 3 && (w.equals(k + "ed") || w.equals(k + "ing") || w.equals(k + k.charAt(k.length() - 1) + "ing")
-                || !k.matches(".*[aeiou].*") && w.replaceAll("[aeiou]", "").startsWith(k))));
-        require(supported && !words.equals(terms(table(key))), ask(options));
+      if (!Text2PqlPlan.namesAttribute(quote, column(key))) words.removeAll(terms(plan.event()));
+      var links = parallel(key);
+      if (links.size() > 1) {
+        words.removeAll(terms(table(targets.get(key))));
+        require(supportsRole(words, key, links), ask(options));
       }
+      require(!words.isEmpty(), ask(options));
     }
+  }
+
+  /** Only words distinguishing exactly one of the parallel links count as evidence. */
+  private static boolean supportsRole(Set<String> words, String key, List<String> links) {
+    var supported = new HashSet<String>();
+    for (String word : words) {
+      var matching = links.stream().filter(link -> terms(column(link)).stream().anyMatch(k ->
+          word.equals(k) || k.length() >= 3 && (word.equals(k + "ed") || word.equals(k + "ing")
+              || word.equals(k + k.charAt(k.length() - 1) + "ing")
+              || !k.matches(".*[aeiou].*") && word.replaceAll("[aeiou]", "").startsWith(k)))).toList();
+      if (matching.size() == 1) supported.add(matching.get(0));
+    }
+    return supported.equals(Set.of(key));
   }
 }

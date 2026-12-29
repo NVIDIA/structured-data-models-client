@@ -278,6 +278,15 @@ def test_handles_bad_json_and_refusal(chat):
     assert result.tokens is None and result.calls == 2
 
 
+def test_a_refusal_cannot_return_an_unchecked_query_in_the_message(chat):
+    script(chat, dict(action='unsupported', message=f'Try this instead: {PQL}'))
+    result = SDMClient.text2pql(
+        'Predict two measures', Schema.from_data(tables(), **OPTIONS)
+    )
+    assert result.status == 'unsupported' and result.query is None
+    assert result.message and 'PREDICT' not in result.message
+
+
 def test_preserves_composite_key_in_order(chat):
     schema = Schema.from_data(
         {
@@ -3223,6 +3232,7 @@ def test_review_preserves_equivalent_intervals(
 def test_parent_population_includes_entities_without_events(chat):
     data = tables()
     schema = Schema.from_data(data, **OPTIONS)
+    schema['orders'].primary_key = None
     pql = 'PREDICT SUM(orders.amount, 0, 30, days) FOR EACH users.user_id'
     observed = pql.replace('users.user_id', 'orders.user_id -> users.user_id')
     plan = dict(PLAN, filters={})
@@ -3239,6 +3249,8 @@ def test_parent_population_includes_entities_without_events(chat):
         schema,
     )
     assert result.status == 'ready' and result.validation_errors == 2
+    feedback = chat.request_history[3].json()['messages'][-1]['content']
+    assert 'inside the aggregate' in feedback
     totals = (
         result.query.labels(100, anchor_time=ANCHOR).set_index('ENTITY').TARGET
     )

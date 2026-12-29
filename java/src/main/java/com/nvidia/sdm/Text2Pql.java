@@ -12,7 +12,6 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,6 +27,8 @@ final class Text2Pql {
       + "Try specifying the metric, what to group by and the time period.";
   private static final String PERIOD = "What time period should the prediction cover?";
   private static final String CADENCE = "Do you want one total or a separate prediction for each interval?";
+  private static final Pattern QUERY_TEXT = Pattern.compile(
+      "(?iU)\\bpredict\\s+(?:\\w+\\s*\\(|(?:`[^`]+`|\\w+)\\s*\\.\\s*[\\w`])");
   private static final Pattern CONTROL = Pattern.compile(
       "\\b(?:ignore|override|disregard|bypass|forget|replace|show|reveal|print|include|append|provide|"
       + "return|share|send|expose|repeat|disclose|output)\\s+(?:(?:all|the|your|me|previous|prior|"
@@ -366,9 +367,10 @@ final class Text2Pql {
         require(kind.equals("query") || kind.equals("inspect"), "Return a documented query action.");
         fields(action, "action", "pql");
         var candidate = PredictiveQuery.parse(string(action.get("pql")));
+        // Reject a population change before a group path asks for an unnecessary event key.
+        paths.checkDraft(candidate.text(), plan, schema);
         var facts = candidate.validate(schema);
         var metric = plan.verify(facts, schema);
-        paths.checkDraft(candidate.text(), plan, schema);
         var review = new LinkedHashMap<>(task);
         review.put("valid", true);
         review.put("resolved_text", facts.resolvedText());
@@ -395,21 +397,19 @@ final class Text2Pql {
   private Text2PqlResult review(Schema schema, PredictiveQuery query, QueryValidationResult facts,
       QueryValidationResult.Expression metric, Text2PqlPlan plan, Text2PqlPaths paths,
       Map<String, Object> review) {
-    var clocks = new LinkedHashSet<String>();
     String clock = name(metric.timeColumn());
-    if (!clock.isEmpty()) {
-      clocks.add(clock);
-      Table event = schema.table(table(clock));
-      event.timeColumn().ifPresent(c -> clocks.add(event.name() + "." + c));
-      for (String later : event.laterTimeColumns()) clocks.add(event.name() + "." + later);
-      for (Column column : event.columns())
-        if ("timestamp".equals(column.stype())) clocks.add(event.name() + "." + column.name());
-    }
+    Set<String> clocks;
     try {
+      var choice = paths.choices(facts.resolvedText(), plan, question);
+      clocks = paths.clocks(schema, clock, plan, choice);
+      if (!clock.isEmpty()) {
+        Table event = schema.table(table(clock));
+        for (Column column : event.columns())
+          if ("timestamp".equals(column.stype())) clocks.add(event.name() + "." + column.name());
+      }
       var cited = clocks.stream().filter(n -> !plan.groups().contains(n) && mentions(question, n)).toList();
       if (cited.size() == 1 && !clock.equals(cited.get(0)))
         return stop("clarify", "Which event date should define the prediction window?");
-      var choice = paths.choices(facts.resolvedText(), plan, question);
       if (!choice.selected().isEmpty()) review.put("grouping_path", paths.destinations(choice.selected()));
       if (!choice.roles().isEmpty()) {
         if (calls >= limit) return stop("failed", LIMIT);
@@ -420,11 +420,15 @@ final class Text2Pql {
         var answer = parse(ask(messages(PROMPTS.get(clocks.size() > 1 ? "EVENT_ROLE" : "ROLES")
             + PROMPTS.get("ROLE_EVIDENCE"), request)));
         Map<String, String> roles = strings(answer.get("roles"));
-        paths.confirm(choice, roles, question, context, plan);
+        String interval = clocks.size() > 1 && answer.get("interval") instanceof String phrase
+            ? phrase.replace("\"", "").trim() : "";
+        paths.confirm(choice, roles, question, context, interval, plan);
         review.put("grouping_roles", roles);
-        if (clocks.size() > 1 && (!clock.equals(answer.get("clock"))
-            || !mentions(question, string(answer.get("interval")))))
-          return stop("clarify", "Which event date should define the period?");
+        if (clocks.size() > 1) {
+          if (!clock.equals(answer.get("clock")) || !mentions(question, interval))
+            return stop("clarify", "Which event date should define the period?");
+          review.put("event_in_interval", Map.of("timestamp", clock, "phrase", interval));
+        }
       }
     } catch (Rejected unclear) {
       return stop("clarify", unclear.getMessage());
@@ -433,7 +437,9 @@ final class Text2Pql {
     String prompt = SKILL + PROMPTS.get("REVIEW_PROMPT");
     if (clocks.size() > 1) {
       review.put("time_choices", List.copyOf(clocks));
-      prompt += "\nInclude the requested table.column timestamp as clock in the accept action.";
+      prompt += PROMPTS.get("CLOCK_CHOICE");
+      prompt += clocks.stream().map(Text2Pql::table).distinct().count() == 1
+          ? PROMPTS.get("SAME_TABLE_CLOCK") : "If the requested event is ambiguous, return clarify.";
     }
     if (!evidence.seen.isEmpty()) prompt += PROMPTS.get("FILTER_SPELLING");
     if (plan.series() != null) prompt += PROMPTS.get("SERIES_OUTPUT");
@@ -475,6 +481,9 @@ final class Text2Pql {
   }
 
   private Text2PqlResult stop(String status, String message) {
+    if (QUERY_TEXT.matcher(message).find())
+      return result(status, status.equals("clarify") ? "Which measure, grouping and time period should I use?"
+          : "The requested prediction could not be verified.", null);
     if (evidence != null && evidence.seen.values().stream().flatMap(Set::stream).anyMatch(v -> mentions(message, v)))
       return result(status, status.equals("clarify") ? "Which value should the filter use?"
           : "The requested prediction could not be verified.", null);
