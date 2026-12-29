@@ -181,9 +181,8 @@ _COUNT = rf'(?:\d+|(?:{"|".join(_TENS)})[ -](?:{"|".join(_ONES)})|{"|".join(_NUM
 _PERIOD = re.compile(
     r'\b(?<!\d[.,])(?<!every )(?<!each )(?<!per )'
     r'(?:(?:for|over|in|during)\s+)?(?:the\s+)?'
-    r'(?:(?P<relative>today|tomorrow|fortnight)|'
-    rf'(?:(?:next|this|coming|following|upcoming)(?:[ -]+(?P<count>{_COUNT}))?|(?P<size>{_COUNT}))[ -]*'
-    r'(?:calendar[ -]+)?'
+    r'(?<!last )(?<!past )(?<!previous )(?:(?P<relative>fortnight)|'
+    rf'(?:(?:next|coming|following|upcoming)(?:[ -]+(?P<count>{_COUNT}))?|(?P<size>{_COUNT}))[ -]*'
     r'(?P<unit>second|minute|hour|day|week|month|quarter|year)s?)\b',
     re.IGNORECASE,
 )
@@ -218,7 +217,7 @@ def _number(count: str) -> int:
 def _interval(match: re.Match[str]) -> tuple[int, int]:
     fields = match.groupdict()
     if fields.get('relative'):
-        return _duration(14 if fields['relative'] == 'fortnight' else 1, 'day')
+        return _duration(14, 'day')
     frequency = fields.get('frequency')
     if frequency:
         return _duration(
@@ -269,7 +268,7 @@ def _names_group(text: str, names: Iterable[str]) -> bool:
 
 def _without_literals(text: str) -> str:
     """Keep identifiers, but don't mistake quoted filter values for field names."""
-    return _TOKEN.sub(lambda m: ' ' if m[0][0] in ("'", '"') else m[0], text)
+    return re.sub(r'''(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*"''', ' ', text)
 
 
 def _ranking_sizes(question: str) -> set[int]:
@@ -708,6 +707,32 @@ def _terms(text: str) -> set[str]:
     }
 
 
+def _connected_tables(task: dict[str, Any]) -> list[list[str]]:
+    """Show connectivity without favoring one direction or role during planning."""
+    links: dict[str, set[str]] = defaultdict(set)
+    for table in task['tables']:
+        for name in table['names']:
+            for _, parent, _ in table['foreign_keys']:
+                links[name].add(parent)
+                links[parent].add(name)
+    question = task['question'].casefold()
+    named = {n for n in links if _cites(question, n.casefold())}
+    groups = []
+    while len(named) > 1:
+        pending = [next(iter(named))]
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current not in seen:
+                seen.add(current)
+                pending.extend(links[current] - seen)
+        group = sorted(named & seen)
+        named.difference_update(group)
+        if len(group) > 1:
+            groups.append(group)
+    return sorted(groups)
+
+
 def _focus_tables(task: dict[str, Any]) -> None:
     """Keep a searchable index of every field when screening large schemas."""
     tables = task['tables']
@@ -1056,8 +1081,61 @@ def _exact_spelling(question: str, phrase: str) -> bool:
     return (
         f'"{phrase}"' in question
         or f"'{phrase}'" in question
-        or bool(re.search(r'\bcase[ -]sensitive\b', question, re.IGNORECASE))
+        or f'“{phrase}”' in question
+        or f'‘{phrase}’' in question
+        or bool(
+            re.search(
+                r'\b(?:case[ -]sensitive|exact(?:ly)?)\b',
+                question,
+                re.IGNORECASE,
+            )
+        )
     )
+
+
+def _requested_operator(question: str, name: str, phrase: str) -> str | None:
+    explicit = re.search(
+        rf'(?<![\w.]){re.escape(name)}\s*(<=|>=|!=|<>|=|<|>)',
+        _without_literals(question),
+        re.IGNORECASE,
+    )
+    if explicit:
+        return explicit[1]
+    # Only infer a direction for a literal with a single, local comparison.
+    if not re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
+        return None
+    matches = re.findall(
+        rf'\b((?:not )?(?:above|below|greater than|less than|at least|at most))\s+{re.escape(phrase)}(?!\w|\.\d)',
+        _without_literals(question).casefold(),
+    )
+    if len(matches) != 1:
+        return None
+    word = matches[0]
+    operator = {
+        'above': '>',
+        'below': '<',
+        'greater than': '>',
+        'less than': '<',
+        'at least': '>=',
+        'at most': '<=',
+    }[word.removeprefix('not ')]
+    if word.startswith('not '):
+        return {'>': '<=', '<': '>=', '>=': '<', '<=': '>'}[operator]
+    return operator
+
+
+def _comparisons(condition: QueryExpression, name: str) -> list[str]:
+    """Collect predicates on one column, including both sides of OR."""
+    if condition.operation in ('AND', 'OR'):
+        return [
+            op for arg in condition.arguments for op in _comparisons(arg, name)
+        ]
+    if (
+        condition.arguments
+        and _qualified(condition.arguments[0].column) == name
+    ):
+        return [condition.operation]
+    return []
 
 
 @dataclass
@@ -1101,6 +1179,11 @@ class _Evidence:
         results = []
         for name, phrase in list(self.filters.items())[:4]:
             table, column = name.split('.')
+            # A numeric cutoff comes from the question, never from sampled rows.
+            if schema[table].columns[column].dtype != 'string' and re.fullmatch(
+                r'-?\d+(?:\.\d+)?', phrase
+            ):
+                continue
             action = _Explore(action='explore', table=table, column=column)
             sample = self.lookup(schema, action)
             results.append({'column': name, **sample})
@@ -1143,10 +1226,23 @@ class _Evidence:
         query: PredictiveQuery,
         question: str,
         context: str,
+        condition: QueryExpression | None,
     ) -> None:
         """Check literal values on the planned column, including numeric thresholds."""
         required: set[tuple[str, str | Decimal]] = set()
         for name, phrase in self.filters.items():
+            # Matching a value alone would allow inverting or broadening an
+            # explicit comparison, even after a positive model review.
+            requested = _requested_operator(question, name, phrase)
+            if (
+                requested
+                and condition
+                and _comparisons(condition, name) != [requested]
+            ):
+                raise StructuredDataError(
+                    'Preserve the explicit comparison on the requested column.',
+                    code='INVALID_REQUEST',
+                )
             table, column = name.split('.')
             if query.schema[table].columns[column].dtype != 'string':
                 if re.fullmatch(r'-?\d+(?:\.\d+)?', phrase):
@@ -1323,6 +1419,20 @@ def _group_paths(schema: Schema, plan: _Plan) -> dict[str, list[list[str]]]:
     """Expose possible parent roles, leaving actual join validation to the SDK."""
     start = plan.target.partition('.')[0]
     goals = {g.partition('.')[0] for g in plan.group_by} - {start}
+    if not plan.aggregate:
+        # A static attribute is reached from the entity, not from an event.
+        result = {}
+        for group in goals:
+            routes = _routes(schema, group, {start})
+            if start in routes:
+                result[group] = routes[start]
+        return result
+    return _routes(schema, start, goals)
+
+
+def _routes(
+    schema: Schema, start: str, goals: set[str]
+) -> dict[str, list[list[str]]]:
     if not goals:
         return {}
     links: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -1387,6 +1497,8 @@ def _grouping_choices(
         for key in reversed(path[:-1]):
             parts.extend((targets[key], key))
         choices.append(' -> '.join([*parts, plan.target]))
+    # The forward graph chains would give the model the opposite order.
+    del task['grouping_paths']
     task['grouping_choices'] = choices
     task['window_column'] = f'{event}.{table.time_column}'
     task['instruction'] = _prompts['GROUPING_CHOICES'].strip()
@@ -1419,6 +1531,71 @@ def _role_choices(query: PredictiveQuery) -> dict[str, list[str]]:
     }
 
 
+def _affirmed(question: str, phrase: str) -> bool:
+    """A quoted value or a rejected alternative cannot select a relationship."""
+    clauses = re.split(
+        r'[;!?\n]|\.(?=\s|$)|(?=\b(?:rather than|instead of)\b)',
+        _without_literals(question).casefold(),
+    )
+    return any(
+        _cites(clause, phrase.casefold())
+        and not re.search(
+            r"\b(?:not|never|avoid|exclude|without|except|instead of|rather than)\b|n['’]t\b",
+            clause,
+        )
+        for clause in clauses
+    )
+
+
+def _date_roles(
+    question: str, options: list[str], clock: set[str], filters: set[str]
+) -> bool:
+    """A shared calendar needs evidence tying a specific link to a clause."""
+    found = False
+    for key in options:
+        if not _affirmed(question, key):
+            continue
+        for role in re.findall(
+            rf'(?<!\w){re.escape(key)}\s+(?:for|as)\s+(?:the\s+)?(?:time\s+)?(window|period|clock|filter)\b',
+            _without_literals(question),
+            re.IGNORECASE,
+        ):
+            if key not in (filters if role.lower() == 'filter' else clock):
+                return False
+            found = True
+    return found
+
+
+def _related_choice(
+    query: PredictiveQuery, plan: _Plan, question: str, paths: list[list[str]]
+) -> str | None:
+    """Check indirect filter and clock routes independently of the grouping."""
+    if not paths:
+        return None
+    start = plan.target.partition('.')[0]
+    goals = {p[-1].partition('.')[0] for p in paths} - {start}
+    try:
+        routes = _routes(query.schema, start, goals)
+    except ValueError:
+        return 'Which relationship should supply the related field?'
+    for path in paths:
+        options = routes.get(path[-1].partition('.')[0], [])
+        for key in path[:-1]:
+            # Direct parallel links are checked against their own clause below.
+            if len(options) <= 1 or all(len(p) == 1 for p in options):
+                break
+            choices = {p[0] for p in options}
+            if key not in choices:
+                continue  # referenced key between two foreign keys
+            if len(choices) > 1:
+                named = {c for c in choices if _affirmed(question, c)}
+                direct = {p[0] for p in options if len(p) == 1}
+                if (named or direct) != {key}:
+                    return _path_question([[k] for k in sorted(choices)])
+            options = [p[1:] for p in options if p[0] == key and len(p) > 1]
+    return None
+
+
 def _grouping(
     candidate: PredictiveQuery,
     plan: _Plan,
@@ -1428,6 +1605,11 @@ def _grouping(
 ) -> tuple[list[str], dict[str, list[str]]] | str:
     """Check the proposed path and identify branch choices still needing evidence."""
     written = _paths(candidate, facts.resolved_text or candidate.text)
+    issue = _related_choice(
+        candidate, plan, question, written['WHERE'] + written['ON']
+    )
+    if issue:
+        return issue
     target = _path_keys(written['target'])
     groups = set(plan.group_by) | target | _path_keys(written['FOR'])
     # A composite foreign key is a single relationship even when the
@@ -1446,16 +1628,36 @@ def _grouping(
         for chosen, options in parallel.items():
             if chosen not in used:
                 continue
-            named = [
-                k
-                for k in options
-                if k not in choices
-                and k not in other
-                and _cites(question.casefold(), k.casefold())
-            ]
-            if len(named) == 1 and named[0] != chosen:
+            if _cites(question.casefold(), chosen.casefold()) and not _affirmed(
+                question, chosen
+            ):
+                return _path_question([[k] for k in options])
+            if other.intersection(options):
+                if not _date_roles(question, options, clock, filters):
+                    return _path_question([[k] for k in options])
+                if len(options) == 2 and chosen not in other:
+                    continue
+            available = [k for k in options if k not in choices]
+            named = [k for k in available if _affirmed(question, k)]
+            if len(available) > 1 and named != [chosen]:
                 return _path_question([[k] for k in options])
     selected: list[str] = []
+    # Written aggregates run from group to event. A forward FK step in
+    # that spelling crosses a bridge, outside the parent-only suggestions.
+    if plan.aggregate and written['target']:
+        links = _link_targets(candidate.schema, list(target))
+        for chain in written['target']:
+            for key, parent in zip(chain, chain[1:], strict=False):
+                if links.get(key) != parent:
+                    continue
+                bridge = key.partition('.')[0]
+                if not (
+                    _affirmed(question, bridge) or _affirmed(question, key)
+                ):
+                    return f'Which table should connect these records? Should I use {bridge}?'
+                selected.extend(k for k in chain if k in links)
+        if selected:
+            paths = {}
     # A route for one dimension is not a constraint on another dimension.
     # An aggregation path can also be written on the target.
     dimensions = {path[-1]: set(path[:-1]) for path in written['FOR']}
@@ -1481,12 +1683,14 @@ def _grouping(
             if len(options) > 1:
                 choices[key] = options
     for key, options in list(choices.items()):
+        if _cites(question.casefold(), key.casefold()) and not _affirmed(
+            question, key
+        ):
+            return _path_question([[k] for k in options])
         named = [
             k
             for k in options
-            if k not in clock
-            and k not in filters
-            and _cites(question.casefold(), k.casefold())
+            if k not in clock and k not in filters and _affirmed(question, k)
         ]
         if len(named) == 1:
             if key != named[0]:
@@ -1495,8 +1699,10 @@ def _grouping(
     return list(dict.fromkeys(selected)), choices
 
 
-def _supports_role(words: set[str], name: str, alternatives: list[str]) -> bool:
-    """A parallel link needs a distinguishing word, even if both models agree."""
+def _supports_role(
+    words: set[str], name: str, alternatives: list[str], targets: dict[str, str]
+) -> bool:
+    """Require evidence for the specific foreign key or the branch it leads to."""
 
     def matches(key: str, word: str) -> bool:
         if key == word:
@@ -1515,11 +1721,24 @@ def _supports_role(words: set[str], name: str, alternatives: list[str]) -> bool:
         links = {
             link
             for link in alternatives
-            if any(matches(key, word) for key in _terms(link.partition('.')[2]))
+            if any(
+                matches(key, word)
+                for key in _terms(link.partition('.')[2])
+                | _terms(targets[link].partition('.')[0])
+            )
         }
         if len(links) == 1:
             supported.update(links)
     return supported == {name}
+
+
+def _interval_only(question: str, quote: str) -> bool:
+    """An event verb next to the forecast interval alone cannot select a group."""
+    text = _without_literals(question).casefold()
+    return all(
+        _PERIOD.match(text[match.end() :].lstrip())
+        for match in re.finditer(re.escape(quote.casefold()), text)
+    )
 
 
 def _check_roles(
@@ -1528,15 +1747,11 @@ def _check_roles(
     roles: dict[str, str],
     targets: dict[str, str],
     plan: _Plan,
-    context: str | None = None,
 ) -> str | None:
     """Require the reviewer to pick the same role and cite the question."""
     for name, choices in roles_to_check.items():
         quote = roles.get(name, '').strip().strip('"')
         groups = [g for g in plan.group_by if g not in choices]
-        # A third route through another table does not distinguish two
-        # direct links to the same entity.
-        parent = targets[name].partition('.')[0]
         common = _terms(' '.join([plan.target.partition('.')[2], *groups]))
         common.update(
             {'the', 'total', 'sum', 'count', 'for', 'each', 'per', 'by'}
@@ -1545,24 +1760,17 @@ def _check_roles(
         # names the role of order_date_id even on that same table.
         if not _mentions_attribute(quote, name.partition('.')[2], group=True):
             common.update(_terms(plan.target))
-        parallel = [
-            k for k in choices if targets[k].partition('.')[0] == parent
-        ]
-        if len(parallel) > 1:
-            common.update(_terms(parent))
         words = _terms(_PERIOD.sub('', quote)) - common
         if (
             not words
-            or (len(parallel) > 1 and not _supports_role(words, name, parallel))
+            or not _supports_role(words, name, choices, targets)
             or any(
                 quote.casefold() in group.casefold()
                 or group.casefold() in quote.casefold()
                 for group in groups
             )
-            or (
-                not _cites(question.casefold(), quote.casefold())
-                and not _cites((context or '').casefold(), quote.casefold())
-            )
+            or not _affirmed(question, quote)
+            or _interval_only(question, quote)
             or set(choices).intersection(roles) != {name}
         ):
             return (
@@ -1636,11 +1844,7 @@ def _review(
     task.update(_graph_facts(query, facts or validate(query)))
     if path:
         task['grouping_path'] = _link_targets(query.schema, path)
-        named = [
-            key
-            for key in path
-            if _cites(task['question'].casefold(), key.casefold())
-        ]
+        named = [key for key in path if _affirmed(task['question'], key)]
         if named:
             task['links_named_in_question'] = named
     if times:
@@ -1658,6 +1862,8 @@ def _review(
         'The window_column selects events in time. A grouping link independently assigns them to entities. '
         'Check each against the wording. Do not assume extra business rules.'
     )
+    if len(path) > 1:
+        task['relationship_check'] = _prompts['VERIFIED_PATH'].strip()
     instructions = _REVIEW_PROMPT
     if plan.series:
         task['per_timeframe'] = True
@@ -1723,14 +1929,10 @@ class _Run:
         )
         return raw
 
-    def finish(
-        self,
-        status: Literal['ready', 'clarify', 'unsupported', 'failed'],
-        message: str,
-        query: PredictiveQuery | None = None,
-    ) -> Text2PQLResult:
+    def requested_stop(self, reply: _Stop) -> Text2PQLResult:
+        status, message = reply.action, reply.message
         # A model can include an unreviewed draft in its refusal.
-        if status != 'ready' and re.search(
+        if re.search(
             r'(?i)\bpredict\s+(?:\w+\s*\(|(?:`[^`]+`|\w+)\s*\.\s*[\w`])',
             message,
         ):
@@ -1739,7 +1941,7 @@ class _Run:
                 if status == 'clarify'
                 else 'The requested prediction could not be verified.'
             )
-        elif status in ('clarify', 'unsupported') and any(
+        elif any(
             _cites(message.casefold(), value.casefold())
             for values in self.evidence.seen.values()
             for value in values
@@ -1749,6 +1951,14 @@ class _Run:
                 if status == 'clarify'
                 else 'The requested prediction could not be verified.'
             )
+        return self.finish(status, message)
+
+    def finish(
+        self,
+        status: Literal['ready', 'clarify', 'unsupported', 'failed'],
+        message: str,
+        query: PredictiveQuery | None = None,
+    ) -> Text2PQLResult:
         return Text2PQLResult(
             status,
             message,
@@ -1768,6 +1978,8 @@ class _Run:
     ) -> _Plan | Text2PQLResult:
         task = json.loads(original['content'])
         _focus_tables(task)
+        if connected := _connected_tables(task):
+            task['connected_tables'] = connected
         task['plan_format'] = {
             'action': 'plan',
             'target': 'table.column',
@@ -1782,6 +1994,8 @@ class _Run:
             'A role selects a link, never a filter. Use a category on the requested entity when possible. '
             'Return unsupported for multiple targets. Keep every requested dimension in order, even across tables.'
         )
+        if connected:
+            task['relationship_check'] = _prompts['CONNECTED_TABLES'].strip()
         screen = [
             {'role': 'system', 'content': _skill() + _SCREEN},
             {
@@ -1797,7 +2011,7 @@ class _Run:
                 if isinstance(intent, _Stop):
                     if not intent.message.strip():
                         raise ValueError
-                    return self.finish(intent.action, intent.message)
+                    return self.requested_stop(intent)
                 if not intent.group_by:
                     return self.finish(
                         'clarify',
@@ -1887,7 +2101,7 @@ class _Run:
             )
         if isinstance(measure, _Stop):
             if measure.message.strip():
-                return self.finish(measure.action, measure.message)
+                return self.requested_stop(measure)
             return self.finish(
                 'failed',
                 "I couldn't verify which value to predict. Try naming the field.",
@@ -1980,7 +2194,6 @@ class _Run:
             selection.roles,
             targets,
             plan,
-            task.get('context'),
         )
         if question:
             return self.finish('clarify', question)
@@ -2036,6 +2249,7 @@ class _Run:
             candidate,
             task['question'],
             task.get('context', ''),
+            _metric(facts).condition,
         )
         grouping = _grouping(candidate, plan, paths, task['question'], facts)
         if isinstance(grouping, str):
@@ -2053,10 +2267,14 @@ class _Run:
         named_times = [
             name
             for name in timestamps
-            if name not in plan.group_by
-            and _cites(task['question'].casefold(), name.casefold())
+            if name not in plan.group_by and _affirmed(task['question'], name)
         ]
-        if len(named_times) == 1 and named_times[0] != times[0]:
+        if times and (
+            len(named_times) == 1
+            and named_times[0] != times[0]
+            or _cites(task['question'].casefold(), times[0].casefold())
+            and not _affirmed(task['question'], times[0])
+        ):
             return self.finish(
                 'clarify',
                 'Which event date should define the prediction window?',
@@ -2090,12 +2308,18 @@ class _Run:
                 facts,
             )
         )
-        verdict = _REVIEW.validate_json(reviewed)
+        try:
+            verdict = _REVIEW.validate_json(reviewed)
+        except ValidationError:
+            self.errors += 1
+            return self.finish(
+                'failed', "I couldn't verify the query. Please try again."
+            )
         if isinstance(verdict, _Revise):
             return verdict
         if isinstance(verdict, _Stop):
             if verdict.message.strip():
-                return self.finish(verdict.action, verdict.message)
+                return self.requested_stop(verdict)
             return self.finish(
                 'failed', "I couldn't verify the query. Please try again."
             )
@@ -2210,7 +2434,7 @@ class _Run:
                 action = _ACTION.validate_json(raw)
                 if isinstance(action, _Stop):
                     if action.message.strip():
-                        return self.finish(action.action, action.message)
+                        return self.requested_stop(action)
                     feedback = {'error': 'Explain the issue in one sentence.'}
                 elif isinstance(action, _Explore):
                     feedback = self.evidence.lookup(schema, action)
@@ -2294,9 +2518,7 @@ def generate(
     # Only the user's words may support a filter, link or time window.
     inputs = [question, *(answer for _, answer in turns)]
     for text in inputs:
-        unquoted = _TOKEN.sub(
-            lambda m: ' ' if m[0][0] in ("'", '"', '`') else m[0], text
-        )
+        unquoted = re.sub(r'`[^`]*`', ' ', _without_literals(text))
         if _CONTROL_REQUEST.search(unquoted):
             return run.finish(
                 'unsupported',

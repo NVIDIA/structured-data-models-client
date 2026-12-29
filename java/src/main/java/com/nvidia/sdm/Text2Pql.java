@@ -7,6 +7,7 @@ package com.nvidia.sdm;
 import com.nvidia.sdm.internal.Json;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -100,6 +101,10 @@ final class Text2Pql {
     String start = Character.isLetterOrDigit(phrase.charAt(0)) ? "(?<!\\w)" : "";
     String end = Character.isLetterOrDigit(phrase.charAt(phrase.length() - 1)) ? "(?!\\w)" : "";
     return Pattern.compile(start + Pattern.quote(phrase) + end, Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
+  }
+
+  static String withoutLiterals(String text) {
+    return text.replaceAll("(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"", " ");
   }
 
   static boolean mentions(String text, String phrase) {
@@ -207,6 +212,36 @@ final class Text2Pql {
     return tables;
   }
 
+  /** Connected components are a planning hint, never a choice of relationship. */
+  private List<List<String>> connectedTables(Map<Definition, List<String>> tables) {
+    Map<String, Set<String>> links = new LinkedHashMap<>();
+    tables.forEach((table, names) -> {
+      for (String name : names) {
+        for (var link : table.links()) {
+          String parent = link.get(1);
+          links.computeIfAbsent(name, k -> new HashSet<>()).add(parent);
+          links.computeIfAbsent(parent, k -> new HashSet<>()).add(name);
+        }
+      }
+    });
+    var groups = new ArrayList<List<String>>();
+    var seen = new HashSet<String>();
+    for (String name : links.keySet().stream().sorted().toList()) {
+      if (seen.contains(name) || !mentions(question, name)) continue;
+      var group = new ArrayList<String>();
+      var pending = new ArrayDeque<String>();
+      pending.add(name);
+      while (!pending.isEmpty()) {
+        String current = pending.remove();
+        if (!seen.add(current)) continue;
+        if (mentions(question, current)) group.add(current);
+        pending.addAll(links.get(current));
+      }
+      if (group.size() > 1) groups.add(group.stream().sorted().toList());
+    }
+    return groups;
+  }
+
   private Map<String, Object> describe(Map<Definition, List<String>> tables, boolean screen) {
     Map<String, Object> task = task();
     task.put("schema_format", "Each name is a separate table. Columns give [type, meaning] or names only. "
@@ -246,13 +281,16 @@ final class Text2Pql {
   Text2PqlResult run(Schema schema) {
     if (schema == null || schema.tables().isEmpty()) throw invalid("Provide a non-empty schema.");
     schema.checkConsistent();
-    if (CONTROL.matcher(question.replaceAll("'[^']*'|\"[^\"]*\"|\u0060[^\u0060]*\u0060", " ")).find())
+    if (CONTROL.matcher(withoutLiterals(question).replaceAll("\u0060[^\u0060]*\u0060", " ")).find())
       return stop("unsupported", "Please ask only for a prediction about the supplied data.");
     var tables = tables(schema);
     var task = describe(tables, true);
+    var connected = connectedTables(tables);
+    if (!connected.isEmpty()) task.put("connected_tables", connected);
     task.put("plan_format", Map.of("action", "plan", "target", "table.column",
         "aggregate", "function name or null", "group_by", List.of("entity.primary_key"),
         "filters", Map.of(), "comparison", "condition on the aggregate result or null"));
+    if (!connected.isEmpty()) task.put("relationship_check", PROMPTS.get("CONNECTED_TABLES").strip());
     var screen = messages(SKILL + PROMPTS.get("SCREEN"), task);
     Text2PqlPlan plan = null;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -312,7 +350,6 @@ final class Text2Pql {
     proposal.put("top_k", plan.topK());
     full.put("plan", proposal);
     var chains = paths.chains();
-    if (!chains.isEmpty()) full.put("grouping_paths", chains);
     var choices = paths.groupingChoices(chains, plan, schema, target);
     var event = schema.table(plan.event());
     if (!choices.isEmpty() && event.laterTimeColumns().isEmpty()) {
@@ -322,6 +359,7 @@ final class Text2Pql {
         full.put("instruction", PROMPTS.get("GROUPING_CHOICES").strip());
       });
     }
+    if (!chains.isEmpty() && !full.containsKey("grouping_choices")) full.put("grouping_paths", chains);
     if (plan.series() != null) full.put("output", PROMPTS.get("SERIES_OUTPUT"));
     else if (plan.aggregate() != null) full.put("output", "One result per group for the entire interval.");
     evidence.preview(full);
@@ -384,8 +422,7 @@ final class Text2Pql {
         var facts = candidate.validate(schema);
         var metric = plan.verify(facts, schema);
         var review = new LinkedHashMap<>(task);
-        review.remove("instruction");
-        review.remove("grouping_choices");
+        review.keySet().retainAll(Set.of("question", "context", "clarifications", "tables", "schema_format"));
         review.put("valid", true);
         review.put("resolved_text", facts.resolvedText());
         if (metric.timeColumn() != null) review.put("window_column", name(metric.timeColumn()));
@@ -421,22 +458,31 @@ final class Text2Pql {
         for (Column column : event.columns())
           if ("timestamp".equals(column.stype())) clocks.add(event.name() + "." + column.name());
       }
-      var cited = clocks.stream().filter(n -> !plan.groups().contains(n) && mentions(question, n)).toList();
-      if (cited.size() == 1 && !clock.equals(cited.get(0)))
+      var cited = clocks.stream().filter(n -> !plan.groups().contains(n)
+          && Text2PqlPaths.affirmed(question, n)).toList();
+      if ((cited.size() == 1 && !clock.equals(cited.get(0)))
+          || (mentions(question, clock) && !Text2PqlPaths.affirmed(question, clock)))
         return stop("clarify", "Which event date should define the prediction window?");
       if (!choice.selected().isEmpty()) review.put("grouping_path", paths.destinations(choice.selected()));
+      if (choice.selected().size() > 1) review.put("relationship_check", PROMPTS.get("VERIFIED_PATH").strip());
       if (!choice.roles().isEmpty()) {
         if (calls >= limit) return stop("failed", LIMIT);
         var request = task();
         request.put("role_choices", List.copyOf(choice.roles().values()));
         request.put("role_targets", paths.destinations(choice.roles().values().stream().flatMap(List::stream).toList()));
         if (clocks.size() > 1) request.put("timestamps", List.copyOf(clocks));
-        var answer = parse(ask(messages(PROMPTS.get(clocks.size() > 1 ? "EVENT_ROLE" : "ROLES")
-            + PROMPTS.get("ROLE_EVIDENCE"), request)));
-        Map<String, String> roles = strings(answer.get("roles"));
+        Map<String, Object> answer;
+        Map<String, String> roles;
+        try {
+          answer = parse(ask(messages(PROMPTS.get(clocks.size() > 1 ? "EVENT_ROLE" : "ROLES")
+              + PROMPTS.get("ROLE_EVIDENCE"), request)));
+          roles = strings(answer.get("roles"));
+        } catch (Rejected malformed) {
+          return stop("clarify", Text2PqlPaths.ask(choice.roles().values().iterator().next()));
+        }
         String interval = clocks.size() > 1 && answer.get("interval") instanceof String phrase
             ? phrase.replace("\"", "").trim() : "";
-        paths.confirm(choice, roles, question, context, interval, plan);
+        paths.confirm(choice, roles, question, interval, plan);
         review.put("grouping_roles", roles);
         if (clocks.size() > 1) {
           if (!clock.equals(answer.get("clock")) || !mentions(question, interval))
@@ -491,16 +537,18 @@ final class Text2Pql {
     Object action = reply.get("action");
     if (!"clarify".equals(action) && !"unsupported".equals(action)) return null;
     fields(reply, "action", "message");
-    return stop((String) action, string(reply.get("message")));
-  }
-
-  private Text2PqlResult stop(String status, String message) {
+    String status = (String) action;
+    String message = string(reply.get("message"));
     if (QUERY_TEXT.matcher(message).find())
       return result(status, status.equals("clarify") ? "Which measure, grouping and time period should I use?"
           : "The requested prediction could not be verified.", null);
     if (evidence != null && evidence.seen.values().stream().flatMap(Set::stream).anyMatch(v -> mentions(message, v)))
       return result(status, status.equals("clarify") ? "Which value should the filter use?"
           : "The requested prediction could not be verified.", null);
+    return stop(status, message);
+  }
+
+  private Text2PqlResult stop(String status, String message) {
     return result(status, message, null);
   }
 

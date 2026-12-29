@@ -98,12 +98,56 @@ class Text2PqlTest {
       assertEquals(100L, result.tokens());
       assertTrue(script.requests.get(4).contains("observed_values"));
       assertFalse(script.requests.get(4).contains("sales.missing"));
+      assertFalse(script.requests.get(4).contains("\"plan\":"));
+      assertFalse(script.requests.get(4).contains("\"previews\":"));
       try (var labels = result.query().labels(schema, LabelsOptions.builder(10)
           .anchorTime(LocalDate.of(2024, 3, 1)).build()); var targets = labels.getVectorCopy("TARGET")) {
         double total = 0;
         for (int i = 0; i < targets.getValueCount(); i++) total += ((Number) targets.getObject(i)).doubleValue();
         assertEquals(160.0, total);
       }
+    }
+  }
+
+  @Test
+  void aVerifiedCategoryCannotReverseTheRequestedComparison() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      var script = new Script(PLAN, draft(QUERY.replace("= 'spring'", "!= 'spring'")), draft(QUERY), ACCEPT);
+      String question = QUESTION.replace("for spring", "where promotions.name = 'spring'");
+      var result = new Text2Pql(question, null, 4, List.of(), script).run(schema);
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(QUERY, result.query().text());
+      assertEquals(1, result.validationErrors());
+    }
+  }
+
+  @Test
+  void numericThresholdNeedsNoSamplesAndCannotReverseDirection() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String plan = PLAN.replace("promotions.name", "sales.amount").replace("spring", "25");
+      String query = QUERY.replace("promotions.name = 'spring'", "sales.amount > 25");
+      var script = new Script(plan, draft(query.replace("> 25", "< 25")), draft(query), ACCEPT);
+      var result = new Text2Pql(QUESTION.replace("for spring", "for sales above 25"),
+          null, 4, List.of(), script).run(schema);
+      assertEquals(query, result.query().text());
+      assertEquals(1, result.validationErrors());
+      assertTrue(result.lookups().isEmpty());
+    }
+  }
+
+  @Test
+  void explicitlyRejectedClockCannotBeApprovedByTheModel() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("UPDATE promotions SET name = 'the' WHERE name <> 'spring'");
+      var schema = QueryFixtures.described("duckdb", db, false);
+      var script = new Script(PLAN, draft(QUERY), ACCEPT);
+      var result = new Text2Pql(QUESTION + " Don't use sales.sold_at.", null, 3, List.of(), script).run(schema);
+      assertEquals("clarify", result.status());
+      assertTrue(result.rowsRead() > 0);
+      assertTrue(result.message().contains("event date"), result.message());
+      assertNull(result.query());
     }
   }
 
@@ -282,6 +326,32 @@ class Text2PqlTest {
   }
 
   @Test
+  void calendarFilterAndClockMustNotSwapLinks() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("CREATE TABLE dates AS SELECT i AS id, i % 2 AS weekend, "
+          + "TIMESTAMP '2024-03-01' + i * INTERVAL '1 day' AS day FROM range(10) t(i)");
+      sql.execute("ALTER TABLE sales ADD COLUMN order_day BIGINT");
+      sql.execute("ALTER TABLE sales ADD COLUMN ship_day BIGINT");
+      sql.execute("UPDATE sales SET order_day = sale_id, ship_day = sale_id + 1");
+      var schema = Schema.fromSource(DuckDbSource.of(db), FromSourceOptions.builder()
+          .primaryKey("dates", "id").timeColumn("dates", "day").noTimeColumn("sales")
+          .relationships(List.of(new Relationship("sales", "order_day", "dates", "id"),
+              new Relationship("sales", "ship_day", "dates", "id"))).build());
+      var plan = new Text2PqlPlan("sales.amount", "SUM", List.of("sales.customer_id"),
+          Map.of("dates.weekend", "weekend"), null, null, null);
+      var paths = new Text2PqlPaths(schema, plan);
+      String query = "PREDICT SUM(sales.amount WHERE sales.order_day -> dates.id -> dates.weekend = 1, "
+          + "0, 30, days ON sales.ship_day -> dates.id -> dates.day) FOR EACH sales.customer_id";
+      var facts = PredictiveQuery.parse(query).validate(schema);
+      assertTrue(facts.valid(), facts.errors().toString());
+      paths.choices(facts.resolvedText(), plan, "Use sales.ship_day for the window.");
+      for (var request : List.of("Use sales.order_day for the window.", "Don't use sales.ship_day.",
+          "Use sales.ship_day for the filter."))
+        assertThrows(Text2Pql.Rejected.class, () -> paths.choices(facts.resolvedText(), plan, request));
+    }
+  }
+
+  @Test
   void aWindowDoesNotPickTheGroupingLinkOnKeylessEvents() throws Exception {
     try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
       sql.execute("CREATE TABLE dates AS SELECT i AS id FROM range(10) t(i)");
@@ -316,6 +386,39 @@ class Text2PqlTest {
   }
 
   @Test
+  void aSharedDestinationDoesNotProveWhichBranchWasRequested() throws Exception {
+    try (var shop = new CompositePathsTest.Shop(CompositePathsTest.SALES_DATED, true);
+        var sql = shop.connection.createStatement()) {
+      sql.execute("ALTER TABLE Stores ADD COLUMN Area VARCHAR");
+      sql.execute("UPDATE Stores SET Area = CASE WHEN StoreKey = 'S1' THEN 'east' ELSE 'west' END");
+      var schema = shop.schema("duckdb");
+      String attribute = "Sales.StaffKey -> Staff.StaffKey -> Staff.StoreKey -> Stores.StoreKey -> Stores.Area";
+      String linked = "PREDICT " + attribute + " FOR EACH Sales.SaleKey";
+      assertTrue(PredictiveQuery.parse(linked).validate(schema).valid());
+      String plan = """
+          {"action":"plan","target":"Stores.Area","aggregate":null,"group_by":["Sales.SaleKey"],"filters":{}}
+          """;
+      var rejected = new Text2Pql("Predict Stores.Area per sale. Don't use the employee's link Sales.StaffKey.",
+          null, 5, List.of(), new Script(plan, draft(linked), ACCEPT)).run(schema);
+      assertEquals("clarify", rejected.status(), rejected.message());
+      assertNull(rejected.query());
+
+      String filtered = "PREDICT SUM(Sales.Amount WHERE " + attribute
+          + " = 'east', 0, 30, days) FOR EACH Customers.CustomerKey";
+      assertTrue(PredictiveQuery.parse(filtered).validate(schema).valid());
+      String total = """
+          {"action":"plan","target":"Sales.Amount","aggregate":"SUM",
+           "group_by":["Customers.CustomerKey"],"filters":{"Stores.Area":"east"}}
+          """;
+      var wrong = new Text2Pql("Total Sales.Amount for east customers over the next 30 days. "
+          + "Use Sales.(StoreKey, Month) for Stores.Area.", null, 5, List.of(),
+          new Script(total, draft(filtered), ACCEPT)).run(schema);
+      assertEquals("clarify", wrong.status(), wrong.message());
+      assertNull(wrong.query());
+    }
+  }
+
+  @Test
   void compositeRoutePreservesStoresWithoutSales() throws Exception {
     try (var shop = new CompositePathsTest.Shop(CompositePathsTest.SALES_DATED)) {
       String plan = """
@@ -324,9 +427,12 @@ class Text2PqlTest {
       String query = "PREDICT SUM(" + CompositePathsTest.THROUGH_BUDGETS
           + " -> Sales.Amount, 0, 30, days) FOR EACH Stores.StoreKey";
       var script = new Script(plan, draft(query), ACCEPT.replace("sales.sold_at", "Sales.At"));
-      var result = new Text2Pql("Total Sales.Amount per store over the next 30 days.", null, 5,
+      var result = new Text2Pql("Total Sales.Amount per Stores.StoreKey over the next 30 days.", null, 5,
           List.of(), script).run(shop.schema("duckdb"));
       assertEquals("ready", result.status(), result.message());
+      assertTrue(script.requests.get(0).contains("\"connected_tables\":[[\"Sales\",\"Stores\"]]"));
+      assertTrue(script.requests.get(1).contains(CompositePathsTest.THROUGH_BUDGETS + " -> Sales.Amount"));
+      assertFalse(script.requests.get(1).contains("\"grouping_paths\":"));
       assertEquals(CompositePathsTest.SUM_BY_STORE, shop.labels(result.query().text(), "duckdb"));
     }
   }

@@ -38,21 +38,28 @@ final class Text2PqlPaths {
     for (String group : plan.groups()) {
       String goal = table(group);
       if (!goal.equals(plan.event()) && !paths.containsKey(goal)) {
-        paths.put(goal, new ArrayList<>());
-        visit(plan.event(), goal, new HashSet<>(), new ArrayList<>());
+        // An entity reaches its static attribute in the opposite direction.
+        paths.put(goal, plan.aggregate() == null
+            ? routes(goal, plan.event()) : routes(plan.event(), goal));
       }
     }
   }
 
-  private void visit(String from, String to, Set<String> seen, List<String> chain) {
+  private List<List<String>> routes(String from, String to) {
+    var result = new ArrayList<List<String>>();
+    visit(from, to, new HashSet<>(), new ArrayList<>(), result);
+    return result;
+  }
+
+  private void visit(String from, String to, Set<String> seen, List<String> chain, List<List<String>> result) {
     seen.add(from);
     for (String key : outgoing.getOrDefault(from, List.of())) {
       String next = table(targets.get(key));
       if (seen.contains(next)) continue;
-      require(++visits <= 4096 && paths.get(to).size() < 64, "Which relationship should define the groups?");
+      require(++visits <= 4096 && result.size() < 64, "Which relationship should define the groups?");
       chain.add(key);
-      if (next.equals(to)) paths.get(to).add(List.copyOf(chain));
-      else if (chain.size() < 6) visit(next, to, seen, chain);
+      if (next.equals(to)) result.add(List.copyOf(chain));
+      else if (chain.size() < 6) visit(next, to, seen, chain, result);
       chain.remove(chain.size() - 1);
     }
     seen.remove(from);
@@ -90,11 +97,11 @@ final class Text2PqlPaths {
 
   /** Resolve the links in each clause separately. A date path is not a grouping choice. */
   private record Written(Set<String> target, Map<String, Set<String>> groups, Set<String> clock,
-      Set<String> filters) {}
+      Set<String> filters, List<List<String>> related, Set<String> reverse) {}
 
   private Written written(String text, String event) {
     var written = new Written(new LinkedHashSet<>(), new LinkedHashMap<>(),
-        new LinkedHashSet<>(), new LinkedHashSet<>());
+        new LinkedHashSet<>(), new LinkedHashSet<>(), new ArrayList<>(), new LinkedHashSet<>());
     String clause = "target";
     var path = new ArrayList<String>();
     var matcher = TOKENS.matcher(text);
@@ -110,6 +117,11 @@ final class Text2PqlPaths {
         continue;
       }
       if (path.isEmpty()) continue;
+      if (clause.equals("ON") || clause.equals("WHERE")) {
+        var route = new ArrayList<>(path);
+        route.add(key);
+        written.related.add(route);
+      }
       switch (clause) {
         case "FOR" -> written.groups.put(key, Set.copyOf(path));
         case "ON" -> written.clock.addAll(path);
@@ -120,7 +132,11 @@ final class Text2PqlPaths {
               "Use the direct relationship to the filter column or clarify.");
           written.filters.addAll(path);
         }
-        default -> written.target.addAll(path);
+        default -> {
+          written.target.addAll(path);
+          for (int i = 1; i < path.size(); i++)
+            if (path.get(i).equals(targets.get(path.get(i - 1)))) written.reverse.add(path.get(i - 1));
+        }
       }
       path.clear();
     }
@@ -159,8 +175,59 @@ final class Text2PqlPaths {
 
   record Choice(List<String> selected, Map<String, List<String>> roles) {}
 
+  private static final Pattern NEGATIVE = Pattern.compile(
+      "(?iU)\\b(?:not|never|avoid|exclude|without|except|instead of|rather than)\\b|n['’]t\\b");
+
+  static boolean affirmed(String question, String phrase) {
+    String text = withoutLiterals(question);
+    for (String clause : text.split("(?iU)[;!?\\n]|\\.(?=\\s|$)|(?=\\b(?:rather than|instead of)\\b)"))
+      if (mentions(clause, phrase) && !NEGATIVE.matcher(clause).find()) return true;
+    return false;
+  }
+
+  /** A shared calendar needs evidence tying a specific link to a clause. */
+  private static boolean dateRoles(String question, List<String> options, Written written) {
+    boolean found = false;
+    for (String key : options) {
+      if (!affirmed(question, key)) continue;
+      var roles = Pattern.compile("(?iU)(?<!\\w)" + Pattern.quote(key)
+          + "\\s+(?:for|as)\\s+(?:the\\s+)?(?:time\\s+)?(window|period|clock|filter)\\b")
+          .matcher(withoutLiterals(question));
+      while (roles.find()) {
+        var used = roles.group(1).equalsIgnoreCase("filter") ? written.filters : written.clock;
+        if (!used.contains(key)) return false;
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  /** Do not infer the filter or clock branch from a different relationship used for grouping. */
+  private void checkRelated(Written written, String event, String question) {
+    Map<String, List<List<String>>> byDestination = new LinkedHashMap<>();
+    for (var route : written.related) {
+      String destination = table(route.get(route.size() - 1));
+      if (destination.equals(event)) continue;
+      var options = byDestination.computeIfAbsent(destination, to -> routes(event, to));
+      for (String key : route) {
+        // Direct parallel links are checked separately for each clause.
+        if (options.size() <= 1 || options.stream().allMatch(p -> p.size() == 1)) break;
+        var alternatives = options.stream().map(p -> p.get(0)).distinct().toList();
+        if (!alternatives.contains(key)) continue;
+        if (alternatives.size() > 1) {
+          var named = alternatives.stream().filter(k -> affirmed(question, k)).toList();
+          if (named.isEmpty()) named = options.stream().filter(p -> p.size() == 1).map(p -> p.get(0)).toList();
+          require(named.equals(List.of(key)), ask(alternatives));
+        }
+        options = options.stream().filter(p -> p.size() > 1 && p.get(0).equals(key))
+            .map(p -> p.subList(1, p.size())).toList();
+      }
+    }
+  }
+
   Choice choices(String text, Text2PqlPlan plan, String question) {
     var written = written(text, plan.event());
+    checkRelated(written, plan.event(), question);
     Set<String> grouping = new LinkedHashSet<>(plan.groups());
     grouping.addAll(written.target);
     written.groups.values().forEach(grouping::addAll);
@@ -174,21 +241,37 @@ final class Text2PqlPaths {
       for (String key : used) {
         if (!targets.containsKey(key)) continue;
         List<String> options = parallel(key);
-        var cited = options.stream().filter(k -> !grouping.contains(k) && !other.contains(k)
-            && mentions(question, k)).toList();
-        require(cited.size() != 1 || key.equals(cited.get(0)), ask(options));
+        require(!mentions(question, key) || affirmed(question, key), ask(options));
+        if (options.size() == 1) continue;
+        if (options.stream().anyMatch(other::contains)) {
+          require(dateRoles(question, options, written), ask(options));
+          if (options.size() == 2 && !other.contains(key)) continue;
+        }
+        var available = options.stream().filter(k -> !grouping.contains(k)).toList();
+        var cited = available.stream().filter(k -> affirmed(question, k)).toList();
+        require(available.size() <= 1 || cited.equals(List.of(key)), ask(options));
       }
     }
     for (String key : grouping) {
       if (targets.containsKey(key) && parallel(key).size() > 1) roles.put(key, parallel(key));
     }
+    if (plan.aggregate() != null && !written.reverse.isEmpty()) {
+      for (String key : written.reverse)
+        require(affirmed(question, table(key)) || affirmed(question, key),
+            "Which table should connect these records? Should I use " + table(key) + "?");
+      for (String key : written.target) if (targets.containsKey(key)) selected.add(key);
+    }
     for (String group : plan.groups()) {
+      if (plan.aggregate() != null && !written.reverse.isEmpty()) break;
       var candidates = paths.get(table(group));
       if (candidates == null || candidates.isEmpty()) continue;
       Set<String> explicit = new HashSet<>(candidates.stream().flatMap(List::stream).toList());
       explicit.retainAll(written.groups.getOrDefault(group, written.target));
       var matching = candidates.stream().filter(p -> p.containsAll(explicit)).toList();
-      require(matching.size() == 1, "Which relationship should define this group?");
+      if (matching.size() != 1) {
+        var alternatives = matching.isEmpty() ? candidates : matching;
+        throw new Rejected(pathQuestion(alternatives));
+      }
       var path = matching.get(0);
       selected.addAll(path);
       for (int i = 0; i < path.size(); i++) {
@@ -199,15 +282,26 @@ final class Text2PqlPaths {
       }
     }
     roles.entrySet().removeIf(entry -> {
+      require(!mentions(question, entry.getKey()) || affirmed(question, entry.getKey()), ask(entry.getValue()));
       var named = entry.getValue().stream().filter(k -> !written.clock.contains(k)
-          && !written.filters.contains(k) && mentions(question, k)).toList();
+          && !written.filters.contains(k) && affirmed(question, k)).toList();
       require(named.size() != 1 || entry.getKey().equals(named.get(0)), ask(entry.getValue()));
       return named.size() == 1;
     });
     return new Choice(List.copyOf(selected), roles);
   }
 
-  private static String ask(List<String> names) {
+  private static String pathQuestion(List<List<String>> alternatives) {
+    int length = alternatives.stream().mapToInt(List::size).min().orElse(0);
+    for (int i = 0; i < length; i++) {
+      var keys = new LinkedHashSet<String>();
+      for (var route : alternatives) keys.add(route.get(i));
+      if (keys.size() > 1) return ask(List.copyOf(keys));
+    }
+    return "Which relationship should define this group?";
+  }
+
+  static String ask(List<String> names) {
     return "Which relationship should I use, " + String.join(" or ", names) + "?";
   }
 
@@ -239,13 +333,13 @@ final class Text2PqlPaths {
     return owner + "." + field;
   }
 
-  void confirm(Choice choice, Map<String, String> roles, String question, String context,
+  void confirm(Choice choice, Map<String, String> roles, String question,
       String interval, Text2PqlPlan plan) {
     for (var entry : choice.roles().entrySet()) {
       var key = entry.getKey();
       var quote = roles.getOrDefault(key, "").replace("\"", "").trim();
       var options = entry.getValue();
-      require(!quote.isEmpty() && (mentions(question, quote) || mentions(context, quote))
+      require(!quote.isEmpty() && affirmed(question, quote) && !Text2PqlTime.intervalOnly(question, quote)
           && options.stream().filter(roles::containsKey).count() == 1, ask(options));
       // The event defining the time window does not by itself assign records to a group.
       require(!mentions(interval, quote) || mentions(question, key), ask(options));
@@ -258,20 +352,15 @@ final class Text2PqlPaths {
         words.removeAll(terms(group));
       }
       if (!Text2PqlPlan.namesAttribute(quote, column(key))) words.removeAll(terms(plan.event()));
-      var links = parallel(key);
-      if (links.size() > 1) {
-        words.removeAll(terms(table(targets.get(key))));
-        require(supportsRole(words, key, links), ask(options));
-      }
-      require(!words.isEmpty(), ask(options));
+      require(supportsRole(words, key, options), ask(options));
     }
   }
 
-  /** Only words distinguishing exactly one of the parallel links count as evidence. */
-  private static boolean supportsRole(Set<String> words, String key, List<String> links) {
+  /** A word must distinguish the selected key or its destination from other branches. */
+  private boolean supportsRole(Set<String> words, String key, List<String> links) {
     var supported = new HashSet<String>();
     for (String word : words) {
-      var matching = links.stream().filter(link -> terms(column(link)).stream().anyMatch(k ->
+      var matching = links.stream().filter(link -> terms(column(link) + " " + table(targets.get(link))).stream().anyMatch(k ->
           word.equals(k) || k.length() >= 3 && (word.equals(k + "ed") || word.equals(k + "ing")
               || word.equals(k + k.charAt(k.length() - 1) + "ing")
               || !k.matches(".*[aeiou].*") && word.replaceAll("[aeiou]", "").startsWith(k)))).toList();

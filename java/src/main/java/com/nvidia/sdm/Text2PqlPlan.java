@@ -72,7 +72,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           : "(" + String.join(", ", link.columns().keySet()) + ")");
       var explicit = java.util.regex.Pattern.compile("(?iU)\\b(?:per|by|for each)\\s+(?:observed values? of\\s+|(?:distinct\\s+)?"
           + java.util.regex.Pattern.quote(field) + "(?!\\w))");
-      require(explicit.matcher(question.replaceAll("'[^']*'|\"[^\"]*\"", " ")).find(),
+      require(explicit.matcher(withoutLiterals(question)).find(),
           field + " only covers observed values. For each entity use the primary key of "
               + link.targetTable() + " and use " + field + " for the relationship. "
               + "If the intended population is unclear, ask which groups to include.");
@@ -113,7 +113,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     } else if (aggregate != null) {
       // A unit in the measure name is not a second grouping request.
       String measure = words(column(target));
-      String text = words(question.replaceAll("'[^']*'|\"[^\"]*\"", " "));
+      String text = words(withoutLiterals(question));
       String outside = text.replaceAll("(?U)(?<!\\w)" + java.util.regex.Pattern.quote(measure) + "(?!\\w)", " ");
       if (!outside.equals(text)) {
         for (String group : groups) {
@@ -202,7 +202,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     if (!count()) return false;
     var total = java.util.regex.Pattern.compile(
         "(?iU)\\b(?:sum|total)(?:\\s+of)?(?:\\s+the)?\\s+(?:(\\w+)\\.)?(\\w+)")
-        .matcher(question.replaceAll("'[^']*'|\"[^\"]*\"", " "));
+        .matcher(withoutLiterals(question));
     while (total.find()) {
       if (total.group(1) != null && !event().equalsIgnoreCase(total.group(1))) continue;
       if (schema.table(event()).columns().stream().anyMatch(c -> c.name().equalsIgnoreCase(total.group(2))))

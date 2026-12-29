@@ -22,9 +22,9 @@ final class Text2PqlTime {
       + ONES + "|" + TEENS + "|" + TENS + "|an?)";
   private static final String UNIT = "(second|minute|hour|day|week|month|quarter|year)s?\\b";
   private static final Pattern PERIOD = Pattern.compile(
-      "\\b(?<!\\d[.,])(?<!every )(?<!each )(?<!per )(?:(today|tomorrow|fortnight)|"
-          + "(?:(?:next|this|coming|following|upcoming)(?:[ -]+(" + NUMBER + "))?|(" + NUMBER
-          + "))[ -]*(?:calendar[ -]+)?" + UNIT + ")", Pattern.CASE_INSENSITIVE);
+      "\\b(?<!\\d[.,])(?<!every )(?<!each )(?<!per )(?<!last )(?<!past )(?<!previous )(?:(fortnight)|"
+          + "(?:(?:next|coming|following|upcoming)(?:[ -]+(" + NUMBER + "))?|(" + NUMBER
+          + "))[ -]*" + UNIT + ")", Pattern.CASE_INSENSITIVE);
   private static final Pattern CADENCE = Pattern.compile(
       "\\b(?:(hourly|daily|weekly|monthly|quarterly|yearly)\\b|(?:per|every|each|by)\\s+"
           + "(?:(?:of (?:the )?next " + NUMBER + "|(" + NUMBER + "))\\s+)?" + UNIT + ")",
@@ -71,13 +71,23 @@ final class Text2PqlTime {
     Matcher match = PERIOD.matcher(text.toLowerCase(Locale.ROOT));
     Set<Duration> result = new HashSet<>();
     while (match.find()) {
-      if (match.group(1) != null) result.add(duration(match.group(1).equals("fortnight") ? 14 : 1, "day"));
+      if (match.group(1) != null) result.add(duration(14, "day"));
       else result.add(duration(number(match.group(2) == null ? match.group(3) : match.group(2)), match.group(4)));
     }
     return result;
   }
 
   static String withoutPeriods(String text) { return PERIOD.matcher(text).replaceAll(" "); }
+
+  static boolean intervalOnly(String question, String quote) {
+    Matcher match = Pattern.compile(Pattern.quote(quote), Pattern.CASE_INSENSITIVE).matcher(question);
+    while (match.find()) {
+      String after = question.substring(match.end()).stripLeading()
+          .replaceFirst("(?i)^(?:(?:for|over|in|during)\\s+)?(?:the\\s+)?", "");
+      if (!PERIOD.matcher(after).lookingAt()) return false;
+    }
+    return true;
+  }
 
   static boolean hasPeriod(String text) { return PERIOD.matcher(text).find(); }
 

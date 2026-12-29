@@ -156,22 +156,36 @@ who share it.
 
 An order can belong to a region through the customer or through the
 store. If the question leaves that choice open, the agent should ask
-which region to use. You can name a relationship in the question or
-describe the role in plain language. The client checks the proposed
+which region to use. For grouping, name the relationship or describe
+the role in plain language. The client checks the proposed
 path against the graph. For an inferred choice between links it asks
 the model to identify the role independently of the draft and any
 sampled values. The final review also sees the intermediate links on
 the selected path from child to parent. This check follows up to six
 links and asks for clarification when there are too many paths to compare.
 
+For a chain such as orders → customers → stores → regions, try “Predict
+the total order amount per region over the next 30 days.” If the graph
+also connects orders to regions through shipping addresses, specify which
+route to follow, for example “Use the customer’s store via orders.customer_id.”
+If a bridge table connects the records, name that table. A glossary
+describing both roles does not select one. A valid path can still represent
+the wrong business relationship, so check it before running the query.
+
 The date that selects records can differ from the date used for grouping.
 For example, orders placed next week can be grouped by delivery date.
+If several paths reach a filter or date, name the foreign key at the
+branch. When two links reach the same calendar, state their roles
+explicitly, for example “Use orders.ship_date_id for the window and
+orders.order_date_id for the filter.”
 To get one total per customer, ask for “total spending per customer over
 the next seven days”. For a series, ask for “daily spending per customer
 for each of the next seven days”. Give an explicit period in English,
 such as “next week” or “30 days”, in the question or a business definition
 in context. The client checks common relative periods starting at prediction
-time. A calendar month and 30 days can end on different dates. For a
+time. “Next 30 days” is a rolling window from that time. “Tomorrow”
+and “next calendar month” need an anchor date and calendar boundaries.
+Use an explicit rolling interval to clarify the question. For a
 shifted window, a business calendar or an expression the client cannot
 verify, write the PQL directly.
 

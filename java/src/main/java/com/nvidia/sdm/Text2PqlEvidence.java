@@ -74,6 +74,8 @@ final class Text2PqlEvidence {
     for (var entry : filters.entrySet()) {
       if (++count > 4) break;
       String name = entry.getKey(), term = entry.getValue();
+      // Numeric cutoffs are supplied by the question, never by sampled rows.
+      if (!isText(name) && term.matches("-?\\d+(?:\\.\\d+)?")) continue;
       Map<String, Object> sample = new LinkedHashMap<>(lookup(name, null));
       sample.put("column", name);
       previews.add(sample);
@@ -99,12 +101,38 @@ final class Text2PqlEvidence {
     if (!spellings.isEmpty()) task.put("stored_spellings", spellings);
   }
 
+  private String requestedOperator(String name, String phrase) {
+    String text = Text2Pql.withoutLiterals(question);
+    var explicit = Pattern.compile("(?iU)(?<![\\w.])" + Pattern.quote(name) + "\\s*(<=|>=|!=|<>|=|<|>)")
+        .matcher(text);
+    if (explicit.find()) return explicit.group(1);
+    if (!phrase.matches("-?\\d+(?:\\.\\d+)?")) return null;
+    var match = Pattern.compile("(?iU)\\b((?:not )?(?:above|below|greater than|less than|at least|at most))\\s+"
+        + Pattern.quote(phrase) + "(?!\\w|\\.\\d)").matcher(text);
+    if (!match.find()) return null;
+    String word = match.group(1).toLowerCase(java.util.Locale.ROOT);
+    if (match.find()) return null;
+    return switch (word) {
+      case "above", "greater than", "not at most" -> ">";
+      case "below", "less than", "not at least" -> "<";
+      case "at least", "not below", "not less than" -> ">=";
+      case "at most", "not above", "not greater than" -> "<=";
+      default -> null;
+    };
+  }
+
   void verify(Expression condition, String context) {
     var used = new LinkedHashMap<String, Set<String>>();
-    if (condition != null) collect(condition, used, context);
+    var operators = new LinkedHashMap<String, List<String>>();
+    if (condition != null) collect(condition, used, operators, context);
     Text2Pql.require(used.keySet().equals(filters.keySet()), "Keep exactly the planned event filters.");
     filters.forEach((name, phrase) -> {
       var values = used.get(name);
+      // The right value can still appear under an inverted or broader predicate.
+      var requested = requestedOperator(name, phrase);
+      if (requested != null)
+        Text2Pql.require(operators.get(name).equals(List.of(requested)),
+            "Preserve the explicit comparison on the requested column.");
       if (isText(name)) {
         if (exact(phrase) && !Text2Pql.cites(context, phrase))
           Text2Pql.require(values.contains(phrase), "Keep the requested exact spelling.");
@@ -124,16 +152,18 @@ final class Text2PqlEvidence {
     return new BigDecimal(value).stripTrailingZeros().toString();
   }
 
-  private void collect(Expression condition, Map<String, Set<String>> used, String context) {
+  private void collect(Expression condition, Map<String, Set<String>> used,
+      Map<String, List<String>> operators, String context) {
     var args = condition.arguments();
     if (condition.operation().equals("AND") || condition.operation().equals("OR")) {
-      for (var arg : args) collect(arg, used, context);
+      for (var arg : args) collect(arg, used, operators, context);
       return;
     }
     Text2Pql.require(!args.isEmpty() && args.get(0).operation().equals("COLUMN"),
         "Use a filter on a planned column.");
     String name = Text2Pql.name(args.get(0).column());
     Text2Pql.require(filters.containsKey(name), "Do not add an event filter.");
+    operators.computeIfAbsent(name, ignored -> new ArrayList<>()).add(condition.operation());
     var values = used.computeIfAbsent(name, ignored -> new HashSet<>());
     for (Expression literal : args.subList(1, args.size())) {
       String value = literal.value();
