@@ -282,6 +282,7 @@ final class Text2Pql {
       if (!named.equals(List.of(plan.event())))
         return stop("clarify", "Which table should supply the data for this prediction?");
     }
+    if (plan.countConflict(schema, question, turns)) return stop("clarify", Text2PqlPlan.COUNT_QUESTION);
     var full = describe(tables, false);
     if (!plan.namedMeasure(schema, question)) {
       if (calls + 3 > limit) return stop("failed", LIMIT);

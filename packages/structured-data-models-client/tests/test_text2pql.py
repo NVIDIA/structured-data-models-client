@@ -2336,6 +2336,28 @@ def test_counting_rows_cannot_replace_a_recorded_quantity(chat, target):
     assert 'plan' not in check and 'previews' not in check
 
 
+def test_total_of_named_column_conflicts_with_count_even_if_models_agree(chat):
+    data = tables()
+    data['orders']['count'] = 4
+    schema = Schema.from_data(data, **OPTIONS)
+    plan = dict(PLAN, target='orders.*', aggregate='COUNT', filters={})
+    rows = 'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
+    script(chat, plan)
+    result = SDMClient.text2pql(
+        'Forecast total count per user for the next 30 days.', schema
+    )
+    assert result.status == 'clarify' and result.query is None
+    assert result.calls == 1 and not result.rows_read
+    script(
+        chat,
+        plan,
+        dict(requested='orders', available='one order', field='orders.*'),
+        dict(ANSWER, pql=rows),
+        dict(action='accept', evidence='30 days'),
+    )
+    assert result.clarify('Count rows.', schema).query.text == rows
+
+
 def test_an_unrequested_path_cannot_reroute_a_related_filter(chat):
     from sdm_client import Relationship
 

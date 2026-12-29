@@ -198,6 +198,28 @@ class Text2PqlTest {
   }
 
   @Test
+  void aRowCountCannotReplaceTheTotalOfANamedField() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String plan = """
+          {"action":"plan","target":"sales.*","aggregate":"COUNT",
+           "group_by":["customers.customer_id"],"filters":{}}
+          """;
+      String unit = """
+          {"requested":"sales","available":"one sale","field":"sales.*"}
+          """;
+      String query = "PREDICT COUNT(sales.*, 0, 30, days) FOR EACH customers.customer_id";
+      var script = new Script(plan, plan, unit, draft(query), ACCEPT);
+      var result = new Text2Pql("Predict the sum of sales.amount per customer over the next 30 days.",
+          null, 5, List.of(), script).run(schema);
+      assertEquals("clarify", result.status());
+      assertNull(result.query());
+      assertEquals(1, result.calls());
+      assertEquals(query, result.clarify("Count individual records.", schema).query().text());
+    }
+  }
+
+  @Test
   void aUnitInTheMeasureNameDoesNotAddADimension() throws Exception {
     try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
       sql.execute("ALTER TABLE sales RENAME amount TO amount_per_sale");

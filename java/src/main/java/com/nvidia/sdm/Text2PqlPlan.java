@@ -162,6 +162,26 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
     return text.replaceAll("([a-z])([A-Z])", "$1 $2").replace('_', ' ').toLowerCase(Locale.ROOT);
   }
 
+  static final String COUNT_QUESTION = "Should I count rows or sum the values in the column?";
+
+  /** A named total and a row count can disagree even when both model calls agree. */
+  boolean countConflict(Schema schema, String question, List<Map<String, String>> turns) {
+    for (var turn : turns) {
+      if (COUNT_QUESTION.equals(turn.get("prompt")) && turn.get("answer").strip()
+          .matches("(?i)(?:count )?(?:individual )?(?:rows|records)[.!]?")) return !count();
+    }
+    if (!count()) return false;
+    var total = java.util.regex.Pattern.compile(
+        "(?iU)\\b(?:sum|total)(?:\\s+of)?(?:\\s+the)?\\s+(?:(\\w+)\\.)?(\\w+)")
+        .matcher(question.replaceAll("'[^']*'|\"[^\"]*\"", " "));
+    while (total.find()) {
+      if (total.group(1) != null && !event().equalsIgnoreCase(total.group(1))) continue;
+      if (schema.table(event()).columns().stream().anyMatch(c -> c.name().equalsIgnoreCase(total.group(2))))
+        return true;
+    }
+    return false;
+  }
+
   boolean namedMeasure(Schema schema, String question) {
     if (count()) return false;
     String field = column(target);

@@ -165,6 +165,7 @@ _BUDGET_MESSAGE = (
     "I couldn't verify a prediction query within the call limit. "
     'Try specifying the metric, what to group by and the time period.'
 )
+_COUNT_QUESTION = 'Should I count rows or sum the values in the column?'
 _PERIOD_QUESTION = 'What time period should the prediction cover?'
 _CADENCE_QUESTION = (
     'Do you want one total or a separate prediction for each interval?'
@@ -370,6 +371,26 @@ class _Plan(_Action):
                 or not any(c.startswith(table + '.') for c in columns)
             ):
                 raise ValueError('Unknown measure')
+
+    def count_conflict(self, schema: Schema, task: dict[str, Any]) -> bool:
+        """Even an independent unit check can confuse a stored total with a row count."""
+        for turn in reversed(task.get('clarifications', [])):
+            if turn['prompt'] == _COUNT_QUESTION and re.fullmatch(
+                r'(?:count )?(?:individual )?(?:rows|records)[.!]?',
+                turn['answer'].strip().casefold(),
+            ):
+                return (self.aggregate or '').upper() != 'COUNT'
+        if (self.aggregate or '').upper() != 'COUNT':
+            return False
+        event = self.target.partition('.')[0]
+        fields = {c.casefold() for c in schema[event].columns}
+        for table, column in re.findall(
+            r'\b(?:sum|total)(?:\s+of)?(?:\s+the)?\s+(?:(\w+)\.)?(\w+)',
+            _without_literals(task['question']).casefold(),
+        ):
+            if (not table or table == event.casefold()) and column in fields:
+                return True
+        return False
 
     def table_question(self, task: dict[str, Any]) -> str | None:
         """Identical metadata does not make tables interchangeable."""
@@ -1739,6 +1760,8 @@ class _Run:
                     or _PERIOD.search(task.get('context', ''))
                 ):
                     return self.finish('clarify', _PERIOD_QUESTION)
+                if intent.count_conflict(schema, task):
+                    return self.finish('clarify', _COUNT_QUESTION)
                 if not intent.repeated():
                     intent.series = None
                 if self.calls + 2 > self.limit:
