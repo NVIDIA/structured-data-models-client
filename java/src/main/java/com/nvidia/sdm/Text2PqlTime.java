@@ -80,10 +80,12 @@ final class Text2PqlTime {
   static String withoutPeriods(String text) { return PERIOD.matcher(text).replaceAll(" "); }
 
   static boolean intervalOnly(String question, String quote) {
-    Matcher match = Pattern.compile(Pattern.quote(quote), Pattern.CASE_INSENSITIVE).matcher(question);
+    if (hasPeriod(quote)) return true;
+    String text = Text2Pql.withoutLiterals(question);
+    Matcher match = Pattern.compile(Pattern.quote(quote), Pattern.CASE_INSENSITIVE).matcher(text);
     while (match.find()) {
-      String after = question.substring(match.end()).stripLeading()
-          .replaceFirst("(?i)^(?:(?:for|over|in|during)\\s+)?(?:the\\s+)?", "");
+      String after = text.substring(match.end()).stripLeading()
+          .replaceFirst("(?i)^(?:(?:for|over|in|during|within)\\s+)?(?:the\\s+)?", "");
       if (!PERIOD.matcher(after).lookingAt()) return false;
     }
     return true;

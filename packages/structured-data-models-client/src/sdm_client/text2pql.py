@@ -180,7 +180,7 @@ _NUMBERS.update({word: 10 * n for n, word in enumerate(_TENS, 2)}, a=1, an=1)
 _COUNT = rf'(?:\d+|(?:{"|".join(_TENS)})[ -](?:{"|".join(_ONES)})|{"|".join(_NUMBERS)})'
 _PERIOD = re.compile(
     r'\b(?<!\d[.,])(?<!every )(?<!each )(?<!per )'
-    r'(?:(?:for|over|in|during)\s+)?(?:the\s+)?'
+    r'(?:(?:for|over|in|during|within)\s+)?(?:the\s+)?'
     r'(?<!last )(?<!past )(?<!previous )(?:(?P<relative>fortnight)|'
     rf'(?:(?:next|coming|following|upcoming)(?:[ -]+(?P<count>{_COUNT}))?|(?P<size>{_COUNT}))[ -]*'
     r'(?P<unit>second|minute|hour|day|week|month|quarter|year)s?)\b',
@@ -263,7 +263,8 @@ def _check_window(
 
 def _has_cadence(question: str, groups: Sequence[str]) -> bool:
     """Frequency words in the name of a grouping field do not request a series."""
-    text = _words(_without_literals(question))
+    # Keep identifiers intact. Splitting "weekly_reports" invents a cadence.
+    text = re.sub(r'\b\w+\.\w+\b', ' ', _without_literals(question)).casefold()
     for group in groups:
         label = _words(group.partition('.')[2])
         if ' ' in label and _CADENCE.search(label):
@@ -322,6 +323,13 @@ def _mentions_attribute(text: str, column: str, *, group: bool = False) -> bool:
     return _cites(text.casefold(), column.casefold()) or _cites(
         _words(text), name
     )
+
+
+def _clarification(task: dict[str, Any], prompt: str) -> str:
+    for turn in reversed(task.get('clarifications', ())):
+        if turn['prompt'] == prompt:
+            return turn['answer'].strip().rstrip('.?!').casefold()
+    return ''
 
 
 class _Plan(_Action):
@@ -566,8 +574,25 @@ class _Plan(_Action):
                         + r'\b',
                         text,
                     ):
-                        if field in self.group_by:
-                            return f'Should {field} define the time window or a separate group?'
+                        prompt = f'Should {field} define the time window or a separate group?'
+                        answer = _clarification(task, prompt)
+                        separate = answer in (
+                            'a separate group',
+                            'separate group',
+                            'group',
+                            'separate',
+                        )
+                        clock = answer in (
+                            '',
+                            'the time window',
+                            'time window',
+                            'window',
+                            'clock',
+                        )
+                        if separate != (field in self.group_by) or not (
+                            separate or clock
+                        ):
+                            return prompt
                         clocks.add(field)
         pattern = re.compile(
             r'\b(per|by|for each)\s+(\w+(?:\.\w+)?)'
@@ -591,12 +616,7 @@ class _Plan(_Action):
                         f'Should I use the combined column {combined} '
                         f'or group by {first} and {second} separately?'
                     )
-                    answer = ''
-                    for turn in task.get('clarifications', ()):
-                        if turn['prompt'] == prompt:
-                            answer = (
-                                turn['answer'].strip().rstrip('.?!').casefold()
-                            )
+                    answer = _clarification(task, prompt)
                     if answer in ('combined', combined.casefold()):
                         labels = [combined.casefold()]
                     elif answer not in (
@@ -1141,21 +1161,23 @@ def _exact_spelling(question: str, phrase: str) -> bool:
 _NUMBER = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?(?!\w|\.\d)')
 
 
-def _requested_operator(question: str, name: str, phrase: str) -> str | None:
-    text = _without_literals(question).casefold()
-    explicit = re.search(
-        rf'(?<![\w.]){re.escape(name.casefold())}\s*(<=|>=|!=|<>|=|<|>)',
-        text,
-    )
-    if explicit:
-        return explicit[1]
+_INVERSE = {'=': '!=', '!=': '=', '>': '<=', '<': '>=', '>=': '<', '<=': '>'}
+_EXCLUSION = re.compile(
+    r'\b(?:exclud(?:e|ing)|except|without|omit(?:ting)?)\s+'
+    r'(?:\w+\s+)?(?:(?:with|where|whose)\s+)?$',
+    re.IGNORECASE,
+)
+
+
+def _requested_operator(question: str, phrase: str) -> str | None:
+    text = _PERIOD.sub(' ', _without_literals(question).casefold())
     # A result threshold and an event filter can use the same number.
     # Never transfer an operator between them.
     numbers = _NUMBER.findall(phrase)
     if len(numbers) != 1 or _NUMBER.findall(text).count(numbers[0]) != 1:
         return None
     comparison = re.search(
-        rf"\b(?:(no|not|never|\w+n['’]t)\s+)?(above|below|greater than|more than|less than|at least|at most)\s+{re.escape(numbers[0])}(?!\w|\.\d)",
+        rf"\b(?:(no|not|never|\w+n['’]t)\s+(?:(?:be|ever)\s+)?)?(above|below|greater than|more than|less than|at least|at most)\s+{re.escape(numbers[0])}(?!\w|\.\d)",
         text,
     )
     if not comparison:
@@ -1169,23 +1191,84 @@ def _requested_operator(question: str, name: str, phrase: str) -> str | None:
         'at least': '>=',
         'at most': '<=',
     }[comparison[2]]
-    if comparison[1]:
-        return {'>': '<=', '<': '>=', '>=': '<', '<=': '>'}[operator]
+    if comparison[1] or _EXCLUSION.search(text[: comparison.start()]):
+        return _INVERSE[operator]
     return operator
 
 
-def _comparisons(condition: QueryExpression, name: str) -> list[str]:
-    """Collect predicates on one column, including both sides of OR."""
+def _predicates(condition: QueryExpression, name: str) -> list[QueryExpression]:
     if condition.operation in ('AND', 'OR'):
         return [
-            op for arg in condition.arguments for op in _comparisons(arg, name)
+            p for arg in condition.arguments for p in _predicates(arg, name)
         ]
     if (
         condition.arguments
         and _qualified(condition.arguments[0].column) == name
     ):
-        return [condition.operation]
+        return [condition]
     return []
+
+
+def _matches_filter(
+    question: str, name: str, phrase: str, condition: QueryExpression
+) -> bool:
+    """Compare explicit field tests as operator/value pairs, including both bounds."""
+    predicates = _predicates(condition, name)
+    # Skip quoted text so a stored value cannot supply a second condition.
+    pattern = re.compile(
+        rf'{_LITERAL.pattern}|(?<![\w.]){re.escape(name)}\s*(<=|>=|!=|<>|=|<|>)\s*'
+        rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
+        re.IGNORECASE,
+    )
+    matches = [m for m in pattern.finditer(question) if m[1]]
+    if not matches:
+        requested = _requested_operator(question, phrase)
+        return not requested or [p.operation for p in predicates] == [requested]
+
+    expected: set[tuple[str, str | Decimal]] = set()
+    for match in matches:
+        op = '!=' if match[1] == '<>' else match[1]
+        prefix = _without_literals(question[: match.start()])
+        if _EXCLUSION.search(prefix) or re.search(
+            r'\bnot\s+$', prefix, re.IGNORECASE
+        ):
+            op = _INVERSE[op]
+        token = match[2]
+        expected.add(
+            (op, token[1:-1] if _LITERAL.fullmatch(token) else Decimal(token))
+        )
+    if len(matches) > 1:
+        joins = {
+            question[a.end() : b.start()].strip().upper()
+            for a, b in zip(matches, matches[1:], strict=False)
+        }
+        if joins != {condition.operation} and not (
+            joins == {'OR'} and condition.operation == 'IN'
+        ):
+            return False
+    actual: set[tuple[str, str | Decimal]] = set()
+    for predicate in predicates:
+        op = predicate.operation
+        if op == 'IN':
+            op = '='
+            values = predicate.arguments[1].arguments
+        else:
+            values = predicate.arguments[1:]
+        for literal in values:
+            value = literal.value
+            if value is None:
+                return False
+            if literal.operation == 'STRING':
+                actual.add((op, value))
+            elif _NUMBER.fullmatch(value):
+                actual.add((op, Decimal(value)))
+            else:
+                return False
+    return actual == expected and (
+        len(matches) > 1
+        or len(predicates) == 1
+        and predicates[0].operation != 'IN'
+    )
 
 
 @dataclass
@@ -1282,11 +1365,8 @@ class _Evidence:
         for name, phrase in self.filters.items():
             # Matching a value alone would allow inverting or broadening an
             # explicit comparison, even after a positive model review.
-            requested = _requested_operator(question, name, phrase)
-            if (
-                requested
-                and condition
-                and _comparisons(condition, name) != [requested]
+            if condition and not _matches_filter(
+                question, name, phrase, condition
             ):
                 raise StructuredDataError(
                     'Preserve the explicit comparison on the requested column.',
@@ -1599,51 +1679,89 @@ def _role_choices(query: PredictiveQuery) -> dict[str, list[str]]:
     }
 
 
-def _affirmed(question: str, phrase: str) -> bool:
-    """A quoted value or a rejected alternative cannot select a relationship."""
-    clauses = re.split(
+_NEGATIVE_LINK = re.compile(
+    r'\b(?:not|never|without|except|other than|instead of|rather than|'
+    r'avoid(?:ed|ing|s)?|(?:exclud|ignor)(?:e[ds]?|ing)|'
+    r"(?:skip|drop)(?:s|ped|ping)?|omit(?:s|ted|ting)?)\b|n['’]t\b"
+)
+
+
+def _link_clauses(question: str) -> list[str]:
+    return re.split(
         r'[;!?\n]|\.(?=\s|$)|(?=\b(?:rather than|instead of)\b)',
         _without_literals(question).casefold(),
     )
+
+
+def _affirmed(question: str, phrase: str) -> bool:
+    """A quoted value or a rejected alternative cannot select a relationship."""
     return any(
-        _cites(clause, phrase.casefold())
-        and not re.search(
-            r"\b(?:not|never|avoid|exclud(?:e|ing)|ignor(?:e|ing)|without|except|other than|instead of|rather than)\b|n['’]t\b",
-            clause,
-        )
-        for clause in clauses
+        _cites(clause, phrase.casefold()) and not _NEGATIVE_LINK.search(clause)
+        for clause in _link_clauses(question)
     )
 
 
-def _date_roles(
-    question: str, options: list[str], clock: set[str], filters: set[str]
-) -> bool:
-    """Require independent evidence when a calendar has several roles."""
-    named = {key for key in options if _affirmed(question, key)}
+_DATE_ROLE = r'(?:the\s+)?(?:\w+\s+)?(window|period|clock|filter)\b'
+_DATE_ROLES = rf'(?:both\s+)?{_DATE_ROLE}(?:\s+and\s+{_DATE_ROLE})?'
+
+
+def _date_question(
+    task: dict[str, Any], options: list[str], clock: set[str], filters: set[str]
+) -> str | None:
+    """Check each requested use of a link, including roles absent from the draft."""
     window, where = clock.intersection(options), filters.intersection(options)
     selected = window | where
-    if not named:
-        return False
+    prompts = {
+        role: f'Which relationship should I use for the {role}, {" or ".join(sorted(options))}?'
+        for role in ('window', 'filter')
+    }
     assigned = set()
-    text = _without_literals(question)
-    for key in named:
-        field = re.escape(key)
-        for match in re.finditer(
-            rf'(?<!\w){field}\s+(?:for|as)\s+(?:the\s+)?(?:time\s+)?(window|period|clock|filter)\b'
-            rf'|\b(window|period|clock|filter)\s+(?:follows|uses|using|on|by|is)\s+{field}(?!\w)',
-            text,
-            re.IGNORECASE,
-        ):
-            role = (match[1] or match[2]).lower()
-            if key not in (where if role == 'filter' else window):
-                return False
-            assigned.add(key)
+    resolved = set()
+    for role, prompt in prompts.items():
+        reply = _clarification(task, prompt)
+        for key in options:
+            if key.casefold() == reply:
+                if key not in (where if role == 'filter' else window):
+                    return prompt
+                assigned.add(key)
+                resolved.add(role)
+
+    named = set()
+    clauses = _link_clauses(task['question'])
+    for key in options:
+        field = re.escape(key.casefold())
+        pattern = re.compile(
+            rf'(?<!\w){field}\s+(?:for|as)\s+{_DATE_ROLES}'
+            rf'|\b{_DATE_ROLES}\s+(?:follows?|uses?|using|on|by|is|are)\s+{field}(?!\w)'
+        )
+        for clause in clauses:
+            if not _cites(clause, key.casefold()):
+                continue
+            negative = bool(_NEGATIVE_LINK.search(clause))
+            if not negative:
+                named.add(key)
+            for match in pattern.finditer(clause):
+                for label in filter(None, match.groups()):
+                    role = 'filter' if label == 'filter' else 'window'
+                    if role in resolved:
+                        continue
+                    used = where if role == 'filter' else window
+                    if (key in used) == negative:
+                        return prompts[role]
+                    if not negative:
+                        assigned.add(key)
+    if not selected:
+        return None
     if window and where:
         # Two possible links and two distinct roles need one explicit assignment.
-        return bool(assigned) and (
+        if assigned and (
             len(options) == len(selected) == 2 or assigned == selected
-        )
-    return (assigned or named) == selected
+        ):
+            return None
+        return prompts['filter' if window <= assigned else 'window']
+    if (assigned or named) != selected:
+        return prompts['window' if window else 'filter']
+    return None
 
 
 def _related_choice(
@@ -1680,10 +1798,11 @@ def _grouping(
     candidate: PredictiveQuery,
     plan: _Plan,
     paths: dict[str, list[list[str]]],
-    question: str,
+    task: dict[str, Any],
     facts: QueryValidationResult,
 ) -> tuple[list[str], dict[str, list[str]]] | str:
     """Check the proposed path and identify branch choices still needing evidence."""
+    question = task['question']
     written = _paths(candidate, facts.resolved_text or candidate.text)
     issue = _related_choice(
         candidate, plan, question, written['WHERE'] + written['ON']
@@ -1702,20 +1821,33 @@ def _grouping(
     # Two date roles may end at the very same calendar column. Keep
     # evidence for the event and its filters separate from grouping.
     clock, filters = _path_keys(written['ON']), _path_keys(written['WHERE'])
-    for chosen in sorted(clock | filters):
+    # An explicit role still matters if the draft uses a local clock and
+    # omits the requested link or only uses it for grouping.
+    text = question.casefold()
+    cited = {key for key in parallel if key.casefold() in text}
+    checked = set()
+    for chosen in sorted(clock | filters | cited):
         options = parallel.get(chosen)
-        if not options:
+        if not options or chosen in checked:
             continue
+        checked.update(options)
         # Grouping can reuse the very same link as a filter or window.
         # It never eliminates that link from the other role's choices.
-        if not _date_roles(question, options, clock, filters):
-            return _path_question([[k] for k in options])
+        issue = _date_question(task, options, clock, filters)
+        if issue:
+            return issue
     selected: list[str] = []
-    # Written aggregates run from group to event. A forward FK step in
-    # that spelling crosses a bridge, outside the parent-only suggestions.
-    if plan.aggregate and written['target']:
-        links = _link_targets(candidate.schema, list(target))
-        for chain in written['target']:
+    # Read both spellings from group to event. A forward FK step
+    # crosses a bridge, outside the parent-only suggestions. A path
+    # written in FOR EACH applies only to its own dimension.
+    bridged: set[str] = set()
+    if plan.aggregate and (target or written['FOR']):
+        links = _link_targets(candidate.schema, list(groups))
+        chains = [(path[:-1], plan.group_by) for path in written['target']]
+        chains.extend(
+            (list(reversed(path[:-1])), [path[-1]]) for path in written['FOR']
+        )
+        for chain, covered in chains:
             for key, parent in zip(chain, chain[1:], strict=False):
                 if links.get(key) != parent:
                     continue
@@ -1725,12 +1857,13 @@ def _grouping(
                 ):
                     return f'Which table should connect these records? Name the table, for example {bridge}.'
                 selected.extend(k for k in chain if k in links)
-        if selected:
-            paths = {}
+                bridged.update(covered)
     # A route for one dimension is not a constraint on another dimension.
     # An aggregation path can also be written on the target.
     dimensions = {path[-1]: set(path[:-1]) for path in written['FOR']}
     for group in plan.group_by:
+        if group in bridged:
+            continue
         routes = paths.get(group.partition('.')[0])
         if not routes:
             continue
@@ -1806,6 +1939,8 @@ def _supports_role(
 
 def _interval_only(question: str, quote: str) -> bool:
     """An event verb next to the forecast interval alone cannot select a group."""
+    if _PERIOD.search(quote):
+        return True
     text = _without_literals(question).casefold()
     return all(
         _PERIOD.match(text[match.end() :].lstrip())
@@ -2091,6 +2226,11 @@ class _Run:
                         'clarify',
                         'Which entity or group should each prediction cover?',
                     )
+                if intent.series and not (
+                    _CADENCE.search(intent.series)
+                    and _has_cadence(question, intent.group_by)
+                ):
+                    intent.series = None
                 intent.check(schema, columns, question)
                 ask = intent.table_question(task) or intent.grouping_question(
                     task, columns, schema
@@ -2103,11 +2243,6 @@ class _Run:
                         return self.finish('clarify', _PERIOD_QUESTION)
                 if intent.count_conflict(schema, task):
                     return self.finish('clarify', _COUNT_QUESTION)
-                if intent.series and not (
-                    _CADENCE.search(intent.series)
-                    and _has_cadence(question, intent.group_by)
-                ):
-                    intent.series = None
                 if self.calls + 2 > self.limit:
                     break
                 return intent
@@ -2327,7 +2462,7 @@ class _Run:
             task.get('context', ''),
             _metric(facts).condition,
         )
-        grouping = _grouping(candidate, plan, paths, task['question'], facts)
+        grouping = _grouping(candidate, plan, paths, task, facts)
         if isinstance(grouping, str):
             return self.finish('clarify', grouping)
         selected, choices = grouping

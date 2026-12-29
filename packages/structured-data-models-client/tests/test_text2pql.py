@@ -1406,7 +1406,17 @@ def test_valid_plan_cannot_be_returned_without_review(chat):
     )
 
 
-def test_interval_verb_alone_cannot_choose_a_grouping_link(chat):
+@pytest.mark.parametrize(
+    'interval,role',
+    [
+        ('in', 'shipping'),
+        ('within', 'shipping'),
+        ('in', 'shipping in the next 30 days'),
+    ],
+)
+def test_interval_verb_alone_cannot_choose_a_grouping_link(
+    chat, interval, role
+):
     from test_parallel_link_choice import dated_sales
 
     data, options = dated_sales()
@@ -1414,11 +1424,11 @@ def test_interval_verb_alone_cannot_choose_a_grouping_link(chat):
         chat,
         SALES_PLAN,
         dict(ANSWER, pql=BY_SHIP_DATE),
-        dict(roles={'Sales.ShipDateKey': 'shipping'}),
+        dict(roles={'Sales.ShipDateKey': role}),
         dict(action='accept', evidence='next 30 days'),
     )
     result = SDMClient.text2pql(
-        'Total amount shipping in the next 30 days per Dates.DateKey.',
+        f'Total amount shipping {interval} the next 30 days per Dates.DateKey.',
         Schema.from_data(data, **options),
     )
     assert result.status == 'clarify' and result.query is None
@@ -2960,6 +2970,62 @@ def test_a_bridge_choice_must_be_supported_by_the_question(chat, named):
     assert bool(result.query) == named
 
 
+@pytest.mark.parametrize('source', ['duckdb', 'custom', 'partner', 'partial'])
+@pytest.mark.parametrize('route', ['unnamed', 'named', 'direct', 'second'])
+def test_for_each_bridge_is_supported_and_reported(
+    chat, source, tmp_path, route
+):
+    from query_fixtures import SPEND, options, tables
+
+    question = 'Total sales.amount per promotions.name over the next 30 days.'
+    dimension = (
+        'sales.sale_id -> sale_promotions.sale_id -> '
+        'sale_promotions.promotion_id -> promotions.promotion_id -> promotions.name'
+    )
+    groups = ['promotions.name']
+    links = {
+        'sale_promotions.sale_id': 'sales.sale_id',
+        'sale_promotions.promotion_id': 'promotions.promotion_id',
+    }
+    if route == 'direct':
+        dimension = (
+            'sales.promotion_id -> promotions.promotion_id -> promotions.name'
+        )
+        links = {'sales.promotion_id': 'promotions.promotion_id'}
+    if route in {'named', 'second'}:
+        question += ' Use sale_promotions.'
+    if route == 'second':
+        groups.insert(0, 'customers.gender')
+        dimension = f'(customers.gender, {dimension})'
+        question = question.replace('per ', 'per customers.gender and ')
+    script(
+        chat,
+        dict(PLAN, target='sales.amount', group_by=groups, filters={}),
+        dict(ANSWER, pql=SPEND + dimension),
+        dict(action='accept', evidence='next 30 days'),
+    )
+    with configured(source, tables(True), options(True), tmp_path) as schema:
+        result = SDMClient.text2pql(question, schema)
+        if route == 'unnamed':
+            assert result.status == 'clarify' and result.query is None
+            assert result.calls == 2 and 'sale_promotions' in result.message
+            return
+        assert result.status == 'ready', result.message
+        review = json.loads(chat.last_request.json()['messages'][1]['content'])
+        assert review['selected_links'] == links
+        if route == 'second':
+            links['sales.customer_id'] = 'customers.customer_id'
+        assert review['grouping_path'] == links
+        if route == 'named':
+            labels = result.query.labels(
+                10, anchor_time=pd.Timestamp('2024-02-01')
+            )
+            assert labels.set_index('ENTITY').TARGET.to_dict() == {
+                'spring': 40.0,
+                'summer': 60.0,
+            }
+
+
 @pytest.mark.parametrize('route', ['users', 'dates'])
 def test_second_grouping_dimension_uses_the_requested_path(
     chat, region_schema, route
@@ -3224,45 +3290,118 @@ def test_the_calendar_link_cannot_choose_the_grouping_role(
 
 
 @pytest.mark.parametrize(
+    'instruction',
+    [
+        'Use Sales.ShipDateKey for the window.',
+        'Sales.ShipDateKey should be ignored.',
+        'Sales.ShipDateKey is excluded.',
+        'Skip Sales.ShipDateKey.',
+        'Omit Sales.ShipDateKey.',
+        'Drop Sales.ShipDateKey.',
+        'Avoiding Sales.ShipDateKey.',
+    ],
+)
+def test_rejected_or_window_link_cannot_select_the_group(chat, instruction):
+    from test_parallel_link_choice import dated_sales
+
+    data, options = dated_sales()
+    script(
+        chat,
+        SALES_PLAN,
+        dict(ANSWER, pql=BY_SHIP_DATE),
+        dict(action='accept', evidence='30 days', clock='Sales.PurchasedAt'),
+    )
+    result = SDMClient.text2pql(
+        'Total amount per Dates.DateKey over the next 30 days. ' + instruction,
+        Schema.from_data(data, **options),
+    )
+    assert result.status == 'clarify' and result.query is None
+
+
+@pytest.mark.parametrize(
     'instruction,expected',
     [
+        ('', 'clarify'),
         ('Use orders.ship_date_id for the window.', 'ready'),
         ('Use orders.order_date_id for the window.', 'clarify'),
         ('The window follows orders.order_date_id.', 'clarify'),
         ('Do not use orders.ship_date_id for the window.', 'clarify'),
         ('Use orders.ship_date_id for the filter.', 'clarify'),
         ('Use orders.order_date_id for the filter.', 'ready'),
+        ('Use orders.ship_date_id for the window and the filter.', 'clarify'),
+        ('Use orders.ship_date_id for the filter and the window.', 'clarify'),
+        (
+            'Use orders.ship_date_id for the window. '
+            'Do not use orders.ship_date_id for the filter.',
+            'ready',
+        ),
     ],
 )
 def test_filter_and_window_can_use_different_calendar_links(
     chat, calendar_schema, instruction, expected
 ):
+    check_calendar_roles(
+        chat, calendar_schema, 'order_date_id', instruction, expected
+    )
+
+
+@pytest.mark.parametrize(
+    'instruction,expected',
+    [
+        (
+            'Use orders.ship_date_id for both the weekend filter and the window.',
+            'ready',
+        ),
+        (
+            'Use orders.ship_date_id for the filter. '
+            'Do not use orders.ship_date_id for the window.',
+            'clarify',
+        ),
+        ('', 'clarify'),
+    ],
+)
+def test_calendar_roles_sharing_one_link(
+    chat, calendar_schema, instruction, expected
+):
+    check_calendar_roles(
+        chat, calendar_schema, 'ship_date_id', instruction, expected
+    )
+
+
+def check_calendar_roles(chat, schema, filter_key, instruction, expected):
     pql = (
-        'PREDICT SUM(orders.amount WHERE orders.order_date_id -> dates.date_id -> '
+        f'PREDICT SUM(orders.amount WHERE orders.{filter_key} -> dates.date_id -> '
         'dates.weekend = 1, 0, 30, days ON orders.ship_date_id -> dates.date_id -> '
         'dates.date) FOR EACH customers.customer_id'
     )
-    assert PredictiveQuery(pql, calendar_schema).validate().valid
-    script(
-        chat,
-        dict(
-            PLAN,
-            group_by=['customers.customer_id'],
-            filters={'dates.weekend': 'weekend'},
-        ),
-        dict(ANSWER, pql=pql),
-        dict(action='accept', evidence='next 30 days', clock='dates.date'),
+    assert PredictiveQuery(pql, schema).validate().valid
+    plan = dict(
+        PLAN,
+        group_by=['customers.customer_id'],
+        filters={'dates.weekend': 'weekend'},
     )
+    answer = dict(ANSWER, pql=pql)
+    review = dict(action='accept', evidence='next 30 days', clock='dates.date')
+    script(chat, plan, answer, review)
     result = SDMClient.text2pql(
         'Total amount per customer for weekend orders shipped in the next 30 days. '
         + instruction,
-        calendar_schema,
+        schema,
         context='dates.weekend is 1 on Saturdays and Sundays.',
     )
     assert result.status == expected
     assert (result.query.text if result.query else None) == (
         pql if expected == 'ready' else None
     )
+    if not instruction:
+        assert (
+            'window' in result.message
+            and 'orders.ship_date_id' in result.message
+        )
+        script(chat, plan, answer, review)
+        assert result.clarify('orders.ship_date_id', schema).query.text == pql
+        script(chat, plan, answer, review)
+        assert result.clarify('orders.order_date_id', schema).query is None
 
 
 def test_calendar_filter_needs_a_role_when_multiple_dates_fit(chat):
@@ -3515,8 +3654,79 @@ def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
 
 
 @pytest.mark.parametrize(
+    'clause,field,term,wrong,correct',
+    [
+        (
+            "excluding orders where orders.item = 'b'",
+            'item',
+            'b',
+            "= 'b'",
+            "!= 'b'",
+        ),
+        ("where orders.item <> 'b'", 'item', 'b', "= 'b'", "!= 'b'"),
+        ('excluding orders above 25', 'amount', '25', '> 25', '<= 25'),
+        (
+            'where amount should not be above 25',
+            'amount',
+            '25',
+            '> 25',
+            '<= 25',
+        ),
+        ('where amount above 30', 'amount', '30', '< 30', '> 30'),
+        (
+            'where orders.amount >= 10 and orders.amount <= 20',
+            'amount',
+            'orders.amount >= 10 and orders.amount <= 20',
+            '>= 10',
+            '>= 10 AND orders.amount <= 20',
+        ),
+        (
+            "where orders.item = 'b' or orders.item = 'B'",
+            'item',
+            "orders.item = 'b' or orders.item = 'B'",
+            "= 'b'",
+            "IN ('B', 'b')",
+        ),
+    ],
+)
+def test_filter_keeps_the_requested_rows(
+    chat, clause, field, term, wrong, correct
+):
+    data = tables()
+    data['orders']['item'] = ['bB'[i % 2] for i in range(len(data['orders']))]
+    name = 'orders.' + field
+
+    def draft(predicate):
+        return dict(
+            ANSWER, pql=PQL.replace("orders.item = 'b'", f'{name} {predicate}')
+        )
+
+    script(
+        chat,
+        dict(PLAN, filters={name: term}),
+        draft(wrong),
+        draft(correct),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        f'Predict total amount per user {clause} in the next 30 days.',
+        Schema.from_data(data, **OPTIONS),
+        max_steps=4,
+    )
+    assert result.query and result.query.text == draft(correct)['pql'], (
+        result.message
+    )
+    assert result.validation_errors == 1
+
+
+@pytest.mark.parametrize(
     'phrase,comparison',
-    [('above 25', '>'), ('no less than 25', '>='), ('isn’t above 25', '<=')],
+    [
+        ('above 25', '>'),
+        ('no less than 25', '>='),
+        ('isn’t above 25', '<='),
+        ('isn’t ever below 25', '>='),
+    ],
 )
 def test_numeric_threshold_is_not_a_category(chat, phrase, comparison):
     data = tables()
@@ -3539,8 +3749,15 @@ def test_numeric_threshold_is_not_a_category(chat, phrase, comparison):
     assert result.rows_read == 0
 
 
-@pytest.mark.parametrize('daily', [False, True])
-def test_a_frequency_inside_a_group_label_is_not_a_cadence(chat, daily):
+@pytest.mark.parametrize(
+    'daily,label',
+    [
+        (False, 'local daily rate'),
+        (False, 'orders.local_daily_rate'),
+        (True, 'local daily rate'),
+    ],
+)
+def test_a_frequency_inside_a_group_label_is_not_a_cadence(chat, daily, label):
     data = tables()
     data['orders']['local_daily_rate'] = data['orders'].order_id % 3
     schema = Schema.from_data(data, **OPTIONS)
@@ -3556,7 +3773,7 @@ def test_a_frequency_inside_a_group_label_is_not_a_cadence(chat, daily):
     script(chat, *actions, dict(action='accept', evidence='next 7 days'))
     measure = 'daily totals of amount' if daily else 'total amount'
     result = SDMClient.text2pql(
-        f'Predict {measure} per local daily rate for the next 7 days.', schema
+        f'Predict {measure} per {label} for the next 7 days.', schema
     )
     assert result.query, result.message
     assert result.query.text == (steps if daily else total)
@@ -3720,19 +3937,34 @@ def test_parent_population_includes_entities_without_events(chat):
     assert totals.loc[29] == 0
 
 
-def test_explicit_clock_cannot_be_added_as_an_extra_dimension(chat):
-    script(
-        chat, dict(PLAN, group_by=['users.user_id', 'orders.at'], filters={})
-    )
+@pytest.mark.parametrize('reply', ['a separate group', 'the time window'])
+def test_explicit_clock_cannot_be_added_as_an_extra_dimension(chat, reply):
+    grouped = dict(PLAN, group_by=['users.user_id', 'orders.at'], filters={})
+    plain = dict(PLAN, filters={})
+    schema = Schema.from_data(tables(), **OPTIONS)
+    script(chat, grouped)
     result = SDMClient.text2pql(
-        'Total amount for each user by orders.at in the next 30 days.',
-        Schema.from_data(tables(), **OPTIONS),
+        'Total amount for each user by orders.at in the next 30 days.', schema
     )
     assert (
         result.status == 'clarify'
         and result.query is None
         and result.calls == 1
     )
+    separate = reply == 'a separate group'
+    pql = 'PREDICT SUM(orders.amount, 0, 30, days) FOR EACH users.user_id'
+    if separate:
+        pql += ', orders.at'
+    script(
+        chat,
+        grouped if separate else plain,
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='30 days', clock='orders.at'),
+    )
+    assert result.clarify(reply, schema).query.text == pql
+    script(chat, plain if separate else grouped)
+    wrong = result.clarify(reply, schema)
+    assert wrong.status == 'clarify' and wrong.calls == 1
 
 
 def test_measure_unit_does_not_define_an_additional_dimension(chat):

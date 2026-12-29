@@ -226,6 +226,8 @@ Following the data's capitalization means using the stored value.
 If the user explicitly requires a case-sensitive match or quotes a
 literal, require that exact value. PQL quotes alone do not count.
 If multiple spellings could match an unquoted category, clarify.
+Keep both bounds of a range and distinguish inclusion from exclusion.
+For inequality PQL uses != even when the question uses <>.
 
 ## REVIEW_PROMPT
 

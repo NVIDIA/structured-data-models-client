@@ -17,6 +17,7 @@ import java.util.function.Function;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class Text2PqlTest {
@@ -138,12 +139,12 @@ class Text2PqlTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"above 25", "no less than 25", "isn't above 25"})
+  @ValueSource(strings = {"above 25", "no less than 25", "isn't above 25", "isn't ever below 25"})
   void numericThresholdNeedsNoSamplesAndCannotReverseDirection(String phrase) throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
       String plan = PLAN.replace("promotions.name", "sales.amount").replace("spring", "25");
-      String sign = phrase.startsWith("no") ? ">=" : phrase.startsWith("isn't") ? "<=" : ">";
+      String sign = (phrase.startsWith("no") || phrase.contains("below")) ? ">=" : phrase.startsWith("isn't") ? "<=" : ">";
       String query = QUERY.replace("promotions.name = 'spring'", "sales.amount " + sign + " 25");
       var script = new Script(plan, draft(query.replace(sign + " 25", "< 25")), draft(query), ACCEPT);
       var result = new Text2Pql(QUESTION.replace("for spring", "where amount " + phrase),
@@ -151,6 +152,32 @@ class Text2PqlTest {
       assertEquals(query, result.query().text());
       assertEquals(1, result.validationErrors());
       assertTrue(result.lookups().isEmpty());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+      "excluding sales where promotions.name = 'spring'|promotions.name|spring|= 'spring'|!= 'spring'",
+      "where promotions.name <> 'spring'|promotions.name|spring|= 'spring'|!= 'spring'",
+      "excluding sales above 25|sales.amount|25|> 25|<= 25",
+      "where amount should not be above 25|sales.amount|25|> 25|<= 25",
+      "where amount above 30|sales.amount|30|< 30|> 30",
+      "where sales.amount >= 10 and sales.amount <= 20|sales.amount|sales.amount >= 10 and sales.amount <= 20|"
+          + ">= 10|>= 10 AND sales.amount <= 20",
+      "where promotions.name = 'spring' or promotions.name = 'summer'|promotions.name|"
+          + "promotions.name = 'spring' or promotions.name = 'summer'|= 'spring'|IN ('summer', 'spring')"
+  })
+  void filterKeepsTheRequestedRows(String clause, String field, String term, String wrong, String correct)
+      throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String plan = PLAN.replace("promotions.name", field).replace("spring", term);
+      String pattern = QUERY.replace("promotions.name = 'spring'", field + " %s");
+      var script = new Script(plan, draft(pattern.formatted(wrong)), draft(pattern.formatted(correct)), ACCEPT);
+      var result = new Text2Pql(QUESTION.replace("for spring", clause), null, 4, List.of(), script).run(schema);
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(pattern.formatted(correct), result.query().text());
+      assertEquals(1, result.validationErrors());
     }
   }
 
@@ -169,6 +196,9 @@ class Text2PqlTest {
       String question = "Predict total amount per local daily rate for the next 7 days.";
       var one = new Script(plan, draft(series), draft(total), review);
       assertEquals(total, new Text2Pql(question, null, 4, List.of(), one).run(schema).query().text());
+      var qualified = new Script(plan, draft(series), draft(total), review);
+      assertEquals(total, new Text2Pql(question.replace("local daily rate", "sales.local_daily_rate"),
+          null, 4, List.of(), qualified).run(schema).query().text());
       var many = new Script(plan, draft(series), review);
       assertEquals(series, new Text2Pql(question.replace("total", "daily total"), null, 4,
           List.of(), many).run(schema).query().text());
@@ -263,6 +293,70 @@ class Text2PqlTest {
   }
 
   @Test
+  void forEachBridgeNeedsEvidenceAndReachesReview() throws Exception {
+    try (var db = QueryFixtures.shop(true)) {
+      var schema = QueryFixtures.described("duckdb", db, true);
+      String question = "Total sales.amount per promotions.name over the next 30 days.";
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["promotions.name"],"filters":{}}
+          """;
+      String query = draft("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH sales.sale_id -> "
+          + "sale_promotions.sale_id -> sale_promotions.promotion_id -> promotions.promotion_id -> promotions.name");
+      var unnamed = new Text2Pql(question, null, 3, List.of(), new Script(plan, query, ACCEPT)).run(schema);
+      assertEquals("clarify", unnamed.status(), unnamed.message());
+      assertEquals(2, unnamed.calls());
+      assertTrue(unnamed.message().contains("sale_promotions"));
+      var script = new Script(plan, query, ACCEPT);
+      var named = new Text2Pql(question + " Use sale_promotions.", null, 3, List.of(), script).run(schema);
+      assertEquals("ready", named.status(), named.message());
+      String review = script.requests.get(2);
+      assertTrue(review.contains("\"sale_promotions.sale_id\":\"sales.sale_id\""));
+      assertTrue(review.contains("\"sale_promotions.promotion_id\":\"promotions.promotion_id\""));
+      assertFalse(review.contains("\"sales.promotion_id\":\"promotions.promotion_id\""));
+    }
+  }
+
+  @Test
+  void aQuotedValueCannotSupplyAMissingGroup() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("frames", db, false);
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["customers.gender"],"filters":{}}
+          """;
+      var script = new Script(plan, draft("PREDICT SUM(sales.amount, 0, 30, days) FOR EACH customers.gender"), ACCEPT);
+      var result = new Text2Pql("Predict total amount for item 'gender' by level in the next 30 days.",
+          null, 3, List.of(), script).run(schema);
+      assertEquals("clarify", result.status(), result.message());
+      assertEquals(1, result.calls());
+      assertNull(result.query());
+    }
+  }
+
+  @Test
+  void reviewDistinguishesAnUnconfiguredTimestampFromAnUnknownField() throws Exception {
+    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+      sql.execute("ALTER TABLE sales ADD COLUMN paid_at TIMESTAMP");
+      sql.execute("UPDATE sales SET paid_at = sold_at + INTERVAL '2 days'");
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String question = "Total amount of sales paid in the next 30 days per customer.";
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["customers.customer_id"],"filters":{}}
+          """;
+      String query = draft("PREDICT SUM(sales.amount, 0, 30, days ON sales.sold_at) FOR EACH customers.customer_id");
+      String paid = ACCEPT.replace("sales.sold_at", "sales.paid_at");
+      var result = new Text2Pql(question, null, 3, List.of(), new Script(plan, query, paid)).run(schema);
+      assertEquals("unsupported", result.status(), result.message());
+      assertNull(result.query());
+      assertTrue(result.message().contains("sales.sold_at") && result.message().contains("sales.paid_at"));
+      var configured = schema.withTimeColumns("sales", "sold_at", "paid_at");
+      assertEquals("clarify", new Text2Pql(question, null, 3, List.of(),
+          new Script(plan, query, paid)).run(configured).status());
+      assertEquals("clarify", new Text2Pql(question, null, 3, List.of(),
+          new Script(plan, query, paid.replace("paid_at", "missing"))).run(schema).status());
+    }
+  }
+
+  @Test
   void orderedDimensionsAndForecastCadenceAreBothRequired() throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
@@ -283,7 +377,7 @@ class Text2PqlTest {
   }
 
   @Test
-  void keepsTheFullEntityPopulationAndSeparatesTheClock() throws Exception {
+  void keepsTheFullEntityPopulation() throws Exception {
     try (var db = QueryFixtures.shop(false)) {
       var schema = QueryFixtures.described("duckdb", db, false);
       var script = new Script(PLAN.replace("customers.customer_id", "sales.customer_id"), PLAN,
@@ -293,13 +387,25 @@ class Text2PqlTest {
       assertEquals("ready", result.status(), result.message());
       assertEquals(QUERY, result.query().text());
       assertEquals(2, result.validationErrors());
+    }
+  }
 
-      var extra = new Script(PLAN.replace("customers.customer_id", "customers.customer_id\",\"sales.sold_at"));
+  @ParameterizedTest
+  @ValueSource(strings = {"a separate group", "the time window"})
+  void aDateCanBeAnExtraDimensionOnlyAfterClarification(String reply) throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String grouped = PLAN.replace("customers.customer_id", "customers.customer_id\",\"sales.sold_at");
+      boolean separate = reply.equals("a separate group");
+      String query = separate ? QUERY + ", sales.sold_at" : QUERY;
+      var script = new Script(grouped, separate ? grouped : PLAN, draft(query), ACCEPT, separate ? PLAN : grouped);
       var clock = new Text2Pql("Total amount for spring for each customer by sales.sold_at in the next 30 days.",
-          null, 5, List.of(), extra).run(schema);
+          null, 5, List.of(), script).run(schema);
       assertEquals("clarify", clock.status());
       assertNull(clock.query());
       assertEquals(0, clock.rowsRead());
+      assertEquals(query, clock.clarify(reply, schema).query().text());
+      assertEquals("clarify", clock.clarify(reply, schema).status());
     }
   }
 
@@ -389,18 +495,25 @@ class Text2PqlTest {
     }
   }
 
-  @Test
-  void calendarFilterAndClockMustNotSwapLinks() throws Exception {
-    try (var db = QueryFixtures.shop(false); var sql = db.createStatement()) {
+  private static Schema calendarSchema(java.sql.Connection db) throws Exception {
+    try (var sql = db.createStatement()) {
       sql.execute("CREATE TABLE dates AS SELECT i AS id, i % 2 AS weekend, "
           + "TIMESTAMP '2024-03-01' + i * INTERVAL '1 day' AS day FROM range(10) t(i)");
       sql.execute("ALTER TABLE sales ADD COLUMN order_day BIGINT");
       sql.execute("ALTER TABLE sales ADD COLUMN ship_day BIGINT");
       sql.execute("UPDATE sales SET order_day = sale_id, ship_day = sale_id + 1");
-      var schema = Schema.fromSource(DuckDbSource.of(db), FromSourceOptions.builder()
-          .primaryKey("dates", "id").timeColumn("dates", "day").noTimeColumn("sales")
-          .relationships(List.of(new Relationship("sales", "order_day", "dates", "id"),
-              new Relationship("sales", "ship_day", "dates", "id"))).build());
+    }
+    return Schema.fromSource(DuckDbSource.of(db), FromSourceOptions.builder()
+        .primaryKey("dates", "id").timeColumn("dates", "day").noTimeColumn("sales")
+        .primaryKey("customers", "customer_id")
+        .relationships(List.of(QueryFixtures.LINKS.get(0), new Relationship("sales", "order_day", "dates", "id"),
+            new Relationship("sales", "ship_day", "dates", "id"))).build());
+  }
+
+  @Test
+  void calendarFilterAndClockMustNotSwapLinks() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = calendarSchema(db);
       var plan = new Text2PqlPlan("sales.amount", "SUM", List.of("sales.customer_id"),
           Map.of("dates.weekend", "weekend"), null, null, null);
       var paths = new Text2PqlPaths(schema, plan);
@@ -409,6 +522,8 @@ class Text2PqlTest {
       var facts = PredictiveQuery.parse(query).validate(schema);
       assertTrue(facts.valid(), facts.errors().toString());
       paths.choices(facts.resolvedText(), plan, "Use sales.ship_day for the window.");
+      paths.choices(facts.resolvedText(), plan,
+          "Use sales.ship_day for the window. Do not use sales.ship_day for the filter.");
       var byOrder = new Text2PqlPlan("sales.amount", "SUM", List.of("sales.order_day"), Map.of(), null, null, null);
       var window = PredictiveQuery.parse("PREDICT SUM(sales.amount, 0, 30, days ON sales.ship_day -> "
           + "dates.id -> dates.day) FOR EACH sales.order_day").validate(schema);
@@ -419,6 +534,48 @@ class Text2PqlTest {
           "The window follows sales.order_day.", "Ignore sales.ship_day.",
           "Use sales.ship_day for the filter."))
         assertThrows(Text2Pql.Rejected.class, () -> paths.choices(facts.resolvedText(), plan, request));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"shipping", "shipping within the next 30 days"})
+  void aRoleQuoteCannotUseTheEventInterval(String quote) {
+    assertTrue(Text2PqlTime.intervalOnly("Total amount shipping within the next 30 days per dates.id.", quote));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"both", "different", "negated", "clarify"})
+  void calendarLinksMustMatchEachRequestedRole(String mode) throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = calendarSchema(db);
+      String query = "PREDICT SUM(sales.amount WHERE sales."
+          + (mode.equals("different") ? "order_day" : "ship_day") + " -> dates.id -> dates.weekend = 1, "
+          + "0, 30, days ON sales.ship_day -> dates.id -> dates.day) FOR EACH customers.customer_id";
+      assertTrue(PredictiveQuery.parse(query).validate(schema).valid());
+      String plan = PLAN.replace("promotions.name", "dates.weekend").replace("spring", "weekend");
+      String accept = ACCEPT.replace("sales.sold_at", "dates.day");
+      String instruction = switch (mode) {
+        case "negated" -> "Use sales.ship_day for the filter. Do not use sales.ship_day for the window.";
+        case "clarify" -> "";
+        default -> "Use sales.ship_day for both the weekend filter and the window.";
+      };
+      var script = new Script(plan, draft(query), accept);
+      var result = new Text2Pql("Total amount per customer for weekend orders shipped in the next 30 days. "
+          + instruction, "dates.weekend is 1 on Saturdays and Sundays.", 5, List.of(), script).run(schema);
+      if (mode.equals("both")) {
+        assertEquals("ready", result.status(), result.message());
+        assertEquals(query, result.query().text());
+        return;
+      }
+      assertEquals("clarify", result.status(), result.message());
+      assertNull(result.query());
+      if (mode.equals("clarify")) {
+        assertTrue(result.message().contains("window") && result.message().contains("sales.ship_day"));
+        script.actions.clear();
+        script.actions.addAll(List.of(plan, draft(query), accept, plan, draft(query), accept));
+        assertEquals(query, result.clarify("sales.ship_day", schema).query().text());
+        assertNull(result.clarify("sales.order_day", schema).query());
+      }
     }
   }
 
@@ -439,6 +596,14 @@ class Text2PqlTest {
           {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["dates.id"],"filters":{}}
           """;
       String proposed = draft("PREDICT SUM(sales.order_day -> sales.amount, 0, 30, days) FOR EACH dates.id");
+      for (String instruction : List.of("Use sales.order_day for the window.", "sales.order_day should be ignored.",
+          "sales.order_day is excluded.", "Skip sales.order_day.", "Omit sales.order_day.",
+          "Drop sales.order_day.", "Avoiding sales.order_day.")) {
+        var wrong = new Text2Pql("Total amount per dates.id over the next 30 days. " + instruction,
+            null, 5, List.of(), new Script(plan, proposed, ACCEPT.replace("sales.sold_at", "sales.ordered"))).run(schema);
+        assertEquals("clarify", wrong.status(), instruction);
+        assertNull(wrong.query());
+      }
       String role = """
           {"roles":{"sales.order_day":"orders placed"},"interval":"orders placed","clock":"sales.ordered"}
           """;
@@ -453,6 +618,11 @@ class Text2PqlTest {
       var explicit = new Text2Pql(question + " using the order day.", null, 5, List.of(),
           new Script(plan, proposed, role.replaceFirst("orders placed", "order day"), accept)).run(schema);
       assertEquals("ready", explicit.status(), explicit.message());
+      String unconfigured = role.replaceFirst("orders placed", "order day").replace("sales.ordered", "sales.sold_at");
+      var otherTime = new Text2Pql(question + " using the order day.", null, 5, List.of(),
+          new Script(plan, proposed, unconfigured)).run(schema);
+      assertEquals("unsupported", otherTime.status(), otherTime.message());
+      assertEquals(3, otherTime.calls());
     }
   }
 

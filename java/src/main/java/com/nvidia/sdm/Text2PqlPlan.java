@@ -52,8 +52,8 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
       require(cites(question, value), "Quote the phrase requesting each filter.");
     filters.replaceAll((name, term) -> filterTerm(question, term));
     String series = optional(reply.get("series"));
-    require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
     if (series != null && (!Text2PqlTime.hasCadence(series) || !hasCadence(question, groups))) series = null;
+    require(series == null || aggregate != null && cites(question, series), "Quote the requested cadence.");
     Object top = reply.get("top_k");
     require("LIST_DISTINCT".equals(aggregate) ? Text2PqlTime.rankingSize(question, top) : top == null,
         "Use the requested list size only for ranking.");
@@ -104,17 +104,19 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
   }
 
   String groupingQuestion(Schema schema, String question, String context, List<Map<String, String>> turns) {
+    question = withoutLiterals(question);
     if (groups.size() == 1) {
       String group = groups.get(0);
       String field = column(group);
       boolean identity = schema.table(table(group)).primaryKey().equals(List.of(field))
           || schema.linkReport().links().stream().anyMatch(link ->
               (link.sourceTable() + "." + link.sourceColumn()).equals(group));
-      if (!identity && !namesAttribute(question + " " + context, field)) return GROUP_QUESTION;
+      if (!identity && !namesAttribute(question, field) && !namesAttribute(withoutLiterals(context), field))
+        return GROUP_QUESTION;
     } else if (aggregate != null) {
       // A unit in the measure name is not a second grouping request.
       String measure = words(column(target));
-      String text = words(withoutLiterals(question));
+      String text = words(question);
       String outside = text.replaceAll("(?U)(?<!\\w)" + java.util.regex.Pattern.quote(measure) + "(?!\\w)", " ");
       if (!outside.equals(text)) {
         for (String group : groups) {
@@ -132,7 +134,11 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           String field = t.name() + "." + date;
           if (java.util.regex.Pattern.compile("(?i)(?<!group )\\bby\\s+"
               + java.util.regex.Pattern.quote(field) + "\\b").matcher(question).find()) {
-            if (groups.contains(field)) return GROUP_QUESTION;
+            String prompt = "Should " + field + " define the time window or a separate group?";
+            String answer = clarification(turns, prompt);
+            boolean separate = Set.of("a separate group", "separate group", "separate", "group").contains(answer);
+            boolean clock = Set.of("", "the time window", "time window", "window", "clock").contains(answer);
+            if (separate != groups.contains(field) || !(clock || separate)) return prompt;
             clocks.add(field);
           }
         }
@@ -149,11 +155,7 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
           if (combined != null) {
             String prompt = "Should I use the combined column " + combined
                 + " or group by " + first + " and " + second + " separately?";
-            String answer = "";
-            for (var turn : turns) {
-              if (prompt.equals(turn.get("prompt")))
-                answer = turn.get("answer").strip().toLowerCase(Locale.ROOT).replaceFirst("[.?!]$", "");
-            }
+            String answer = clarification(turns, prompt);
             String prefix = table(groups.get(0)) + ".";
             if (answer.equals("combined") || answer.equalsIgnoreCase(combined)) {
               if (!groups.equals(List.of(prefix + combined))) return prompt;
@@ -190,7 +192,8 @@ record Text2PqlPlan(String target, String aggregate, List<String> groups, Map<St
 
   /** Frequency words inside a grouping label do not request a time series. */
   static boolean hasCadence(String question, List<String> groups) {
-    String text = words(withoutLiterals(question));
+    // Keep identifiers intact. Splitting "weekly_reports" invents a cadence.
+    String text = withoutLiterals(question).replaceAll("(?U)\\b\\w+\\.\\w+\\b", " ").toLowerCase(Locale.ROOT);
     for (String group : groups) {
       String label = words(column(group));
       if (label.contains(" ") && Text2PqlTime.hasCadence(label))

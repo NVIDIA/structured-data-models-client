@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -103,7 +104,7 @@ final class Text2Pql {
     return Pattern.compile(start + Pattern.quote(phrase) + end, Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
   }
 
-  private static final Pattern LITERAL = Pattern.compile(
+  static final Pattern LITERAL = Pattern.compile(
       "(?U)(?<!\\w)'[^'\\n]*'(?!\\w)|\"[^\"\\n]*\"|“[^”\\n]*”|(?<!\\w)‘[^’\\n]*’(?!\\w)");
 
   static String withoutLiterals(String text) { return LITERAL.matcher(text).replaceAll(" "); }
@@ -117,6 +118,15 @@ final class Text2Pql {
   static String filterTerm(String question, String term) {
     return term.length() > 2 && LITERAL.matcher(term).matches() && !quoted(question, term)
         ? term.substring(1, term.length() - 1) : term;
+  }
+
+  static String clarification(List<Map<String, String>> turns, String prompt) {
+    for (int i = turns.size() - 1; i >= 0; i--) {
+      var turn = turns.get(i);
+      if (prompt.equals(turn.get("prompt")))
+        return turn.get("answer").strip().toLowerCase(Locale.ROOT).replaceFirst("[.?!]+$", "");
+    }
+    return "";
   }
 
   static boolean mentions(String text, String phrase) {
@@ -462,25 +472,34 @@ final class Text2Pql {
     return stop("failed", LIMIT);
   }
 
+  private Text2PqlResult wrongClock(String actual, Object requested, Set<String> unconfigured) {
+    if (requested instanceof String field && unconfigured.contains(field))
+      return stop("unsupported", "This schema uses " + actual + " for the time window. "
+          + "To use " + field + ", configure it as the time column.");
+    return stop("clarify", "Which event date should define the period?");
+  }
+
   private Text2PqlResult review(Schema schema, PredictiveQuery query, QueryValidationResult facts,
       QueryValidationResult.Expression metric, Text2PqlPlan plan, Text2PqlPaths paths,
       Map<String, Object> review) {
     String clock = name(metric.timeColumn());
     Set<String> clocks;
+    Set<String> unconfigured = new LinkedHashSet<>();
     boolean checkPath;
     try {
-      var choice = paths.choices(facts.resolvedText(), plan, question);
+      var choice = paths.choices(facts.resolvedText(), plan, question, turns);
       clocks = paths.clocks(schema, clock, plan, choice);
       if (!clock.isEmpty()) {
         String clockTable = table(clock);
         for (String table : List.of(clockTable, plan.event()).stream().distinct().toList()) {
           for (Column column : schema.table(table).columns()) {
             String field = table + "." + column.name();
-            if ("timestamp".equals(column.stype()) && (table.equals(clockTable) || Text2PqlPaths.affirmed(question, field)))
-              clocks.add(field);
+            if ("timestamp".equals(column.stype()) && !clocks.contains(field)
+                && (table.equals(clockTable) || Text2PqlPaths.affirmed(question, field))) unconfigured.add(field);
           }
         }
       }
+      clocks.addAll(unconfigured);
       var cited = clocks.stream().filter(n -> !plan.groups().contains(n)
           && Text2PqlPaths.affirmed(question, n)).toList();
       if ((cited.size() == 1 && !clock.equals(cited.get(0)))
@@ -508,8 +527,8 @@ final class Text2Pql {
         paths.confirm(choice, roles, question, interval, plan);
         review.put("grouping_roles", roles);
         if (clocks.size() > 1) {
-          if (!clock.equals(answer.get("clock")) || !mentions(question, interval))
-            return stop("clarify", "Which event date should define the period?");
+          if (!mentions(question, interval)) return stop("clarify", "Which event date should define the period?");
+          if (!clock.equals(answer.get("clock"))) return wrongClock(clock, answer.get("clock"), unconfigured);
           review.put("event_in_interval", Map.of("timestamp", clock, "phrase", interval));
         }
       }
@@ -534,7 +553,7 @@ final class Text2Pql {
     fields(answer, "action", "evidence", "clock");
     require("accept".equals(answer.get("action")), "A separate review must accept the draft.");
     if ((clocks.size() > 1 || answer.get("clock") != null) && !clock.equals(answer.get("clock")))
-      return stop("clarify", "Which event date should define the period?");
+      return wrongClock(clock, answer.get("clock"), unconfigured);
     String quote = string(answer.get("evidence")).strip().replaceAll("^[“\"]|[”\"]$", "");
     if (plan.aggregate() == null) {
       if (!cites(question, quote)) return stop("unsupported", "Please ask for a prediction of an unknown value.");
