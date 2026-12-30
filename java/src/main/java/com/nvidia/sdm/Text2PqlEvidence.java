@@ -121,8 +121,9 @@ final class Text2PqlEvidence {
       "(?iU)(?<![\\w.])(?:(?:exclud|ignor|remov)(?:e|ing)|except(?: for)?|without|"
           + "omit(?:ting)?|filter(?:ing)? out|leav(?:e|ing) out)\\s+([\\w.\\s]*)$");
   private static final Pattern PASSIVE_EXCLUSION = Pattern.compile(
-      "(?iU)[\\s)]*(?:(?:should|must|will)\\s+be|is|are)\\s+"
-          + "(?:excluded|ignored|removed|omitted|filtered out|left out)\\b");
+      "(?iU)[\\s)]*(?:(?:should|must|will)\\s+not\\s+be\\s+included|"
+          + "(?:(?:should|must|will)\\s+be|is|are)\\s+"
+          + "(?:excluded|ignored|removed|omitted|filtered out|left out|not included))\\b");
   private static final Pattern CONNECTOR = Pattern.compile("(?U)[\\s)]*(?:,\\s*)?(and|or|but)\\b[\\s(]*(?:not\\b[\\s(]*)?");
   private static final Pattern OPEN = Pattern.compile("(?U)\\bnot\\b\\s*\\(|\\(");
   private static final Pattern LOCAL_NOT = Pattern.compile("(?U)\\bnot\\s+$");
@@ -249,21 +250,25 @@ final class Text2PqlEvidence {
     if (filters.isEmpty()) return question;
     var names = new HashSet<>(filters.keySet());
     filters.keySet().forEach(name -> names.add(Text2Pql.column(name)));
-    return comparisons(names).matcher(question)
+    // Only the use as a predicate is masked. A separate mention can still select the link.
+    var predicate = filterPattern(names,
+        "(?=\\s*(?:[=<>]|!=|(?:is|equals?|between|above|below)\\b|(?:not\\s+)?in\\s*\\())");
+    return predicate.matcher(question)
         .replaceAll(m -> m.group(1) == null ? java.util.regex.Matcher.quoteReplacement(m.group()) : " ");
   }
 
-  private static Pattern comparisons(Set<String> names) {
+  private static Pattern filterPattern(Set<String> names, String predicate) {
+    // Skip quoted strings so a stored value cannot masquerade as a predicate.
     String fields = names.stream().map(Pattern::quote).collect(java.util.stream.Collectors.joining("|"));
-    return Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields
-        + ")\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
+    return Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields + ")(?!\\w)" + predicate);
   }
 
   /** Check symbolic clauses as a whole, including parentheses and precedence. */
   private void verifyComparisons(Expression condition) {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
-    var match = comparisons(filters.keySet()).matcher(question);
+    var match = filterPattern(filters.keySet(), "\\s*(<=|>=|!=|<>|=|<|>)\\s*("
+        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")").matcher(question);
     var explicit = new HashSet<String>();
     var block = new HashSet<String>();
     var operands = new ArrayDeque<Filter>();

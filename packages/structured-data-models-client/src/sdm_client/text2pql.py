@@ -1196,8 +1196,9 @@ _EXCLUSION = re.compile(
 
 
 _PASSIVE_EXCLUSION = re.compile(
-    r'[\s)]*(?:(?:should|must|will)\s+be|is|are)\s+'
-    r'(?:excluded|ignored|removed|omitted|filtered out|left out)\b',
+    r'[\s)]*(?:(?:should|must|will)\s+not\s+be\s+included|'
+    r'(?:(?:should|must|will)\s+be|is|are)\s+'
+    r'(?:excluded|ignored|removed|omitted|filtered out|left out|not included))\b',
     re.IGNORECASE,
 )
 
@@ -1329,10 +1330,11 @@ def _spoken_filter(
     return (_invert(test) if exclusion else test), exclusion is None
 
 
-def _comparison_pattern(filters: Iterable[str]) -> re.Pattern[str]:
+def _filter_pattern(names: Iterable[str], predicate: str) -> re.Pattern[str]:
+    # Skip quoted strings so a stored value cannot masquerade as a predicate.
+    fields = '|'.join(map(re.escape, names))
     return re.compile(
-        rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
-        rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
+        rf'{_LITERAL.pattern}|(?<![\w.])({fields})(?!\w){predicate}',
         re.IGNORECASE,
     )
 
@@ -1345,7 +1347,10 @@ def _verify_comparisons(
 ) -> None:
     """Check symbolic clauses as a whole, including parentheses and precedence."""
     fields = {name.casefold(): name for name in filters}
-    pattern = _comparison_pattern(filters)
+    pattern = _filter_pattern(
+        filters,
+        rf'\s*(<=|>=|!=|<>|=|<|>)\s*({_LITERAL.pattern}|{_NUMBER.pattern})',
+    )
     explicit: set[str] = set()
     block: set[str] = set()
     operands: list[_Filter] = []
@@ -1947,9 +1952,13 @@ def _role_question(question: str, plan: _Plan) -> str:
     if not plan.filters:
         return question
     names = [*plan.filters, *(name.partition('.')[2] for name in plan.filters)]
-    return _comparison_pattern(names).sub(
-        lambda m: ' ' if m[1] else m[0], question
+    # Recognize the field's use as a predicate without parsing the values.
+    # Leave a separate mention for grouping or the event clock intact.
+    pattern = _filter_pattern(
+        names,
+        r'(?=\s*(?:[=<>]|!=|(?:is|equals?|between|above|below)\b|(?:not\s+)?in\s*\())',
     )
+    return pattern.sub(lambda m: ' ' if m[1] else m[0], question)
 
 
 def _grouping(
@@ -2053,7 +2062,10 @@ def _grouping(
         named = [
             k
             for k in options
-            if k not in clock and k not in filters and _affirmed(question, k)
+            if k not in clock
+            and k not in filters
+            and k not in plan.filters
+            and _affirmed(question, k)
         ]
         if len(named) == 1:
             if key != named[0]:
@@ -2212,7 +2224,11 @@ def _review(
     if path:
         task['grouping_path'] = _link_targets(query.schema, path)
         question = _role_question(task['question'], plan)
-        named = [key for key in path if _affirmed(question, key)]
+        named = [
+            key
+            for key in path
+            if key not in plan.filters and _affirmed(question, key)
+        ]
         if named:
             task['links_named_in_question'] = named
     if times:

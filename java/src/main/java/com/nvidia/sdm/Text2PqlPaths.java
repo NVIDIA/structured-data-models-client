@@ -363,7 +363,7 @@ final class Text2PqlPaths {
     }
     roles.entrySet().removeIf(entry -> {
       var named = entry.getValue().stream().filter(k -> !written.clock.contains(k)
-          && !written.filters.contains(k) && affirmed(question, k)).toList();
+          && !written.filters.contains(k) && !plan.filters().containsKey(k) && affirmed(question, k)).toList();
       require(named.size() != 1 || entry.getKey().equals(named.get(0)), ask(entry.getValue()));
       return named.size() == 1;
     });

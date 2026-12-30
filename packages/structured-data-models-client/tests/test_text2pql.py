@@ -3215,14 +3215,19 @@ def test_a_clarification_can_replace_a_shifted_window(chat):
 
 
 @pytest.mark.parametrize(
-    'role,field',
+    'role,field,comparison',
     [
-        ('order_date_id', 'orders.ship_date_id'),
-        ('ship_date_id', 'orders.ship_date_id'),
-        ('ship_date_id', 'ship_date_id'),
+        ('order_date_id', 'orders.ship_date_id', '= 28'),
+        ('ship_date_id', 'orders.ship_date_id', '= 28'),
+        ('ship_date_id', 'ship_date_id', '= 28'),
+        ('ship_date_id', 'orders.ship_date_id', 'is 28'),
+        ('ship_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
+        ('order_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
     ],
 )
-def test_a_filter_key_cannot_justify_the_grouping_link(chat, role, field):
+def test_a_filter_key_cannot_justify_the_grouping_link(
+    chat, role, field, comparison
+):
     from test_path_choice import DATE_KEYS, DATE_LINKS, dated_orders
 
     data = dated_orders()
@@ -3233,8 +3238,9 @@ def test_a_filter_key_cannot_justify_the_grouping_link(chat, role, field):
         relationships=DATE_LINKS,
         time_columns={'orders': 'ts'},
     )
+    predicate = '= 28' if comparison == 'is 28' else comparison
     pql = (
-        f'PREDICT SUM(orders.{role} -> orders.amount WHERE orders.ship_date_id = 28, '
+        f'PREDICT SUM(orders.{role} -> orders.amount WHERE orders.ship_date_id {predicate}, '
         '0, 30, days) FOR EACH dates.date_id'
     )
     script(
@@ -3242,7 +3248,9 @@ def test_a_filter_key_cannot_justify_the_grouping_link(chat, role, field):
         dict(
             PLAN,
             group_by=['dates.date_id'],
-            filters={'orders.ship_date_id': '28'},
+            filters={
+                'orders.ship_date_id': '28, 29' if 'IN' in comparison else '28'
+            },
         ),
         dict(ANSWER, pql=pql),
         dict(
@@ -3255,7 +3263,7 @@ def test_a_filter_key_cannot_justify_the_grouping_link(chat, role, field):
         dict(action='accept', evidence='next 30 days'),
     )
     result = SDMClient.text2pql(
-        f'Total amount for each order date where {field} = 28 in the next 30 days.',
+        f'Total amount for each order date where {field} {comparison} in the next 30 days.',
         schema,
     )
     if role == 'ship_date_id':
@@ -3844,6 +3852,7 @@ def test_filter_keeps_the_requested_rows(
     [
         ('Exclude orders (all users) where orders.amount > 25', '<='),
         ('orders above 25 should be excluded', '<='),
+        ('orders above 25 should not be included', '<='),
         ('remove orders above 25', '<='),
         ('excluding amounts above 25', '<='),
         ('excluding purchases above 25', '<='),
