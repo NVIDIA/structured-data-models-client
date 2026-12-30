@@ -3214,6 +3214,56 @@ def test_a_clarification_can_replace_a_shifted_window(chat):
     assert follow.query.text == answer['pql']
 
 
+@pytest.mark.parametrize(
+    'role,field',
+    [
+        ('order_date_id', 'orders.ship_date_id'),
+        ('ship_date_id', 'orders.ship_date_id'),
+        ('ship_date_id', 'ship_date_id'),
+    ],
+)
+def test_a_filter_key_cannot_justify_the_grouping_link(chat, role, field):
+    from test_path_choice import DATE_KEYS, DATE_LINKS, dated_orders
+
+    data = dated_orders()
+    data['orders']['amount'] = data['orders'].order_id * 1.5
+    schema = Schema.from_data(
+        data,
+        primary_keys=DATE_KEYS,
+        relationships=DATE_LINKS,
+        time_columns={'orders': 'ts'},
+    )
+    pql = (
+        f'PREDICT SUM(orders.{role} -> orders.amount WHERE orders.ship_date_id = 28, '
+        '0, 30, days) FOR EACH dates.date_id'
+    )
+    script(
+        chat,
+        dict(
+            PLAN,
+            group_by=['dates.date_id'],
+            filters={'orders.ship_date_id': '28'},
+        ),
+        dict(ANSWER, pql=pql),
+        dict(
+            roles={
+                f'orders.{role}': 'order date'
+                if role == 'order_date_id'
+                else role
+            }
+        ),
+        dict(action='accept', evidence='next 30 days'),
+    )
+    result = SDMClient.text2pql(
+        f'Total amount for each order date where {field} = 28 in the next 30 days.',
+        schema,
+    )
+    if role == 'ship_date_id':
+        assert result.status == 'clarify' and result.query is None
+    else:
+        assert result.query and result.query.text == pql
+
+
 @pytest.fixture
 def calendar_schema():
     from test_path_choice import DATE_KEYS, DATE_LINKS, dated_orders
@@ -3792,6 +3842,9 @@ def test_filter_keeps_the_requested_rows(
 @pytest.mark.parametrize(
     'clause,op',
     [
+        ('Exclude orders (all users) where orders.amount > 25', '<='),
+        ('orders above 25 should be excluded', '<='),
+        ('remove orders above 25', '<='),
         ('excluding amounts above 25', '<='),
         ('excluding purchases above 25', '<='),
         ('excluding any order above 25', '<='),

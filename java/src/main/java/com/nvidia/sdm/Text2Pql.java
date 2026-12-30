@@ -514,7 +514,8 @@ final class Text2Pql {
     Set<String> unconfigured = new LinkedHashSet<>();
     boolean checkPath;
     try {
-      var choice = paths.choices(facts.resolvedText(), plan, question, turns);
+      String roleQuestion = evidence.roleQuestion();
+      var choice = paths.choices(facts.resolvedText(), plan, roleQuestion, turns);
       clocks = paths.clocks(schema, clock, plan, choice);
       if (!clock.isEmpty()) {
         String clockTable = table(clock);
@@ -522,21 +523,22 @@ final class Text2Pql {
           for (Column column : schema.table(table).columns()) {
             String field = table + "." + column.name();
             if ("timestamp".equals(column.stype()) && !clocks.contains(field)
-                && (table.equals(clockTable) || Text2PqlPaths.affirmed(question, field))) unconfigured.add(field);
+                && (table.equals(clockTable) || Text2PqlPaths.affirmed(roleQuestion, field))) unconfigured.add(field);
           }
         }
       }
       clocks.addAll(unconfigured);
       var cited = clocks.stream().filter(n -> !plan.groups().contains(n)
-          && Text2PqlPaths.affirmed(question, n)).toList();
+          && Text2PqlPaths.affirmed(roleQuestion, n)).toList();
       if ((cited.size() == 1 && !clock.equals(cited.get(0)))
-          || (mentions(question, clock) && !Text2PqlPaths.affirmed(question, clock)))
+          || (mentions(roleQuestion, clock) && !Text2PqlPaths.affirmed(roleQuestion, clock)))
         return stop("clarify", "Which event date should define the prediction window?");
       if (!choice.selected().isEmpty()) review.put("grouping_path", paths.destinations(choice.selected()));
       checkPath = choice.selected().size() > 1 || !choice.roles().isEmpty();
       if (!choice.roles().isEmpty()) {
         if (calls >= limit) return stop("failed", LIMIT);
         var request = task();
+        request.put("question", roleQuestion);
         request.put("role_choices", List.copyOf(choice.roles().values()));
         request.put("role_targets", paths.destinations(choice.roles().values().stream().flatMap(List::stream).toList()));
         if (clocks.size() > 1) request.put("timestamps", List.copyOf(clocks));
@@ -551,10 +553,10 @@ final class Text2Pql {
         }
         String interval = clocks.size() > 1 && answer.get("interval") instanceof String phrase
             ? phrase.replace("\"", "").trim() : "";
-        paths.confirm(choice, roles, question, interval, plan);
+        paths.confirm(choice, roles, roleQuestion, interval, plan);
         review.put("grouping_roles", roles);
         if (clocks.size() > 1) {
-          if (!mentions(question, interval)) return stop("clarify", "Which event date should define the period?");
+          if (!mentions(roleQuestion, interval)) return stop("clarify", "Which event date should define the period?");
           if (!clock.equals(answer.get("clock"))) return wrongClock(clock, answer.get("clock"), unconfigured);
           review.put("event_in_interval", Map.of("timestamp", clock, "phrase", interval));
         }

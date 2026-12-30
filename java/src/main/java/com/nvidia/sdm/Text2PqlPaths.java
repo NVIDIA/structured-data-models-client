@@ -297,11 +297,7 @@ final class Text2PqlPaths {
     return choices(text, plan, question, List.of());
   }
 
-  Choice choices(String text, Text2PqlPlan plan, String request, List<Map<String, String>> turns) {
-    // A literal test on a foreign key neither selects nor rejects its link.
-    String question = plan.filters().isEmpty() ? request
-        : Text2PqlEvidence.comparisons(plan.filters().keySet()).matcher(request)
-            .replaceAll(m -> m.group(1) == null ? java.util.regex.Matcher.quoteReplacement(m.group()) : " ");
+  Choice choices(String text, Text2PqlPlan plan, String question, List<Map<String, String>> turns) {
     var written = written(text, plan.event());
     checkRelated(written, plan.event(), question);
     Set<String> grouping = new LinkedHashSet<>(plan.groups());

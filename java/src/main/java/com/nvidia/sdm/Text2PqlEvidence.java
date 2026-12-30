@@ -118,8 +118,11 @@ final class Text2PqlEvidence {
       "(?iU)\\b" + BOUND + "(?:\\s+(and|or|but)\\s+" + BOUND + ")?");
   // Only invert the clause introduced by the exclusion, never an unrelated earlier negation.
   private static final Pattern EXCLUSION = Pattern.compile(
-      "(?iU)(?<![\\w.])(?:exclud(?:e|ing)|ignor(?:e|ing)|except(?: for)?|without|omit(?:ting)?)\\s+"
-          + "([\\w.\\s]*)$");
+      "(?iU)(?<![\\w.])(?:(?:exclud|ignor|remov)(?:e|ing)|except(?: for)?|without|"
+          + "omit(?:ting)?|filter(?:ing)? out|leav(?:e|ing) out)\\s+([\\w.\\s]*)$");
+  private static final Pattern PASSIVE_EXCLUSION = Pattern.compile(
+      "(?iU)[\\s)]*(?:(?:should|must|will)\\s+be|is|are)\\s+"
+          + "(?:excluded|ignored|removed|omitted|filtered out|left out)\\b");
   private static final Pattern CONNECTOR = Pattern.compile("(?U)[\\s)]*(?:,\\s*)?(and|or|but)\\b[\\s(]*(?:not\\b[\\s(]*)?");
   private static final Pattern OPEN = Pattern.compile("(?U)\\bnot\\b\\s*\\(|\\(");
   private static final Pattern LOCAL_NOT = Pattern.compile("(?U)\\bnot\\s+$");
@@ -129,7 +132,8 @@ final class Text2PqlEvidence {
   private enum Scope { INCLUDE, EXCLUDE, UNRESOLVED }
 
   private Scope scope(String prefix, String name) {
-    var match = EXCLUSION.matcher(prefix);
+    // An aside can separate an exclusion from its condition.
+    var match = EXCLUSION.matcher(prefix.replaceAll("\\([^()]*\\)", " "));
     if (!match.find()) return Text2Pql.negated(prefix) ? Scope.UNRESOLVED : Scope.INCLUDE;
     var words = name.replaceAll("([a-z])([A-Z])", "$1 $2").toLowerCase(Locale.ROOT);
     var allowed = new HashSet<>(List.of(words.split("[._ ]+")));
@@ -207,6 +211,8 @@ final class Text2PqlEvidence {
     var match = matches.get(0);
     if (cited.stream().anyMatch(n -> !n.equals(match.group(3)) && !n.equals(match.group(7)))) return;
     Scope scope = scope(text.substring(0, match.start()), name);
+    if (PASSIVE_EXCLUSION.matcher(text).region(match.end(), text.length()).lookingAt())
+      scope = scope == Scope.INCLUDE ? Scope.EXCLUDE : Scope.UNRESOLVED;
     String left = OPERATORS.get(match.group(2));
     Filter test = new Test(match.group(1) != null ? INVERSE.get(left) : left, name, decimal(match.group(3)));
     if (match.group(4) != null) {
@@ -228,12 +234,26 @@ final class Text2PqlEvidence {
         "Preserve the requested comparisons and their AND/OR grouping.");
   }
 
+  private void checkClause(Expression condition, Filter expected, Set<String> fields, Scope scope, int end) {
+    if (PASSIVE_EXCLUSION.matcher(question).region(end, question.length()).lookingAt()) expected = invert(expected);
+    check(condition, expected, fields, scope);
+  }
+
   private static void reduceTo(int priority, ArrayDeque<Operator> operators, ArrayDeque<Filter> operands) {
     while (!operators.isEmpty() && operators.peek().priority() >= priority)
       operands.push(join(operators.pop().op(), List.of(operands.pop(), operands.pop())));
   }
 
-  static Pattern comparisons(Set<String> names) {
+  /** A literal test on a foreign key neither selects nor rejects its link. */
+  String roleQuestion() {
+    if (filters.isEmpty()) return question;
+    var names = new HashSet<>(filters.keySet());
+    filters.keySet().forEach(name -> names.add(Text2Pql.column(name)));
+    return comparisons(names).matcher(question)
+        .replaceAll(m -> m.group(1) == null ? java.util.regex.Matcher.quoteReplacement(m.group()) : " ");
+  }
+
+  private static Pattern comparisons(Set<String> names) {
     String fields = names.stream().map(Pattern::quote).collect(java.util.stream.Collectors.joining("|"));
     return Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields
         + ")\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
@@ -267,15 +287,15 @@ final class Text2PqlEvidence {
         prefix = prefix.substring(connector.end(1));
       } else {
         reduceTo(Integer.MIN_VALUE, operators, operands);
-        if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
+        if (!operands.isEmpty()) checkClause(condition, operands.pop(), block, scope, end);
         block.clear();
         depth = 0;
         negated.clear();
-        prefix = prefix.substring(prefix.lastIndexOf(')') + 1);
         // A local NOT is handled below. "Excluding ... where (A OR B) AND C"
         // excludes the full clause, not just the first group.
         String before = prefix.replaceFirst("[ (]+$", "").replaceFirst("\\bnot$", "").stripTrailing();
         scope = scope(before + " ", name);
+        prefix = prefix.substring(prefix.lastIndexOf(')') + 1);
         if (scope == Scope.EXCLUDE) {
           boolean clause = Pattern.compile("\\b(?:where|with|whose)$").matcher(before).find();
           negated.push(!clause && prefix.stripTrailing().endsWith("(") ? 1 : 0);
@@ -297,7 +317,7 @@ final class Text2PqlEvidence {
       end = match.end();
     }
     reduceTo(Integer.MIN_VALUE, operators, operands);
-    if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
+    if (!operands.isEmpty()) checkClause(condition, operands.pop(), block, scope, end);
     String text = Text2PqlTime.withoutPeriods(Text2Pql.withoutLiterals(question)).toLowerCase(Locale.ROOT);
     filters.forEach((name, phrase) -> {
       if (!explicit.contains(name)) verifySpoken(condition, text, phrase, name);

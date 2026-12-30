@@ -12,7 +12,7 @@ import os
 import re
 import time
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from importlib.resources import files
@@ -1188,15 +1188,24 @@ _COMPARISON = re.compile(
 # Restrict inversion to the clause introducing the comparison. An unrelated
 # negation earlier in the question cannot change which records are included.
 _EXCLUSION = re.compile(
-    r'(?<![\w.])(?:exclud(?:e|ing)|ignor(?:e|ing)|except(?: for)?|without|omit(?:ting)?)\s+'
+    r'(?<![\w.])(?:(?:exclud|ignor|remov)(?:e|ing)|except(?: for)?|without|'
+    r'omit(?:ting)?|filter(?:ing)? out|leav(?:e|ing) out)\s+'
     r'([\w.\s]*)$',
+    re.IGNORECASE,
+)
+
+
+_PASSIVE_EXCLUSION = re.compile(
+    r'[\s)]*(?:(?:should|must|will)\s+be|is|are)\s+'
+    r'(?:excluded|ignored|removed|omitted|filtered out|left out)\b',
     re.IGNORECASE,
 )
 
 
 def _excluded(prefix: str, name: str, event: str) -> bool | None:
     """Leave ambiguous negation scope to semantic review, never assume inclusion."""
-    match = _EXCLUSION.search(prefix)
+    # An aside can separate an exclusion from its condition.
+    match = _EXCLUSION.search(re.sub(r'\([^()]*\)', ' ', prefix))
     if not match:
         return None if _NEGATION.search(prefix) else False
     words = set(re.findall(r'\w+', match[1]))
@@ -1295,6 +1304,8 @@ def _spoken_filter(
     if cited.difference((match[3], match[7])):
         return None  # A fragment cannot establish the entire condition.
     exclusion = _excluded(text[: match.start()], name, event)
+    if _PASSIVE_EXCLUSION.match(text, match.end()):
+        exclusion = True if exclusion is False else None
     join = match[4]
     # "not below X or above Y" excludes both tails of the range.
     scope = bool(match[1] and join == 'or' and not match[5])
@@ -1318,7 +1329,7 @@ def _spoken_filter(
     return (_invert(test) if exclusion else test), exclusion is None
 
 
-def _comparison_pattern(filters: dict[str, str]) -> re.Pattern[str]:
+def _comparison_pattern(filters: Iterable[str]) -> re.Pattern[str]:
     return re.compile(
         rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
         rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
@@ -1355,7 +1366,10 @@ def _verify_comparisons(
         while operators and (priority is None or operators[-1][0] >= priority):
             operands[-2:] = [_join(operators.pop()[1], operands[-2:])]
         if priority is None and operands:
-            check(operands.pop(), block, unresolved)
+            expected = operands.pop()
+            if _PASSIVE_EXCLUSION.match(question, end):
+                expected = _invert(expected)
+            check(expected, block, unresolved)
             block.clear()
 
     end = depth = 0
@@ -1383,12 +1397,12 @@ def _verify_comparisons(
             reduce_to()
             depth = 0
             negated.clear()
-            prefix = prefix.rpartition(')')[2]
             # A local NOT is handled below. "Excluding ... where (A OR B)
             # AND C" excludes the full clause, not just the first group.
             before = re.sub(r'\bnot$', '', prefix.rstrip(' (')).rstrip()
             exclusion = _excluded(before + ' ', name, event)
             unresolved = exclusion is None
+            prefix = prefix.rpartition(')')[2]
             if exclusion:
                 clause = re.search(r'\b(?:where|with|whose)$', before)
                 negated.append(
@@ -1928,6 +1942,16 @@ def _related_choice(
     return None
 
 
+def _role_question(question: str, plan: _Plan) -> str:
+    """A literal test on a foreign key neither selects nor rejects its link."""
+    if not plan.filters:
+        return question
+    names = [*plan.filters, *(name.partition('.')[2] for name in plan.filters)]
+    return _comparison_pattern(names).sub(
+        lambda m: ' ' if m[1] else m[0], question
+    )
+
+
 def _grouping(
     candidate: PredictiveQuery,
     plan: _Plan,
@@ -1937,11 +1961,6 @@ def _grouping(
 ) -> tuple[list[str], dict[str, list[str]]] | str:
     """Check the proposed path and identify branch choices still needing evidence."""
     question = task['question']
-    # A literal test on a foreign key neither selects nor rejects its link.
-    if plan.filters:
-        question = _comparison_pattern(plan.filters).sub(
-            lambda m: ' ' if m[1] else m[0], question
-        )
     written = _paths(candidate, facts.resolved_text or candidate.text)
     issue = _related_choice(
         candidate, plan, question, written['WHERE'] + written['ON']
@@ -1972,9 +1991,7 @@ def _grouping(
         checked.update(options)
         # Grouping can reuse the very same link as a filter or window.
         # It never eliminates that link from the other role's choices.
-        issue = _date_question(
-            dict(task, question=question), options, clock, filters
-        )
+        issue = _date_question(task, options, clock, filters)
         if issue:
             return issue
     selected: list[str] = []
@@ -2194,7 +2211,8 @@ def _review(
     task.update(_graph_facts(query, facts or validate(query)))
     if path:
         task['grouping_path'] = _link_targets(query.schema, path)
-        named = [key for key in path if _affirmed(task['question'], key)]
+        question = _role_question(task['question'], plan)
+        named = [key for key in path if _affirmed(question, key)]
         if named:
             task['links_named_in_question'] = named
     if times:
@@ -2603,7 +2621,8 @@ class _Run:
             task.get('context', ''),
             _metric(facts).condition,
         )
-        grouping = _grouping(candidate, plan, paths, task, facts)
+        roles = dict(task, question=_role_question(task['question'], plan))
+        grouping = _grouping(candidate, plan, paths, roles, facts)
         if isinstance(grouping, str):
             return self.finish('clarify', grouping)
         selected, choices = grouping
@@ -2617,19 +2636,19 @@ class _Run:
                     field = f'{table}.{name}'
                     if str(meta.stype) == 'timestamp' and (
                         table == clock_table
-                        or _affirmed(task['question'], field)
+                        or _affirmed(roles['question'], field)
                     ):
                         timestamps.add(field)
         named_times = [
             name
             for name in timestamps
-            if name not in plan.group_by and _affirmed(task['question'], name)
+            if name not in plan.group_by and _affirmed(roles['question'], name)
         ]
         if times and (
             len(named_times) == 1
             and named_times[0] != times[0]
-            or _cites(task['question'].casefold(), times[0].casefold())
-            and not _affirmed(task['question'], times[0])
+            or _cites(roles['question'].casefold(), times[0].casefold())
+            and not _affirmed(roles['question'], times[0])
         ):
             return self.finish(
                 'clarify',
@@ -2638,7 +2657,7 @@ class _Run:
         selection: _Roles | None = None
         if choices and self.calls < self.limit:
             result = self.confirm_path(
-                task,
+                roles,
                 choices,
                 plan,
                 candidate.schema,

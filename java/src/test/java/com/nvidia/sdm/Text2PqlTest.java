@@ -194,6 +194,8 @@ class Text2PqlTest {
 
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
+      "Exclude sales (all customers) where sales.amount > 25|<=",
+      "sales above 25 should be excluded|<=", "remove sales above 25|<=",
       "excluding amounts above 25|<=", "excluding purchases above 25|<=", "excluding any sale above 25|<=",
       "excluding sales that are above 25|<=", "Do not include sales above 25|<=",
       "excluding purchases where sales.amount > 25|<=", "instead of order count where amount above 25|>",
@@ -609,6 +611,32 @@ class Text2PqlTest {
         .primaryKey("customers", "customer_id")
         .relationships(List.of(QueryFixtures.LINKS.get(0), new Relationship("sales", "order_day", "dates", "id"),
             new Relationship("sales", "ship_day", "dates", "id"))).build());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"order_day,sales.ship_day", "ship_day,sales.ship_day", "ship_day,ship_day"})
+  void aFilterKeyCannotJustifyTheGroupingLink(String role, String field) throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = calendarSchema(db).withTimeColumn("sales", "sold_at");
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["dates.id"],
+           "filters":{"sales.ship_day":"5"}}
+          """;
+      String query = "PREDICT SUM(sales." + role + " -> sales.amount WHERE sales.ship_day = 5, "
+          + "0, 30, days) FOR EACH dates.id";
+      String evidence = """
+          {"roles":{"sales.%s":"%s"},"clock":"sales.sold_at","interval":"next 30 days"}
+          """.formatted(role, role.equals("order_day") ? "order day" : role);
+      var result = new Text2Pql("Total amount for each order day where " + field + " = 5 in the next 30 days.",
+          null, 5, List.of(), new Script(plan, draft(query), evidence, ACCEPT)).run(schema);
+      if (role.equals("ship_day")) {
+        assertEquals("clarify", result.status(), result.message());
+        assertNull(result.query());
+      } else {
+        assertEquals("ready", result.status(), result.message());
+        assertEquals(query, result.query().text());
+      }
+    }
   }
 
   @Test
