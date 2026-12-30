@@ -231,6 +231,8 @@ class Text2PqlTest {
       "promotions.name = 'spring', but sales.amount < 10 or sales.amount > 100 should be excluded|"
           + "NOT ((promotions.name = 'spring' AND sales.amount < 10) OR sales.amount > 100)|"
           + "promotions.name = 'spring' AND sales.amount >= 10 AND sales.amount <= 100",
+      "(sales.amount > 25, but promotions.name = 'spring' should be excluded)|"
+          + "sales.amount <= 25 OR promotions.name != 'spring'|sales.amount > 25 AND promotions.name != 'spring'",
       "not promotions.name = 'spring' and sales.amount > 25|promotions.name != 'spring' OR sales.amount <= 25|"
           + "promotions.name != 'spring' AND sales.amount > 25",
       "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)|"

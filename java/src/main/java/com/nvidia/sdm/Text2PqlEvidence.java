@@ -343,8 +343,10 @@ final class Text2PqlEvidence {
         // Exclude a closed group or the alternatives after a boundary.
         // In "(A) or (B) should be excluded" both alternatives matter.
         int closed = (int) passive.group().chars().filter(c -> c == ')').count();
-        reduceTo(closed > 0 ? 3 * (depth - closed + 1) : 1, operators, operands);
-        if (!operators.isEmpty() && operators.peek().op().equals("OR")) reduceTo(1, operators, operands);
+        // Outer parentheses do not change the scope inside the clause.
+        int alternatives = 3 * Math.max(0, depth - closed) + 1;
+        reduceTo(closed > 0 ? alternatives + 2 : alternatives, operators, operands);
+        if (!operators.isEmpty() && operators.peek().op().equals("OR")) reduceTo(alternatives, operators, operands);
         operands.push(invert(operands.pop()));
       }
     }

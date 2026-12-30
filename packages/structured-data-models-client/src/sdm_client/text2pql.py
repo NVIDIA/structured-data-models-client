@@ -1456,9 +1456,11 @@ def _verify_comparisons(
             # Exclude a closed group or the alternatives after a boundary.
             # In "(A) or (B) should be excluded" both alternatives matter.
             closed = passive[0].count(')')
-            reduce_to(3 * (depth - closed + 1) if closed else 1)
+            # Outer parentheses do not change the scope inside the clause.
+            alternatives = 3 * max(0, depth - closed) + 1
+            reduce_to(alternatives + 2 if closed else alternatives)
             if operators and operators[-1][1] == 'OR':
-                reduce_to(1)
+                reduce_to(alternatives)
             operands[-1] = _invert(operands[-1])
     reduce_to()
     text = _PERIOD.sub(' ', _without_literals(question).casefold())
