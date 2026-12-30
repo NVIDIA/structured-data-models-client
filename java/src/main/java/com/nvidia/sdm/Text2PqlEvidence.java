@@ -124,6 +124,9 @@ final class Text2PqlEvidence {
       "(?iU)[\\s)]*(?:(?:should|must|will)\\s+not\\s+be\\s+included|"
           + "(?:(?:should|must|will)\\s+be|is|are)\\s+"
           + "(?:excluded|ignored|removed|omitted|filtered out|left out|not included))\\b");
+  // Use the same membership operators when verifying values and masking
+  // filter keys so a predicate cannot serve as evidence for a grouping link.
+  private static final String MEMBERSHIP = "(?:not\\s+)?(?:in|one\\s+of)";
   // In a membership list commas separate values, even without spaces.
   private static final Pattern LIST_VALUE = Pattern.compile(Text2Pql.LITERAL.pattern() + "|-?\\d+(?:\\.\\d+)?");
   private static final String LIST_ITEM = "(?:" + LIST_VALUE.pattern() + ")";
@@ -256,7 +259,7 @@ final class Text2PqlEvidence {
     // Only the use as a predicate is masked. A separate mention can still select the link.
     var predicate = filterPattern(names,
         "(?=\\s*(?:[=<>]|!=|(?:is|equals?|between|" + String.join("|", OPERATORS.keySet())
-            + ")\\b|(?:not\\s+)?in\\s*\\())");
+            + ")\\b|" + MEMBERSHIP + "\\s*\\())");
     return predicate.matcher(question)
         .replaceAll(m -> m.group(1) == null ? java.util.regex.Matcher.quoteReplacement(m.group()) : " ");
   }
@@ -291,7 +294,7 @@ final class Text2PqlEvidence {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
     var pattern = filterPattern(filters.keySet(), "\\s*(?:(<=|>=|!=|<>|=|<|>)\\s*("
-        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")|(?:is\\s+)?((?:not\\s+)?(?:in|one\\s+of))\\s*\\(\\s*("
+        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")|(?:is\\s+)?(" + MEMBERSHIP + ")\\s*\\(\\s*("
         + LIST_ITEM + "(?:\\s*,\\s*" + LIST_ITEM + ")*+)\\s*\\))");
     var boundaries = exclusionBoundaries(pattern);
     var match = pattern.matcher(question);

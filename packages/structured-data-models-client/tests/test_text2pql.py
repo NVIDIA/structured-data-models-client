@@ -3224,6 +3224,7 @@ def test_a_clarification_can_replace_a_shifted_window(chat):
         ('ship_date_id', 'orders.ship_date_id', 'at least 28'),
         ('ship_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
         ('order_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
+        ('ship_date_id', 'orders.ship_date_id', 'one of (28, 29)'),
     ],
 )
 def test_a_filter_key_cannot_justify_the_grouping_link(
@@ -3239,7 +3240,11 @@ def test_a_filter_key_cannot_justify_the_grouping_link(
         relationships=DATE_LINKS,
         time_columns={'orders': 'ts'},
     )
-    predicate = comparison.replace('is ', '= ').replace('at least ', '>= ')
+    predicate = (
+        comparison.replace('is ', '= ')
+        .replace('at least ', '>= ')
+        .replace('one of', 'IN')
+    )
     pql = (
         f'PREDICT SUM(orders.{role} -> orders.amount WHERE orders.ship_date_id {predicate}, '
         '0, 30, days) FOR EACH dates.date_id'
@@ -3250,7 +3255,7 @@ def test_a_filter_key_cannot_justify_the_grouping_link(
             PLAN,
             group_by=['dates.date_id'],
             filters={
-                'orders.ship_date_id': '28, 29' if 'IN' in comparison else '28'
+                'orders.ship_date_id': '28, 29' if 'IN' in predicate else '28'
             },
         ),
         dict(ANSWER, pql=pql),

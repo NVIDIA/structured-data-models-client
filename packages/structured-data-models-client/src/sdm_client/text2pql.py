@@ -1339,6 +1339,9 @@ def _filter_pattern(names: Iterable[str], predicate: str) -> re.Pattern[str]:
     )
 
 
+# Use the same membership operators when verifying values and masking
+# filter keys so a predicate cannot serve as evidence for a grouping link.
+_MEMBERSHIP = r'(?:not\s+)?(?:in|one\s+of)'
 # In a membership list commas separate values, even without spaces.
 _LIST_VALUE = re.compile(rf'{_LITERAL.pattern}|-?\d+(?:\.\d+)?')
 _LIST_ITEM = rf'(?:{_LIST_VALUE.pattern})'
@@ -1386,7 +1389,7 @@ def _verify_comparisons(
     pattern = _filter_pattern(
         filters,
         rf'\s*(?:(<=|>=|!=|<>|=|<|>)\s*({_LITERAL.pattern}|{_NUMBER.pattern})'
-        r'|(?:is\s+)?((?:not\s+)?(?:in|one\s+of))\s*'
+        rf'|(?:is\s+)?({_MEMBERSHIP})\s*'
         rf'\(\s*({_LIST_ITEM}(?:\s*,\s*{_LIST_ITEM})*)\s*\))',
     )
     explicit: set[str] = set()
@@ -2012,7 +2015,7 @@ def _role_question(question: str, plan: _Plan) -> str:
     # Leave a separate mention for grouping or the event clock intact.
     pattern = _filter_pattern(
         names,
-        rf'(?=\s*(?:[=<>]|!=|(?:is|equals?|between|{"|".join(_OPERATOR)})\b|(?:not\s+)?in\s*\())',
+        rf'(?=\s*(?:[=<>]|!=|(?:is|equals?|between|{"|".join(_OPERATOR)})\b|{_MEMBERSHIP}\s*\())',
     )
     return pattern.sub(lambda m: ' ' if m[1] else m[0], question)
 
