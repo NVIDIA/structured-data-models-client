@@ -5,12 +5,11 @@
 """One table can reach another by more than one column, and often should.
 
 A sales line names the customer it was sold to and the one it ships to, and
-those are different facts. But an aggregation across a pair of tables has to
-resolve to one column, so a query crossing an ambiguous pair is refused, and
-it was refused at the moment the query was asked, which reads as a problem
-with the query rather than with the graph it was written against. Worse, the
-one instruction that would fix it named `graph.unlink`, which a caller holding
-a `Schema` does not have.
+those are different facts. An aggregation across a pair of tables follows one
+column, so the pair is said when the graph is built, with an instruction a
+caller holding a `Schema` can run, rather than `graph.unlink`, which they do
+not have. A query crossing the pair writes the link it follows; without one
+it is refused, and the refusal lists the paths it could write.
 """
 
 from __future__ import annotations
@@ -95,22 +94,40 @@ def test_nothing_is_dropped_on_the_caller_s_behalf():
     assert len(schema.relationships) == 2
 
 
-def test_the_refusal_names_something_a_schema_holder_can_do():
+def test_a_query_crossing_the_pair_requires_and_uses_the_chosen_link():
+    """Without a path the query is refused, listing a path for each link;
+    each written link gives the counts along it.
 
+    Assumptions:
+    - SOLDTOPARTY and SHIPTOPARTY both point at `customer.CUSTOMER`.
+    """
     schema = schema_reaching_by(['SOLDTOPARTY', 'SHIPTOPARTY'])
-
-    with pytest.raises(StructuredDataError) as refused:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            PredictiveQuery(QUERY, schema).materialize(
+    anchor = pd.Timestamp('2023-03-01')
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(QUERY, schema).labels(60, anchor_time=anchor)
+    assert caught.value.details['reason'] == 'PQL_JOIN_AMBIGUOUS_FOREIGN_KEY'
+    rows = schema['salesdocumentitem'].data
+    window = rows[
+        (rows.ts > anchor) & (rows.ts <= anchor + pd.Timedelta(days=30))
+    ]
+    for column in ('SOLDTOPARTY', 'SHIPTOPARTY'):
+        path = f'salesdocumentitem.{column} -> salesdocumentitem.*'
+        assert f"'{path}'" in str(caught.value)
+        query = PredictiveQuery(
+            QUERY.replace('salesdocumentitem.*', path), schema
+        )
+        labels = query.labels(60, anchor_time=anchor).set_index('ENTITY').TARGET
+        expected = (
+            window.groupby(column).size().reindex(range(60), fill_value=0)
+        )
+        assert labels.to_dict() == expected.to_dict()
+        assert (
+            query.materialize(
                 indices=[1, 2], model=KumoRelational()
-            )
-
-    said = str(refused.value)
-    assert (
-        'schema.relationships = [link for link in schema.relationships' in said
-    )
-    assert "'SOLDTOPARTY'" in said
+            ).predict_rows
+            == 2
+        )
+    assert len(schema.relationships) == 2
 
 
 def test_following_the_advice_makes_the_query_resolve():
@@ -189,22 +206,18 @@ def two_ambiguous_pairs() -> Schema:
         )
 
 
-def test_the_advice_names_the_pair_the_query_crossed():
-    """Two pairs are ambiguous. Advising the first one found sends a caller to
-    edit a relationship their query never touched."""
-
-    with pytest.raises(StructuredDataError) as refused:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            PredictiveQuery(
-                'PREDICT COUNT(message.*, 0, 30, days) FOR EACH users.uid',
-                two_ambiguous_pairs(),
-            ).materialize(indices=[1, 2], model=KumoRelational())
-
-    advice = str(refused.value)
-    advice = advice[advice.index('In this schema') :]
-    assert "'message' reaches 'users'" in advice
-    assert 'line' not in advice
+def test_the_refusal_names_the_pair_the_query_crossed():
+    """Two pairs are ambiguous. Naming the routes of the other one would send
+    a caller to a relationship their query never touched."""
+    with pytest.raises(StructuredDataError) as caught:
+        PredictiveQuery(
+            'PREDICT COUNT(message.*, 0, 30, days) FOR EACH users.uid',
+            two_ambiguous_pairs(),
+        ).materialize(indices=[1, 2], model=KumoRelational())
+    said = str(caught.value)
+    assert "'message.recipient_id -> message.*'" in said
+    assert "'message.sender_id -> message.*'" in said
+    assert 'line' not in said
 
 
 def test_following_the_advice_leaves_another_table_s_column_alone():

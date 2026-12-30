@@ -274,9 +274,10 @@ fn each_edge_reason_is_given_where_the_old_client_gave_it() {
         model::edge_reason(&facts(Some(Dtype::Int), None, None)),
         Some(EdgeReason::NoPrimaryKey)
     );
+    // A foreign key that is its own table's key is a link like any other.
     assert_eq!(
         model::edge_reason(&facts(Some(Dtype::Int), Some(Dtype::Int), Some("k"))),
-        Some(EdgeReason::KeyIsPrimary)
+        None
     );
     assert_eq!(
         model::edge_reason(&facts(Some(Dtype::Date), Some(Dtype::Int), None)),

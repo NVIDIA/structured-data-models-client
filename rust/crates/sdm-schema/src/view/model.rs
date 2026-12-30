@@ -572,8 +572,6 @@ pub enum EdgeReason {
     NoColumn,
     /// The target has no primary key.
     NoPrimaryKey,
-    /// The foreign key is its own table's primary key.
-    KeyIsPrimary,
     /// The foreign key is neither a number nor a string.
     NotNumberOrString { dtype: Dtype },
     /// The two keys' types do not match: number with number, string with
@@ -593,9 +591,8 @@ pub fn edge_reason(facts: &EdgeFacts) -> Option<EdgeReason> {
     let Some((pkey, pkey_dtype)) = &facts.target_key else {
         return Some(EdgeReason::NoPrimaryKey);
     };
-    if facts.source_key.as_deref() == Some(facts.fkey.as_str()) {
-        return Some(EdgeReason::KeyIsPrimary);
-    }
+    // A foreign key that is its own table's primary key (a one-to-one
+    // extension table) is a link like any other (owner, 1 Dec).
     let number = |d: Dtype| is_int(d) || is_float(d);
     let string = |d: Dtype| matches!(d, Dtype::String | Dtype::Binary);
     if !number(fkey_dtype) && !string(fkey_dtype) {

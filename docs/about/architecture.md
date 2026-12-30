@@ -44,6 +44,7 @@ The internal protocol lets Rust request host I/O without embedding Python or Jav
 | `Schema.from_data` / Java `Schema.fromData` | Describe in-memory tables, their columns, keys and relationships |
 | `Schema.from_source` / Java `Schema.fromSource` | Describe selected tables in a connected source |
 | `PredictiveQuery.materialize` | Validate a question and gather context plus rows to score for the selected model |
+| `PredictiveQuery.accuracy_report` / Java `accuracyReport` | Hold back rows of the question's past whose answer is known, predict them, and score the predictions |
 | Direct `Request` | Supply context and prediction data directly for Tabular |
 | `client.predict` | Send a request and return interpreted predictions; batches that share one context reuse a temporary session, and are sent stateless where the endpoint does not keep it |
 | `client.fit` | Pin context in a model endpoint session; this does not train model weights |

@@ -180,7 +180,7 @@ def test_composite_neighbor_identity_is_materialized():
                 }
             ),
         },
-        primary_keys={'users': 'user_id', 'orders': ['user_id', 'part']},
+        primary_keys={'users': 'user_id', 'orders': ('user_id', 'part')},
     )
     data['users']['value'].stype = 'numerical'
     first = materialize(

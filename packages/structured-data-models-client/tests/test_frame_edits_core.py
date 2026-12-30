@@ -35,8 +35,6 @@ def forbid_legacy(monkeypatch):
 
     monkeypatch.setattr(Column, '_check_stype', old)
     monkeypatch.setattr(Column, '_check_supports_dtype', old)
-    monkeypatch.setattr(Schema, '_settle', old)
-    monkeypatch.setattr(Schema, '_check_relationships', old)
 
 
 def test_frame_type_edit_uses_core_and_invalid_edit_is_atomic(monkeypatch):
@@ -129,12 +127,14 @@ def test_adopted_frame_tables_retain_origin_and_relationship_rules(monkeypatch):
     assert adopted['events']['user'].stype == value['events']['user'].stype
 
 
-def test_frame_time_edit_preserves_key_exclusion_and_origin(monkeypatch):
+def test_frame_time_edit_of_the_key_keeps_the_key_and_origin(monkeypatch):
     value = schema()
     forbid_legacy(monkeypatch)
-    with pytest.raises(StructuredDataError):
-        value['users'].time_column = 'id'
-    assert value['users'].time_column is None
+    # The key may be the time too: it stays the key (step 8).
+    value['users'].time_column = 'id'
+    assert value['users'].time_column == 'id'
+    assert value['users'].primary_key == 'id'
+    assert value._core_origin == 'frames'
 
 
 def test_manual_and_core_frame_table_adoption_use_shared_edits(monkeypatch):

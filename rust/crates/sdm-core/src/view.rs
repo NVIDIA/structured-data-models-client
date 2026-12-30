@@ -583,6 +583,7 @@ pub(crate) fn describe(
                 received,
                 dtype: column.dtype,
                 stype: column.stype,
+                timestamp_format: None,
                 stype_before_key: (column.stype == Stype::Id && before != Stype::Id)
                     .then_some(before),
                 nullable,
@@ -608,9 +609,12 @@ pub(crate) fn describe(
             columns,
             primary_key: logical.primary_key.iter().cloned().collect(),
             time_column,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             time_column_inferred: inferred_time,
             duplicate_keys: None,
+            null_time_rows: None,
         });
         relations.push((logical.name.clone(), relation));
     }
@@ -712,6 +716,11 @@ pub(crate) async fn describe_source(
     spec: SourceSpec,
     reader: &Reader,
 ) -> Result<OperationResult, CoreError> {
+    if !spec.input_policy.is_empty() {
+        return Err(sdm_schema::inputs::invalid(
+            "Column permissions require physical tables. Use a source restricted to the approved columns for a semantic view.",
+        ));
+    }
     // Validate schema names through the ordinary source boundary before reads.
     let named = crate::describe::named_tables(&spec)?;
     let converted = convert(&asker, reader).await?;
@@ -768,6 +777,11 @@ pub(crate) async fn describe_source(
                 .expect("the logical source was found")
                 .clone();
             table.name.clone_from(&named.name);
+            if let Some(formats) = spec.timestamp_formats.get(&named.name) {
+                for column in &mut table.columns {
+                    column.timestamp_format = formats.get(&column.name).cloned();
+                }
+            }
             table
         })
         .collect();

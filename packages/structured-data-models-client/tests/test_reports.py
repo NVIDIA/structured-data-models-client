@@ -11,6 +11,13 @@ from sdm_client.errors import StructuredDataError
 
 
 def test_metadata_reports_are_detached_and_keep_order():
+    """A report is a detached snapshot, in the schema's order; where the
+    schema recorded no provenance, the type's is unknown and the key is not
+    marked inferred.
+
+    Assumptions:
+    - The schema is built from a table given whole, with its key named.
+    """
     import pandas as pd
 
     schema = Schema(
@@ -33,6 +40,8 @@ def test_metadata_reports_are_detached_and_keep_order():
             stype='ID',
             primary_key=True,
             time_column=False,
+            stype_inferred=None,
+            primary_key_inferred=False,
         )
     ]
     schema.tables['users'].columns['id'].dtype = 'string'
@@ -153,6 +162,12 @@ def test_nonfinite_scores_use_shared_error(score):
 
 
 def test_report_rendering_does_not_call_native(monkeypatch, capsys):
+    """A report renders locally, its table with every column, the two
+    provenance columns among them.
+
+    Assumptions:
+    - The native module fails the test if called.
+    """
     import sdm_client._rust.direct as direct
     from sdm_client.reports import MetadataReport, TableMetadata
 
@@ -168,6 +183,8 @@ def test_report_rendering_does_not_call_native(monkeypatch, capsys):
         'stype',
         'primary_key',
         'time_column',
+        'stype_inferred',
+        'primary_key_inferred',
     ]
     report.print()
     assert capsys.readouterr().out == 'empty\n'
@@ -279,6 +296,12 @@ def test_explanation_depth_boundary_and_reused_containers():
 
 
 def test_public_report_and_schema_rendering_accessors(capsys):
+    """Every report prints and tabulates alike; a table no schema records
+    provenance for says no type's origin.
+
+    Assumptions:
+    - The tables are built directly, their types given.
+    """
     import pandas as pd
 
     from sdm_client import FeatureImportance, FeatureImportanceRow, SourceTable
@@ -292,6 +315,8 @@ def test_public_report_and_schema_rendering_accessors(capsys):
             stype='ID',
             primary_key=True,
             time_column=False,
+            stype_inferred=None,
+            primary_key_inferred=False,
         )
     ]
     table = Table(
@@ -331,3 +356,53 @@ def test_public_report_and_schema_rendering_accessors(capsys):
     ]
     importance.print()
     assert capsys.readouterr().out == 'users.id: -0.25\n'
+
+
+def test_the_report_says_where_each_type_and_key_came_from():
+    """Each line says whether its semantic type was inferred or declared,
+    and a key the client picked says so; the table holds both as columns.
+
+    Assumptions:
+    - `users`' key is picked from its values; `orders`' key is named.
+    - `segment`'s type is set, and `orders.ts` named the time column.
+    """
+    import pandas as pd
+
+    schema = Schema.from_data(
+        {
+            'users': pd.DataFrame(
+                {'user_id': [1, 2, 3], 'segment': ['a', 'b', 'a']}
+            ),
+            'orders': pd.DataFrame(
+                {
+                    'order_id': [1, 2, 3, 4],
+                    'ts': pd.date_range('2024-01-01', periods=4),
+                }
+            ),
+        },
+        primary_keys={'orders': 'order_id'},
+        time_columns={'orders': 'ts'},
+    )
+    schema['users']['segment'].stype = 'categorical'
+    report = schema.metadata_report()
+    assert report.to_text().splitlines() == [
+        'users',
+        '  user_id: int64, ID, type inferred (primary key, inferred)',
+        '  segment: string, categorical, type declared',
+        'orders',
+        '  order_id: int64, ID, type inferred (primary key)',
+        '  ts: timestamp[us], timestamp, type declared (time column)',
+    ]
+    table = report.to_pandas().set_index('column')
+    assert table['stype_inferred'].to_dict() == {
+        'user_id': True,
+        'segment': False,
+        'order_id': True,
+        'ts': False,
+    }
+    assert table['primary_key_inferred'].to_dict() == {
+        'user_id': True,
+        'segment': False,
+        'order_id': False,
+        'ts': False,
+    }

@@ -349,9 +349,11 @@ pub fn standard(part: DescribePart, batches: &[RecordBatch]) -> Result<CatalogAn
                 for row in 0..batch.num_rows() {
                     let Some(key) = at.next() else { break };
                     key.index = index.and_then(|i| text(i, row));
-                    if let Some(enforced) = enforced {
-                        key.enforced = flag(enforced, row);
-                    }
+                    // A standard answer that does not say holds no key to
+                    // its rows: a source of its own may hold repeats
+                    // (`composite-key-fixes.md`, rule 3). The built-in
+                    // answers in this form always say.
+                    key.enforced = enforced.is_some_and(|enforced| flag(enforced, row));
                 }
             }
             Ok(CatalogAnswer::Keys(found))

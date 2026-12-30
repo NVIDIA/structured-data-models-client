@@ -32,6 +32,22 @@ fn ordinary_numeric_spelling_matches_frozen_reference_matrix() {
 }
 
 #[test]
+fn floating_holdout_matches_the_encoded_double_but_not_a_distinct_exact_decimal() {
+    // Java and Arrow can spell the same binary double differently.
+    for (java, arrow) in [("4.9E-324", "5e-324"), ("9.999999999999999E22", "1e+23")] {
+        let held = vec![SessionKeyPart::Floating {
+            decimal: java.into(),
+            single: false,
+        }];
+        let context = [number(arrow), number(java)];
+        assert_eq!(
+            filter_holdout(&context, &[held]).unwrap().retained_rows,
+            [1]
+        );
+    }
+}
+
+#[test]
 fn missing_components_never_match_or_remove_rows() {
     let missing = vec![SessionKeyPart::Missing];
     let mut composite = text("present");
@@ -150,5 +166,37 @@ fn nonfinite_numeric_spellings_and_malformed_facts_are_explicit() {
     );
     for invalid in ["", "1e", "--1", "one", "NaN"] {
         assert!(canonical_key(&number(invalid)).is_err());
+    }
+}
+
+#[test]
+fn numeric_ids_sent_as_text_keep_their_exact_integer_identity() {
+    use sdm_contract::session::NumericTextKeys;
+    use sdm_contract::{direct::TabularColumns, ops::Dtype};
+    use sdm_request::tabular::session::tabular_holdout;
+
+    let context = [
+        text("18446744073709551616"),
+        text("1.8446744073709552e+19"),
+        text("2"),
+    ];
+    let columns = TabularColumns {
+        dtypes: vec![("id".into(), Dtype::String)],
+        columns: vec![],
+        target: "y".into(),
+    };
+    for (numeric, retained) in [
+        (NumericTextKeys::from([(0, None)]), 1),
+        (NumericTextKeys::new(), 0),
+    ] {
+        let held = vec![
+            vec![SessionKeyPart::Floating {
+                decimal: "1.8446744073709552e+19".into(),
+                single: false,
+            }],
+            text("002"),
+        ];
+        let selected = tabular_holdout(&context, held, &["id".into()], &columns, &numeric).unwrap();
+        assert_eq!(selected.retained_rows, [retained, 2]);
     }
 }

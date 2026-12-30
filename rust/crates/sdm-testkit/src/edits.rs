@@ -12,8 +12,9 @@
 //! at the from_source stage, as the Python runner records it.
 //!
 //! This host holds a schema as plain data ([`held`]): the
-//! description the core answered, each column with its facts, and each
-//! edit's answer read back ([`described`]).
+//! description the core answered, each column with its facts, what
+//! inference recorded of it (the links of several columns among it), and
+//! each edit's answer read back ([`described`]).
 
 use sdm_contract::ops::{
     self, ColumnRef, DescribedColumn, DescribedTable, Given, HeldColumn, HeldSchema, HeldTable,
@@ -31,8 +32,8 @@ pub enum SchemaEdit {
     ClearTimeColumn { table: String },
     /// `del schema[table][column]`.
     DeleteColumn { table: String, column: String },
-    /// `schema[table].primary_key = column`.
-    SetPrimaryKey { table: String, column: String },
+    /// `schema[table].primary_key = column`, its columns in order.
+    SetPrimaryKey { table: String, column: Vec<String> },
     /// `schema[table].time_column = column`.
     SetTimeColumn { table: String, column: String },
     /// `schema[table][column].stype = stype`.
@@ -45,14 +46,14 @@ pub enum SchemaEdit {
     SetRelationships { relationships: Vec<Link> },
 }
 
-/// A relationship as the case format writes one.
+/// A relationship as the case format writes one: each source column and
+/// the target column it refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
     pub source_table: String,
-    pub source_column: String,
     pub target_table: String,
-    pub target_column: String,
+    pub columns: Vec<(String, String)>,
 }
 
 impl SchemaEdit {
@@ -72,7 +73,7 @@ impl SchemaEdit {
             },
             case::Edit::SetPrimaryKey { table, column } => SchemaEdit::SetPrimaryKey {
                 table: table.0.clone(),
-                column: column.0.clone(),
+                column: column.iter().map(|c| c.0.clone()).collect(),
             },
             case::Edit::SetTimeColumn { table, column } => SchemaEdit::SetTimeColumn {
                 table: table.0.clone(),
@@ -92,9 +93,12 @@ impl SchemaEdit {
                     .iter()
                     .map(|link| Link {
                         source_table: link.source_table.0.clone(),
-                        source_column: link.source_column.0.clone(),
                         target_table: link.target_table.0.clone(),
-                        target_column: link.target_column.0.clone(),
+                        columns: link
+                            .columns
+                            .iter()
+                            .map(|(source, target)| (source.0.clone(), target.0.clone()))
+                            .collect(),
                     })
                     .collect(),
             },
@@ -115,11 +119,11 @@ impl SchemaEdit {
             },
             SchemaEdit::SetPrimaryKey { table, column } => ops::SchemaEdit::PrimaryKey {
                 table: table.clone(),
-                key: Given::Value(Some(vec![column.clone()])),
+                key: Given::Value(Some(column.clone())),
             },
             SchemaEdit::SetTimeColumn { table, column } => ops::SchemaEdit::TimeColumn {
                 table: table.clone(),
-                column: Given::Value(Some(column.clone())),
+                column: Given::Value(Some(ops::TimeColumns::One(column.clone()))),
             },
             SchemaEdit::SetStype {
                 table,
@@ -134,16 +138,15 @@ impl SchemaEdit {
                 links: relationships
                     .iter()
                     .map(|link| {
-                        Given::Value(vec![
-                            ColumnRef {
-                                table: link.source_table.clone(),
-                                column: link.source_column.clone(),
-                            },
-                            ColumnRef {
-                                table: link.target_table.clone(),
-                                column: link.target_column.clone(),
-                            },
-                        ])
+                        // The source columns, then the target columns, pair
+                        // `i` aligned.
+                        let end = |table: &str, column: &str| ColumnRef {
+                            table: table.to_owned(),
+                            column: column.to_owned(),
+                        };
+                        let sources = link.columns.iter().map(|(s, _)| end(&link.source_table, s));
+                        let targets = link.columns.iter().map(|(_, t)| end(&link.target_table, t));
+                        Given::Value(sources.chain(targets).collect())
                     })
                     .collect(),
             },
@@ -156,7 +159,7 @@ impl SchemaEdit {
 /// name and with what the source said of it.
 pub fn held(described: &SourceDescription) -> HeldSchema {
     HeldSchema {
-        inference: None,
+        inference: described.inference.clone(),
         tables: described
             .tables
             .iter()
@@ -171,6 +174,7 @@ pub fn held(described: &SourceDescription) -> HeldSchema {
                         name: column.name.clone(),
                         dtype: Some(column.dtype.wire_name().to_owned()),
                         stype: column.stype,
+                        timestamp_format: column.timestamp_format.clone(),
                         stype_before_key: column.stype_before_key,
                         source: Some(SourceFacts {
                             relation: table.source.clone(),
@@ -186,8 +190,11 @@ pub fn held(described: &SourceDescription) -> HeldSchema {
                     .collect(),
                 primary_key: table.primary_key.clone(),
                 time_column: table.time_column.clone(),
+                later_time_columns: table.later_time_columns.clone(),
+                unique_columns: table.unique_columns.clone(),
                 end_time_column: table.end_time_column.clone(),
                 duplicate_keys: table.duplicate_keys.clone(),
+                null_time_rows: table.null_time_rows.clone(),
             })
             .collect(),
         links: described.links.clone(),
@@ -208,6 +215,7 @@ pub fn described(held: &HeldSchema) -> Option<SourceDescription> {
                 received: facts.received,
                 dtype: facts.dtype,
                 stype: column.stype,
+                timestamp_format: column.timestamp_format.clone(),
                 stype_before_key: column.stype_before_key,
                 nullable: facts.nullable,
                 unique: facts.unique,
@@ -223,13 +231,16 @@ pub fn described(held: &HeldSchema) -> Option<SourceDescription> {
             columns,
             primary_key: table.primary_key.clone(),
             time_column: table.time_column.clone(),
+            later_time_columns: table.later_time_columns.clone(),
+            unique_columns: table.unique_columns.clone(),
             end_time_column: table.end_time_column.clone(),
             time_column_inferred: None,
             duplicate_keys: table.duplicate_keys.clone(),
+            null_time_rows: table.null_time_rows.clone(),
         });
     }
     Some(SourceDescription {
-        inference: None,
+        inference: held.inference.clone(),
         tables,
         links: held.links.clone(),
     })

@@ -266,6 +266,25 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// Why a request was refused, in one word a program acts on
+/// ([`CoreError::refusal_reason`]); a refusal that fits none has none. Not
+/// `fields.reason`, an internal tag some refusals carry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// An ID or a group's value asked for is not in the data.
+    UnknownValue,
+    /// More groups than the limit.
+    TooManyCombinations,
+    /// The data has no history for the time asked: an anchor before the
+    /// data starts or too near its end, or no entity at the anchor.
+    NotEnoughHistory,
+    /// A well-formed part of the query that the model does not serve.
+    UnsupportedTheme,
+}
+
 /// A value under an error's or a warning's `fields`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -312,6 +331,11 @@ pub struct CoreError {
     /// What callers branch on, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Detail>,
+    /// Why the request was refused, where one of [`RefusalReason`]'s
+    /// fits: the sentence's ([`Sentence::reason`]), or the one its site
+    /// knows. Absent for any other error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<RefusalReason>,
     /// The error this one was raised from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<Box<CoreError>>,
@@ -346,9 +370,9 @@ pub struct AnsweredParts {
 
 impl CoreError {
     /// An error saying `sentence`, of its code and that code's kind; the
-    /// sentence's rule, where it has one, is the error's `rule` field. A
-    /// warning's sentence is no error's: a debug build asserts it, and a
-    /// release build gives `INTERNAL_ERROR`.
+    /// sentence's rule, where it has one, is the error's `rule` field, and
+    /// its reason the error's. A warning's sentence is no error's: a debug
+    /// build asserts it, and a release build gives `INTERNAL_ERROR`.
     pub fn new(sentence: Sentence, message: impl Into<String>) -> Self {
         let Code::Error(code) = sentence.code() else {
             debug_assert!(false, "{} is no error's sentence", sentence.as_str());
@@ -364,6 +388,7 @@ impl CoreError {
             part: None,
             message: message.into(),
             fields: BTreeMap::new(),
+            refusal_reason: sentence.reason(),
             cause: None,
             retryable: false,
             drop_held: Vec::new(),
@@ -448,6 +473,14 @@ impl CoreError {
         self
     }
 
+    /// This error, refused for `reason`: a reason its site knows and its
+    /// sentence does not, such as a rule's or a query diagnostic's.
+    #[must_use]
+    pub fn with_refusal_reason(mut self, reason: Option<RefusalReason>) -> Self {
+        self.refusal_reason = reason;
+        self
+    }
+
     /// A model serving endpoint's refusal saying `sentence`, a sentence of
     /// `ENDPOINT_REFUSED`, under the endpoint's `status` and the code it is
     /// raised under, if any ([`ErrorCode::EndpointRefused`]).
@@ -467,7 +500,8 @@ impl CoreError {
 
     /// This error saying `sentence` in place of its own, a sentence of the
     /// same code: the core's choice between two ways of saying one refusal
-    /// once it knows which applies. The rule follows the sentence.
+    /// once it knows which applies. The rule and the reason follow the
+    /// sentence, where it has them.
     #[must_use]
     pub fn saying(mut self, sentence: Sentence) -> Self {
         debug_assert_eq!(
@@ -477,6 +511,9 @@ impl CoreError {
             sentence.as_str()
         );
         self.sentence = sentence;
+        if let Some(reason) = sentence.reason() {
+            self.refusal_reason = Some(reason);
+        }
         match sentence.rule() {
             Some(rule) => self.with_field("rule", Detail::text(rule)),
             None => self,
@@ -646,8 +683,17 @@ macro_rules! rule_of {
     };
 }
 
+macro_rules! reason_of {
+    () => {
+        None
+    };
+    ($reason:ident) => {
+        Some(RefusalReason::$reason)
+    };
+}
+
 macro_rules! sentences {
-    ($($variant:ident = $name:literal, $code:path $(, rule $rule:literal)?;)*) => {
+    ($($variant:ident = $name:literal, $code:path $(, rule $rule:literal)? $(, reason $reason:ident)?;)*) => {
         /// What an error or a warning says: one variant per distinct
         /// sentence, each with the one template every host fills
         /// ([`crate::wording::template`]). The core picks it; a host only
@@ -691,6 +737,15 @@ macro_rules! sentences {
                     $(Sentence::$variant => rule_of!($($rule)?),)*
                 }
             }
+
+            /// Why a request refused with it was refused
+            /// ([`CoreError::refusal_reason`]); none where the error's
+            /// site says, or none fits.
+            pub fn reason(self) -> Option<RefusalReason> {
+                match self {
+                    $(Sentence::$variant => reason_of!($($reason)?),)*
+                }
+            }
         }
     };
 }
@@ -722,30 +777,50 @@ warning_codes! {
     LinkCannotJoin = "LINK_CANNOT_JOIN",
     TablesNameEachOther = "TABLES_NAME_EACH_OTHER",
     TwoWaysToATable = "TWO_WAYS_TO_A_TABLE",
+    TableUnlinkable = "TABLE_UNLINKABLE",
+    KeyNameShared = "KEY_NAME_SHARED",
     CandidatesUnscored = "CANDIDATES_UNSCORED",
     ContextConstant = "CONTEXT_CONSTANT",
     OutputsAbsent = "OUTPUTS_ABSENT",
     StepsUnexplained = "STEPS_UNEXPLAINED",
+    ForecastCalls = "FORECAST_CALLS",
+    RankingCalls = "RANKING_CALLS",
+    GroupCalls = "GROUP_CALLS",
     MissingIndices = "MISSING_INDICES",
     ContextBeforeData = "CONTEXT_BEFORE_DATA",
     AnchorAfterData = "ANCHOR_AFTER_DATA",
+    PredictionInPast = "PREDICTION_IN_PAST",
+    PredictionInFuture = "PREDICTION_IN_FUTURE",
     Float32Overflow = "FLOAT32_OVERFLOW",
     ContextAfterAnchor = "CONTEXT_AFTER_ANCHOR",
     ContextLeaks = "CONTEXT_LEAKS",
     HopsIgnored = "HOPS_IGNORED",
     ContextCoverage = "CONTEXT_COVERAGE",
+    ContextShort = "CONTEXT_SHORT",
+    CandidatesWithoutPositives = "CANDIDATES_WITHOUT_POSITIVES",
     ContextCapped = "CONTEXT_CAPPED",
     TablesUnlinked = "TABLES_UNLINKED",
     TablesUnreached = "TABLES_UNREACHED",
     ColumnsUnread = "COLUMNS_UNREAD",
     FilterChoseExamples = "FILTER_CHOSE_EXAMPLES",
+    StaticRangeIncomplete = "STATIC_RANGE_INCOMPLETE",
+    StaticRangeMissingAmounts = "STATIC_RANGE_MISSING_AMOUNTS",
+    DataCoverageUnknown = "DATA_COVERAGE_UNKNOWN",
+    ContextCoverageAdjusted = "CONTEXT_COVERAGE_ADJUSTED",
+    ContextCoverageShortage = "CONTEXT_COVERAGE_SHORTAGE",
     ContextAnswers = "CONTEXT_ANSWERS",
+    TargetHidden = "TARGET_HIDDEN",
+    TargetCopy = "TARGET_COPY",
     NullKeysLeftOut = "NULL_KEYS_LEFT_OUT",
     DateLiteralDayFirst = "DATE_LITERAL_DAY_FIRST",
     InvalidStringEscape = "INVALID_STRING_ESCAPE",
     ViewReadInPart = "VIEW_READ_IN_PART",
     SeedIgnored = "SEED_IGNORED",
     SessionCleanup = "SESSION_CLEANUP",
+    RouteChosen = "ROUTE_CHOSEN",
+    ValueEntity = "VALUE_ENTITY",
+    CompositeLinks = "COMPOSITE_LINKS",
+    UnlinkedRows = "UNLINKED_ROWS",
 }
 
 sentences! {
@@ -874,8 +949,6 @@ sentences! {
     NoColumn = "no_column", E::InvalidRequest;
     KeyColumnTwice = "key_column_twice", E::InvalidRequest, rule "key_column_twice";
     KeyCannotIdentify = "key_cannot_identify", E::InvalidRequest;
-    KeyIsTimeColumn = "key_is_time_column", E::InvalidRequest;
-    TimeIsKey = "time_is_key", E::InvalidRequest;
     MeaningNotCarried = "meaning_not_carried", E::InvalidRequest;
     NotASemanticType = "not_a_semantic_type", E::InvalidRequest;
     NotASemanticTypeGiven = "not_a_semantic_type_given", E::InvalidRequest;
@@ -889,6 +962,9 @@ sentences! {
     LinkNoKey = "link_no_key", E::InvalidRequest;
     LinkCompositeKey = "link_composite_key", E::InvalidRequest;
     LinkTypes = "link_types", E::InvalidRequest;
+    LinkSeveralNotTheKey = "link_several_not_the_key", E::InvalidRequest;
+    LinkSeveralNoKey = "link_several_no_key", E::InvalidRequest;
+    LinkSeveralTypes = "link_several_types", E::InvalidRequest;
     PrimaryKeyAsForeignKey = "primary_key_as_foreign_key", E::InvalidRequest;
     EdgeKeyTypes = "edge_key_types", E::InvalidRequest;
     ColumnNotInSource = "column_not_in_source", E::InvalidRequest;
@@ -906,8 +982,16 @@ sentences! {
     KeyRepeatsColumn = "key_repeats_column", W::KeyRepeats;
     KeyRepeatsColumns = "key_repeats_columns", W::KeyRepeats;
     KeyDeclined = "key_declined", W::KeyDeclined;
+    KeyDeclinedFrame = "key_declined_frame", W::KeyDeclined;
+    TableUnlinkable = "table_unlinkable", W::TableUnlinkable;
+    TableUnlinkableColumns = "table_unlinkable_columns", W::TableUnlinkable;
+    TableUnlinkableShared = "table_unlinkable_shared", W::TableUnlinkable;
+    TableUnlinkableColumnsShared = "table_unlinkable_columns_shared", W::TableUnlinkable;
+    KeyNameShared = "key_name_shared", W::KeyNameShared;
     TimeColumnsTakenEarliest = "time_columns_taken_earliest", W::TimeColumnsGuessed;
     TimeColumnsTakenInsteadOf = "time_columns_taken_instead_of", W::TimeColumnsGuessed;
+    TimeThroughLink = "time_through_link", W::TimeColumnsGuessed;
+    TimePathsSeveral = "time_paths_several", E::InvalidRequest;
     TimeColumnsTakenInsteadOfMany = "time_columns_taken_instead_of_many", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedEmpty = "time_columns_taken_unchecked_empty", W::TimeColumnsGuessed;
     TimeColumnsTakenUncheckedSparse = "time_columns_taken_unchecked_sparse", W::TimeColumnsGuessed;
@@ -923,11 +1007,15 @@ sentences! {
     TimeColumnsRefusedBirthDate = "time_columns_refused_birth_date", W::TimeColumnsGuessed;
     ColumnsLeftOut = "columns_left_out", W::ColumnsLeftOut;
     TimeValuesUnread = "time_values_unread", W::TimeValuesUnread;
+    LinkedTimeValuesMissing = "linked_time_values_missing", W::TimeValuesUnread;
+    TimeValuesFar = "time_values_far", W::TimeValuesUnread;
+    TimeValuesFarEmptied = "time_values_far_emptied", W::TimeValuesUnread;
     DatesReadDayFirst = "dates_read_day_first", W::DatesReadDayFirst;
     BinaryTargetAsQuantity = "binary_target_as_quantity", W::BinaryTargetAsQuantity;
     KeyCandidatesTied = "key_candidates_tied", W::KeyCandidatesTied;
     LinkCannotJoinNotTheKey = "link_cannot_join_not_the_key", W::LinkCannotJoin;
     LinkCannotJoinNoKey = "link_cannot_join_no_key", W::LinkCannotJoin;
+    LinkCannotJoinCompositeKey = "link_cannot_join_composite_key", W::LinkCannotJoin;
     LinkCannotJoinTypes = "link_cannot_join_types", W::LinkCannotJoin;
     TablesNameEachOther = "tables_name_each_other", W::TablesNameEachOther;
     TwoWaysToATable = "two_ways_to_a_table", W::TwoWaysToATable;
@@ -938,6 +1026,7 @@ sentences! {
     NoSuchTable = "no_such_table", E::InvalidRequest, rule "no_such_table";
     NoSuchTableInSource = "no_such_table_in_source", E::InvalidRequest, rule "no_such_table";
     ProviderSchemaMismatch = "provider_schema_mismatch", E::ProviderSchemaMismatch;
+    ProviderTotalInteger = "provider_total_integer", E::ProviderSchemaMismatch;
     ValueNotANumber = "value_not_a_number", E::ProviderSchemaMismatch;
     Undeclared = "undeclared", E::UnsupportedRequest;
     SeedPastRange = "seed_past_range", E::InvalidRequest;
@@ -948,12 +1037,15 @@ sentences! {
     UnknownZone = "unknown_zone", E::InvalidRequest;
     TestOperationRefused = "test_operation_refused", E::InvalidRequest;
     FallbackLimit = "fallback_limit", E::UnsupportedRequest, rule "fallback_limit";
+    StepTooLarge = "step_too_large", E::UnsupportedRequest, rule "step_rows";
+    RouteKeyLimit = "route_key_limit", E::UnsupportedRequest, rule "route_keys";
     FallbackUnordered = "fallback_unordered", E::UnsupportedRequest, rule "fallback";
     FallbackTimePast = "fallback_time_past", E::UnsupportedRequest, rule "fallback";
     FallbackTimeType = "fallback_time_type", E::UnsupportedRequest, rule "fallback";
     FallbackNoColumn = "fallback_no_column", E::UnsupportedRequest, rule "fallback";
     FallbackSeedTypes = "fallback_seed_types", E::UnsupportedRequest, rule "fallback";
     FallbackExpression = "fallback_sql_expression", E::UnsupportedRequest, rule "fallback";
+    FallbackTextOrder = "fallback_text_order", E::UnsupportedRequest, rule "fallback";
     HostClockNotUtc = "host_clock_not_utc", E::InvalidRequest;
     StateVersion = "state_version", E::InvalidRequest;
     StateUnread = "state_unread", E::InvalidRequest;
@@ -963,10 +1055,12 @@ sentences! {
     CandidatesNotRanked = "candidates_not_ranked", E::InvalidRequest, rule "candidates_not_ranked";
     RankingStatistic = "ranking_statistic", E::InvalidRequest, rule "ranking_statistic";
     RankingColumn = "ranking_column", E::InvalidRequest, rule "ranking_column";
-    RankingFilter = "ranking_filter", E::InvalidRequest, rule "ranking_filter";
     CandidatesMissing = "candidates_missing", E::InvalidRequest, rule "candidates_missing";
     CandidatesEmpty = "candidates_empty", E::InvalidRequest, rule "candidates_empty";
-    TooManyCandidates = "too_many_candidates", E::InvalidRequest, rule "too_many_parts";
+    CandidatePredictionInvalid = "candidate_prediction_invalid", E::InvalidRequest;
+    CandidatePredictionTimeout = "candidate_prediction_timeout", E::InvalidRequest;
+    CandidateScoresInvalid = "candidate_scores_invalid", E::InvalidResponse;
+    CandidatesLimit = "candidates_limit", E::InvalidRequest, rule "candidates_limit";
     TooManySteps = "too_many_steps", E::InvalidRequest, rule "too_many_parts";
     RankingOutputsNone = "ranking_outputs_none", E::InvalidRequest, rule "ranking_outputs";
     RankingOutputUnknown = "ranking_output_unknown", E::InvalidRequest, rule "ranking_outputs";
@@ -992,7 +1086,7 @@ sentences! {
     MetadataNotAMapping = "metadata_not_a_mapping", E::InvalidResponse;
     ModelLacksShape = "model_lacks_shape", E::UnsupportedRequest;
     ModelLacksTask = "model_lacks_task", E::UnsupportedRequest;
-    TemporalLinkUnserved = "temporal_link_unserved", E::UnsupportedRequest, rule "temporal_link_prediction";
+    TemporalLinkUnserved = "temporal_link_unserved", E::UnsupportedRequest, rule "temporal_link_prediction", reason UnsupportedTheme;
     ModelLacksOutputs = "model_lacks_outputs", E::UnsupportedRequest;
     NoContextRows = "no_context_rows", E::UnsupportedRequest;
     TooManyClasses = "too_many_classes", E::UnsupportedRequest;
@@ -1016,6 +1110,7 @@ sentences! {
     NotFinite = "not_finite", E::InvalidRequest;
     PastInt64 = "past_int64", E::InvalidRequest;
     ColumnTimePastNanoseconds = "column_time_past_nanoseconds", E::ValueOutOfRange;
+    PayloadTimePastNanoseconds = "payload_time_past_nanoseconds", E::ValueOutOfRange;
     LagNegative = "lag_negative", E::InvalidRequest;
     LagNotWhole = "lag_not_whole", E::InvalidRequest;
     LagNotANumber = "lag_not_a_number", E::InvalidRequest;
@@ -1027,8 +1122,11 @@ sentences! {
     RandomSeedNotWhole = "random_seed_not_whole", E::InvalidRequest;
     TopKNotWhole = "top_k_not_whole", E::InvalidRequest;
     TopKOutOfRange = "top_k_out_of_range", E::InvalidRequest;
+    RankedTopKOutOfRange = "ranked_top_k_out_of_range", E::InvalidRequest;
     RowsPerCall = "rows_per_call", E::InvalidRequest;
     ContextTimeLimit = "context_time_limit", E::InvalidRequest;
+    ContextStep = "context_step", E::InvalidRequest;
+    ContextSampling = "context_sampling", E::InvalidRequest;
     MaxPqIterationsNotAWholeNumber = "max_pq_iterations_not_a_whole_number", E::InvalidRequest;
     IterationsBelowOne = "iterations_below_one", E::InvalidRequest;
     OptionNotWhole = "option_not_whole", E::InvalidRequest;
@@ -1061,6 +1159,9 @@ sentences! {
     TimeConstantPast = "time_constant_past", E::InvalidRequest;
     TimeSeriesIrregular = "time_series_irregular", W::FrameSchema;
     FrameRowsDropped = "frame_rows_dropped", W::FrameSchema;
+    UndatedRowsUncounted = "undated_rows_uncounted", W::FrameSchema;
+    TimestampFormatUnread = "timestamp_format_unread", E::InvalidRequest;
+    TimeNumberNoDate = "time_number_no_date", E::InvalidRequest;
     FrameTimeUnread = "frame_time_unread", E::InvalidRequest;
     FrameTimeEmpty = "frame_time_empty", E::InvalidRequest;
     FrameTimeOrder = "frame_time_order", E::InvalidRequest;
@@ -1071,7 +1172,24 @@ sentences! {
     CompositeKeyNameTaken = "composite_key_name_taken", E::InvalidRequest;
     ReservedName = "reserved_name", E::InvalidRequest;
     ReservedNames = "reserved_names", E::InvalidRequest;
+    SchemaObservation = "schema_observation", W::FrameSchema;
+    InputExcluded = "input_excluded", W::FrameSchema;
     SchemaRefinement = "schema_refinement", E::InvalidRequest;
+    RelationshipTargetRepeated = "relationship_target_repeated", E::InvalidRequest;
+    UnlinkedRowsMissingOne = "unlinked_rows_missing_one", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveral = "unlinked_rows_missing_several", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedOne = "unlinked_rows_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedSeveral = "unlinked_rows_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsMissingOneUnmatchedOne = "unlinked_rows_missing_one_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsMissingOneUnmatchedSeveral = "unlinked_rows_missing_one_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveralUnmatchedOne = "unlinked_rows_missing_several_unmatched_one", W::UnlinkedRows;
+    UnlinkedRowsMissingSeveralUnmatchedSeveral = "unlinked_rows_missing_several_unmatched_several", W::UnlinkedRows;
+    UnlinkedRowsUncounted = "unlinked_rows_uncounted", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedOneGroup = "unlinked_rows_unmatched_one_group", W::UnlinkedRows;
+    UnlinkedRowsUnmatchedSeveralGroup = "unlinked_rows_unmatched_several_group", W::UnlinkedRows;
+    UnlinkedRowsUncountedGroup = "unlinked_rows_uncounted_group", W::UnlinkedRows;
+    UnlinkedRowsReachedOneGroup = "unlinked_rows_reached_one_group", W::UnlinkedRows;
+    UnlinkedRowsReachedSeveralGroup = "unlinked_rows_reached_several_group", W::UnlinkedRows;
     SchemaLinkUnread = "schema_link_unread", E::InvalidRequest;
     WireReservedOne = "wire_reserved_one", E::InvalidSchema;
     WireReservedSeveral = "wire_reserved_several", E::InvalidSchema;
@@ -1093,23 +1211,54 @@ sentences! {
     FrameTaskReferences = "frame_task_references", E::InvalidRequest;
     FrameKeyMissingParts = "frame_key_missing_parts", E::InvalidRequest;
     FrameNoValidRows = "frame_no_valid_rows", E::InvalidRequest;
-    NotInTable = "not_in_table", E::InvalidRequest;
+    SampledContextChanged = "sampled_context_changed", E::InvalidRequest;
+    UnknownFilterValue = "unknown_filter_value", E::InvalidRequest, reason UnknownValue;
+    UnknownFilterValueWithMatches = "unknown_filter_value_with_matches", E::InvalidRequest, reason UnknownValue;
+    NotInTable = "not_in_table", E::InvalidRequest, reason UnknownValue;
     Unresolved = "unresolved", E::InvalidRequest;
     AnchorNotATime = "anchor_not_a_time", E::InvalidRequest;
-    AnchorBeforeData = "anchor_before_data", E::InvalidRequest;
-    ContextBeforeDataRefused = "context_before_data_refused", E::InvalidRequest;
+    AnchorBeforeData = "anchor_before_data", E::InvalidRequest, reason NotEnoughHistory;
+    ContextBeforeDataRefused = "context_before_data_refused", E::InvalidRequest, reason NotEnoughHistory;
     ExcludedUnknownTable = "excluded_unknown_table", E::InvalidRequest;
     ExcludedNotAFeature = "excluded_not_a_feature", E::InvalidRequest;
     NullComparedNowhere = "null_compared_nowhere", E::InvalidRequest;
     NoUniqueForeignKey = "no_unique_foreign_key", E::InvalidRequest;
+    ReferenceReadAsNow = "reference_read_as_now", W::RouteChosen;
+    CompositeLinksRead = "composite_links_read", W::CompositeLinks;
+    CompositeLinkTypes = "composite_link_types", W::CompositeLinks;
+    CompositeLinkNotTheKey = "composite_link_not_the_key", W::CompositeLinks;
+    ValuesReadAsNow = "values_read_as_now", W::ValueEntity;
+    ValuesReadAsNowChild = "values_read_as_now_child", W::ValueEntity;
+    ValuesNullsLeftOut = "values_nulls_left_out", W::ValueEntity;
+    ValuesNearDuplicates = "values_near_duplicates", W::ValueEntity;
+    ValuesNearUnique = "values_near_unique", W::ValueEntity;
+    ValuesHopTaken = "values_hop_taken", W::ValueEntity;
+    ValuesNeighborDropped = "values_neighbor_dropped", W::ValueEntity;
+    GroupHopsTaken = "group_hops_taken", W::ValueEntity;
+    GroupNeighborsDropped = "group_neighbors_dropped", W::ValueEntity;
+    ValuesAbsent = "values_absent", E::InvalidRequest, reason UnknownValue;
+    ValuesAbsentNear = "values_absent_near", E::InvalidRequest, reason UnknownValue;
     ContextTooRestrictive = "context_too_restrictive", E::InvalidRequest;
-    NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest;
-    NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest;
+    NoEntityAtAnchor = "no_entity_at_anchor", E::InvalidRequest, reason NotEnoughHistory;
+    NoEntityAtAnchorLater = "no_entity_at_anchor_later", E::InvalidRequest, reason NotEnoughHistory;
     NoEntityPassed = "no_entity_passed", E::InvalidRequest;
-    AnchorTooLate = "anchor_too_late", E::InvalidRequest;
+    AnchorTooLate = "anchor_too_late", E::InvalidRequest, reason NotEnoughHistory;
     NoEntityPassedSeveral = "no_entity_passed_several", E::InvalidRequest;
-    AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest;
+    NoLabel = "no_label", E::InvalidRequest;
+    NoLabelFiltered = "no_label_filtered", E::InvalidRequest;
+    IndicesNoneListed = "indices_none_listed", E::InvalidRequest;
+    IndicesOutsideList = "indices_outside_list", W::FilterChoseExamples;
+    AnchorTooLateSeveral = "anchor_too_late_several", E::InvalidRequest, reason NotEnoughHistory;
+    ForecastCalls = "forecast_calls", W::ForecastCalls;
+    CandidatePredictionCalls = "candidate_prediction_calls", W::RankingCalls;
+    RankingCalls = "ranking_calls", W::RankingCalls;
+    GroupCallsOne = "group_calls_one", W::GroupCalls;
+    GroupCalls = "group_calls", W::GroupCalls;
+    TooManyGroupsOne = "too_many_groups_one", E::InvalidRequest, reason TooManyCombinations;
+    TooManyGroups = "too_many_groups", E::InvalidRequest, reason TooManyCombinations;
+    MaxGroups = "max_groups", E::InvalidRequest;
     ForecastTopK = "forecast_top_k", E::InvalidRequest, rule "forecast_top_k";
+    ForecastAssuming = "forecast_assuming", E::InvalidRequest, rule "forecast_assuming";
     NotYetMaterialize = "not_yet_materialize", E::UnsupportedRequest;
     MissingIndexTable = "missing_index_table", W::MissingIndices;
     MissingIndexTables = "missing_index_tables", W::MissingIndices;
@@ -1118,11 +1267,21 @@ sentences! {
     ContextBeforeData = "context_before_data", W::ContextBeforeData;
     ContextBeforeDataUntimed = "context_before_data_untimed", W::ContextBeforeData;
     AnchorAfterData = "anchor_after_data", W::AnchorAfterData;
+    LabelWindowAfterData = "label_window_after_data", W::AnchorAfterData;
+    PredictionInPast = "prediction_in_past", W::PredictionInPast;
+    PredictionInFuture = "prediction_in_future", W::PredictionInFuture;
+    ExplicitPredictionInFuture = "explicit_prediction_in_future", W::PredictionInFuture;
     Float32Overflow = "float32_overflow", W::Float32Overflow;
     ContextAfterAnchor = "context_after_anchor", W::ContextAfterAnchor;
     ContextLeaks = "context_leaks", W::ContextLeaks;
+    TargetColumnAsNow = "target_column_as_now", W::ContextLeaks;
     HopsIgnored = "hops_ignored", W::HopsIgnored;
     ContextCoverage = "context_coverage", W::ContextCoverage;
+    ContextShortExhausted = "context_short_exhausted", W::ContextShort;
+    ContextShortRowBudget = "context_short_row_budget", W::ContextShort;
+    ContextShortTimeLimit = "context_short_time_limit", W::ContextShort;
+    CandidatesWithoutPositivesOne = "candidates_without_positives_one", W::CandidatesWithoutPositives;
+    CandidatesWithoutPositivesSeveral = "candidates_without_positives_several", W::CandidatesWithoutPositives;
     ContextCapped = "context_capped", W::ContextCapped;
     TablesUnlinkedOne = "tables_unlinked_one", W::TablesUnlinked;
     TablesUnreachedOne = "tables_unreached_one", W::TablesUnreached;
@@ -1131,8 +1290,19 @@ sentences! {
     TablesUnreachedSeveral = "tables_unreached_several", W::TablesUnreached;
     ColumnsUnreadSeveral = "columns_unread_several", W::ColumnsUnread;
     FilterChoseExamples = "filter_chose_examples", W::FilterChoseExamples;
+    DataCoverageInvalid = "data_coverage_invalid", E::InvalidRequest;
+    StaticRangeIncomplete = "static_range_incomplete", W::StaticRangeIncomplete;
+    StaticRangeMissingAmounts = "static_range_missing_amounts", W::StaticRangeMissingAmounts;
+    DataCoverageUnknown = "data_coverage_unknown", W::DataCoverageUnknown;
+    AccuracyCoverageUnknown = "accuracy_coverage_unknown", W::DataCoverageUnknown;
+    AccuracyCoverageIncomplete = "accuracy_coverage_incomplete", E::InvalidRequest;
+    ContextCoverageAdjusted = "context_coverage_adjusted", W::ContextCoverageAdjusted;
+    ContextCoverageShortage = "context_coverage_shortage", W::ContextCoverageShortage;
+    ContextCoverageIncomplete = "context_coverage_incomplete", E::InvalidRequest;
     ContextAnswersWindowed = "context_answers_windowed", W::ContextAnswers;
     ContextAnswersStatic = "context_answers_static", W::ContextAnswers;
+    TargetHidden = "target_hidden", W::TargetHidden;
+    TargetCopy = "target_copy", W::TargetCopy;
     NullKeysLeftOut = "null_keys_left_out", W::NullKeysLeftOut;
     DateLiteralDayFirst = "date_literal_day_first", W::DateLiteralDayFirst;
     InvalidStringEscape = "invalid_string_escape", W::InvalidStringEscape;
@@ -1206,6 +1376,7 @@ sentences! {
     ViewTableExpressionDropped = "view_table_expression_dropped", W::ViewReadInPart;
     ViewTableExpressionDroppedUntrusted = "view_table_expression_dropped_untrusted", W::ViewReadInPart;
     ViewRelationshipRefused = "view_relationship_refused", W::ViewReadInPart;
+    QueryCorrection = "query_correction", Code::Note;
     ViewMeasureNote = "view_measure_note", Code::Note;
     ViewTimeColumnNote = "view_time_column_note", Code::Note;
     ViewTimeColumnNoteAdded = "view_time_column_note_added", Code::Note;

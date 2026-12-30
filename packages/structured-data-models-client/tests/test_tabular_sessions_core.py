@@ -5,7 +5,9 @@
 """Public fitted Tabular lifecycle through the explicit core session routes."""
 
 import copy
+from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 import pytest
 from sdm_connectors import read
@@ -203,8 +205,291 @@ def test_incompatible_pinned_column_fails_before_scoring_call(client):
     assert endpoint.scored == []
 
 
+@pytest.mark.parametrize(
+    ('ids', 'kept'),
+    [
+        (
+            pd.date_range(
+                '2024-11-03 08:30', periods=4, freq='h', tz='UTC'
+            ).tz_convert('America/Los_Angeles'),
+            [1.0, 3.0],
+        ),
+        (pd.to_datetime([-2, -1, 0, 1000], unit='ns'), [3.0]),
+        # The first two IDs share one float64 wire value. The third does not.
+        (
+            list(
+                map(
+                    Decimal,
+                    [
+                        '0.12345678901234567891',
+                        '0.12345678901234567892',
+                        '0.12345678901234568899',
+                        '0.4',
+                    ],
+                )
+            ),
+            [3.0],
+        ),
+        # Whole decimals beyond int64 are sent as fixed-point text.
+        ([Decimal(f'1234567890123456789{i}.00') for i in range(4)], [1.0, 3.0]),
+        (pd.Index([0.1, 1048576.25, 0.3, 0.4], dtype='float32'), [1.0, 3.0]),
+    ],
+)
+def test_holdout_matches_the_encoded_tabular_key(client, ids, kept):
+    client, endpoint = client
+    context = frame().assign(id=ids[:3])
+    opening = request(context, pd.DataFrame({'id': ids[3:], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=[ids[1]]):
+        table = endpoint.created[0]['context']['instance_table']
+        x = table['columns'].index('x')
+        assert [row[x] for row in table['rows']] == kept
+
+
+@pytest.mark.parametrize(
+    ('ids', 'held', 'kept'),
+    [
+        ([0.2, float(np.float32(0.2)), 0.3], [np.float32(0.2)], [1.0, 3.0]),
+        # The double is exactly 2**60. Its shortest decimal is a different integer.
+        ([float(2**60), 2.0, 3.0], [2**60], [2.0, 3.0]),
+        ([float(2**60), 2.0, 3.0], [1152921504606847000, 2], [1.0, 3.0]),
+        ([0.2, 1.0, 3.0], [Decimal.from_float(0.2), True], [3.0]),
+    ],
+)
+def test_holdout_matches_numeric_ids_without_rounding_neighbors(
+    client, ids, held, kept
+):
+    client, endpoint = client
+    context = frame().assign(id=ids)
+    opening = request(context, pd.DataFrame({'id': [0.4], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=held):
+        table = endpoint.created[0]['context']['instance_table']
+        at = table['columns'].index('x')
+        assert [row[at] for row in table['rows']] == kept
+
+
+@pytest.mark.parametrize('power', [60, 64])
+def test_whole_float_holds_out_the_exact_decimal_before_and_beyond_int64(
+    client, power
+):
+    import pyarrow as pa
+
+    client, endpoint = client
+    held = float(2**power)
+    ids = pd.Series(
+        [Decimal.from_float(held), Decimal(str(held)), Decimal(3), Decimal(4)],
+        dtype=pd.ArrowDtype(pa.decimal128(38, 0)),
+    )
+    context = frame().assign(id=ids[:3])
+    scoring = pd.DataFrame({'id': ids[3:], 'x': [4.0]})
+    with client.fit(
+        request(context, scoring), model=KumoTabular(), holdout=[held]
+    ):
+        table = endpoint.created[0]['context']['instance_table']
+        x = table['columns'].index('x')
+        assert [row[x] for row in table['rows']] == [2.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    ('ids', 'held', 'score', 'kept'),
+    [
+        (
+            [Decimal('-0.00'), '0.00', '007'],
+            Decimal('-0.00'),
+            Decimal('-0.00'),
+            ['0.00', '007'],
+        ),
+        ([Decimal('1.00'), '1', '007'], '1', '1', ['1.00', '007']),
+        ([Decimal('1.00'), '1', '007'], '1.00', '1.00', ['1', '007']),
+        (
+            [float(2**64), str(2**64), 2],
+            float(2**64),
+            float(2**64),
+            [str(2**64), '2'],
+        ),
+        ([1.0, '1', 2], 1, 1, ['1.0', '2']),
+        ([1.0, '1', 2], 1.0, 1.0, ['1', '2']),
+        (
+            [Decimal(2**64), '007', 2],
+            float(2**64),
+            Decimal(2**64),
+            ['007', '2'],
+        ),
+    ],
+)
+def test_mixed_text_holdout_preserves_other_ids(client, ids, held, score, kept):
+    client, endpoint = client
+    context = frame().assign(id=pd.Series(ids, dtype=object))
+    opening = request(context, pd.DataFrame({'id': [score], 'x': [4.0]}))
+    with client.fit(opening, model=KumoTabular(), holdout=[held]) as fitted:
+        fitted.predict(opening)
+        training = endpoint.created[0]['context']['instance_table']
+        scoring = endpoint.scored[0][1]['predict']['instance_table']
+        assert [
+            row[training['columns'].index('id')] for row in training['rows']
+        ] == kept
+        assert scoring['rows'][0][scoring['columns'].index('id')] == str(score)
+
+
+@pytest.mark.parametrize(
+    ('ids', 'scores', 'expected', 'kept'),
+    [
+        ([1.0, 2.0, 3.0], [1.0, 'A7'], '1.0', ['2.0', '3.0']),
+        (
+            [Decimal('-0'), Decimal(2), Decimal(3)],
+            [Decimal('-0'), 'A7'],
+            '-0',
+            ['2', '3'],
+        ),
+        (
+            [Decimal('12345678901.5'), Decimal('12345678901.51'), Decimal(3)],
+            [12345678901.5, 'A7'],
+            '12345678901.5',
+            ['12345678901.51', '3'],
+        ),
+        (
+            [Decimal('0.2'), Decimal('0.20000000298023224'), Decimal(3)],
+            pd.Series([np.float32(0.2)], dtype='category'),
+            '0.20000000298023224',
+            ['0.2', '3'],
+        ),
+        (
+            [Decimal('0.2'), Decimal('0.199951171875'), Decimal(3)],
+            [np.float16(0.2), 'A7'],
+            '0.2',
+            ['0.199951171875', '3'],
+        ),
+        (
+            [0.2, float(np.float32(0.2)), Decimal('0.3')],
+            [np.float32(0.2)],
+            str(float(np.float32(0.2))),
+            ['0.2', '0.3'],
+        ),
+        (
+            [0.2, float(np.float32(0.2)), Decimal('0.3')],
+            [np.float32(0.2), 'A7'],
+            '0.2',
+            [str(float(np.float32(0.2))), '0.3'],
+        ),
+    ],
+)
+def test_numeric_id_widened_to_text_is_held_by_its_transmitted_spelling(
+    client, ids, scores, expected, kept
+):
+    client, endpoint = client
+    context = frame().assign(id=ids)
+    opening = request(context, pd.DataFrame({'id': scores, 'x': 4.0}))
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[scores[0]]
+    ) as fitted:
+        fitted.predict(opening)
+        training = endpoint.created[0]['context']['instance_table']
+        scoring = endpoint.scored[0][1]['predict']['instance_table']
+        assert [
+            r[training['columns'].index('id')] for r in training['rows']
+        ] == kept
+        assert scoring['rows'][0][scoring['columns'].index('id')] == expected
+
+
+def test_rounded_whole_float_prefers_matching_text_within_tenant(client):
+    client, endpoint = client
+    held = np.float16(65504)
+    # Older NumPy writes 65500.0. Newer versions use an exponent
+    # that cannot be a fixed-point cell, so only the native ID matches.
+    ids = [Decimal(65504), Decimal('65500.0'), Decimal(65504)]
+    context = frame().assign(id=ids, tenant=['a', 'a', 'b'])
+    schema = Schema.from_data(
+        {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+    )
+    scores = pd.DataFrame(
+        {'id': [held, held, 'A7'], 'tenant': ['a', 'b', 'a'], 'x': 4.0}
+    )
+    opening = Request(
+        context, scores, target='y', task='regression', schema=schema
+    )
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[(held, 'a'), (held, 'b')]
+    ) as fitted:
+        fitted.predict(opening)
+        train = endpoint.created[0]['context']['instance_table']
+        score = endpoint.scored[0][1]['predict']['instance_table']
+        sent = score['rows'][0][score['columns'].index('id')]
+        kept = '65504' if sent == '65500.0' else '65500.0'
+        assert [row[train['columns'].index('id')] for row in train['rows']] == [
+            kept
+        ]
+
+
+@pytest.mark.parametrize(
+    ('ids', 'selected'),
+    [
+        ([Decimal('0.2'), np.float32(0.2), '007'], 0),
+        ([1, '1', Decimal('1.00')], 1),
+    ],
+)
+def test_mixed_key_types_belong_to_each_tenant(client, ids, selected):
+    client, endpoint = client
+    rows = frame().assign(
+        id=pd.Series(ids, dtype=object), tenant=['a', 'b', 'b']
+    )
+    score = rows.iloc[[selected]].drop(columns='y')
+    held = (ids[selected], rows.tenant.iloc[selected])
+    for context in (rows, rows.iloc[::-1]):
+        schema = Schema.from_data(
+            {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+        )
+        opening = Request(
+            context, score, target='y', task='regression', schema=schema
+        )
+        with client.fit(opening, model=KumoTabular(), holdout=[held]) as fitted:
+            fitted.predict(opening)
+            table = endpoint.created[-1]['context']['instance_table']
+            kept = [row[table['columns'].index('x')] for row in table['rows']]
+            assert kept == context.drop(index=selected).x.tolist()
+
+
+@pytest.mark.parametrize(
+    'tenants',
+    [
+        ['a', 'b', 'b', 'b'],
+        pd.to_datetime([5000, 1, 10000, 2], unit='ns', origin='2024-01-01'),
+        list(
+            map(
+                Decimal,
+                [
+                    '0.5',
+                    '0.12345678901234567891',
+                    '0.3',
+                    '0.12345678901234567892',
+                ],
+            )
+        ),
+    ],
+)
+def test_decimal_holdout_compares_the_whole_encoded_key(client, tenants):
+    client, endpoint = client
+    value = 12345678901234567890
+    ids = [Decimal(f'{value}.0'), Decimal(f'{value}.00'), Decimal(value + 1)]
+    context = frame().assign(id=ids, tenant=tenants[:3])
+    schema = Schema.from_data(
+        {'instance': context}, primary_keys={'instance': ('id', 'tenant')}
+    )
+    scores = pd.DataFrame({'id': [ids[1]], 'tenant': tenants[3:], 'x': [4.0]})
+    opening = Request(
+        context, scores, target='y', task='regression', schema=schema
+    )
+    with client.fit(
+        opening, model=KumoTabular(), holdout=[(value, tenants[3])]
+    ) as fitted:
+        table = endpoint.created[0]['context']['instance_table']
+        at = table['columns'].index('x')
+        assert [row[at] for row in table['rows']] == [1.0, 3.0]
+        fitted.predict(opening)
+        scored = endpoint.scored[0][1]['predict']['instance_table']
+        assert scored['rows'][0][scored['columns'].index('id')] == str(ids[1])
+
+
 def test_holdout_does_not_round_high_precision_entity_identity(client):
-    from decimal import Decimal, localcontext
+    from decimal import localcontext
 
     client, endpoint = client
     keys = [
@@ -410,3 +695,48 @@ def test_session_missing_identifier_is_refused(client, monkeypatch):
             model=KumoTabular(),
         )
     assert refused.value.code == 'INVALID_RESPONSE'
+
+
+@pytest.mark.parametrize(
+    'name, value', [('active', 'false'), ('id', float(2**53))]
+)
+def test_fitted_session_rechecks_edited_scoring_values(client, name, value):
+    client, endpoint = client
+    context = frame().assign(active=[True, False, True])
+    rows = request(
+        context, pd.DataFrame({'id': [4.0], 'x': [4.0], 'active': [False]})
+    )
+    fitted = client.fit(rows, model=KumoTabular())
+    rows.predict.instance_table[name] = [value]
+    with pytest.raises(StructuredDataError, match=name):
+        fitted.predict(rows)
+    assert endpoint.scored == []
+
+
+def test_fitted_session_reuses_verified_feature_types(client, monkeypatch):
+    from sdm_client._rust import direct
+
+    client, endpoint = client
+    context = frame().assign(x=[1, 2, 3])
+    rows = request(
+        context,
+        pd.DataFrame({'id': [4], 'x': pd.Series([4.5], dtype='Float64')}),
+    )
+    fitted = client.fit(rows, model=KumoTabular())
+    checks = []
+    original = direct._run
+
+    def observe(operation, *args, **kwargs):
+        if (
+            operation == 'check_direct_preparation'
+            and args[0].get('kind') == 'scored_column'
+        ):
+            checks.append(args[0]['name'])
+        return original(operation, *args, **kwargs)
+
+    monkeypatch.setattr(direct, '_run', observe)
+    fitted.predict(rows)
+    assert checks == []
+    assert endpoint.scored[0][1]['predict']['instance_table']['rows'] == [
+        [4, 4.5]
+    ]

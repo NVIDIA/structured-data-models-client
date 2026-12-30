@@ -44,6 +44,7 @@ def _run(
                     'inference',
                     'metadata',
                     'client_generated_keys',
+                    'client_entity_key',
                 )
             )
             attachments[number] = prediction._payload(
@@ -116,13 +117,37 @@ def fit(
             'holdout must be a sequence of entity keys, not one string',
             code='INVALID_REQUEST',
         )
+    from sdm_client._rust.codec import id_not_a_tuple
+
+    held = list(() if holdout is None else holdout)
+    for key in held:
+        if isinstance(key, list):
+            raise id_not_a_tuple(key, 'holdout')
     keys = [
         [
             sessions.key_part(part)
-            for part in (key if isinstance(key, (tuple, list)) else [key])
+            for part in (key if isinstance(key, tuple) else [key])
         ]
-        for key in (() if holdout is None else holdout)
+        for key in held
     ]
+    # Scoring can infer a shared width or decimal scale. Let the core
+    # compare both observations using the target column's equality rules.
+    batch = None
+    if len(held) > 1 and not any(isinstance(k, tuple) for k in held):
+        import pyarrow as pa
+
+        from sdm_client._rust.materialize import _index_column
+
+        column = _index_column(held)
+        if (
+            pa.types.is_decimal(column.type)
+            or pa.types.is_float64(column.type)
+            or pa.types.is_string(column.type)
+            and not all(isinstance(k, str) for k in held)
+        ):
+            observed = [[sessions.key_part(k)] for k in column.to_pylist()]
+            if observed != keys:
+                batch = {'rows': observed}
     spec = client._spec(model)
     adapter = client._adapters.get(spec.model_id)
     if adapter is None:
@@ -137,6 +162,7 @@ def fit(
                 'outputs': outputs,
                 'question': sessions.question(request),
                 'holdout': {'rows': keys},
+                'batch_holdout': batch,
                 'windowed': request.target_moves_with_time,
                 'request_id': _request_id(),
                 'inference_asked': sorted(

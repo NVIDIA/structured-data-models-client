@@ -99,6 +99,21 @@ class PredictTest {
   }
 
   @Test
+  void aCalculatedFeatureReportsBothInfinitiesBeforePrediction() throws Exception {
+    try (Connection connection = Shop.open("duckdb");
+        var statement = connection.createStatement()) {
+      statement.execute("ALTER TABLE users ADD COLUMN rate DOUBLE");
+      statement.execute("UPDATE users SET rate = (1 - 2 * user_id) / 0.0 WHERE user_id IN (0, 1)");
+      Schema schema = Schema.fromSource(DuckDbSource.of(connection));
+      StructuredDataException error = assertThrows(StructuredDataException.class,
+          () -> PredictiveQuery.parse(MULTICLASS).materialize(schema, twoUsers()));
+      assertEquals("INVALID_REQUEST", error.code());
+      assertTrue(error.getMessage().contains("users.rate"));
+      assertEquals(2, ((Number) error.details().get("count")).intValue());
+    }
+  }
+
+  @Test
   void aFiniteLagPastDoubleRangeKeepsTheCoreRulesForStaticAndTemporalQueries() throws Exception {
     try (Connection connection = Shop.open("duckdb")) {
       Schema schema = Schema.fromSource(DuckDbSource.of(connection));

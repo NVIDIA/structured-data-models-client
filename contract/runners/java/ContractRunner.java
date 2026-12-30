@@ -23,7 +23,6 @@ import com.nvidia.sdm.internal.Host;
 import com.nvidia.sdm.internal.Json;
 import com.nvidia.sdm.internal.NativeCore;
 import com.nvidia.sdm.internal.Profile;
-import com.nvidia.sdm.internal.QuerySchema;
 import com.nvidia.sdm.internal.QueryValidation;
 import com.nvidia.sdm.internal.Trace;
 import com.nvidia.sdm.internal.Validation;
@@ -117,13 +116,14 @@ public final class ContractRunner {
 
   private static Map<String, Object> validation(Map<?, ?> call) {
     String query = (String) call.get("query");
-    QuerySchema schema = schema((Map<?, ?>) call.get("schema"));
+    @SuppressWarnings("unchecked")
+    Map<String, Object> schema = (Map<String, Object>) call.get("schema");
     Profile profile = Profile.valueOf((String) ((Map<?, ?>) call.get("profile")).get("name"));
     Map<String, Object> input = new LinkedHashMap<>();
     input.put("op", "validate_query");
     input.put("query", query);
     input.put("profile", Contract.profile(profile));
-    input.put("schema", Contract.querySchema(schema));
+    input.put("schema", schema);
     Map<String, Object> answer = new LinkedHashMap<>();
     answer.put("case", call.get("case"));
     answer.put("operations", List.of("validate_query"));
@@ -141,43 +141,6 @@ public final class ContractRunner {
       answer.put("error", error);
     }
     return answer;
-  }
-
-  private static String text(Map<?, ?> map, String key) {
-    Object value = map.get(key);
-    return value == null ? null : (String) value;
-  }
-
-  /** The case's QuerySchema JSON as the internal plain data. */
-  static QuerySchema schema(Map<?, ?> json) {
-    List<QuerySchema.Table> tables = new ArrayList<>();
-    for (Object item : (List<?>) json.get("tables")) {
-      Map<?, ?> table = (Map<?, ?>) item;
-      List<QuerySchema.Column> columns = new ArrayList<>();
-      for (Object c : (List<?>) table.get("columns")) {
-        Map<?, ?> column = (Map<?, ?>) c;
-        columns.add(
-            new QuerySchema.Column(
-                text(column, "name"), text(column, "dtype"), text(column, "stype")));
-      }
-      tables.add(
-          new QuerySchema.Table(
-              text(table, "name"),
-              columns,
-              text(table, "primary_key"),
-              text(table, "time_column"),
-              text(table, "end_time_column")));
-    }
-    List<List<QuerySchema.ColumnRef>> links = new ArrayList<>();
-    for (Object g : (List<?>) json.get("links")) {
-      List<QuerySchema.ColumnRef> group = new ArrayList<>();
-      for (Object r : (List<?>) g) {
-        Map<?, ?> ref = (Map<?, ?>) r;
-        group.add(new QuerySchema.ColumnRef(text(ref, "table"), text(ref, "column")));
-      }
-      links.add(group);
-    }
-    return new QuerySchema(tables, links);
   }
 
   // --- L5: fetches answered by the provider alone ---------------------------------------------
@@ -590,8 +553,8 @@ public final class ContractRunner {
       keys.forEach(
           (table, key) -> {
             if (key == null) {
-              // Java has no "no key" declaration, as Python's primary_keys has none; a table with
-              // no key is described without one. An empty key is refused as Python's None is.
+              // Java's source options have no "no key" declaration, so a null key is sent as an
+              // empty key, which is refused. No case gives a null key.
               options.primaryKey((String) table);
             } else if (key instanceof String one) {
               options.primaryKey((String) table, one);
@@ -623,12 +586,21 @@ public final class ContractRunner {
     List<Relationship> made = new ArrayList<>();
     for (Object item : links) {
       Map<?, ?> link = (Map<?, ?>) item;
-      made.add(
-          new Relationship(
-              (String) link.get("source_table"),
-              (String) link.get("source_column"),
-              (String) link.get("target_table"),
-              (String) link.get("target_column")));
+      String source = (String) link.get("source_table");
+      String target = (String) link.get("target_table");
+      if (link.get("columns") instanceof Map<?, ?> pairs) {
+        // A link of several columns: each source column to the target column it names, in order.
+        Map<String, String> columns = new LinkedHashMap<>();
+        pairs.forEach((from, to) -> columns.put((String) from, (String) to));
+        made.add(Relationship.of(source, columns, target));
+      } else {
+        made.add(
+            new Relationship(
+                source,
+                (String) link.get("source_column"),
+                target,
+                (String) link.get("target_column")));
+      }
     }
     return made;
   }

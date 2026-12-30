@@ -391,26 +391,29 @@ fn neighbor_reads_preserve_source_membership_and_order() {
             rows: 73
         }
     );
-    // The zoned case's rows are the database zone's reading: the source
-    // session's zone, set on its connection, reaches no read.
-    let session_free = {
-        let mut free = vectors.clone();
-        free["zones"] = json!(["SET GLOBAL TimeZone='UTC'"]);
-        free
-    };
-    let other = database(&session_free).unwrap();
+    // Zoned neighbors compare the source's exact UTC instants, including
+    // when the database and source-session zones disagree in either direction.
     let case = vectors["cases"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["id"] == "fkey/timestamptz")
         .unwrap();
-    let seeds = seeds(case).unwrap();
-    let asked = request(case, &requests, &seeds).unwrap();
-    assert_eq!(
-        rows_of(&answered(&other, asked, seeds), &columns),
-        expected_rows(case, &source_rows(&other)).unwrap()
-    );
+    let wanted = expected_rows(case, &source_rows(&connection)).unwrap();
+    for zones in [
+        json!(["SET GLOBAL TimeZone='UTC'"]),
+        json!([
+            "SET GLOBAL TimeZone='America/New_York'",
+            "SET TimeZone='UTC'"
+        ]),
+    ] {
+        let mut changed = vectors.clone();
+        changed["zones"] = zones;
+        let other = database(&changed).unwrap();
+        let seeds = seeds(case).unwrap();
+        let asked = request(case, &requests, &seeds).unwrap();
+        assert_eq!(rows_of(&answered(&other, asked, seeds), &columns), wanted);
+    }
 }
 
 #[test]

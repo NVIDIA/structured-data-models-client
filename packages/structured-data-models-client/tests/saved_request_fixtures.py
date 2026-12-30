@@ -47,7 +47,7 @@ def _plain(value: Any) -> Any:
 def _answer(result: Any) -> dict[str, Any]:
     r"""What a result says: each item, its outputs, its explanation, the
     candidates it left unscored and the endpoint's metadata, but the
-    request id, which is drawn per call."""
+    request id, which is drawn per call; what it says of its query apart."""
     items = []
     for item in result.items:
         fields = (
@@ -56,8 +56,11 @@ def _answer(result: Any) -> dict[str, Any]:
         items.append(_plain({k: v for k, v in fields.items() if v is not None}))
     metadata = dict(result.metadata or {})
     metadata.pop('request_id', None)
+    # What the result says of its query, kept apart from the endpoint's.
+    query = metadata.pop('query', None)
     return {
         'items': items,
+        'query': _plain(query),
         'outputs': list(result.outputs or ()),
         'explanation': _plain(result.explanation),
         'unscored': _plain(

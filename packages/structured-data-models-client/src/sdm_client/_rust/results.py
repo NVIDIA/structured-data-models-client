@@ -24,10 +24,19 @@ import dataclasses
 from collections.abc import Mapping
 from typing import Any, TypeVar
 
+import pandas as pd
+
 from sdm_client._rust.codec import CodecError
-from sdm_client.context_report import ContextDraw
+from sdm_client.context_report import ContextDraw, PredictionWindow
 from sdm_client.errors import StructuredDataError
 from sdm_client.sanitization import SanitizationReport, TableSanitizationReport
+from sdm_client.validation import (
+    QueryColumn,
+    QueryEntity,
+    QueryExpression,
+    QueryValidationResult,
+    QueryWindow,
+)
 
 __all__ = [
     'Batch',
@@ -236,25 +245,152 @@ class QueryFacts:
     num_forecasts: int
     text: str | None
     columns: QueryColumns | None = None
+    composite_entity: bool = False
+    preview: QueryValidationResult | None = None
+    #: What a result says of the query (the contract's ``ResultQuery``),
+    #: as a plain object: a result's ``metadata['query']``.
+    result_query: Mapping[str, Any] | None = dataclasses.field(
+        default=None, hash=False
+    )
 
     @classmethod
     def from_contract(cls, value: Any) -> QueryFacts:
         read = _fields(
             value,
             "a query's facts",
-            ('entity_table', 'windowed', 'num_forecasts'),
-            ('problem_type', 'text', 'columns'),
+            ('entity_table', 'windowed', 'num_forecasts', 'result_query'),
+            ('problem_type', 'text', 'columns', 'composite_entity', 'preview'),
         )
+        resolved = _result_query(read['result_query'])
+        steps = _int(read['num_forecasts'], 'num_forecasts')
         return cls(
+            composite_entity=False
+            if read['composite_entity'] is None
+            else _flag(read['composite_entity'], 'composite_entity'),
             entity_table=_text(read['entity_table'], 'entity_table'),
             problem_type=_maybe(read['problem_type'], _text, 'problem_type'),
             windowed=_flag(read['windowed'], 'windowed'),
-            num_forecasts=_int(read['num_forecasts'], 'num_forecasts'),
+            num_forecasts=steps,
             text=_maybe(read['text'], _text, 'text'),
             columns=None
             if read['columns'] is None
             else QueryColumns.from_contract(read['columns']),
+            result_query=resolved,
+            preview=None
+            if read['preview'] is None
+            else _preview(read['preview'], resolved['text'], steps),
         )
+
+
+def _preview(value: Any, text: str, steps: int) -> QueryValidationResult:
+    data = _fields(
+        value,
+        'query preview',
+        (
+            'columns',
+            'expressions',
+            'entity_filter',
+            'entity_ids',
+            'target',
+            'assuming',
+            'top_k',
+        ),
+    )
+    nodes: list[QueryExpression] = []
+
+    def column(raw: Any) -> QueryColumn:
+        source = _fields(raw, 'query column', ('table', 'column'))
+        return QueryColumn(
+            _text(source['table'], 'table'), _text(source['column'], 'column')
+        )
+
+    def expression(index: Any) -> QueryExpression:
+        if _int(index, 'expression index') >= len(nodes):
+            raise CodecError('invalid query expression reference')
+        return nodes[index]
+
+    def optional(index: Any) -> QueryExpression | None:
+        return None if index is None else expression(index)
+
+    def offset(n: Any) -> int:
+        if type(n) is not int:
+            raise CodecError('invalid window offset')
+        return n
+
+    for item in _list(data['expressions'], 'expressions'):
+        node = _fields(
+            item,
+            'expression',
+            (
+                'operation',
+                'column',
+                'time_column',
+                'value',
+                'window',
+                'condition',
+                'arguments',
+            ),
+        )
+        window = None
+        if node['window'] is not None:
+            fields = _fields(node['window'], 'window', ('start', 'end', 'unit'))
+            window = QueryWindow(
+                None if fields['start'] is None else offset(fields['start']),
+                offset(fields['end']),
+                _text(fields['unit'], 'unit'),
+            )
+        nodes.append(
+            QueryExpression(
+                _text(node['operation'], 'operation'),
+                None if node['column'] is None else column(node['column']),
+                _maybe(node['value'], _text, 'literal'),
+                window,
+                optional(node['condition']),
+                tuple(
+                    expression(i) for i in _list(node['arguments'], 'arguments')
+                ),
+                None
+                if node['time_column'] is None
+                else column(node['time_column']),
+            )
+        )
+    entity = QueryEntity(
+        tuple(column(c) for c in _list(data['columns'], 'columns')),
+        optional(data['entity_filter']),
+        optional(data['entity_ids']),
+    )
+    return QueryValidationResult(
+        True,
+        (),
+        entity,
+        expression(data['target']),
+        text,
+        steps,
+        _maybe(data['top_k'], _text, 'top_k'),
+        optional(data['assuming']),
+    )
+
+
+def _result_query(value: Any) -> dict[str, Any]:
+    r"""The contract's ``ResultQuery``, checked field by field."""
+    read = _fields(
+        value,
+        'a result query',
+        ('text', 'entity', 'filters', 'window', 'on'),
+        ('anchor_time',),
+    )
+    for window in _list(read['window'], 'window'):
+        _fields(window, 'a result window', ('start', 'end', 'unit'))
+    return {
+        'text': _text(read['text'], 'text'),
+        'entity': _text(read['entity'], 'entity'),
+        'filters': [
+            _text(each, 'filter') for each in _list(read['filters'], 'filters')
+        ],
+        'window': [dict(each) for each in read['window']],
+        'on': [_text(each, 'on') for each in _list(read['on'], 'on')],
+        'anchor_time': _maybe(read['anchor_time'], _text, 'anchor_time'),
+    }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -265,6 +401,12 @@ class Diagnostic:
     code: str
     message: str
     severity: str
+    #: How to resolve the refusal in the caller's schema, as a note the
+    #: core words (its ``sentence`` and ``fields``); none where it cannot.
+    remedy: Mapping[str, Any] | None = None
+    #: Why the query was refused, in one word a program acts on (the
+    #: contract's ``RefusalReason``); none where none fits.
+    refusal_reason: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,13 +422,23 @@ def _validated(read: dict[str, Any]) -> Validated:
     diagnostics = []
     for each in _list(read['diagnostics'], 'diagnostics'):
         found = _fields(
-            each, 'a diagnostic', ('code', 'message', 'severity'), ('span',)
+            each,
+            'a diagnostic',
+            ('code', 'message', 'severity'),
+            ('span', 'remedy', 'refusal_reason'),
         )
+        remedy = found['remedy']
+        if remedy is not None and not isinstance(remedy, Mapping):
+            raise CodecError('remedy is not an object')
         diagnostics.append(
             Diagnostic(
                 code=_text(found['code'], 'code'),
                 message=_text(found['message'], 'message'),
                 severity=_text(found['severity'], 'severity'),
+                remedy=remedy,
+                refusal_reason=_maybe(
+                    found['refusal_reason'], _text, 'refusal_reason'
+                ),
             )
         )
     return Validated(
@@ -448,8 +600,10 @@ class Gathered:
 
     state: GatheredState
     query: QueryFacts | None
+    selected: int | None = None
     examples: ExampleFacts | None = None
     context: tuple[ContextDraw, ...] = ()
+    prediction_windows: tuple[PredictionWindow, ...] = ()
 
 
 def _state(value: Any) -> GatheredState:
@@ -582,6 +736,7 @@ def _result_item_segment(read: dict[str, Any]) -> ResultItemSegment:
                 'native',
                 'value',
                 'mapping',
+                'entity',
                 'mappings',
                 'candidate_list',
                 'candidate_rankings',
@@ -696,19 +851,46 @@ def _prepared_frame_graph(read: Mapping[str, Any]) -> PreparedFrameGraph:
 _CONTEXT_COUNTS = ('draws', 'rows_drawn', 'candidates', 'kept', 'asked')
 
 
-def _context(value: Any) -> tuple[ContextDraw, ...]:
-    """Each part's context draw, as the core reports it; none where the
-    core says nothing."""
-    if value is None:
-        return ()
+def _prediction_window(value: Any) -> PredictionWindow:
+    read = _fields(
+        value,
+        'a prediction window',
+        (
+            'anchor_ns',
+            'start_exclusive_ns',
+            'end_inclusive_ns',
+            'inferred_from',
+        ),
+    )
+
+    def timestamp(value: Any, where: str) -> pd.Timestamp:
+        if type(value) is not int or not -(2**63) < value < 2**63:
+            raise CodecError(f'{where} is not a timestamp')
+        return pd.Timestamp(value, unit='ns', tz='UTC')
+
+    return PredictionWindow(
+        timestamp(read['anchor_ns'], 'prediction date'),
+        _maybe(read['start_exclusive_ns'], timestamp, 'window start'),
+        _maybe(read['end_inclusive_ns'], timestamp, 'window end'),
+        _maybe(read['inferred_from'], _text, 'prediction time column'),
+    )
+
+
+def _gathered(result: dict[str, Any]) -> Gathered:
     parts = []
+    windows = []
+    value = result['context']
+    if value is None:
+        value = []
     for each in _list(value, 'context'):
         read = _fields(
             each,
             'a context draw',
             (*_CONTEXT_COUNTS, 'stopped', 'filtered_at_source'),
-            (),
+            ('prediction_window',),
         )
+        if read['prediction_window'] is not None:
+            windows.append(_prediction_window(read['prediction_window']))
         filtered = read['filtered_at_source']
         if type(filtered) is not bool:
             raise CodecError('invalid context draw filter flag')
@@ -724,7 +906,20 @@ def _context(value: Any) -> tuple[ContextDraw, ...]:
             )
         except ValueError as invalid:
             raise CodecError(str(invalid)) from None
-    return tuple(parts)
+    if windows and len(windows) != len(parts):
+        raise CodecError('incomplete prediction windows')
+    return Gathered(
+        selected=result['selected'],
+        examples=None
+        if result['examples'] is None
+        else ExampleFacts(**result['examples']),
+        state=_state(result['state']),
+        query=None
+        if result['query'] is None
+        else QueryFacts.from_contract(result['query']),
+        context=tuple(parts),
+        prediction_windows=tuple(windows),
+    )
 
 
 _RESULTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], Any]] = {
@@ -740,19 +935,8 @@ _RESULTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], Any]] = {
     'edit_schema': (('schema',), ('declared',), _edited),
     'materialize': (
         ('state',),
-        ('query', 'examples', 'context'),
-        lambda read: Gathered(
-            examples=None
-            if read['examples'] is None
-            else ExampleFacts(**read['examples']),
-            state=_state(read['state']),
-            query=(
-                None
-                if read['query'] is None
-                else QueryFacts.from_contract(read['query'])
-            ),
-            context=_context(read['context']),
-        ),
+        ('query', 'examples', 'context', 'selected'),
+        _gathered,
     ),
     'direct_value': (
         ('value',),
@@ -944,7 +1128,19 @@ class CoreQuery:
     num_forecasts: int | None
     refusal: StructuredDataError | None
     columns: QueryColumns | None = None
+    composite_entity: bool = False
+    #: What a result says of the query, as validated: its
+    #: ``metadata['query']`` where materialize says no more.
+    result_query: Mapping[str, Any] | None = dataclasses.field(
+        default=None, hash=False
+    )
 
     def to_string(self) -> str:
-        r"""The query's text, which materialize sends."""
+        r"""The query's text, which the request keeps as its query."""
         return self.text
+
+    def question(self) -> Any:
+        r"""The query as materialize sends it: its text."""
+        from sdm_client._rust import codec
+
+        return codec.question(self.text)

@@ -152,37 +152,40 @@ def test_a_forecast_keeps_the_filter_its_aggregation_had():
         assert 'buys.channel="web"' in (part.query or '').replace(' ', '')
 
 
-def test_a_ranking_over_filtered_rows_is_refused_rather_than_widened():
-    """Two filters would have to become one, and a rewrite that dropped
-    either would answer a different question without saying so."""
-    with pytest.raises(StructuredDataError, match='chosen by a filter'):
-        PredictiveQuery(
-            'PREDICT LIST_DISTINCT(buys.iid WHERE buys.channel="web", 0, 30, '
-            'days) RANK TOP 2 FOR EACH users.uid',
-            shop(),
-        ).materialize(indices=[1], candidates=[10, 11])
+def test_a_ranking_over_filtered_rows_keeps_the_filter_in_each_question():
+    """Each candidate's question keeps the rows the filter chose: a rewrite
+    that dropped it would answer a different question without saying so."""
+    parts = parts_of_query(
+        'PREDICT LIST_DISTINCT(buys.iid WHERE buys.channel="web", 0, 30, '
+        'days) RANK TOP 2 FOR EACH users.uid',
+        indices=[1],
+        candidates=[10, 11],
+    )
+    assert len(parts) == 2
+    for part in parts:
+        query = (part.query or '').replace(' ', '')
+        assert '(buys.channel="web")AND' in query, part.query
 
 
-def test_ranking_a_column_that_points_nowhere_never_reaches_the_rewrite():
-    """`buys.channel` is a label, not a relationship.
-
-    The rewrite would turn it into a question about which rows an entity
-    reaches, which is a different question with a different answer. Nothing
-    guards this here because the query language refuses it first, and says
-    what to do instead, so the test pins that the refusal is the one that
-    arrives, not that the rewrite declines it.
-    """
-    with pytest.raises(StructuredDataError, match='foreign key column'):
-        PredictiveQuery(
-            'PREDICT LIST_DISTINCT(buys.channel, 0, 30, days) RANK TOP 2 '
-            'FOR EACH users.uid',
-            shop(),
-        ).materialize(indices=[1, 2, 3], candidates=['web', 'app'])
+def test_ranking_a_column_that_points_nowhere_asks_each_value():
+    """`buys.channel` is a value, not a relationship: ranking it asks, for
+    each candidate, whether some buy in the window has that channel, which
+    is what its distinct list holds (`aggregation-types.md`)."""
+    parts = parts_of_query(
+        'PREDICT LIST_DISTINCT(buys.channel, 0, 30, days) RANK TOP 2 '
+        'FOR EACH users.uid',
+        indices=[1, 2, 3],
+        candidates=['web', 'app'],
+    )
+    written = [(part.query or '').replace(' ', '') for part in parts]
+    assert 'buys.channel="web"' in written[0]
+    assert 'buys.channel="app"' in written[1]
 
 
-@pytest.mark.parametrize('column', ['buys.channel', 'buys.bid', 'buys.uid'])
-def test_only_a_link_into_another_table_is_ever_rewritten(column):
-    """Every non-link shape is refused before a part is ever written."""
+@pytest.mark.parametrize('column', ['buys.bid', 'buys.uid'])
+def test_a_key_of_the_ranked_table_is_never_rewritten(column):
+    """The ranked table's own key and its link to the entity are refused
+    before a part is ever written."""
     with pytest.raises(StructuredDataError):
         PredictiveQuery(
             f'PREDICT LIST_DISTINCT({column}, 0, 30, days) RANK TOP 2 '
@@ -495,6 +498,22 @@ def test_the_number_written_in_the_query_is_used_when_nothing_overrides_it():
         shop(),
     ).materialize(indices=[1, 2, 3], candidates=[10, 11, 12])
     assert request._decomposition.top == 2
+
+
+def test_a_ranking_of_candidates_keeps_more_than_twenty():
+    """The client ranks the candidates itself, so `RANK TOP k` and `top_k`
+    keep any number of them, not the 20 a ranking the model makes keeps
+    (owner, 1 Dec)."""
+    candidates = list(range(100, 130))
+    query = 'PREDICT LIST_DISTINCT(buys.iid, 0, 30, days) RANK TOP 25 FOR EACH users.uid'
+    request = PredictiveQuery(query, shop()).materialize(
+        indices=[1, 2, 3], candidates=candidates
+    )
+    assert request._decomposition.top == 25
+    request = PredictiveQuery(query, shop()).materialize(
+        indices=[1, 2, 3], candidates=candidates, top_k=28
+    )
+    assert request._decomposition.top == 28
 
 
 def test_a_forecast_refuses_top_k_rather_than_dropping_it():

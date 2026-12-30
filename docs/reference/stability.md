@@ -53,6 +53,20 @@ such as a warehouse query that errors; where the client saw the driver's
 exception, `details['driver_class']` names its class. 1.0.0 reported these as
 `INTERNAL_ERROR`.
 
+A refusal can also say why, in one word, on `StructuredDataError.reason`
+(Java `reason()`):
+
+| Reason | Means |
+|---|---|
+| `unknown_value` | an ID or a value named in `indices` is not in the data |
+| `too_many_combinations` | the request predicts for more groups than its limit |
+| `not_enough_history` | the data holds no history for the time asked, such as an anchor before the data starts |
+| `unsupported_theme` | the query is well formed, and the model does not serve that part of it |
+
+Any other error has no reason: `None` in Python, empty in Java. `reason` is
+not `details['reason']`, which some refusals carry for another purpose. The
+refusals of `PredictiveQuery.labels()` carry it as well.
+
 ## Java and the shared Rust implementation
 
 Java's public surface is the public classes in `com.nvidia.sdm`, including public nested builders and their public/protected members.

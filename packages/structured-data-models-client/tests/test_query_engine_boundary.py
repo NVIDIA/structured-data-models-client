@@ -296,7 +296,7 @@ def test_more_than_100_000_entities_are_gathered():
 
     count = 100_001
     frame = pd.DataFrame(
-        {'uid': range(count + 10), 'label': [*range(count), *[None] * 10]}
+        {'uid': range(count + 10), 'label': [None] * count + list(range(10))}
     )
     users = Schema.from_data({'users': frame}, primary_keys={'users': 'uid'})
     users['users']['label'].stype = 'numerical'
@@ -306,6 +306,7 @@ def test_more_than_100_000_entities_are_gathered():
             'PREDICT users.label FOR EACH users.uid', users
         ).materialize(
             indices=list(range(count)),
+            context_indices=list(range(count, count + 10)),
             model=KumoRelational(),
             rows_per_call=50_001,
         )
@@ -393,7 +394,7 @@ def test_a_bad_anchor_time_is_the_callers_fault_not_the_libraries():
             'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id'
         ).materialize(
             indices=[1],
-            anchor_time='2024-01-01',
+            anchor_time='soon',
         )
     assert error.value.code == 'INVALID_REQUEST'
 
@@ -880,8 +881,9 @@ def test_the_seed_the_refusal_points_at_is_accepted():
 
 
 def test_an_argument_type_error_carries_no_dropped_rows_postscript():
-    """`anchor_time='2020-10-01'` came back with a count of rows the graph
-    dropped, which is about the data and not about the argument."""
+    """An `anchor_time` that is no date, such as `'soon'`, is refused
+    without the count of rows the graph dropped, which is about the data
+    and not about the argument."""
     frame = orders()
     frame.loc[frame.index[:10], 'placed'] = pd.NaT
     built = Schema.from_data({'users': users(), 'orders': frame})
@@ -890,7 +892,7 @@ def test_an_argument_type_error_carries_no_dropped_rows_postscript():
         PredictiveQuery(
             'PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.user_id', built
         ).materialize(
-            indices=[1, 2], num_context_samples=20, anchor_time='2024-06-01'
+            indices=[1, 2], num_context_samples=20, anchor_time='soon'
         )
     message = str(error.value)
     assert 'anchor_time' in message

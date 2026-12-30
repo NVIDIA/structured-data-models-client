@@ -16,16 +16,19 @@ import datetime
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import codec, errors, host_providers, results
 from sdm_client._rust.results import CoreQuery, CoreRequest, QueryFacts
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
-from sdm_client.context_report import ContextReport
+from sdm_client.context_report import ContextReport, PredictionWindow
 from sdm_client.errors import StructuredDataError
 
 if TYPE_CHECKING:
+    import pandas as pd
+
     from sdm_client.materializers.relational import RelationalMaterializer
 
 __all__ = ['CoreQuery', 'gather']
@@ -43,7 +46,11 @@ TAKEN = frozenset(
         'inference_config',
         'top_k',
         'rows_per_call',
+        'max_groups',
         'context_time_limit',
+        'data_coverage',
+        'context_step',
+        'context_sampling',
         'lag_timesteps',
         'context_anchor_time',
         'exclude_cols_dict',
@@ -68,7 +75,11 @@ VALUED = frozenset(
         'inference_config',
         'top_k',
         'rows_per_call',
+        'max_groups',
         'context_time_limit',
+        'data_coverage',
+        'context_step',
+        'context_sampling',
         'lag_timesteps',
         'exclude_cols_dict',
         'max_pq_iterations',
@@ -88,30 +99,63 @@ def _seconds(value: Any) -> Any:
     )
 
 
-def _anchor(value: Any) -> dict[str, Any] | None:
+def _anchor(value: Any, field: str = 'anchor_time') -> dict[str, Any] | None:
     r"""The anchor time as the contract's ``ts`` scalar, in nanoseconds; a
     zoned one as its UTC instant with its zone, which the core reads at its
-    UTC wall clock, as the engine reads it. The literal ``'entity'``
-    is carried as ``anchor_entity``, beside it.
+    UTC wall clock, as the engine reads it. Other text than ``'entity'`` is
+    read as ``pandas.Timestamp`` reads it. The literal ``'entity'`` is
+    carried as ``anchor_entity``, beside it.
     """
     import pandas as pd
 
     if value is None or (isinstance(value, str) and value == 'entity'):
         return None
+    given = value
+    if isinstance(value, str):
+        value = _read_anchor(value, field)
     if not isinstance(value, pd.Timestamp):
         raise StructuredDataError(
-            f"'anchor_time' must be a pandas.Timestamp or the literal "
-            f"'entity' (got {type(value).__name__})",
+            f"'{field}' must be a pandas.Timestamp, a date as text or "
+            f"the literal 'entity' (got {type(value).__name__})",
             code='INVALID_REQUEST',
         )
     zone = None if value.tzinfo is None else str(value.tzinfo)
-    return codec.timestamp(int(value.as_unit('ns').value), 'ns', zone)
+    try:
+        nanos = value.as_unit('ns').value
+    except (ValueError, OverflowError) as error:
+        raise StructuredDataError(
+            f"'{field}' {given!r} is outside the supported range "
+            f'({pd.Timestamp.min} to {pd.Timestamp.max})',
+            code='INVALID_REQUEST',
+        ) from error
+    return codec.timestamp(int(nanos), 'ns', zone)
+
+
+def _read_anchor(text: str, field: str) -> pd.Timestamp:
+    r"""``text``, given as ``field``, as ``pandas.Timestamp`` reads it;
+    refused, quoted, where it reads no date: an empty text or ``'NaT'``
+    reads as no date."""
+    import pandas as pd
+
+    try:
+        read = pd.Timestamp(text)
+        dated = not pd.isna(read)
+    except (ValueError, OverflowError):
+        dated = False
+    if not dated:
+        raise StructuredDataError(
+            f"'{field}' {text!r} is not a date; give a pandas.Timestamp, "
+            "a date as text such as '2024-06-01', or the literal 'entity'",
+            code='INVALID_REQUEST',
+        )
+    return read
 
 
 def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
     r"""``context_anchor_time`` among the call's values, where the call names
-    it: a ``pandas.Timestamp`` as the anchor time is written, the
-    literal ``'entity'`` and none as they are, and any other value as the
+    it: a ``pandas.Timestamp``, or other text than ``'entity'`` read as
+    ``pandas.Timestamp`` reads it, as the anchor time is written; the
+    literal ``'entity'`` and none as they are; and any other value as the
     text ``unreadable``, which the core refuses as the engine refuses it,
     where the engine refuses it."""
     import pandas as pd
@@ -119,17 +163,18 @@ def _context_anchor(options: dict[str, Any]) -> dict[str, Any]:
     if 'context_anchor_time' not in options:
         return {}
     value = options['context_anchor_time']
-    if isinstance(value, pd.Timestamp):
-        return {'context_anchor_time': _anchor(value)}
     if value is None or (isinstance(value, str) and value == 'entity'):
         return {'context_anchor_time': value}
+    if isinstance(value, (str, pd.Timestamp)):
+        return {'context_anchor_time': _anchor(value, 'context_anchor_time')}
     return {'context_anchor_time': 'unreadable'}
 
 
 def _indices(indices: Sequence[Any]) -> Any:
     r"""The entities to predict for as one Arrow column, of the type
-    pyarrow infers from the values themselves (``pa.array``); where it
-    infers none, as when numbers and text are mixed or an integer is past
+    pyarrow infers from the values themselves (``pa.array``), retaining
+    pandas timestamp nanoseconds; where it infers none, as when numbers
+    and text are mixed or an integer is past
     int64, each value as its text (``_text``: ``str``, a boolean as
     ``true`` or ``false``, as Arrow writes one, and a float as the core
     writes a float entity), a missing one (``None``, ``pd.NA``,
@@ -140,18 +185,90 @@ def _indices(indices: Sequence[Any]) -> Any:
     entity that does not cast; this host decides nothing of it."""
     import pyarrow as pa
 
+    from sdm_client._rust.codec import id_not_a_tuple
+
     values = list(indices)
+    for row in values:
+        if isinstance(row, list):
+            raise id_not_a_tuple(row, 'indices')
+    if any(isinstance(row, tuple) for row in values):
+        if not all(isinstance(row, tuple) for row in values):
+            raise StructuredDataError(
+                'indices mix scalar and tuple identities',
+                code='INVALID_REQUEST',
+            )
+        width = len(values[0])
+        if width < 2 or any(len(row) != width for row in values):
+            raise StructuredDataError(
+                'tuple indices must have a fixed width of at least two',
+                code='INVALID_REQUEST',
+            )
+        if any(
+            isinstance(part, (tuple, list)) for row in values for part in row
+        ):
+            raise StructuredDataError(
+                'tuple components must be scalar', code='INVALID_REQUEST'
+            )
+        columns = [
+            _index_column(part, tuple_part=True)
+            for part in zip(*values, strict=True)
+        ]
+        return pa.table(
+            {
+                'indices': pa.StructArray.from_arrays(
+                    columns, names=[str(i) for i in range(width)]
+                )
+            }
+        )
+    return pa.table({'indices': _index_column(values)})
+
+
+def _index_column(values: Sequence[Any], *, tuple_part: bool = False) -> Any:
+    from numbers import Integral
+
+    import pandas as pd
+    import pyarrow as pa
+
     try:
         column = pa.array(values)
+        # Arrow infers Python datetime resolution for pandas Timestamp
+        # lists. Read the original values again when that would lose nanos.
+        if pa.types.is_timestamp(column.type) and any(
+            isinstance(value, pd.Timestamp) and value.nanosecond
+            for value in values
+        ):
+            column = pa.array(values, type=pa.timestamp('ns', column.type.tz))
     except (pa.ArrowException, OverflowError, TypeError, ValueError):
-        if all(_missing(value) for value in values):
+        if tuple_part and all(
+            isinstance(value, Integral)
+            and not isinstance(value, bool)
+            and 0 <= int(value) < 2**64
+            for value in values
+        ):
+            column = pa.array(values, type=pa.uint64())
+        elif all(_missing(value) for value in values):
             column = pa.nulls(len(values))
         else:
             column = pa.array(
                 [None if _missing(value) else _text(value) for value in values],
                 pa.string(),
             )
-    return pa.table({'indices': column})
+    if pa.types.is_float64(column.type) or pa.types.is_string(column.type):
+        check_mixed_ids('indices', values)
+    return column
+
+
+def check_mixed_ids(name: str, values: Sequence[Any]) -> None:
+    """Do not widen a potentially rounded single into a plausible double or text."""
+    import numpy as np
+
+    for value in values:
+        if isinstance(value, np.float32) and abs(float(value)) >= 2**24:
+            raise StructuredDataError(
+                f'Mixed values in {name} contain an ambiguous integer ID in float32. '
+                'Supply original integers.',
+                code='INVALID_REQUEST',
+            )
 
 
 def _candidates(candidates: Sequence[Any]) -> list[Any]:
@@ -277,14 +394,50 @@ def _missing(value: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class MaterializedQuery:
+    payloads: tuple[dict[str, Any], ...]
+    facts: QueryFacts
+    state: CoreRequest
+    context: ContextReport
+    prediction_windows: tuple[PredictionWindow, ...]
+    selected: list[Any] | None
+
+
 def gather(
     materializer: RelationalMaterializer,
     query: CoreQuery,
-    indices: Sequence[Any],
+    indices: Sequence[Any] | None,
     num_context_samples: int | None,
     options: dict[str, Any],
     candidates: Sequence[Any] | None = None,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+    context_indices: Sequence[Any] | None = None,
+) -> MaterializedQuery:
+    return unpack(
+        gather_run(
+            materializer,
+            query,
+            indices,
+            num_context_samples,
+            options,
+            candidates,
+            context_indices,
+        )
+    )
+
+
+def gather_run(
+    materializer: RelationalMaterializer,
+    query: CoreQuery,
+    indices: Sequence[Any] | None,
+    num_context_samples: int | None,
+    options: dict[str, Any],
+    candidates: Sequence[Any] | None = None,
+    context_indices: Sequence[Any] | None = None,
+    *,
+    candidate_prediction: dict[str, Any] | None = None,
+    model_endpoints: Any = None,
+) -> Any:
     r"""The payloads of the request, gathered on the core; what the core
     resolved of the query; and what the request keeps for predict on the
     core (class:`~sdm_client._rust.results.CoreRequest`), with the parts of
@@ -326,7 +479,6 @@ def gather(
         'provider': choice,
         'schema': 1,
         'query': 2,
-        'indices': 3,
         'anchor_time': _anchor(options.get('anchor_time')),
         # The seed given, as its field, beside the call's values, which name
         # a seed of another type or none (an unseeded sample) for the core.
@@ -342,10 +494,11 @@ def gather(
         # ( fix 21); only the core knows which a query is.
         'most_parts': max(0, min(int(decompose.MOST_PARTS), 2**32 - 1)),
     }
+    if candidate_prediction is not None:
+        operation['candidate_prediction'] = candidate_prediction
     attachments = {
         1: codec.attachment(held_schema(schema)),
-        2: codec.attachment(query.to_string()),
-        3: _indices(indices),
+        2: codec.attachment(query.question()),
         # Values retain their types, including nonfinite numeric tokens in
         # this option attachment only; the core owns their admission.
         5: codec.attachment(
@@ -366,6 +519,12 @@ def gather(
     if candidates is not None:
         operation['candidates'] = 6
         attachments[6] = codec.attachment(_candidates(candidates))
+    if indices is not None:
+        operation['indices'] = 3
+        attachments[3] = _indices(indices)
+    if context_indices is not None:
+        operation['context_indices'] = 7
+        attachments[7] = _indices(context_indices)
     # The sampler state the core's last run on this materializer left,
     # handed back, so a run skips what the reference's sampler reads once
     # ; the run leaves its own in its place, done or failed.
@@ -382,13 +541,14 @@ def gather(
             attachments,
             provider=provider,
             state=materializer._core_sampler_state,
+            model_endpoints=model_endpoints,
         )
-    return unpack(finished)
+    return finished
 
 
 def unpack(
     finished: Any,
-) -> tuple[tuple[dict[str, Any], ...], QueryFacts, CoreRequest, ContextReport]:
+) -> MaterializedQuery:
     """Present an existing core materialization result, for either data
     source, with how its context was drawn."""
     gathered = results.expect(finished.result, results.Gathered)
@@ -404,7 +564,21 @@ def unpack(
         if gathered.context
         else ContextReport('unavailable')
     )
-    return payloads, gathered.query, retained, report
+    selected = None
+    if gathered.selected is not None:
+        from sdm_client._rust.predict import _table
+
+        selected = (
+            _table(finished.take(gathered.selected)).column(0).to_pylist()
+        )
+    return MaterializedQuery(
+        payloads,
+        gathered.query,
+        retained,
+        report,
+        gathered.prediction_windows,
+        selected,
+    )
 
 
 def unpack_state(

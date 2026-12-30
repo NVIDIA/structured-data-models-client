@@ -16,11 +16,9 @@ use arrow_schema::{DataType, IntervalUnit};
 use sdm_contract::data::{AttachmentId, DataRequest, ProviderError};
 use sdm_contract::data::{Determinism, ProviderCapabilities, ProviderChoice};
 use sdm_contract::facts::{PlatformFacts, ZoneRootFact};
-use sdm_contract::ops::Dtype;
 use sdm_contract::ops::{
-    Materialize, Materialized, Operation, OperationResult, Predict, ProfileName, ProfileSpec,
-    QueryColumn, QuerySchema, QueryTable, QueryValidation, RequestState, SourceDescription, Stype,
-    ValidateQuery,
+    HeldSchema, Materialize, Materialized, Operation, OperationResult, Predict, ProfileName,
+    ProfileSpec, QueryValidation, RequestState, SourceDescription, ValidateQuery,
 };
 use sdm_contract::run::{
     Endpoint, FetchOutcome, FetchReply, ModelOutcome, ModelReply, ReplyId, StartRun,
@@ -48,6 +46,7 @@ fn facts(zone_roots: Vec<ZoneRootFact>) -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -60,28 +59,15 @@ fn start_message(operation: Operation, zone_roots: Vec<ZoneRootFact>) -> Vec<u8>
     .unwrap()
 }
 
-fn users() -> QuerySchema {
-    QuerySchema {
-        tables: vec![QueryTable {
-            name: "users".into(),
-            columns: vec![
-                QueryColumn {
-                    name: "user_id".into(),
-                    dtype: Dtype::Int,
-                    stype: Stype::Id,
-                },
-                QueryColumn {
-                    name: "age".into(),
-                    dtype: Dtype::Int,
-                    stype: Stype::Numerical,
-                },
-            ],
-            primary_key: Some("user_id".into()),
-            time_column: None,
-            end_time_column: None,
-        }],
-        links: vec![],
-    }
+fn users() -> HeldSchema {
+    serde_json::from_value(serde_json::json!({
+        "tables": [{"name": "users", "source": {"source": ["users"]}, "columns": [
+            {"name": "user_id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+            {"name": "age", "dtype": "int", "stype": "numerical", "stype_before_key": null}],
+         "primary_key": ["user_id"], "time_column": null}],
+        "links": [],
+    }))
+    .unwrap()
 }
 
 /// A bytes attachment of `value` as JSON.
@@ -91,6 +77,7 @@ fn json(value: &impl serde::Serialize) -> Attachment {
 
 fn validate_op() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -102,7 +89,7 @@ fn validate_op() -> Operation {
 }
 
 /// The attachments of a `validate_query` start for `query` over `schema`.
-fn validate_attachments(query: &str, schema: &QuerySchema) -> Attachments {
+fn validate_attachments(query: &str, schema: &HeldSchema) -> Attachments {
     BTreeMap::from([
         (AttachmentId(1), json(&query)),
         (AttachmentId(2), json(schema)),
@@ -347,6 +334,8 @@ fn fetching_run() -> Run {
                     message: String::new(),
                     severity: sdm_contract::ops::Severity::Warning,
                     span: None,
+                    remedy: None,
+                    refusal_reason: None,
                 })
                 .collect(),
             query: None,
@@ -606,6 +595,7 @@ fn request_state_leaves_one_run_as_bytes_and_returns_under_the_host_s_id() {
         let payload = asker.attach(Attachment::Bytes(b"payload".to_vec()))?;
         let query = asker.attach(json(&"PREDICT users.age FOR EACH users.user_id"))?;
         Ok(OperationResult::Materialize(Materialized {
+            selected: None,
             examples: None,
             state: RequestState {
                 version: sdm_contract::ops::REQUEST_STATE_VERSION,
@@ -685,6 +675,8 @@ fn request_state_leaves_one_run_as_bytes_and_returns_under_the_host_s_id() {
     // An index set a materialize names is checked the same way.
     let materialize = start_message(
         Operation::Materialize(Materialize {
+            candidate_prediction: None,
+            context_indices: None,
             provider: fetching_provider(),
             schema: AttachmentId(1),
             query: AttachmentId(2),
@@ -817,6 +809,14 @@ fn fetching_provider() -> ProviderChoice {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            group_memberships: false,
+            group_member_reads: false,
+            group_member_paths: false,
+            grouped_parts: false,
+            derived_times: false,
+            stable_inference: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,

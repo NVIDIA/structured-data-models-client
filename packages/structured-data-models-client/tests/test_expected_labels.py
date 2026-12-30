@@ -378,7 +378,7 @@ def test_static_labels_keep_types_exact_classes_and_exclude_scored_entities(
         [0, 2]
         if kind == 'regression'
         else [1, 2]
-        if kind == 'binary_classification'
+        if kind == 'binary_classification' or sql_type.startswith('DECIMAL')
         else [0, 1]
     )
     with _database() as connection:
@@ -424,13 +424,15 @@ def test_static_labels_keep_types_exact_classes_and_exclude_scored_entities(
             assert label == str(value)
     if kind == 'multiclass_classification':
         assert target['dtype'] == 'string'
-        classes = {str(value) for value in source.values() if value is not None}
+        classes = {
+            str(value)
+            for key, value in source.items()
+            if key not in indices and value is not None
+        }
         assert set(target['classes']) == classes
         assert len(target['classes']) == len(classes)
         if sql_type.startswith('DECIMAL'):
-            assert (
-                len(classes) == 4
-            )  # The two distinct values near1.5 must not merge.
+            assert {'1.500000000000000000', '1.500000000000000001'} <= classes
     assert (
         'feature'
         not in payload['context']['related_tables']['users']['columns']

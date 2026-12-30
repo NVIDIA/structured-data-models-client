@@ -86,6 +86,16 @@ class PersistenceTest {
       assertEquals(original.parts().map(List::size), restored.parts().map(List::size));
       assertEquals(original.contextRows(), restored.contextRows()); assertEquals(original.predictRows(), restored.predictRows());
       assertEquals(original.contextReport(), restored.contextReport());
+      assertEquals(original.predictionWindows(), restored.predictionWindows());
+      if (query.equals(RelationalTest.SCALAR)) {
+        assertTrue(restored.predictionWindows().isEmpty());
+      } else {
+        var windows = restored.predictionWindows();
+        assertEquals(restored.parts().orElseThrow().size(), windows.size());
+        assertEquals(List.of(windows.get(1)), restored.parts().orElseThrow().get(1).predictionWindows());
+        assertEquals(java.time.Instant.parse("2024-05-01T00:00:00Z"), windows.get(0).anchorTime());
+        assertTrue(windows.get(0).inferredFrom().isEmpty());
+      }
       assertEquals("available", restored.contextReport().status());
       try (RelationalTest.Endpoint endpoint = new RelationalTest.Endpoint(); SdmClient client = endpoint.client()) {
         assertEquals(client.predict(original, SdmClient.KUMO_RELATIONAL).rows(), client.predict(restored, SdmClient.KUMO_RELATIONAL).rows());
@@ -138,6 +148,26 @@ class PersistenceTest {
       state.put("version", 999); manifest.put("state", state);
     });
     assertThrows(IOException.class, () -> Request.readFrom(new ByteArrayInputStream(unsupported)));
+  }
+
+  /**
+   * A snapshot that saved a route or a window's date beside its query is refused, naming the key:
+   * both are now written in the query.
+   *
+   * <p>Assumptions: the snapshot is otherwise a valid direct request; older clients saved these keys.
+   */
+  @Test void aRouteOrDateSavedBesideTheQueryIsRefusedByName() throws Exception {
+    Request direct;
+    try (RootAllocator allocator = new RootAllocator(); Table context = TabularTest.table(allocator, true, 1, 2);
+        Table scoring = TabularTest.table(allocator, false, 3)) { direct = new Request(context, scoring, "y", "regression"); }
+    byte[] bytes = save(direct);
+    for (String key : List.of("query_via", "query_window_on")) {
+      Object saved = key.equals("query_via") ? List.of("orders.store_id") : "orders";
+      byte[] older = change(bytes, manifest -> manifest.put(key, saved));
+      IOException refused = assertThrows(IOException.class, () -> Request.readFrom(new ByteArrayInputStream(older)));
+      assertTrue(refused.getMessage().contains(key), refused.getMessage());
+      assertTrue(refused.getMessage().contains("now written in the query"), refused.getMessage());
+    }
   }
 
   @Test void liveSourcesAreExplicitlyExcluded() throws Exception {

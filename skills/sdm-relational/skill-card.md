@@ -1,5 +1,5 @@
 ## Description: <br>
-Ask kumo-relational a question about an entity and the records linked to it: write the question as a predictive query over a schema of related tables, covering classification, regression, forecasting and ranking the candidates an entity may link to. <br>
+Python SDK reference for SDMClient and KumoRelational: data sources and S3 reads, schemas and predictive queries, endpoint discovery, predictions and sessions, results and explanations, warnings, and in-process inference. Examples illustrate individual API steps and complete prediction calls. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -16,7 +16,7 @@ Global <br>
 
 ## Requirements / Dependencies: <br>
 **Requires API Key or External Credential:** [Optional] <br>
-**Credential Type(s):** [API key] <br>  
+**Credential Type(s):** [API key, database or warehouse connection credentials (Snowflake, Databricks, Postgres or Lakebase), S3 access key and secret] <br>  
 
 Do not include secrets in prompts/logs/output; use least-privilege credentials; rotate keys as appropriate. See skill body for more details. <br>
 
@@ -38,7 +38,7 @@ Mitigation: Review and scan skill before deployment. <br>
 **Other Properties Related to Output:** [None] <br>
 
 ## Skill Version(s): <br>
-2.0.0 (source: CHANGELOG, released 2026-11-19 in #111; not yet tagged) <br>
+2.1.0rc1 (source: CHANGELOG, Unreleased; release candidate, not yet tagged) <br>
 
 ## Ethical Considerations: <br>
 NVIDIA believes Trustworthy AI is a shared responsibility and we have established policies and practices to enable development for a wide array of AI applications. When downloaded or used in accordance with our terms of service, developers should work with their internal team to ensure this skill meets requirements for the relevant industry and use case and addresses unforeseen product misuse. <br>

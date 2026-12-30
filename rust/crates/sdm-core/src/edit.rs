@@ -170,6 +170,7 @@ pub(crate) async fn run(
                 .extend(sdm_schema::keys::hold_frame(shape, count)?);
         }
     }
+    sdm_schema::inputs::validate_roles(&edited.description)?;
     for warning in edited.warnings {
         asker.warn(warning);
     }

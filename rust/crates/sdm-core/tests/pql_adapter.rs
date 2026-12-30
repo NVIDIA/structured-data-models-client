@@ -18,7 +18,8 @@
 use std::collections::BTreeMap;
 
 use sdm_contract::facts::PlatformFacts;
-use sdm_contract::ops::{Capability, ProfileName, ProfileSpec, QuerySchema};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{Capability, HeldSchema, ProfileName, ProfileSpec};
 use sdm_contract::pql::{Aggregation, EntityClause, NodeKind, PqlLiteral, QueryMode};
 use sdm_contract::{CoreError, CoreWarning, Detail, ErrorCode, ErrorKind, HostFacts, Scalar, Unit};
 use sdm_core::pql::{DATE_LITERAL_DAY_FIRST, resolve, validate};
@@ -48,27 +49,29 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
 /// The inventory's `shop` tables, as the reference describes them.
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "price", "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"},
                 {"name": "country", "dtype": "string", "stype": "categorical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 fn profile(name: ProfileName, capabilities: &[(Capability, bool)]) -> Profile {
@@ -507,8 +510,8 @@ fn an_accepted_query_is_handed_on_in_the_validated_query_format() {
         panic!("the target is not joined to users: {:?}", query.target.kind);
     };
     assert_eq!(
-        (lhs_key.table.as_str(), lhs_key.column.as_str()),
-        ("users", "user_id")
+        (lhs_key.table.as_str(), lhs_key.columns.as_slice()),
+        ("users", &["user_id".to_owned()][..])
     );
     let NodeKind::Aggregation {
         aggregation,
@@ -525,31 +528,38 @@ fn an_accepted_query_is_handed_on_in_the_validated_query_format() {
 /// The `shop` tables with `name` as a column of each: the users' key,
 /// and an orders' number, which the query names as entity, filter, target
 /// and aggregated column.
-fn shop_naming(name: &str) -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop_naming(name: &str) -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": name, "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": name, "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"}],
-             "primary_key": name, "time_column": null, "end_time_column": null}],
+             "primary_key": [name], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": name}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 /// Every column the validated query names, as table and column.
 fn columns_named(node: &sdm_contract::pql::PqlNode, out: &mut Vec<(String, String)>) {
     use sdm_contract::pql::PqlNode;
-    let mut push = |c: &sdm_contract::ops::ColumnRef| out.push((c.table.clone(), c.column.clone()));
+    let mut push = |table: &str, column: &str| out.push((table.to_owned(), column.to_owned()));
     let children: Vec<&PqlNode> = match &node.kind {
         NodeKind::Column { column } => {
-            push(column);
+            push(&column.table, &column.column);
+            vec![]
+        }
+        NodeKind::Key { key } => {
+            for column in &key.columns {
+                push(&key.table, column);
+            }
             vec![]
         }
         NodeKind::Constant { .. } => vec![],
@@ -565,9 +575,13 @@ fn columns_named(node: &sdm_contract::pql::PqlNode, out: &mut Vec<(String, Strin
             target,
             lhs_key,
             rhs_key,
+            ..
         } => {
-            push(lhs_key);
-            push(rhs_key);
+            for side in [lhs_key, rhs_key] {
+                for column in &side.columns {
+                    push(&side.table, column);
+                }
+            }
             vec![target]
         }
     };
@@ -727,7 +741,7 @@ fn a_long_and_or_or_chain_is_refused_at_the_depth_limit_in_bounded_time() {
             for op in ["AND", "OR"] {
                 let started = std::time::Instant::now();
                 let validation =
-                    validate(&chain(op, 10_000), &shop(), &relational, &facts(), &NoZones)
+                    validate(chain(op, 10_000), &shop(), &relational, &facts(), &NoZones)
                         .unwrap()
                         .0;
                 assert!(!validation.accepted, "{op}");

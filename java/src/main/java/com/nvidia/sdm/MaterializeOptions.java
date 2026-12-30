@@ -32,7 +32,7 @@ import java.util.Objects;
  * {@code Map} of them), as Python's keyword arguments are: {@code random_seed}, {@code num_hops},
  * {@code num_neighbors}, {@code max_pq_iterations}, {@code use_prediction_time}, {@code
  * return_embeddings}, {@code exclude_cols_dict}, {@code prediction_statistic}, {@code
- * inference_config}, {@code rows_per_call}, {@code lag_timesteps}, {@code top_k}; one the core does
+ * inference_config}, {@code rows_per_call}, {@code lag_timesteps}, {@code top_k}, {@code data_coverage}; one the core does
  * not read is refused by it, {@code INVALID_REQUEST}.
  */
 public final class MaterializeOptions {
@@ -43,6 +43,7 @@ public final class MaterializeOptions {
   private final String task;
   private final List<Object> candidates;
   private final List<Object> indices;
+  private final List<Object> contextIndices;
   private final Object anchorTime;
   private final Integer numContextSamples;
   private final Object contextAnchorTime;
@@ -54,6 +55,8 @@ public final class MaterializeOptions {
     this.task = builder.task;
     this.candidates = builder.candidates == null ? null : Collections.unmodifiableList(new ArrayList<>(builder.candidates));
     this.indices = builder.indices == null ? null : Collections.unmodifiableList(builder.indices);
+    this.contextIndices = builder.contextIndices == null ? null
+        : Collections.unmodifiableList(new ArrayList<>(builder.contextIndices));
     this.anchorTime = builder.anchorTime;
     this.numContextSamples = builder.numContextSamples;
     this.contextAnchorTime = builder.contextAnchorTime;
@@ -72,6 +75,8 @@ public final class MaterializeOptions {
   List<Object> indices() {
     return indices;
   }
+
+  List<Object> contextIndices() { return contextIndices; }
 
   Object anchorTime() {
     return anchorTime;
@@ -93,12 +98,28 @@ public final class MaterializeOptions {
     return options;
   }
 
+  /** These options asked of {@code model} for the rows {@code indices}, at {@code anchorTime} where not null. */
+  MaterializeOptions forRows(String model, List<Object> indices, Object anchorTime) {
+    Builder copy = new Builder().model(model);
+    copy.task = task;
+    copy.candidates = candidates;
+    copy.indices = new ArrayList<>(indices);
+    copy.contextIndices = contextIndices;
+    copy.anchorTime = anchorTime;
+    copy.numContextSamples = numContextSamples;
+    copy.contextAnchorTime = contextAnchorTime;
+    copy.contextAnchorGiven = contextAnchorGiven;
+    copy.options.putAll(options);
+    return copy.build();
+  }
+
   /** Builds {@link MaterializeOptions}. */
   public static final class Builder {
     private String model;
     private String task;
     private List<Object> candidates;
     private List<Object> indices;
+    private List<Object> contextIndices;
     private Object anchorTime;
     private Integer numContextSamples;
     private Object contextAnchorTime;
@@ -126,7 +147,9 @@ public final class MaterializeOptions {
 
     /**
      * The entities to predict for, by their keys' values (a {@code Long}, text, a {@code
-     * BigDecimal}, ...), as Python's {@code indices}; the core casts them to the key's type.
+     * BigDecimal}, ...). Relational queries can omit indices when {@code FOR} names the IDs.
+     * If both are provided, only matching indices are scored in the supplied order.
+     * {@code FOR EACH} requires explicit indices.
      */
     public Builder indices(List<?> indices) {
       this.indices = new ArrayList<>(Objects.requireNonNull(indices, "indices"));
@@ -136,6 +159,17 @@ public final class MaterializeOptions {
     /** The entities to predict for. */
     public Builder indices(Object... indices) {
       return indices(Arrays.asList(indices));
+    }
+
+    /** Eligible context entities, independent of scoring IDs; scored and unlabelled rows are excluded. */
+    public Builder contextIndices(List<?> contextIndices) {
+      this.contextIndices = new ArrayList<>(Objects.requireNonNull(contextIndices, "contextIndices"));
+      return this;
+    }
+
+    /** Eligible context entities, independent of scoring IDs. */
+    public Builder contextIndices(Object... contextIndices) {
+      return contextIndices(Arrays.asList(contextIndices));
     }
 
     /** The anchor time, a wall-clock time with no zone, as a {@code pandas.Timestamp} holds one. */
@@ -205,6 +239,14 @@ public final class MaterializeOptions {
     /** How many entities one call scores ({@code rows_per_call}). */
     public Builder rowsPerCall(long rows) {
       return option("rows_per_call", rows);
+    }
+
+    /**
+     * The most groups a {@code FOR EACH} on a column that is not a key predicts for ({@code
+     * max_groups}), 10,000 where not set. A request for more is refused before any model call.
+     */
+    public Builder maxGroups(long groups) {
+      return option("max_groups", groups);
     }
 
     /**

@@ -29,15 +29,25 @@ from snowflake.connector.errors import (
     NotSupportedError,
     ProgrammingError,
 )
+from step_reads import withhold_join_paths
 
 from sdm_client import (
     KumoRelational,
     PredictiveQuery,
+    Relationship,
     Schema,
     SDMClient,
     SnowflakeSource,
     StructuredDataError,
 )
+from sdm_client.provider import CountRows, Relation
+
+
+@pytest.fixture(autouse=True)
+def _step_by_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""The fake warehouse answers the step-by-step reads' statements."""
+    withhold_join_paths(monkeypatch)
+
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / 'contract' / 'fixtures' / 'maintained'
@@ -245,6 +255,10 @@ class _Warehouse(SnowflakeConnection):
             if isinstance(preview, pa.Table):
                 return pa.table({'rows': pa.array([len(preview)], pa.int64())})
         found = self._recording.answers.get((text, json.dumps(parameters)))
+        if found is None:
+            found = self._counted_by_two_columns(text, parameters)
+        if found is None:
+            found = self._counted_unlinked(text, parameters)
         if found is None and self._view_base is not None:
             # Recorded base rows supply the reads after the old client's
             # view-count failure; only the source relation name differs.
@@ -327,15 +341,17 @@ class _Warehouse(SnowflakeConnection):
         assert sql.count('?') == len(parameters)
         if window:
             assert '"ts" <= TMP.__KUMO_END_TIME__' in sql
-            assert '"ts" > TMP.__KUMO_START_TIME__' in sql
-            assert all(len(seed) == 3 for seed in seeds)
-            assert all(
-                seed[1] is not None and seed[2] is not None for seed in seeds
-            )
-            assert list(parameters[1:]) == [
-                max(seed[1] for seed in seeds),
-                min(seed[2] for seed in seeds),
-            ]
+            assert all(seed[1] is not None for seed in seeds)
+            bounds = [max(seed[1] for seed in seeds)]
+            if '__KUMO_START_TIME__' in text:
+                assert '"ts" > TMP.__KUMO_START_TIME__' in sql
+                assert all(len(seed) == 3 for seed in seeds)
+                assert all(seed[2] is not None for seed in seeds)
+                bounds.append(min(seed[2] for seed in seeds))
+            else:
+                # Neighbor history is bounded by the example cutoff only.
+                assert all(len(seed) == 2 for seed in seeds)
+            assert list(parameters[1:]) == bounds
         else:
             assert 'f.value::NUMBER as __KUMO_ID__' in sql
             assert len(parameters) == 1
@@ -389,6 +405,60 @@ class _Warehouse(SnowflakeConnection):
             result = _first_of_each_seed(result, _COUNTED in text)
         return result
 
+    def _counted_unlinked(
+        self, text: str, parameters: list[Any]
+    ) -> pa.Table | None:
+        r"""The counts of the unlinked-rows report, which the recordings
+        predate: a link's missing keys, its keys, and its keys that name a
+        row, each counted here from the recorded previews, each of which
+        holds every row of its table."""
+        sql = ' '.join(text.split())
+        table = r'"[^"]+"\."[^"]+"\."([^"]+)"'
+        null = re.fullmatch(
+            rf'SELECT COUNT\(\*\) AS "rows" FROM {table} '
+            r'WHERE "([^"]+)" IS (NOT )?NULL',
+            sql,
+        )
+        named = re.fullmatch(
+            rf'SELECT COUNT\(\*\) AS "rows" FROM {table} WHERE "([^"]+)" '
+            rf'IN \( SELECT "([^"]+)" FROM {table} WHERE "\3" IS NOT NULL\)',
+            sql,
+        )
+        if parameters or (null is None and named is None):
+            return None
+        if null is not None:
+            values = self._preview(null[1]).column(null[2]).to_pylist()
+            held = [value is not None for value in values]
+            count = sum(held) if null[3] else len(held) - sum(held)
+        else:
+            assert named is not None
+            values = self._preview(named[1]).column(named[2]).to_pylist()
+            parents = set(self._preview(named[4]).column(named[3]).to_pylist())
+            count = sum(
+                value in parents for value in values if value is not None
+            )
+        return pa.table({'rows': pa.array([count], pa.int64())})
+
+    def _preview(self, name: str) -> pa.Table:
+        r"""The recorded preview of table ``name``, every row of it; a view
+        standing for ``users`` reads the base recording's."""
+        recordings = [self._recording]
+        if name == 'users_v' and self._view_base is not None:
+            recordings.append(self._view_base)
+            name = 'users'
+        previews = [
+            answer
+            for recording in recordings
+            for (query, _), answer in recording.answers.items()
+            if query.startswith('SELECT ')
+            and query.endswith('LIMIT 1000')
+            and f'."{name}" ' in query
+            and isinstance(answer, pa.Table)
+        ]
+        assert len(previews) == 1, (name, len(previews))
+        assert previews[0].num_rows < 1000, 'the preview holds every row'
+        return previews[0]
+
     def asked(self, since: int = 0) -> list[str]:
         return [text for text, _ in self.calls[since:]]
 
@@ -418,6 +488,55 @@ def _first_of_each_seed(table: pa.Table, counted: bool) -> pa.Table:
             ),
         )
     return first
+
+
+def _counted_by_two_columns(
+    self: _Warehouse, text: str, parameters: list[Any]
+) -> pa.Table | None:
+    r"""The key counts of ``rule.composite-foreign-key-declared``, whose
+    ``users`` is keyed by ``(user_id, region)``. The recording was made by
+    a client that dropped that key and counted ``user_id`` alone; the
+    counts of the key of two columns are computed here from the recorded
+    previews, each of which holds every row of its table, in the recorded
+    answer's types (``composite-keys.md``)."""
+    if self._case != 'rule.composite-foreign-key-declared':
+        return None
+    if 'COUNT(DISTINCT "user_id", "region")' not in text or parameters:
+        return None
+    recorded = next(
+        answer
+        for (asked, _), answer in self._recording.answers.items()
+        if asked.startswith('SELECT 0 AS k, COUNT(*)')
+    )
+    rows = []
+    for k, (name, key) in enumerate(
+        [('orders', ['order_id']), ('users', ['user_id', 'region'])]
+    ):
+        preview = next(
+            answer
+            for (asked, _), answer in self._recording.answers.items()
+            if asked.startswith('SELECT "') and f'."{name}" LIMIT 1000' in asked
+        ).to_pandas()
+        assert len(preview) < 1000, 'the preview holds every row'
+        held = preview[key].dropna()
+        rows.append(
+            (
+                k,
+                len(preview),
+                len(held.drop_duplicates()),
+                len(preview) - len(held),
+            )
+        )
+    return pa.Table.from_arrays(
+        [
+            pa.array([row[at] for row in rows], recorded.schema.field(at).type)
+            for at in range(4)
+        ],
+        schema=recorded.schema,
+    )
+
+
+_Warehouse._counted_by_two_columns = _counted_by_two_columns  # type: ignore[attr-defined]
 
 
 class Session:
@@ -456,10 +575,18 @@ def _assert_schema_facts(
         table = schema[name]
         assert table.source_name == name
         assert list(table.columns) == columns[name]
-        assert table.primary_key == (user_key if name == 'users' else order_key)
+        # `users` of the composite case declares `PRIMARY KEY (user_id,
+        # region)`, kept whole (`composite-keys.md`); `orders` refers to it
+        # by both columns, a link listed as its column pairs.
+        user_primary = ('user_id', 'region') if composite else user_key
+        assert table.primary_key == (
+            user_primary if name == 'users' else order_key
+        )
         assert table.time_column == ('ts' if name == 'orders' else None)
         for column, facts in table.columns.items():
-            if column in (user_key, order_key, foreign_key):
+            if composite and (name, column) == ('users', 'region'):
+                dtype, stype = 'string', 'ID'
+            elif column in (user_key, order_key, foreign_key):
                 dtype, stype = 'int64', 'ID'
             elif column in ('country', 'region'):
                 dtype, stype = 'string', 'categorical'
@@ -477,12 +604,22 @@ def _assert_schema_facts(
     links = sorted(
         (r.source_table, r.source_column, r.target_table, r.target_column)
         for r in schema.relationships
+        if isinstance(r.source_column, str)
     )
     assert links == (
         [('orders', foreign_key, 'users', user_key)]
-        if selected == {'users', 'orders'}
+        if selected == {'users', 'orders'} and not composite
         else []
     )
+    if composite:
+        assert list(schema.relationships) == [
+            Relationship(
+                'orders', {'user_id': 'user_id', 'region': 'region'}, 'users'
+            )
+        ]
+        assert schema.link_report().to_text() == (
+            'orders (user_id, region) -> users (user_id, region)'
+        )
 
 
 def _described(
@@ -842,33 +979,39 @@ def test_each_materialize_reads_the_session_again() -> None:
 
 
 def test_row_counts_name_the_exact_object() -> None:
-    warehouse = _Warehouse('base.binary')
-    schema = _described(warehouse, **_NAMED)
-    mark = len(warehouse.calls)
-    _materialize_reads(schema)
-    asked = warehouse.calls[mark:]
-    for name in ('users', 'orders'):
-        assert (
+    warehouse = _Warehouse('snowflake.rowcount.view-as-table')
+    source = SnowflakeSource(warehouse, **_NAMED)
+    for name, expected in [('users', 8), ('orders', 80), ('users_v', 8)]:
+        relation = Relation((DB, SCHEMA, name))
+        answer = source.answer(CountRows(relation, ()), None)
+        assert pa.table(answer).column(0).to_pylist() == [expected]
+        assert warehouse.calls[-1] == (
             f'SELECT COUNT(*) AS "rows" FROM "{DB}"."{SCHEMA}"."{name}"',
             [],
-        ) in asked
-    assert not any(text.startswith('SHOW TABLES LIKE') for text, _ in asked)
+        )
+    assert not any(
+        text.startswith('SHOW TABLES LIKE') for text in warehouse.asked()
+    )
 
 
-def test_a_view_materializes_when_counted_exactly() -> None:
+def test_a_view_materializes_without_counting_every_table() -> None:
     warehouse = _Warehouse('snowflake.rowcount.view-as-table')
     schema = _described(
         warehouse,
         **_NAMED,
         tables={'users': 'users_v', 'orders': 'orders'},
     )
+    mark = len(warehouse.calls)
     request = _materialize(
         schema, 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
     )
     assert request is not None
-    assert any(
-        'COUNT(*)' in text and '"users_v"' in text
-        for text, _ in warehouse.calls
+    reads = warehouse.asked(mark)
+    assert any('"users_v"' in text for text in reads)
+    # Link diagnostics count matching rows. Sampling needs no full table count.
+    assert not any(
+        text.startswith('SELECT COUNT(*) AS "rows"') and ' WHERE ' not in text
+        for text in reads
     )
 
 

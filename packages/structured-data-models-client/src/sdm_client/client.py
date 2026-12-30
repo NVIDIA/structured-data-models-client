@@ -38,13 +38,15 @@ from sdm_client.errors import (
     UnknownModelError,
 )
 from sdm_client.models import MODELS, Model, spec_for
+from sdm_client.query import PredictiveQuery
 from sdm_client.request import (
     Question,
     Request,
 )
 from sdm_client.result import PredictionResult
 from sdm_client.sanitization import SanitizationReport
-from sdm_client.schema import _as_key_tuple
+from sdm_client.schema import Schema, _as_key_tuple
+from sdm_client.text2pql import Text2PQLResult, generate
 from sdm_client.wire.keys import (
     _named_by,
     without_the_keys,
@@ -448,6 +450,35 @@ class SDMClient:
         r"""Whether the NIM answers ``GET /v1/health/ready`` with 200."""
         return self._transport.health_ready()
 
+    @staticmethod
+    def text2pql(
+        question: str,
+        schema: Schema,
+        *,
+        context: str | None = None,
+        max_steps: int = 5,
+    ) -> Text2PQLResult:
+        """Ask an LLM to draft a relational query. No prediction is run.
+
+        Set SDM_LLM_ENDPOINT (full chat completions URL), SDM_LLM_MODEL
+        and optionally SDM_LLM_API_KEY. The endpoint receives the question,
+        optional business context, schema metadata and validation feedback.
+        The SDK automatically samples relevant filter columns and sends
+        values and counts to that endpoint. Supply only rows and columns
+        approved for the model and the user. Enforce access in your Source
+        or restrict frames before building the schema.
+        Use context for business definitions or units the data cannot explain.
+        The agent infers grouping and asks when the choice is unclear.
+        For a clarification, show result.message and call
+        result.clarify(user_answer, schema). Review a ready query before use.
+        """
+        return generate(
+            question,
+            schema,
+            context=context,
+            max_steps=max_steps,
+        )
+
     def predict(
         self,
         request: Request,
@@ -479,6 +510,57 @@ class SDMClient:
             return self._answer_in_parts(request, model, outputs)
         return _prediction_handler(request).predict(
             self, request, model, outputs
+        )
+
+    def predict_candidates(
+        self,
+        query: PredictiveQuery,
+        *,
+        indices: Sequence[Any],
+        candidates: Sequence[Any],
+        model: str | Model,
+        threshold: float | None = None,
+        max_candidates: int = 200,
+        time_limit: float = 300,
+        context_indices: Sequence[Any] | None = None,
+        num_context_samples: int | None = None,
+        **options: Any,
+    ) -> PredictionResult:
+        """Score explicit candidates while holding one request payload at a time.
+
+        Use ``RANK TOP k`` for a ranking. For an unranked temporal
+        ``LIST_DISTINCT``, supply ``threshold``: prediction contains candidates
+        whose independent probability is at least that value, in input order.
+        In threshold mode, ``rankings`` holds every scored candidate and its
+        probability. Ranking mode retains the best ``k`` values, as usual.
+        Unscorable candidates remain in ``unscored_candidates``, never negative.
+
+        Each scorable candidate costs one model call. The default limit is
+        200 distinct values, explicitly adjustable up to 5000. Runs are also
+        limited to one million entity-candidate scores. ``time_limit`` is in
+        seconds, checked before and after each candidate materialization and
+        model call, and after result assembly. Queue waits and initial schema
+        preparation are outside this budget. Materialization can finish several
+        reads before the next check. Blocking I/O retains the source/client
+        timeout. A failed or expired scoring run raises
+        instead of returning a partial answer. Choose the threshold using
+        historical validation for your task. No probabilities are normalized
+        across candidates and no sampling defaults are changed.
+        """
+        from sdm_client._rust.candidate_prediction import predict
+
+        return predict(
+            self,
+            query,
+            indices,
+            candidates,
+            model,
+            threshold,
+            max_candidates,
+            time_limit,
+            context_indices,
+            num_context_samples,
+            options,
         )
 
     def _answer_in_parts(

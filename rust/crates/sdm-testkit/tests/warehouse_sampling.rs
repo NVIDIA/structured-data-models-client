@@ -154,40 +154,33 @@ fn a_provider_sized_otherwise_is_asked_no_row_count_and_no_look_back() {
     );
 }
 
+/// A negative neighbor bound, a number or text spelling one, is refused
+/// before any neighbor read on a source sized as a warehouse, as on every
+/// source: no look-back is sized from it.
+///
+/// Assumptions:
+/// - The warehouse-sized capability fixture ([`memory`]), no live call.
+/// - `[-2]`, `["-2"]` and `["-.5"]` each ask a negative first hop.
 #[test]
-fn a_numeric_negative_bound_is_not_text_in_warehouse_lookback_arithmetic() {
-    // Exercise the actual core/host materialization journey with the
-    // existing warehouse-sized capability fixture, without any live call.
-    let (mut numeric, numeric_memory) = memory(true);
-    numeric.input.materialize.num_neighbors = Some(case::AsWritten("[-2]".into()));
-    let observed = host::run_memory_over(&numeric, &numeric_memory, &default_root()).unwrap();
-    assert_eq!(observed.answer.outcome(), ("success", None));
-    assert!(asked(&numeric_memory).iter().any(|request| matches!(
-        request,
-        DataRequest::Neighbors { per_seed: Some(sdm_contract::data::NeighborLimit::Negative { value }), .. }
-            if value.as_str() == "-2"
-    )));
-    for value in [r#"["-2"]"#, r#"["-.5"]"#] {
-        let (mut text, text_memory) = memory(true);
-        text.input.materialize.num_neighbors = Some(case::AsWritten(value.into()));
-        let observed = host::run_memory_over(&text, &text_memory, &default_root()).unwrap();
+fn a_negative_bound_numeric_or_text_is_refused_before_any_neighbor_read() {
+    for value in ["[-2]", r#"["-2"]"#, r#"["-.5"]"#] {
+        let (mut given, source) = memory(true);
+        given.input.materialize.num_neighbors = Some(case::AsWritten(value.into()));
+        let observed = host::run_memory_over(&given, &source, &default_root()).unwrap();
         let host::Answer::Error { code, fields, .. } = observed.answer else {
-            panic!("text must fail lookback arithmetic, not become a numeric bound")
+            panic!("{value}: a negative bound must be refused")
         };
-        assert_eq!(code, "INVALID_REQUEST");
+        let field = |name: &str| fields.get(name).map(String::as_str);
         assert_eq!(
-            fields.get("field").map(String::as_str),
-            Some("num_neighbors")
+            (code.as_str(), field("field"), field("reason")),
+            ("INVALID_REQUEST", Some("num_neighbors"), Some("negative")),
+            "{value}"
         );
         assert!(
-            !asked(&text_memory).iter().any(|request| matches!(
-                request,
-                DataRequest::Neighbors {
-                    per_seed: Some(_),
-                    ..
-                }
-            )),
-            "text fails arithmetic before a bounded neighbor read"
+            !asked(&source)
+                .iter()
+                .any(|request| matches!(request, DataRequest::Neighbors { .. })),
+            "{value}: refused before a neighbor read"
         );
     }
 }

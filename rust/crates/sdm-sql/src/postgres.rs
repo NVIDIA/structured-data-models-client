@@ -70,7 +70,7 @@ use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
 use sdm_contract::catalog::{CatalogAnswer, CatalogColumn, CatalogForeignKey, CatalogKey, KeyKind};
 use sdm_contract::data::{
     BATCH_COLUMN, DataRequest, DescribePart, Determinism, ExpectedSchema, MATCHES_COLUMN,
-    NullOrder, ProviderCapabilities, Relation, SEED_BATCH, TextTimes, TieTerm,
+    NeighborLimit, NullOrder, ProviderCapabilities, Relation, SEED_BATCH, TextTimes, TieTerm,
     catalog_columns as c, field, seed_integer, seed_key_columns, views_unread,
 };
 use sdm_contract::types::ColumnType;
@@ -95,7 +95,8 @@ const SEEDS: &str = "__sdm_seeds__";
 
 /// The column of a neighbor read with a limit per seed, and of a key
 /// lookup, numbering each row among its seed's: the reference's own name
-/// (`__KUMO_ROW__`, which Postgres folds to lower case).
+/// (`__KUMO_ROW__`, which Postgres folds to lower case). Local to the
+/// statement: never a column the core keeps, nor a name a caller is shown.
 const ROW_COLUMN: &str = "__kumo_row__";
 
 /// The CTE a statement joining `table` reads its seeds by: [`SEEDS`],
@@ -124,7 +125,9 @@ impl SqlDialect for Postgres {
         if relation.found
             || matches!(
                 _request,
-                DataRequest::Lookup { .. } | DataRequest::Neighbors { .. }
+                DataRequest::Lookup { .. }
+                    | DataRequest::Neighbors { .. }
+                    | DataRequest::PathTotals { .. }
             )
         {
             Some(projected)
@@ -133,6 +136,28 @@ impl SqlDialect for Postgres {
                 "{projected} AS {}",
                 self.identifier("__sdm_projection")
             ))
+        }
+    }
+
+    fn subquery(&self, request: &DataRequest, text: String) -> String {
+        if matches!(
+            request,
+            DataRequest::Lookup { .. }
+                | DataRequest::Neighbors { .. }
+                | DataRequest::PathTotals { .. }
+        ) {
+            text
+        } else {
+            format!("{text} AS {}", self.identifier("__sdm_projection"))
+        }
+    }
+
+    /// Text ordered by its bytes, whatever the database's collation.
+    fn binary_order(&self, column: &str, text: bool) -> String {
+        if text {
+            format!("{column} COLLATE \"C\"")
+        } else {
+            column.to_owned()
         }
     }
 
@@ -153,6 +178,14 @@ impl SqlDialect for Postgres {
             opaque_vendor: None,
             samples_by_key_dtype: false,
             derived_relations: true,
+            grouped_relations: true,
+            group_memberships: true,
+            group_member_reads: true,
+            group_member_paths: false,
+            grouped_parts: true,
+            derived_times: true,
+            stable_inference: true,
+            join_paths: true,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -239,6 +272,10 @@ impl SqlDialect for Postgres {
         )
     }
 
+    fn inference_order(&self, keys: &str, seed: u64) -> String {
+        format!("hashtextextended(ROW({keys})::text, {seed}), {keys}")
+    }
+
     /// Any integer: the reference hashes its text (`_postgres_seed`).
     fn sample_seed(&self, request: &DataRequest, seed: &Scalar) -> Result<i128, CoreError> {
         seed_integer(seed).ok_or_else(|| {
@@ -304,10 +341,9 @@ impl SqlDialect for Postgres {
     fn neighbors_per_seed(
         &self,
         read: &SeedRead<'_>,
-        limit: &sdm_contract::data::NeighborLimit,
+        limit: &NeighborLimit,
         terms: &[TieTerm],
     ) -> String {
-        let limit = crate::sql::neighbor_limit(limit);
         let positioned = positioned(read.columns);
         let order = terms
             .iter()
@@ -324,6 +360,27 @@ impl SqlDialect for Postgres {
             .map(|(alias, column)| format!("n.{alias} AS {}", identifier(column)))
             .collect::<Vec<_>>()
             .join(", ");
+        // A lateral read would rebuild the membership join for every seed.
+        // Keep LIMIT for expressions and values outside Postgres's bigint range.
+        if read.relation.membership.is_some()
+            && let NeighborLimit::Unsigned(n) = limit
+            && i64::try_from(*n).is_ok()
+        {
+            return format!(
+                "SELECT n.b AS {batch}, {outer}, n.r AS {row}\nFROM (\n  \
+                 SELECT s.{position} AS b, {inner},\n         \
+                 ROW_NUMBER() OVER (PARTITION BY s.{position} ORDER BY {order}) AS r\n  \
+                 FROM {seeds} s JOIN {table} t ON {within}\n\
+                 ) AS n\nWHERE n.r <= {n}\nORDER BY n.b, n.r",
+                batch = identifier(BATCH_COLUMN),
+                position = identifier(SEED_BATCH),
+                row = identifier(ROW_COLUMN),
+                seeds = read.seeds(),
+                table = read.table,
+                within = read.within("t.").join("\n    AND "),
+            );
+        }
+        let limit = crate::sql::neighbor_limit(limit);
         format!(
             "SELECT {batch}, {outer}, n.r AS {row}\nFROM {seeds} s\nCROSS JOIN LATERAL (\n  SELECT {inner}, ROW_NUMBER() OVER (ORDER BY {order}) AS r\n  FROM {table} t\n  WHERE {within}\n  ORDER BY {order}\n  LIMIT {limit}\n) AS n\nORDER BY s.{batch_column}, n.r",
             batch = read.batch(),
@@ -841,6 +898,16 @@ fn float_text(value: f64) -> String {
     }
 }
 
+/// Whether `window`'s column holds instants (`timestamp with time zone`),
+/// by the catalog's declaration of it.
+fn zoned(window: &sdm_contract::data::Window) -> bool {
+    window.source_type.as_deref().is_some_and(|t| {
+        let kind = t.trim().to_lowercase();
+        kind.starts_with("timestamptz")
+            || (kind.starts_with("timestamp") && kind.ends_with("with time zone"))
+    })
+}
+
 /// The common table expression, named as `read`'s key set, that unpacks
 /// the key set bound as `$1` (the module's binding): one row per JSON row,
 /// each key column read as [`key_type`] says, else in the type the table
@@ -850,8 +917,46 @@ fn float_text(value: f64) -> String {
 /// column, the same way, as the reference casts its seeds to the column's
 /// type; the batch as `bigint`; with its trailing line break.
 fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
+    if read.relation.membership.is_some() {
+        return member_seed_cte(read);
+    }
     let (request, key, seeds, window) = (read.request, read.key, read.seeds, read.window);
-    let row_type = &read.table;
+    // The key columns, then the window's, as a table of the source holds
+    // them, whose row type gives each its declared type.
+    // A join path's key is typed by the first table its seeds meet, its
+    // window by the aggregated table: each by its own row.
+    let separate = read.key_relation != read.relation;
+    let mut typed: Vec<String> = if separate { Vec::new() } else { key.to_vec() };
+    // A derived time is no column of a table: its bounds are read as
+    // timestamps of no zone, which a date compares with at its midnight.
+    let derived = window.is_some_and(|w| {
+        read.relation
+            .derived_time
+            .as_ref()
+            .is_some_and(|time| time.column == w.column)
+    });
+    typed.extend(window.filter(|_| !derived).map(|w| w.column.clone()));
+    let unread = || {
+        sql::not_taken(
+            request,
+            "table",
+            "a key or window column of a relation that reads no column of a table",
+        )
+    };
+    let (row_relation, typed) = typed_row(read.relation, typed).ok_or_else(unread)?;
+    let row_type = sql::from(read.dialect, request, "table", &row_relation)?;
+    let (key_row_type, key_columns, window_column) = if separate {
+        let (key_relation, key_columns) =
+            typed_row(read.key_relation, key.to_vec()).ok_or_else(unread)?;
+        (
+            Some(sql::from(read.dialect, request, "table", &key_relation)?),
+            key_columns,
+            typed,
+        )
+    } else {
+        let (key_columns, window_column) = typed.split_at(key.len());
+        (None, key_columns.to_vec(), window_column.to_vec())
+    };
     let seed_keys = seed_key_columns(key.len());
     let carried = seeds
         .columns
@@ -894,27 +999,38 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
             match key_type(column) {
                 Some(kind) => format!("({})::{kind}", path.text),
                 None => {
-                    built.push(format!("{}, {}", text(&key[at]), path.json));
-                    format!("k.{}", identifier(&key[at]))
+                    built.push(format!("{}, {}", text(&key_columns[at]), path.json));
+                    format!("k.{}", identifier(&key_columns[at]))
                 }
             }
         } else if column.name == SEED_BATCH {
             batch_select(read.offset)
         } else {
             let path = Path::root().field(&fields[column.name.as_str()]);
-            if let Some(window) = window.filter(|w| {
-                [&w.lower, &w.upper]
-                    .into_iter()
-                    .flatten()
-                    .any(|bound| bound.seed_column == column.name)
-            }) {
+            if !derived
+                && window.is_some_and(|w| {
+                    [&w.lower, &w.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| bound.seed_column == column.name)
+                })
+            {
                 let alias = format!("w{position}");
+                // A seed time is a UTC instant written with no zone; a
+                // column holding instants (`timestamptz`) would read it in
+                // the session's zone, so it is read as UTC. A column of no
+                // zone or a date ignores the offset and keeps its wall clock.
+                let value = if window.is_some_and(zoned) {
+                    format!("to_jsonb(({}) || '+00:00')", path.text)
+                } else {
+                    path.json.clone()
+                };
                 timed.push(format!(
                     "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({}, {})) AS {alias}",
-                    text(&window.column),
-                    path.json
+                    text(&window_column[0]),
+                    value
                 ));
-                format!("{alias}.{}", identifier(&window.column))
+                format!("{alias}.{}", identifier(&window_column[0]))
             } else {
                 match &column.column_type {
                     sdm_contract::ColumnType::Timestamp { zone: None, .. } => {
@@ -939,14 +1055,21 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
     // elsewhere in the row is never checked on a null; a table of no row
     // gives no seeds, and so no rows.
     let mut typed = String::new();
-    if !built.is_empty() || !timed.is_empty() {
+    let keyed_apart = key_row_type.is_some() && !built.is_empty();
+    if (!built.is_empty() && !keyed_apart) || !timed.is_empty() {
         typed.push_str(&format!(
             "\n  CROSS JOIN (SELECT ROW(t.*)::{row_type} AS base FROM {row_type} AS t LIMIT 1) AS b"
         ));
     }
+    if let Some(key_row) = key_row_type.as_ref().filter(|_| keyed_apart) {
+        typed.push_str(&format!(
+            "\n  CROSS JOIN (SELECT ROW(t.*)::{key_row} AS base FROM {key_row} AS t LIMIT 1) AS bk"
+        ));
+    }
     if !built.is_empty() {
         typed.push_str(&format!(
-            "\n  CROSS JOIN LATERAL jsonb_populate_record(b.base, jsonb_build_object({})) AS k",
+            "\n  CROSS JOIN LATERAL jsonb_populate_record({}.base, jsonb_build_object({})) AS k",
+            if keyed_apart { "bk" } else { "b" },
             built.join(", ")
         ));
     }
@@ -956,6 +1079,223 @@ fn seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
         name = identifier(&read.seeds_name),
         selects = selects.join(", "),
     ))
+}
+
+/// [`seed_cte`] for a membership relation (`Relation::membership`), a
+/// subquery with no row type: each key column and the window's column read
+/// in the type of the table column it comes from ([`member_column`]), each
+/// put in place of that column in one row of its table; a date read through
+/// a link ([`linked_date`]) read as a time of no zone.
+fn member_seed_cte(read: &SeedRead<'_>) -> Result<String, CoreError> {
+    let (request, key, seeds, window) = (read.request, read.key, read.seeds, read.window);
+    let unread = || {
+        sql::not_taken(
+            request,
+            "table",
+            "a key or window column of a membership relation that reads no column of a table",
+        )
+    };
+    let seed_keys = seed_key_columns(key.len());
+    let others: Vec<&str> = seeds
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|name| !seed_keys.iter().any(|k| k == name) && *name != SEED_BATCH)
+        .collect();
+    let fields: BTreeMap<&str, String> = key_text::fields(others.iter().copied(), request)
+        .into_iter()
+        .collect();
+    let id = if others.is_empty() {
+        Path::root()
+    } else {
+        Path::root().field("id")
+    };
+    // One row of each table a typed value comes from, and the value put in
+    // place of its column in that row.
+    let mut tables: Vec<String> = Vec::new();
+    let mut typed = Vec::new();
+    let mut put = |column: &str, value: String, alias: &str| -> Result<String, CoreError> {
+        let (table, read_as) = member_column(read.relation, column).ok_or_else(unread)?;
+        let row_type = sql::from(read.dialect, request, "table", &table)?;
+        let at = match tables.iter().position(|t| *t == row_type) {
+            Some(at) => at,
+            None => {
+                tables.push(row_type);
+                tables.len() - 1
+            }
+        };
+        typed.push(format!(
+            "\n  CROSS JOIN LATERAL jsonb_populate_record(b{at}.base, jsonb_build_object({}, {value})) AS {alias}",
+            text(&read_as)
+        ));
+        Ok(format!("{alias}.{}", identifier(&read_as)))
+    };
+    let mut selects = Vec::with_capacity(seeds.columns.len());
+    for (position, column) in seeds.columns.iter().enumerate() {
+        let alias = format!("k{position}");
+        let value = if let Some(at) = seed_keys.iter().position(|k| *k == column.name) {
+            let path = if key.len() == 1 {
+                id.clone()
+            } else {
+                id.at(at)
+            };
+            match key_type(column) {
+                Some(kind) => format!("({})::{kind}", path.text),
+                None => put(&key[at], path.json, &alias)?,
+            }
+        } else if column.name == SEED_BATCH {
+            batch_select(read.offset)
+        } else {
+            let path = Path::root().field(&fields[column.name.as_str()]);
+            // A date read through a link is no column of a table: its
+            // bounds are read as times of no zone below, as [`seed_cte`]
+            // reads a derived time's.
+            let bound = window.filter(|w| {
+                !linked_date(read.relation, &w.column)
+                    && [&w.lower, &w.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| bound.seed_column == column.name)
+            });
+            match (bound, &column.column_type) {
+                (Some(window), _) => {
+                    // As [`seed_cte`] reads a seed time: as UTC where the
+                    // column holds instants.
+                    let value = if zoned(window) {
+                        format!("to_jsonb(({}) || '+00:00')", path.text)
+                    } else {
+                        path.json.clone()
+                    };
+                    put(&window.column, value, &alias)?
+                }
+                (None, sdm_contract::ColumnType::Timestamp { zone: None, .. }) => {
+                    format!("({})::timestamp", path.text)
+                }
+                (None, _) => {
+                    return Err(sql::not_taken(
+                        request,
+                        "seeds",
+                        "a seed column past the key, the batch and zone-less times",
+                    ));
+                }
+            }
+        };
+        selects.push(format!("{value} AS {}", identifier(&column.name)));
+    }
+    let bases: String = tables
+        .iter()
+        .enumerate()
+        .map(|(at, row_type)| {
+            format!(
+                "\n  CROSS JOIN (SELECT ROW(t.*)::{row_type} AS base FROM {row_type} AS t LIMIT 1) AS b{at}"
+            )
+        })
+        .collect();
+    Ok(format!(
+        "WITH {name} AS (\n  SELECT {selects}\n  FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS r(value, ordinality){bases}{typed}\n)\n",
+        name = identifier(&read.seeds_name),
+        selects = selects.join(", "),
+        typed = typed.concat(),
+    ))
+}
+
+/// Whether `column` of the membership relation `relation` is its date read
+/// through a link (the summed table's `derived_time`), which no table holds.
+fn linked_date(relation: &Relation, column: &str) -> bool {
+    relation.membership.as_ref().is_some_and(|membership| {
+        membership.columns.last().is_some_and(|last| last == column)
+            && membership.time.as_ref().is_some_and(|time| {
+                membership
+                    .summed
+                    .derived_time
+                    .as_ref()
+                    .is_some_and(|derived| derived.column == *time)
+            })
+    })
+}
+
+/// The plain table, and its column, that a membership relation's column
+/// `column` reads: the summed table's key or date, or a part's column on
+/// the last table of its steps (the summed table where it has none).
+fn member_column(relation: &Relation, column: &str) -> Option<(Relation, String)> {
+    let membership = relation.membership.as_ref()?;
+    let at = membership.columns.iter().position(|c| c == column)?;
+    let (table, read) = if at == 0 {
+        (
+            membership.summed.clone(),
+            membership.key.single()?.to_owned(),
+        )
+    } else if membership.time.is_some() && at == membership.columns.len() - 1 {
+        (membership.summed.clone(), membership.time.clone()?)
+    } else {
+        let part = membership.parts.get(at - 1)?;
+        let table = part
+            .steps
+            .last()
+            .map_or_else(|| membership.summed.clone(), |step| step.table.clone());
+        (table, part.column.clone())
+    };
+    let (table, mut columns) = typed_row(&table, vec![read])?;
+    Some((table, columns.pop()?))
+}
+
+/// The plain table whose row type gives `columns` of `relation` their
+/// declared types, and the name of each there: the relation itself where
+/// it is a table of the source; a derived or masked relation's source
+/// table, each column by the source column it reads; a grouping of values
+/// (`per-value-entities.md`), its first side's, each value column by the
+/// side's column it holds; a membership relation's one table its columns
+/// read ([`member_column`]). None where a column reads no column of a
+/// table, or a membership relation's columns read several tables.
+fn typed_row(relation: &Relation, columns: Vec<String>) -> Option<(Relation, Vec<String>)> {
+    if relation.membership.is_some() {
+        let read = columns
+            .iter()
+            .map(|column| member_column(relation, column))
+            .collect::<Option<Vec<_>>>()?;
+        let table = read.first()?.0.clone();
+        return read
+            .iter()
+            .all(|(other, _)| *other == table)
+            .then(|| (table, read.into_iter().map(|(_, column)| column).collect()));
+    }
+    if relation.derived_time.is_some() {
+        let table = Relation {
+            derived_time: None,
+            ..relation.clone()
+        };
+        return typed_row(&table, columns);
+    }
+    if let Some(group) = &relation.group {
+        let side = group.sides.first()?;
+        let named = columns
+            .iter()
+            .map(|name| {
+                let at = group.columns.iter().position(|c| c == name)?;
+                side.columns.get(at).cloned()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return typed_row(&side.table, named);
+    }
+    if !relation.is_derived() && relation.mask.is_none() {
+        return Some((relation.clone(), columns));
+    }
+    let named = if relation.columns.is_empty() {
+        columns
+    } else {
+        columns
+            .iter()
+            .map(|name| {
+                relation
+                    .columns
+                    .iter()
+                    .find(|c| &c.name == name)?
+                    .column
+                    .clone()
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    Some((Relation::of(relation.source.clone()), named))
 }
 
 /// The seed's batch, its position in the JSON array (from 1, as `WITH

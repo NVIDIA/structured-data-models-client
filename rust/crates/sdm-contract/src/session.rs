@@ -62,9 +62,21 @@ pub struct SessionSendInput {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionKeyPart {
     Missing,
-    Numeric { decimal: String },
-    Boolean { value: bool },
-    Spelling { value: String },
+    Numeric {
+        decimal: String,
+    },
+    /// A floating ID retains its value and source width until the target
+    /// is known. Text keys use the shortest spelling at the source width.
+    Floating {
+        decimal: String,
+        single: bool,
+    },
+    Boolean {
+        value: bool,
+    },
+    Spelling {
+        value: String,
+    },
 }
 
 /// One ordered composite key, including all components of a single-column key.
@@ -75,6 +87,28 @@ pub type SessionKey = Vec<SessionKeyPart>;
 #[serde(deny_unknown_fields)]
 pub struct SessionKeys {
     pub rows: Vec<SessionKey>,
+}
+
+/// Mixed text columns can contain literal and numeric IDs with identical
+/// spellings. Row positions refer to the context and holdout independently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MixedTextKeys {
+    pub context: std::collections::BTreeMap<usize, SessionKeyPart>,
+    pub held: std::collections::BTreeMap<usize, String>,
+}
+
+/// Native numeric parts sent as text, by key position. A null entry
+/// identifies a uniformly numeric column. These facts stay local.
+pub type NumericTextKeys = std::collections::BTreeMap<usize, Option<MixedTextKeys>>;
+
+/// Fit input only. The pinned session retains the original encoded keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TabularHoldout {
+    pub rows: Vec<SessionKey>,
+    #[serde(default)]
+    pub numeric_text: NumericTextKeys,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

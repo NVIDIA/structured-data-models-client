@@ -6,17 +6,21 @@
 //! schema completes through `HostRun`, and, by `contract/provider-vectors.json`,
 //! which the Python host's provider tests read too, a fetch the driver hands
 //! over in several batches and an empty one are admitted as the vectors
-//! say, and a `TIMESTAMPTZ` column reads in the database (`GLOBAL`) zone's wall
-//! clock, a session zone of the source's connection being seen by no read.
+//! say, and a `TIMESTAMPTZ` column reads as UTC instants regardless of the
+//! database (`GLOBAL`) or source-session zone.
 //! Each fetch is planned by the root's data layer for DuckDB and echoed back
 //! by the test-only fetch, so what is compared is what the core admitted.
+//! A date read through links that is missing, or reads as no date, is named
+//! by its path as a query writes it. A whole number read as `YYYYMMDD` that
+//! names no date stops the run; a date past the times held leaves its row
+//! out, said with a count.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use duckdb::Connection;
-use duckdb::arrow::array::{Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use duckdb::arrow::array::{Array, Int32Array, Int64Array, StringArray, TimestampNanosecondArray};
 use duckdb::arrow::compute::concat_batches;
 use duckdb::arrow::datatypes::DataType;
 use duckdb::arrow::record_batch::RecordBatch;
@@ -210,11 +214,13 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
         ]
     );
     assert!(tables.iter().all(|t| t["duplicate_keys"]["v"] == "0"));
-    // Inferred provenance follows the authored source schema.
+    // Inferred provenance follows the authored source schema: both keys
+    // found by name and values, no type given.
     assert_eq!(
         described["inference"],
         serde_json::json!({
             "unknown_tables": [], "key_declared": [], "time_declared": [],
+            "key_inferred": ["orders", "users"], "stype_declared": [],
             "times": {
                 "orders": {"column": "ts", "only_unlinked": false},
                 "users": {"column": null, "only_unlinked": false}
@@ -269,8 +275,10 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
             assert!(column["stype_before_key"].is_null());
         }
     }
-    // An unchanged source needs only its two catalog refreshes, not key/preview rereads.
-    assert_eq!(observed.fetches.len(), 18);
+    // An unchanged source needs only its two catalog refreshes, not key/preview rereads;
+    // three counts report the rows the route's link leaves unlinked, and
+    // one the description makes counts the orders with no date.
+    assert_eq!(observed.fetches.len(), 22);
     let refreshed: Vec<_> = observed
         .fetches
         .iter()
@@ -344,7 +352,8 @@ fn base_regression_s_schema_completes_on_the_pure_rust_host() {
             "time_bounds",
             "sample_entities",
             "neighbors",
-            "lookup"
+            "lookup",
+            "count_rows"
         ])
     );
     let mut history_reads = 0;
@@ -585,6 +594,312 @@ fn a_time_of_day_is_passed_over_as_holding_no_time_and_said() {
     assert!(codes.contains(&"TIME_COLUMNS_GUESSED"), "{codes:?}");
 }
 
+/// `base.binary` with products, and items of an order and a product with
+/// no time, after `setup`, asked `query`, which counts each user's
+/// products through items dated by their order's `ts`.
+fn basket(setup: &[&str]) -> case::Case {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.binary.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    let mut statements = vec![
+        "CREATE TABLE products AS SELECT i::BIGINT AS product_id FROM range(5) t(i)".to_owned(),
+        "CREATE TABLE items AS SELECT i::BIGINT AS item_id, i::BIGINT AS order_id, \
+         (i % 5)::BIGINT AS product_id FROM range(80) t(i)"
+            .to_owned(),
+    ];
+    statements.extend(setup.iter().map(|s| (*s).to_owned()));
+    loaded.input.setup = Some(statements);
+    loaded.input.pql = "PREDICT COUNT(orders.user_id -> orders.order_id -> items.order_id -> \
+                        items.product_id -> products.product_id -> products.*, 0, 30, days ON \
+                        orders.ts) FOR EACH users.user_id"
+        .into();
+    loaded
+}
+
+/// A counted row whose date, read through links in SQL, is missing is
+/// reported by the path as a query writes it.
+///
+/// Assumptions:
+/// - Item 80 names order 999, which there is none of; every other item
+///   names its own order.
+/// - The sentence writes the path as `{table}.{column}`.
+#[test]
+fn a_missing_date_read_through_links_in_sql_is_reported_by_its_written_path() {
+    let loaded = basket(&["INSERT INTO items VALUES (80, 999, 0)"]);
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    let observed = host::run(&loaded, &bases).unwrap();
+    // Each field is written `{"t": type, "v": value}`.
+    let reported: Vec<&Value> = observed
+        .warnings
+        .iter()
+        .filter(|w| w["fields"].get("unread").is_some() && w["fields"]["table"]["v"] == "items")
+        .map(|w| &w["fields"]["column"]["v"])
+        .collect();
+    assert_eq!(
+        reported,
+        [&Value::from("order_id -> orders.order_id -> orders.ts")],
+        "{:?}",
+        observed.warnings
+    );
+}
+
+/// A date read through links whose text names no date refuses the run,
+/// naming the path as a query writes it.
+///
+/// Assumptions:
+/// - Orders' `ts` is text, declared their time; order 3's reads as no date.
+#[test]
+fn an_unreadable_date_read_through_links_is_named_by_its_written_path() {
+    let mut loaded = basket(&[
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = \
+         3 THEN 'not-a-date' ELSE strftime(ts, '%Y-%m-%d %H:%M:%S') END AS ts FROM orders",
+    ]);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    let observed = host::run(&loaded, &bases).unwrap();
+    let Answer::Error { fields, .. } = &observed.answer else {
+        panic!("not refused: {:?}", observed.answer)
+    };
+    assert_eq!(
+        fields.get("column").map(String::as_str),
+        Some("items.order_id -> orders.order_id -> orders.ts"),
+        "{fields:?}"
+    );
+}
+
+/// `base.regression` after `setup`, orders' `ts` first held as whole
+/// numbers written `YYYYMMDD` (the date of each, `20230101` on) and declared
+/// their time.
+fn numbered(setup: &[&str]) -> case::Case {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.regression.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    let mut statements = vec![
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, \
+         CAST(strftime(ts, '%Y%m%d') AS BIGINT) AS ts FROM orders"
+            .to_owned(),
+    ];
+    statements.extend(setup.iter().map(|s| (*s).to_owned()));
+    loaded.input.setup = Some(statements);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    loaded
+}
+
+/// `case` run on DuckDB, then on the non-SQL test provider, a custom
+/// Source answering scans and the requests it declares through the second
+/// data layer.
+fn on_both(case: &case::Case) -> [host::Observed; 2] {
+    let bases = bases::load(&contract().join("bases.yaml")).unwrap();
+    [
+        host::run(case, &bases).unwrap(),
+        host::run_memory(case, &bases, &sdm_testkit::layer::root()).unwrap(),
+    ]
+}
+
+/// The refusal `observed` ended with: its column, format and value.
+fn no_date(observed: &host::Observed) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let Answer::Error { fields, .. } = &observed.answer else {
+        panic!("not refused: {:?}", observed.answer)
+    };
+    let field = |name: &str| fields.get(name).map(String::as_str);
+    (field("column"), field("format"), field("example"))
+}
+
+/// A whole number of a time column read as `YYYYMMDD` that names no date
+/// stops the run, naming the column, the format and the number: on DuckDB,
+/// which reads the numbers as dates itself, and on a custom Source, whose
+/// rows the core reads them on.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is 20241399,
+///   month 13.
+#[test]
+fn a_number_naming_no_date_stops_the_run_on_a_source() {
+    let loaded = numbered(&["UPDATE orders SET ts = 20241399 WHERE order_id = 3"]);
+    for observed in on_both(&loaded) {
+        assert_eq!(
+            no_date(&observed),
+            (Some("orders.ts"), Some("YYYYMMDD"), Some("20241399"))
+        );
+    }
+}
+
+/// The same number, the date a window counts items by through `ON`, stops
+/// the run too, on DuckDB and on a custom Source, naming the path the date
+/// is read by as the query writes it.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is 20241399.
+///   Items have no time and are counted by their order's `ts`.
+/// - The items' date is checked before the orders' own.
+#[test]
+fn a_number_naming_no_date_read_through_on_stops_the_run_on_a_source() {
+    let mut loaded = basket(&[
+        "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = \
+         3 THEN 20241399 ELSE CAST(strftime(ts, '%Y%m%d') AS BIGINT) END AS ts FROM orders",
+    ]);
+    let core = loaded.core.as_mut().unwrap();
+    core.describe_source.as_mut().unwrap().source["time_columns"] =
+        serde_json::json!({"orders": {"value": "ts"}});
+    for observed in on_both(&loaded) {
+        assert_eq!(
+            no_date(&observed),
+            (
+                Some("items.order_id -> orders.order_id -> orders.ts"),
+                Some("YYYYMMDD"),
+                Some("20241399")
+            )
+        );
+    }
+}
+
+/// An empty date is a missing one: the run goes on, on DuckDB and on a
+/// custom Source.
+///
+/// Assumptions:
+/// - Orders' `ts` holds whole numbers, their time; order 3's is empty.
+#[test]
+fn an_empty_number_date_does_not_stop_the_run_on_a_source() {
+    let loaded = numbered(&["UPDATE orders SET ts = NULL WHERE order_id = 3"]);
+    for observed in on_both(&loaded) {
+        assert!(
+            matches!(observed.answer, Answer::Predicted(_)),
+            "{:?}",
+            observed.answer
+        );
+    }
+}
+
+/// A date past the times held (the years 1677 to 2262) leaves its row out,
+/// on DuckDB and on a custom Source: the run goes on, says how many rows it
+/// left out, takes its default anchor from the dates held and labels every
+/// other row as before.
+///
+/// Assumptions:
+/// - Shop orders: order `i` of user `i % 8`, priced `10 + 1.5 i`, placed `7 i`
+///   days after 2023-01-01; order 5 (user 5) is moved to 3000-01-01 and
+///   order 6 (user 6) to 1500-01-01. No anchor is given.
+/// - The latest date held is order 79's, day 553, 2024-07-07: the
+///   prediction anchor. The context's first anchor is 30 days before it,
+///   day 523, then a step of 30 days back each.
+/// - Hand rule, each context label: the user's orders placed after its
+///   anchor day through 30 days later, orders 5 and 6 left out. At day 523:
+///   order 75 for user 3 (122.5) to order 79 for user 7 (128.5), none for
+///   users 0 to 2.
+#[test]
+fn a_date_past_the_times_held_leaves_its_row_out_on_a_source() {
+    let mut loaded = case::load(&[contract().join("cases/s1/base.regression.json")])
+        .unwrap()
+        .remove(0)
+        .case;
+    loaded.input.setup = Some(vec![
+        "UPDATE orders SET ts = TIMESTAMP '3000-01-01' WHERE order_id = 5".into(),
+        "UPDATE orders SET ts = TIMESTAMP '1500-01-01' WHERE order_id = 6".into(),
+    ]);
+    loaded.input.materialize.anchor_time = None;
+    loaded
+        .core
+        .as_mut()
+        .unwrap()
+        .materialize
+        .as_mut()
+        .unwrap()
+        .anchor_time = Value::Null;
+    for observed in on_both(&loaded) {
+        far_dates_left_out(&observed);
+    }
+}
+
+/// The far dates' run: said, anchored and labelled as
+/// [`a_date_past_the_times_held_leaves_its_row_out_on_a_source`] says.
+fn far_dates_left_out(observed: &host::Observed) {
+    let far: Vec<&Value> = observed
+        .warnings
+        .iter()
+        .filter(|w| w["code"] == "TIME_VALUES_UNREAD" && w["fields"].get("unread").is_none())
+        .collect();
+    assert_eq!(
+        far.len(),
+        1,
+        "{:?} {:?}",
+        observed.warnings,
+        observed.answer
+    );
+    assert_eq!(far[0]["fields"]["table"]["v"], "orders");
+    assert_eq!(far[0]["fields"]["column"]["v"], "orders.ts");
+    assert_eq!(far[0]["fields"]["rows"]["v"], "2");
+    let Answer::Predicted(predicted) = &observed.answer else {
+        panic!("not predicted: {:?}", observed.answer)
+    };
+    let body = &predicted["body"];
+    for row in body["predict"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(row[2], "2024-07-07T00:00:00.000000Z");
+    }
+    let calendar = duck::open().unwrap();
+    let mut first = std::collections::BTreeMap::new();
+    for row in body["context"]["instance_table"]["rows"]
+        .as_array()
+        .unwrap()
+    {
+        let user = shop_assertions::wire_number(&row[1]);
+        let day: i64 = calendar
+            .query_row(
+                "SELECT date_diff('day', DATE '2023-01-01', CAST(? AS TIMESTAMP))",
+                [row[2].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let expected: f64 = (0..80_i64)
+            .filter(|i| ![5, 6].contains(i))
+            .filter(|i| i % 8 == user && i * 7 > day && i * 7 <= day + 30)
+            .map(|i| 10.0 + 1.5 * i as f64)
+            .sum();
+        let label: f64 = row[3]["number"].as_str().unwrap().parse().unwrap();
+        assert_eq!(label, expected, "user={user} day={day}");
+        if day == 523 {
+            first.insert(user, label);
+        }
+    }
+    assert_eq!(
+        first.into_iter().collect::<Vec<_>>(),
+        [
+            (0, 0.0),
+            (1, 0.0),
+            (2, 0.0),
+            (3, 122.5),
+            (4, 124.0),
+            (5, 125.5),
+            (6, 127.0),
+            (7, 128.5)
+        ]
+    );
+    // Orders 5 and 6 enter no model input: no order there holds their dates.
+    for half in ["context", "predict"] {
+        let orders = &body[half]["related_tables"]["orders"];
+        let ts = orders["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c == "ts")
+            .unwrap();
+        let rows = orders["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{half}");
+        for row in rows {
+            let date = row[ts].as_str().unwrap();
+            assert!(date.starts_with("202"), "{half}: {date}");
+        }
+    }
+}
+
 #[test]
 fn a_fetch_in_several_batches_is_admitted_as_one_attachment_of_its_rows() {
     let connection = database(None);
@@ -667,14 +982,15 @@ fn bounds(zone: Option<&str>) -> (Vec<Vec<i64>>, ArrowData) {
     let low = whole
         .column(1)
         .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
+        .downcast_ref::<TimestampNanosecondArray>()
         .unwrap();
     let high = whole
         .column(2)
         .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
+        .downcast_ref::<TimestampNanosecondArray>()
         .unwrap();
     assert!(low.timezone().is_none());
+    assert!(high.timezone().is_none());
     let found = (0..whole.num_rows())
         .map(|i| vec![i64::from(position.value(i)), low.value(i), high.value(i)])
         .collect();
@@ -682,13 +998,14 @@ fn bounds(zone: Option<&str>) -> (Vec<Vec<i64>>, ArrowData) {
 }
 
 #[test]
-fn a_timestamptz_column_reads_in_the_database_zone_s_wall_clock() {
+fn timestamptz_bounds_keep_utc_instants_in_every_database_and_session_zone() {
     let wanted: Vec<Vec<i64>> =
         serde_json::from_value(vectors()["time_bounds"]["rows"].clone()).unwrap();
-    assert_eq!(bounds(Some("zone")).0, wanted);
-    // A zone set for the source's own session is not one its reads see, as
-    // in the reference, whose reads are on cursors too.
-    assert_eq!(bounds(Some("session_zone")).0, bounds(None).0);
+    // The source rows span winter and summer, when New York has different
+    // offsets. Both still denote the exact UTC instants inserted.
+    for zone in [None, Some("zone"), Some("session_zone")] {
+        assert_eq!(bounds(zone).0, wanted, "{zone:?}");
+    }
 }
 
 #[test]
@@ -1050,8 +1367,10 @@ fn materialization_records_complete_encodable_database_reads() {
     assert!(comparable > 0);
     assert_eq!(logged["compared"].as_u64(), Some(comparable as u64));
     assert_eq!(logged["differing"], serde_json::json!([]));
-    // The journey's budget: ten reads describe the source; materialize
-    // re-reads the two catalogs (plan B's refreshes) and runs six more.
+    // The journey's budget: eleven reads describe the source, one counting
+    // the orders with no date; materialize re-reads the two catalogs (plan
+    // B's refreshes) and runs nine more, three of them counting the rows
+    // the route's link leaves unlinked.
     let per_stage = |stage: &str| statements.iter().filter(|s| s["stage"] == stage).count();
     assert_eq!(
         (
@@ -1059,14 +1378,14 @@ fn materialization_records_complete_encodable_database_reads() {
             per_stage("materialize"),
             per_stage("predict")
         ),
-        (10, 8, 0)
+        (11, 11, 0)
     );
     let refreshes = statements
         .iter()
         .filter(|s| s["purpose"] == sdm_testkit::plan_b::LOCATE)
         .count();
     assert_eq!(refreshes, 2);
-    assert_eq!(logged["statements"].as_u64(), Some(18));
+    assert_eq!(logged["statements"].as_u64(), Some(22));
     // One whole entity lookup and one whole neighbor read, each with the
     // key set it binds.
     let (lookup, neighbors) = keyed_reads(&observed.fetches);
@@ -1092,12 +1411,12 @@ QUALIFY ROW_NUMBER() OVER (
 FROM "__sdm_seeds__" s
 JOIN "orders" t
   ON t."user_id" = s."key"
- AND CAST(t."ts" AS TIMESTAMP) <= s."time"
+ AND CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END <= s."time"
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY s."batch"
-  ORDER BY CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST
+  ORDER BY CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST
 ) <= 32
-ORDER BY s."batch", CAST(t."ts" AS TIMESTAMP) DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
+ORDER BY s."batch", CASE WHEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST(t."ts" AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof(t."ts") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST(t."ts" AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST(t."ts" AS TIMESTAMP_NS) END END DESC NULLS LAST, t."order_id" ASC NULLS LAST"#,
             "params": [key_set(3, &[serde_json::json!({
                 "name": "time",
                 "type": {"type": "timestamp", "unit": "ns", "zone": null},
@@ -1687,6 +2006,8 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
                 .collect()
         })
         .collect();
+    // Each call counts the rows the route's link leaves unlinked: three
+    // counts, which no call keeps for the next.
     assert_eq!(
         kinds[0],
         [
@@ -1695,7 +2016,10 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
             "sample_entities",
             "neighbors",
             "lookup",
-            "neighbors"
+            "neighbors",
+            "count_rows",
+            "count_rows",
+            "count_rows"
         ]
     );
     for later in &kinds[1..] {
@@ -1706,7 +2030,10 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
                 "sample_entities",
                 "neighbors",
                 "lookup",
-                "neighbors"
+                "neighbors",
+                "count_rows",
+                "count_rows",
+                "count_rows"
             ]
         );
     }
@@ -1719,7 +2046,17 @@ fn a_materializer_s_later_calls_skip_what_its_first_read() {
                 .collect()
         })
         .collect();
-    assert_eq!(warned, [vec!["MISSING_INDICES".to_owned()], vec![], vec![]]);
+    assert_eq!(
+        warned,
+        [
+            vec![
+                "MISSING_INDICES".to_owned(),
+                "DATA_COVERAGE_UNKNOWN".to_owned()
+            ],
+            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
+            vec!["DATA_COVERAGE_UNKNOWN".to_owned()],
+        ]
+    );
     let answered: Vec<&Option<Value>> = calls.iter().map(|call| &call.materialized).collect();
     assert!(answered[0].is_some());
     assert!(answered.iter().all(|a| *a == answered[0]));

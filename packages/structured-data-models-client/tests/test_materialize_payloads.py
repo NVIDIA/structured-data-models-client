@@ -11,7 +11,13 @@ import pandas as pd
 import pytest
 from test_materialize_options import ANCHOR, QUERY, _connection, _materialize
 
-from sdm_client import DuckDBSource, PredictiveQuery, Request, Schema
+from sdm_client import (
+    DuckDBSource,
+    PredictiveQuery,
+    Request,
+    Schema,
+    StructuredDataError,
+)
 from sdm_client._rust.spec import held_schema
 from sdm_client.schema import _described_on_the_core
 
@@ -452,45 +458,68 @@ def test_source_time_representations_match_canonical_timestamps(kind):
     [
         {'lag_timesteps': float('nan')},
         {'lag_timesteps': np.longdouble('nan')},
-        {'num_neighbors': [-1]},
-        {'num_neighbors': [2, -1]},
         {'num_neighbors': ['3 OR TRUE']},
     ],
     ids=[
         'nan-lag',
         'numpy-wide-nan-lag',
-        'negative-neighbor',
-        'negative-second-hop',
         'neighbor-sql-expression',
     ],
 )
 def test_nan_lags_and_neighbor_expressions_have_their_declared_meaning(
     options: dict[str, Any],
 ) -> None:
+    """A NaN lag is no lag; SQL text as a neighbor count is read as [1000].
+
+    Assumptions:
+    - The DuckDB shop of ``test_materialize_options``; a user has over 3 orders.
+    """
     payload = _materialize(**options)._payloads[0]
     if 'lag_timesteps' in options:
         assert payload == _materialize(lag_timesteps=0)._payloads[0]
     else:
-        neighbors = options['num_neighbors']
-        normalized = (
-            [1000]
-            if neighbors == ['3 OR TRUE']
-            else [max(0, n) for n in neighbors]
-        )
-        assert payload == _materialize(num_neighbors=normalized)._payloads[0]
+        assert payload == _materialize(num_neighbors=[1000])._payloads[0]
         for half in ('context', 'predict'):
             tables = payload[half]['related_tables']
-            if neighbors == [-1]:
-                assert set(tables) == {'users'}
-            else:
-                assert tables['orders']['rows']
-                counts = {}
-                for row in tables['orders']['rows']:
-                    counts[row[0]] = counts.get(row[0], 0) + 1
-                if neighbors == [2, -1]:
-                    assert max(counts.values()) == 2
-                else:
-                    assert max(counts.values()) > 3
+            assert tables['orders']['rows']
+            counts = {}
+            for row in tables['orders']['rows']:
+                counts[row[0]] = counts.get(row[0], 0) + 1
+            assert max(counts.values()) > 3
+
+
+@pytest.mark.parametrize(
+    ('neighbors', 'hop', 'given', 'shown'),
+    [
+        ([-1], 0, '-1', '-1'),
+        ([2, -1], 1, '-1', '-1'),
+        (['-1'], 0, '"-1"', "'-1'"),
+    ],
+    ids=['negative-neighbor', 'negative-second-hop', 'negative-text'],
+)
+def test_a_negative_neighbor_count_is_refused(
+    neighbors: list[Any], hop: int, given: str, shown: str
+) -> None:
+    """A negative hop of num_neighbors is refused, naming the hop and value.
+
+    Assumptions:
+    - The DuckDB shop of ``test_materialize_options``.
+    - The count is given as a number or as text.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        _materialize(num_neighbors=neighbors)
+    assert str(raised.value) == (
+        '[INVALID_REQUEST] each hop of num_neighbors is a number of '
+        f'neighbors, zero or more, and one given is {shown}'
+    )
+    assert raised.value.code == 'INVALID_REQUEST'
+    details = raised.value.details
+    assert (details['field'], details['hop'], details['given']) == (
+        'num_neighbors',
+        hop,
+        given,
+    )
+    assert details['reason'] == 'negative'
 
 
 SIGNED_UP = (

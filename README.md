@@ -89,9 +89,10 @@ See [the local-model quickstart](docs/get-started/quickstart.md).
 | `pip install 'structured-data-models-client[snowflake]'` | Reads tables from a warehouse. Also `[sqlite]`, `[duckdb]`, `[postgres]`, `[databricks]`, `[lakebase]`, `[s3]` |
 | `pip install 'structured-data-models-client[all]'` | Both models and every warehouse backend |
 
-The `postgres`, `lakebase` and `all` extras install psycopg 3.1 or later.
-The `postgres` extra also installs psycopg-binary.
-Both are licensed LGPL-3.0-only.
+The `postgres` and `all` extras install psycopg and psycopg-binary 3.3.11 or later.
+Earlier binary drivers can silently misread large PostgreSQL intervals.
+The `lakebase` extra uses plain psycopg 3.1 or later.
+Both psycopg packages are licensed LGPL-3.0-only.
 Your installer resolves them from the package index.
 NVIDIA's wheels do not bundle them.
 
@@ -118,7 +119,12 @@ version of one is only tested against the same version of the others:
 
 The import name is not the package name, and is not derived from it.
 
-Write PQL with `sdm_client.PredictiveQuery`; parsing and validation run in the Rust core.
+Write PQL with `sdm_client.PredictiveQuery` or
+[draft it from a question](docs/reference/text2pql.md) with `SDMClient.text2pql` in Python
+or `SdmClient.text2pql` in Java.
+We recommend starting with GPT-5.2 for drafting. You can
+[compare chat models](scripts/benchmarks/README.md#compare-chat-models)
+before choosing one for your data. The Rust core parses and validates PQL.
 
 Release history is in [`CHANGELOG.md`](CHANGELOG.md), and what a version bump
 means is in [stability](docs/reference/stability.md).

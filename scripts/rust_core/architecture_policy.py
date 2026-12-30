@@ -42,6 +42,7 @@ CORE_CRATES = (
     'sdm-contract',
     'sdm-core',
     'sdm-pql',
+    'sdm-plan',
     'sdm-data',
     'sdm-sql',
     'sdm-schema',
@@ -51,7 +52,13 @@ CORE_CRATES = (
     'sdm-host',
 )
 PARSER_CRATE = 'sdm-pql'
-SQL_FREE_CRATES = ('sdm-schema', 'sdm-engine', 'sdm-request', 'sdm-core')
+SQL_FREE_CRATES = (
+    'sdm-schema',
+    'sdm-plan',
+    'sdm-engine',
+    'sdm-request',
+    'sdm-core',
+)
 DEV_CRATES = ('sdm-testkit',)
 ALLOWLIST = Path('scripts/rust_core/emulation-allowlist.txt')
 
@@ -849,6 +856,7 @@ _SQL_ORCHESTRATION = {
     'dispatch.rs': (r'Operation::AddSqlColumn', r'crate::sql_column'),
     'lib.rs': (r'mod sql_column;',),
     'materialize/examples.rs': (r'ExampleSource::Sql',),
+    'materialize/static_range.rs': (r'ExampleSource::Sql',),
     'sql_column.rs': (
         r'sdm_contract::sql_column',
         r'sdm_contract::sql_column::\{\s*SqlColumn,\s*SqlColumnCall\s*\}',
@@ -937,6 +945,7 @@ def check_sql(root: Path) -> list[str]:
 DIALECT_FREE_CRATES = (
     'sdm-contract',
     'sdm-core',
+    'sdm-plan',
     'sdm-data',
     'sdm-request',
     'sdm-schema',

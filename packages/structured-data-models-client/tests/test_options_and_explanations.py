@@ -57,7 +57,7 @@ def graph(*, null_times: int = 0, duplicate_keys: int = 0) -> Schema:
             'eid': range(600),
             'uid': RNG.integers(0, 600 - duplicate_keys, 600),
             'amt': RNG.gamma(2.0, 10.0, 600),
-            'secret': RNG.normal(0, 1, 600),
+            'noise': RNG.normal(0, 1, 600),
             'ts': pd.to_datetime('2023-01-01')
             + pd.to_timedelta(RNG.integers(0, 200, 600), 'D'),
         }
@@ -92,10 +92,10 @@ def test_a_column_the_caller_excluded_does_not_reach_the_model():
     the query's own answer was sent in its place."""
 
     schema = graph()
-    request = gather(schema, exclude_cols_dict={'events': ['secret']})
+    request = gather(schema, exclude_cols_dict={'events': ['noise']})
 
     columns = wire_columns(request)
-    assert 'secret' not in columns
+    assert 'noise' not in columns
     assert 'amt' in columns
 
 
@@ -112,12 +112,12 @@ def test_a_text_column_does_not_reach_the_model():
 
 def test_a_column_nobody_excluded_still_reaches_the_model():
 
-    assert 'secret' in wire_columns(gather(graph()))
+    assert 'noise' in wire_columns(gather(graph()))
 
 
 def test_excluding_one_column_keeps_the_rest():
 
-    request = gather(graph(), exclude_cols_dict={'events': ['secret']})
+    request = gather(graph(), exclude_cols_dict={'events': ['noise']})
     assert {'amt', 'ts'} <= set(wire_columns(request))
 
 
@@ -130,11 +130,11 @@ def test_the_caller_and_the_query_are_both_honoured():
     ).materialize(
         indices=[1, 2],
         model=KumoRelational(),
-        exclude_cols_dict={'events': ['secret'], 'users': ['private']},
+        exclude_cols_dict={'events': ['noise'], 'users': ['private']},
     )
     assert 'private' not in wire_columns(request, 'users')
     assert 'retained' in wire_columns(request, 'users')
-    assert 'secret' not in wire_columns(request, 'events')
+    assert 'noise' not in wire_columns(request, 'events')
     assert 'seg' not in wire_columns(request, 'users')
 
 
@@ -146,7 +146,7 @@ def test_no_exclusions_at_all_is_still_the_query_s_own():
         model=KumoRelational(),
     )
     assert 'seg' not in wire_columns(request, 'users')
-    assert 'secret' in wire_columns(request, 'events')
+    assert 'noise' in wire_columns(request, 'events')
 
 
 # --- what the graph was built without --------------------------------------
@@ -198,11 +198,28 @@ def test_a_graph_that_lost_nothing_says_nothing():
 
 
 def counted_payload() -> dict:
-    """What the NIM's guard counts is string cells only, across the predict
-    half as well as the context. A numeric key is not a categorical column
-    however many distinct values it holds, and counting it here would name a
-    column the endpoint was not talking about."""
+    """What the NIM's guard counts is the columns of strings only, across
+    the predict half as well as the context. A numeric key is not a
+    categorical column however many distinct values it holds, and counting
+    it here would name a column the endpoint was not talking about. The
+    schema declares each column's dtype, as a request's does."""
     return {
+        'schema': {
+            'instance_table': {
+                'columns': {'id': {'dtype': 'int64', 'stype': 'ID'}},
+                'primary_key': 'id',
+            },
+            'related_tables': {
+                'biz': {
+                    'columns': {
+                        'bid': {'dtype': 'int64', 'nullable': False},
+                        'addr': {'dtype': 'string', 'stype': 'text'},
+                        'city': {'dtype': 'string', 'stype': 'categorical'},
+                    },
+                    'primary_key': ['instance_id', 'bid'],
+                }
+            },
+        },
         'context': {
             'instance_table': {
                 'columns': ['id'],
@@ -249,7 +266,7 @@ def test_a_cardinality_refusal_names_the_columns_that_are_over():
     """The deployments word this two ways and only one was matched, so on the
     one that counts, the hook never ran."""
     explained = str(_counted_refusal())
-    assert 'biz.addr (120 values)' in explained
+    assert 'the feature biz.addr holds 120 distinct values' in explained
     assert 'biz.city' not in explained
     assert 'biz.bid' not in explained
 
@@ -412,6 +429,307 @@ def test_a_payload_with_nothing_over_the_limit_is_left_alone():
     assert RelationalAdapter().explain_error(error, counted_payload()) is error
 
 
+# --- a key or a feature over the limit, as the request declares it ---------
+
+#: The service's refusal these tests explain: 120 rows a table is over it.
+OVER = 'categorical cardinality 120 exceeds limit 100'
+ROWS = 120
+#: The key `(order_id, line_no)` folded into one column, as this client
+#: folds a key of several columns: each name's UTF-8 in hexadecimal.
+FOLDED = '__kumo_key_' + b'order_id'.hex() + '_' + b'line_no'.hex()
+
+
+def stamp(i: int) -> str:
+    """The `i`th of 120 instants, as ISO text, as a request sends a
+    timestamp."""
+    return f'2024-01-01T00:{i // 60:02d}:{i % 60:02d}.000000Z'
+
+
+def members() -> tuple[dict, list[str], list[list]]:
+    """`members`, keyed by an email: 120 keys, each joined at its own
+    instant."""
+    return (
+        {
+            'email': {'dtype': 'string', 'nullable': False},
+            'joined': {'dtype': 'timestamp[us]', 'stype': 'timestamp'},
+        },
+        ['email'],
+        [[f'm{i}@example.com', stamp(i)] for i in range(ROWS)],
+    )
+
+
+def visits() -> tuple[dict, list[str], list[list]]:
+    """`visits`, keyed by a number, each at its own instant: 120
+    instants."""
+    return (
+        {
+            'vid': {'dtype': 'int64', 'nullable': False},
+            'at': {'dtype': 'timestamp[us]', 'stype': 'timestamp'},
+        },
+        ['vid'],
+        [[i, stamp(i)] for i in range(ROWS)],
+    )
+
+
+def shops() -> tuple[dict, list[str], list[list]]:
+    """`shops`, keyed by a number, with 120 street addresses and two
+    cities."""
+    return (
+        {
+            'sid': {'dtype': 'int64', 'nullable': False},
+            'addr': {'dtype': 'string', 'stype': 'text'},
+            'city': {'dtype': 'string', 'stype': 'categorical'},
+        },
+        ['sid'],
+        [[i, f'{i} Main St', 'PHL' if i % 2 else 'NYC'] for i in range(ROWS)],
+    )
+
+
+def lines() -> tuple[dict, list[str], list[list]]:
+    """`lines`, keyed by `(order_id, line_no)` folded into one column:
+    120 keys. `order_id` links each line to one of 60 orders."""
+    return (
+        {
+            'order_id': {'dtype': 'string', 'stype': 'ID'},
+            'line_no': {'dtype': 'int64', 'stype': 'ID'},
+            FOLDED: {'dtype': 'string', 'nullable': False},
+        },
+        [FOLDED],
+        [[f'o{i // 2}', i % 2, f'so{i // 2}\x1fi{i % 2}'] for i in range(ROWS)],
+    )
+
+
+def sent(**tables: tuple[dict, list[str], list[list]]) -> dict:
+    """A request holding `tables` in its context: each as its schema
+    declares it (each column's dtype and semantic type, and its key) and
+    with its rows."""
+    return {
+        'task': {'entity_table_names': ['members']},
+        'schema': {
+            'instance_table': {
+                'columns': {'instance_id': {'dtype': 'int64', 'stype': 'ID'}},
+                'primary_key': 'instance_id',
+            },
+            'related_tables': {
+                name: {
+                    'columns': declared,
+                    'primary_key': ['instance_id', *key],
+                }
+                for name, (declared, key, _) in tables.items()
+            },
+        },
+        'context': {
+            'instance_table': {'columns': ['instance_id'], 'rows': [[0]]},
+            'related_tables': {
+                name: {'columns': list(declared), 'rows': rows}
+                for name, (declared, _, rows) in tables.items()
+            },
+        },
+    }
+
+
+def explained(payload: dict) -> str:
+    """The message of `OVER` explained over `payload`."""
+    error = RelationalAdapter().explain_error(refusal(OVER), payload)
+    assert isinstance(error, NimRequestError)
+    return error.message
+
+
+def test_a_string_key_over_the_limit_is_named_as_its_table_s_key():
+    """A key of strings over the limit is named as its table's key, with
+    what makes a request hold fewer keys, and not as a column to leave out:
+    a key cannot be left out.
+
+    Assumptions:
+    - `members` is keyed by its 120 emails; its 120 days joined are a
+      timestamp, which the service does not count.
+    """
+    assert explained(sent(members=members())) == (
+        f'{OVER}. In this request, the key of members, email, holds 120 '
+        'distinct values. The request holds more than 100 distinct keys of '
+        'members, and a key cannot be left out: ask for fewer entities per '
+        'call (rows_per_call), fewer context examples (num_context_samples) '
+        'or fewer hops (num_hops).'
+    )
+
+
+def test_a_timestamp_column_is_not_named_however_many_values_it_holds():
+    """A timestamp travels as text, but the request declares it a
+    timestamp, which the service does not count, so it is never named:
+    the refusal is left as the service gave it.
+
+    Assumptions:
+    - `visits` is keyed by a number; its 120 instants are the one column
+      over the limit.
+    """
+    error = refusal(OVER)
+
+    said = RelationalAdapter().explain_error(error, sent(visits=visits()))
+
+    assert said is error
+
+
+def test_a_string_feature_over_the_limit_is_named_with_the_way_to_leave_it_out():
+    """A feature of strings over the limit is named as a feature, with the
+    `exclude_cols_dict` that leaves it out. One under the limit is not.
+
+    Assumptions:
+    - `shops` holds 120 street addresses and two cities; its key is a
+      number.
+    """
+    assert explained(sent(shops=shops())) == (
+        f'{OVER}. In this request, the feature shops.addr holds 120 distinct '
+        'values. Leave it out with materialize(..., '
+        "exclude_cols_dict={'shops': ['addr']}), or replace it with "
+        'something coarser.'
+    )
+
+
+def test_a_key_of_several_columns_is_shown_as_its_columns():
+    """A key of several columns, folded into one column of strings, is
+    named as its columns, never by the folded column's name. The column
+    linking each line to its order is no key or feature, and is not named.
+
+    Assumptions:
+    - `lines` is keyed by `(order_id, line_no)`: 120 keys of 60 orders.
+    """
+    said = explained(sent(lines=lines()))
+
+    assert 'the key of lines, (order_id, line_no), holds 120 distinct' in said
+    assert '__kumo_' not in said and 'lines.order_id' not in said
+    assert 'exclude_cols_dict' not in said
+
+
+# --- a request refused for its size -----------------------------------------
+
+#: The service's refusal of a body over its limit, as it words it.
+TOO_LARGE = 'request body exceeds configured limit 31457280 bytes'
+#: What a request the client makes for a group is called on the wire: a
+#: table of values and a membership table.
+GROUP_TABLES = (
+    '__kumo_values_' + b'customers'.hex() + '_' + b'city'.hex(),
+    '__kumo_members_'
+    + '_'.join(s.hex() for s in (b'customers', b'gender', b'sales', b'id')),
+)
+
+
+def heavy() -> dict:
+    """A request of 3 entities and 5 context examples. Over both halves,
+    `order_lines` holds 120 rows, `orders` 60 and `customers` 8, and the
+    group's own two tables 80."""
+
+    def table(rows: int) -> dict:
+        return {'columns': ['k'], 'rows': [[i] for i in range(rows)]}
+
+    def half(examples: int, *rows: int) -> dict:
+        names = ('customers', 'orders', 'order_lines', *GROUP_TABLES)
+        return {
+            'instance_table': table(examples),
+            'related_tables': {
+                name: table(n) for name, n in zip(names, rows, strict=True)
+            },
+        }
+
+    return {
+        'context': half(5, 5, 40, 90, 30, 20),
+        'predict': half(3, 3, 20, 30, 20, 10),
+    }
+
+
+def too_large(sent: int | None = 41_836_520) -> NimRequestError:
+    """The service's refusal of a body of `sent` bytes, as the transport
+    that sent it records the size."""
+    error = NimRequestError(413, code='PAYLOAD_TOO_LARGE', message=TOO_LARGE)
+    error._request_bytes = sent
+    return error
+
+
+#: What every refusal for size advises.
+SMALLER = (
+    'Ask for fewer entities per call (rows_per_call), fewer context '
+    'examples (num_context_samples), fewer hops (num_hops) or fewer rows '
+    'per hop (num_neighbors).'
+)
+
+
+def test_a_request_refused_for_its_size_says_what_it_held():
+    """A request refused as too large keeps the service's sentence, then
+    says how large it was, its entities and context examples, its three
+    largest tables, and what makes a request smaller.
+
+    Assumptions:
+    - The transport recorded the 41,836,520 bytes it sent.
+    - The tables a group's request is given go by `the group's own
+      tables`, never by their internal names.
+    """
+    explained = RelationalAdapter().explain_error(too_large(), heavy())
+
+    assert isinstance(explained, NimRequestError)
+    assert explained.message == (
+        f'{TOO_LARGE}. This request was 41.8 MB. It held 3 entities and 5 '
+        'context examples. Its largest tables were order_lines (120 rows), '
+        "the group's own tables (80 rows) and orders (60 rows). " + SMALLER
+    )
+    assert str(explained).startswith(f'[413 PAYLOAD_TOO_LARGE] {TOO_LARGE}.')
+    assert '__kumo_' not in explained.message
+
+
+def test_a_size_no_transport_recorded_is_not_said():
+    """Where the transport did not record the bytes it sent, the request's
+    size is left out, and the rest is said.
+
+    Assumptions:
+    - The same request as `test_a_request_refused_for_its_size_says_what_it_held`.
+    """
+    explained = RelationalAdapter().explain_error(too_large(None), heavy())
+
+    assert isinstance(explained, NimRequestError)
+    assert explained.message.startswith(
+        f'{TOO_LARGE}. It held 3 entities and 5 context examples.'
+    )
+    assert 'MB' not in explained.message
+
+
+def test_a_refusal_of_another_kind_is_left_as_the_service_gave_it():
+    """A refusal that is not of the request's size is left alone, however
+    large the request.
+
+    Assumptions:
+    - The same request as `test_a_request_refused_for_its_size_says_what_it_held`.
+    """
+    error = refusal('Unexpected server error.', status=500)
+
+    assert RelationalAdapter().explain_error(error, heavy()) is error
+
+
+def test_the_size_said_is_that_of_the_body_sent(requests_mock):
+    """Over HTTP, the size said is that of the body the client sent.
+
+    Assumptions:
+    - The endpoint refuses every call with a 413 and the service's words.
+    """
+    from sdm_client import SDMClient
+
+    requests_mock.post(
+        'http://localhost/v1/predictions',
+        status_code=413,
+        json={'code': 'PAYLOAD_TOO_LARGE', 'detail': TOO_LARGE},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        request = gather(graph())
+    with SDMClient('http://localhost', max_retries=0) as client:
+        with pytest.raises(NimRequestError) as refused:
+            client.predict(request, model=KumoRelational())
+
+    sent = len(requests_mock.last_request.body)
+    assert refused.value.message.startswith(
+        f'{TOO_LARGE}. This request was {sent / 1_000_000:.1f} MB. It held '
+        '2 entities and '
+    )
+    assert refused.value.message.endswith(SMALLER)
+
+
 # --- an override is held to the limits the query was -----------------------
 
 
@@ -447,15 +765,15 @@ def ranked(**options):
     )
 
 
-@pytest.mark.parametrize('given', [0, -1, 21, 999, 1.5, True, 'five'])
-def test_a_top_k_the_model_cannot_rank_is_refused(given):
+@pytest.mark.parametrize('given', [0, -1, 1.5, True, 'five'])
+def test_a_top_k_that_is_not_a_count_is_refused(given):
     with pytest.raises(StructuredDataError) as raised:
         ranked(top_k=given)
     assert 'top_k' in str(raised.value)
 
 
-@pytest.mark.parametrize('given', [1, 5, 20])
-def test_a_top_k_the_model_can_rank_is_used(given):
+@pytest.mark.parametrize('given', [1, 5, 20, 21, 999])
+def test_a_top_k_over_named_candidates_is_used(given):
     assert ranked(top_k=given)._decomposition.top == given
 
 
@@ -468,7 +786,7 @@ def test_no_override_leaves_the_query_s_own():
     [
         ['events'],
         'events',
-        {'events': 'secret'},
+        {'events': 'noise'},
         {'events': 3},
         [],
         '',
@@ -505,7 +823,7 @@ def test_nothing_to_exclude_is_allowed(given):
         exclude_cols_dict=given,
     )
     assert 'seg' not in wire_columns(request, 'users')
-    assert 'secret' in wire_columns(request, 'events')
+    assert 'noise' in wire_columns(request, 'events')
 
 
 def test_the_refusal_names_a_target_and_not_the_first_text_column():

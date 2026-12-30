@@ -250,7 +250,7 @@ fn a_retyped_or_dropped_decode_fails() {
         ["DescribeSource.source: dispatch decodes SourceDescription, the lock SourceSpec"]
     );
     let dropped = source.replace(
-        "let query: String = take_json(attachments, request_state.query)?;",
+        "let query: Question = take_json(attachments, request_state.query)?;",
         "",
     );
     assert_ne!(dropped, source);
@@ -267,7 +267,7 @@ fn a_retyped_or_dropped_decode_fails() {
         ["SamplerState.memo: dispatch decodes SamplerState, the lock SamplerMemo"]
     );
     let dropped = source.replace(
-        "let query: String = take_json(attachments, step.query)?;",
+        "let query: Question = take_json(attachments, step.query)?;",
         "",
     );
     assert_ne!(dropped, source);

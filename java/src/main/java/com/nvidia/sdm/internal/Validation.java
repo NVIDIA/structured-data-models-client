@@ -17,7 +17,7 @@ import java.util.Map;
  * @param resolvedText the query as the core writes it back when it accepts it, else null
  */
 public record Validation(
-    boolean accepted, List<Diagnostic> diagnostics, List<Warning> warnings, String resolvedText) {
+    boolean accepted, List<Diagnostic> diagnostics, List<Warning> warnings, String resolvedText, boolean compositeEntity) {
   /** Copies both lists. */
   public Validation {
     diagnostics = List.copyOf(diagnostics);

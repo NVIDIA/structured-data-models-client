@@ -77,6 +77,7 @@ fn start_message(operation: Operation, roots: &[&Path]) -> Vec<u8> {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         },
         operation,
     })))

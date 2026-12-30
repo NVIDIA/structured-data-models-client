@@ -254,15 +254,25 @@ class DatabricksServingTransport:
                 code='INVALID_REQUEST',
             ) from error
         if size > self._max_request_bytes:
+            # The core's words (serving_past_limit), as its route says them.
+            shares = _TableShares(payload, len(records[0][_REQUEST_COLUMN]))
+            said = shares.said()
             raise StructuredDataError(
                 f'this request is {size:,} bytes once wrapped for serving '
                 f'endpoint {self._endpoint!r}, above the '
-                f'{self._max_request_bytes:,} byte limit it accepts. Send '
-                f'fewer rows per call: fewer context rows (a smaller '
-                f'num_context_samples, where the model takes one), or fewer '
-                f'rows to score',
+                f'{self._max_request_bytes:,} byte limit it accepts, so it '
+                f'was not sent. Before wrapping, its tables take: '
+                f'{"; ".join(said)}. Send fewer rows per call: a smaller '
+                f'num_context_samples, or fewer entities to score',
                 code='INVALID_REQUEST',
-                details={'bytes': size, 'limit': self._max_request_bytes},
+                details={
+                    'endpoint': self._endpoint,
+                    'bytes': size,
+                    'limit': self._max_request_bytes,
+                    'tables': shares.names(),
+                    'table_bytes': shares.sizes(),
+                    'table_shares': said,
+                },
             )
         try:
             reply = self._workspace.serving_endpoints.query(
@@ -531,6 +541,68 @@ def _envelope(request: Mapping[str, Any]) -> tuple[list[dict[str, str]], int]:
     records = [{_REQUEST_COLUMN: payload}]
     body = json.dumps({'dataframe_records': records}, separators=(',', ':'))
     return records, len(body)
+
+
+class _TableShares:
+    r"""Each table of a call and its bytes as the call writes it, as the
+    core counts them: the context and predict halves together, largest
+    first, the examples (``instance_table``) counted with the entity table
+    they are of. Names and sizes only.
+    """
+
+    #: The examples' name where the call names no entity table: a Tabular
+    #: call's one table.
+    UNNAMED = 'the table'
+
+    def __init__(self, call: Mapping[str, Any], total: int) -> None:
+        r"""The tables of ``call``, whose JSON before wrapping is ``total``
+        bytes."""
+        task = call.get('task')
+        names = (
+            task.get('entity_table_names')
+            if isinstance(task, Mapping)
+            else None
+        )
+        entity = (
+            names[0]
+            if isinstance(names, list) and names and isinstance(names[0], str)
+            else None
+        )
+        self._sizes: dict[str, int] = {}
+        for name in ('context', 'predict'):
+            half = call.get(name)
+            if not isinstance(half, Mapping):
+                continue
+            if 'instance_table' in half:
+                self._add(entity or self.UNNAMED, half['instance_table'])
+            related = half.get('related_tables')
+            if isinstance(related, Mapping):
+                for table, rows in related.items():
+                    self._add(table, rows)
+        self._tables = sorted(
+            self._sizes.items(), key=lambda item: (-item[1], item[0])
+        )
+        self._total = total
+
+    def _add(self, name: str, table: Any) -> None:
+        size = len(json.dumps(table, allow_nan=False, separators=(',', ':')))
+        self._sizes[name] = self._sizes.get(name, 0) + size
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self._tables]
+
+    def sizes(self) -> list[int]:
+        return [size for _, size in self._tables]
+
+    def said(self) -> list[str]:
+        r"""Each table as said: ``orders 9,812,345 bytes (61.3%)``, its
+        share of the call before wrapping in tenths of a percent, rounded
+        half up."""
+        out = []
+        for name, size in self._tables:
+            tenths = (size * 1000 + self._total // 2) // max(self._total, 1)
+            out.append(f'{name} {size:,} bytes ({tenths // 10}.{tenths % 10}%)')
+        return out
 
 
 def _response_body(reply: Any, endpoint: str) -> str:

@@ -24,7 +24,9 @@ def extract(
     size: int,
     anchor_time: Any,
     random_seed: int | None,
-    max_iterations: int,
+    max_iterations: int = 10,
+    *,
+    accuracy_coverage: Any = None,
 ) -> pd.DataFrame:
     for name, value, minimum in (
         ('size', size, 0),
@@ -44,7 +46,7 @@ def extract(
             'random_seed must be an integer or None', code='INVALID_REQUEST'
         )
     call = {
-        'query': query,
+        'query': codec.question(query),
         'size': size,
         'max_iterations': max_iterations,
         'anchor_time': _anchor(anchor_time),
@@ -53,6 +55,8 @@ def extract(
         'seed': codec.seed(random_seed),
         'unseeded': random_seed is None,
     }
+    if accuracy_coverage is not None:
+        call['accuracy_coverage'] = accuracy_coverage
     schema = materializer.schema
     if schema.source is None:
         with materializer._core_frame_lock:
@@ -85,4 +89,17 @@ def extract(
     with pa.RecordBatchReader._import_from_c_capsule(
         finished.take(finished.result['data']).__arrow_c_stream__()
     ) as reader:
-        return reader.read_all().to_pandas()
+        table = reader.read_all()
+    frame = table.to_pandas()
+    if pa.types.is_struct(table.schema.field('ENTITY').type):
+        keys = table.column('ENTITY').combine_chunks()
+        frame['ENTITY'] = list(
+            zip(
+                *(
+                    keys.field(i).to_pylist()
+                    for i in range(keys.type.num_fields)
+                ),
+                strict=True,
+            )
+        )
+    return frame

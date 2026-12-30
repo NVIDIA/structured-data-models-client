@@ -8,6 +8,12 @@ import com.nvidia.sdm.StructuredDataException;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,11 +34,23 @@ public final class ArrowTabular {
    * public vector copies plus IPC also preserve dictionaries and require no public owner class.
    */
   public static byte[] snapshot(Table table) {
+    return snapshot(table, List.of());
+  }
+
+  /** Copy only permitted vectors. Leave the caller's table intact. */
+  public static byte[] snapshot(Table table, List<?> excluded) {
     java.util.Objects.requireNonNull(table, "table");
     List<FieldVector> vectors = new ArrayList<>();
     try {
-      for (int at = 0; at < table.getVectorCount(); at++) vectors.add(table.getVectorCopy(at));
-      try (VectorSchemaRoot root = new VectorSchemaRoot(table.getSchema(), vectors,
+      var schema = table.getSchema();
+      var blocked = java.util.Set.copyOf(excluded);
+      for (int at = 0; at < table.getVectorCount(); at++) {
+        if (!blocked.contains(schema.getFields().get(at).getName())) vectors.add(table.getVectorCopy(at));
+      }
+      if (!excluded.isEmpty()) {
+        schema = new org.apache.arrow.vector.types.pojo.Schema(vectors.stream().map(FieldVector::getField).toList());
+      }
+      try (VectorSchemaRoot root = new VectorSchemaRoot(schema, vectors,
           Math.toIntExact(table.getRowCount()))) {
         vectors = new ArrayList<>(); // root now owns every copied vector
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -98,8 +116,20 @@ public final class ArrowTabular {
 
   public static Map<String, Object> key(Object value) {
     if (value == null) return Map.of("kind", "missing");
+    if (value instanceof ZonedDateTime zoned) value = zoned.toInstant();
+    if (value instanceof OffsetDateTime offset) value = offset.toInstant();
+    if (value instanceof LocalDateTime local) value = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(local);
+    if (value instanceof Instant || value instanceof LocalDate) value = value.toString();
     if (value instanceof String s) return Map.of("kind", "spelling", "value", s);
     if (value instanceof Boolean b) return Map.of("kind", "boolean", "value", b);
+    if (value instanceof Float || value instanceof Double) {
+      return Map.of("kind", "floating", "decimal", Double.toString(((Number) value).doubleValue()),
+          "single", value instanceof Float);
+    }
+    // Only expand scales representable by Arrow decimals.
+    if (value instanceof java.math.BigDecimal d && d.scale() >= -76 && d.scale() <= 76) {
+      return Map.of("kind", "numeric", "decimal", d.toPlainString());
+    }
     if (value instanceof Number n) return Map.of("kind", "numeric", "decimal", n.toString());
     throw new StructuredDataException("unsupported entity key", "INVALID_REQUEST", Map.of(), null);
   }

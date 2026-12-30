@@ -20,7 +20,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from sdm_client import Schema
+from sdm_client import Schema, SDMWarning
 from sdm_client.errors import StructuredDataError
 
 
@@ -123,7 +123,7 @@ def test_a_composite_key_is_not_a_target_for_inference():
             ),
             'child': pd.DataFrame({'cid': [1, 2, 3], 'a': [1, 1, 2]}),
         },
-        primary_keys={'pairs': ['a', 'b'], 'child': 'cid'},
+        primary_keys={'pairs': ('a', 'b'), 'child': 'cid'},
     )
     assert edges(schema) == set()
 
@@ -169,7 +169,7 @@ def test_a_composite_key_component_does_not_contest_a_real_key():
             'owner': pd.DataFrame({'a': [1, 2], 'name': ['x', 'y']}),
             'child': pd.DataFrame({'cid': [1, 2], 'a': [1, 2]}),
         },
-        primary_keys={'pairs': ['a', 'b'], 'owner': 'a', 'child': 'cid'},
+        primary_keys={'pairs': ('a', 'b'), 'owner': 'a', 'child': 'cid'},
     )
     assert edges(schema) == {
         ('child', 'a', 'owner', 'a'),
@@ -364,7 +364,7 @@ def test_the_composite_key_offered_is_one_that_would_be_accepted(recwarn):
     assert "'maybe'" not in said
     if 'unique together with' in said:
         offered = said.split('unique together with')[1].split("'")[1]
-        Schema.from_data({'t': frame}, primary_keys={'t': ['uid', offered]})
+        Schema.from_data({'t': frame}, primary_keys={'t': ('uid', offered)})
 
 
 def test_a_composite_key_is_named_as_the_columns_it_is():
@@ -374,13 +374,15 @@ def test_a_composite_key_is_named_as_the_columns_it_is():
         {'a': [1, 2, None, 4] * 5, 'b': range(20), 'v': [1.0] * 20}
     )
 
-    with pytest.raises(StructuredDataError) as raised:
-        Schema.from_data({'t': frame}, primary_keys={'t': ['a', 'b']})
+    # A row with a missing part is no key: the key is kept, the rows
+    # counted in a warning (`composite-key-fixes.md`, rule 1).
+    with pytest.warns(SDMWarning) as caught:
+        Schema.from_data({'t': frame}, primary_keys={'t': ('a', 'b')})
 
-    said = str(raised.value)
+    said = ' '.join(str(w.message) for w in caught)
     assert 't.a.b' not in said
     assert "the primary key of 't'" in said
-    assert "in 'a'" in said
+    assert "'a' and 'b'" in said
 
 
 def test_a_single_column_key_is_still_named_plainly():

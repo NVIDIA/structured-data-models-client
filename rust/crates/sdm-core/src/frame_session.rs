@@ -119,6 +119,7 @@ pub(crate) async fn run(
             outputs,
             question,
             holdout: held,
+            batch_holdout,
             windowed,
             request_id,
             inference_asked,
@@ -152,9 +153,10 @@ pub(crate) async fn run(
                 .as_ref()
                 .and_then(|q| q.query.as_deref())
                 .unwrap_or("");
+            // Match public IDs before into_body removes the client-only entity type.
+            let (filtered, removed, named) = holdout(&payloads[0], held, batch_holdout)?;
             let envelope =
-                predict::body(&payloads[0], &model, &request_id, &fields, &inference_asked)?;
-            let (envelope, removed, named) = holdout(&envelope, &held)?;
+                predict::into_body(filtered, &model, &request_id, &fields, &inference_asked)?;
             for notice in predict::preflight_halves(
                 std::slice::from_ref(&envelope),
                 &fields,
@@ -174,6 +176,9 @@ pub(crate) async fn run(
             let mut pinned = subset(&body, &["model", "task", "schema"]);
             if let Some(keys) = payloads[0].get("client_generated_keys") {
                 pinned.set("client_generated_keys", keys.clone());
+            }
+            if let Some(key) = payloads[0].get("client_entity_key") {
+                pinned.set("client_entity_key", key.clone());
             }
             let state_keys = row_keys(&body, "context", windowed)?;
             let column_analysis = Some(crate::columns::compute(std::slice::from_ref(&body))?);

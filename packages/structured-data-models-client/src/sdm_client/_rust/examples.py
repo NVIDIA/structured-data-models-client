@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 from sdm_client._rust import codec, host_providers, results
 from sdm_client._rust.frame_materialize import _graph
-from sdm_client._rust.materialize import unpack_state
+from sdm_client._rust.materialize import check_mixed_ids, unpack_state
 from sdm_client._rust.run import run
 from sdm_client._rust.spec import held_schema
 from sdm_client.errors import StructuredDataError
 from sdm_client.relational_task import RelationalTask
+from sdm_client.sanitization import SanitizationReport
 
 if TYPE_CHECKING:
     from sdm_client.request import Request
@@ -51,7 +52,14 @@ def materialize(
         if isinstance(value, pa.RecordBatch):
             return pa.Table.from_batches([value])
         if isinstance(value, pd.DataFrame):
-            return pa.Table.from_pandas(value, preserve_index=False)
+            table = pa.Table.from_pandas(value, preserve_index=False)
+            if (
+                'ENTITY' in value
+                and pd.api.types.is_object_dtype(value['ENTITY'].dtype)
+                and pa.types.is_float64(table['ENTITY'].type)
+            ):
+                check_mixed_ids('ENTITY', value['ENTITY'])
+            return table
         raise StructuredDataError(
             'examples must be DataFrames or Arrow tables',
             code='INVALID_REQUEST',
@@ -115,6 +123,11 @@ def materialize(
         },
     )
     request._core = retained
-    if owner is not None:
-        request._sanitization_report = owner._sanitization_report
+    request._sanitization_report = (
+        owner._sanitization_report
+        if owner is not None
+        else SanitizationReport(
+            'unavailable', unavailable_tables=tuple(schema.tables)
+        )
+    )
     return request

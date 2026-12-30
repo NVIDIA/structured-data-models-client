@@ -87,6 +87,7 @@ fn the_warehouse_samplers_fields_are_optional_and_round_trip() {
     assert!(matches!(
         sample,
         DataRequest::SampleEntities {
+            inference: false,
             rows: Some(100),
             ..
         }

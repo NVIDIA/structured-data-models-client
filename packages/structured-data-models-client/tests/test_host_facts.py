@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -138,3 +139,39 @@ def test_the_core_route_describes_each_model_from_the_core_s_table(
     with pytest.raises(Exception) as refused:
         client.capabilities('no-such-model')
     assert type(refused.value).__name__ != 'KeyError'
+
+
+def test_the_memory_fact_is_what_the_process_may_still_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Linux the machine's available memory is always readable; elsewhere
+    # the fact is left out and no read is held to it. The machine's figure
+    # is read once and held, since other processes move it between reads.
+    machine = facts._meminfo_available()
+    monkeypatch.setattr(facts, '_meminfo_available', lambda: machine)
+    read = facts.memory()
+    if sys.platform.startswith('linux'):
+        assert machine is not None
+        assert read is not None
+        assert read['read_from'] in ('cgroup', 'meminfo')
+        assert 0 <= read['available'] <= machine
+    held = facts.host_facts(_native)
+    assert ('memory' in held) == (read is not None)
+
+
+def test_memory_respects_shared_parent_limits(tmp_path: Path) -> None:
+    group = tmp_path / 'jobs' / 'worker'
+    group.mkdir(parents=True)
+    membership = tmp_path / 'cgroup'
+    membership.write_text('0::/jobs/worker\n')
+    (group / 'memory.max').write_text('max')
+    (group / 'memory.current').write_text('100')
+    (group.parent / 'memory.max').write_text('4096')
+    (group.parent / 'memory.current').write_text('4000')
+    assert facts._cgroup_headroom(tmp_path, membership) == 96
+    (group / 'memory.max').write_text('150')
+    assert facts._cgroup_headroom(tmp_path, membership) == 50
+    (group.parent / 'memory.current').write_text('4100')
+    assert facts._cgroup_headroom(tmp_path, membership) == 0
+    membership.write_text('0::/../jobs\n')
+    assert facts._cgroup_headroom(tmp_path, membership) is None

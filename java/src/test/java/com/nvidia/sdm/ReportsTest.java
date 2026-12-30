@@ -4,7 +4,14 @@
 package com.nvidia.sdm;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.TimeStampMicroVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.junit.jupiter.api.Test;
 
 class ReportsTest {
@@ -144,5 +151,77 @@ class ReportsTest {
     var error = assertThrows(StructuredDataException.class, () -> new ExplanationView(tooDeep));
     assertEquals("INVALID_REQUEST", error.code());
     assertEquals("$" + ".child".repeat(129), error.details().get("path"));
+  }
+
+  /**
+   * Each line says whether its semantic type was inferred or declared, and a key the client picked
+   * says so; the report's records hold both. The same case as the Python test of the same name.
+   *
+   * <p>Assumptions: {@code users}' key is picked from its values; {@code orders}' key is named;
+   * {@code segment}'s type is set, and {@code orders.ts} named the time column.
+   */
+  @Test void theReportSaysWhereEachTypeAndKeyCameFrom() {
+    Schema schema = marked();
+    MetadataReport report = schema.metadataReport();
+    assertEquals(List.of(
+        "users",
+        "  user_id: int64, ID, type inferred (primary key, inferred)",
+        "  segment: string, categorical, type declared",
+        "orders",
+        "  order_id: int64, ID, type inferred (primary key)",
+        "  ts: timestamp[us], timestamp, type declared (time column)"), report.toText().lines().toList());
+    assertEquals(List.of(true, false), report.tables().stream().map(TableMetadata::primaryKeyInferred).toList());
+    assertEquals(List.of(true, false, true, false), report.tables().stream()
+        .flatMap(table -> table.columns().stream()).map(ColumnMetadata::stypeInferred).toList());
+  }
+
+  /**
+   * A table of a schema reports where its types and key came from, as the schema's report does and
+   * as a table of a schema does in Python.
+   *
+   * <p>Assumptions: the schema of {@link #theReportSaysWhereEachTypeAndKeyCameFrom}.
+   */
+  @Test void aTableOfASchemaSaysWhereItsTypesAndKeyCameFrom() {
+    Schema schema = marked();
+    assertEquals(List.of(
+        "users",
+        "  user_id: int64, ID, type inferred (primary key, inferred)",
+        "  segment: string, categorical, type declared"),
+        schema.table("users").metadataReport().toText().lines().toList());
+    assertEquals(schema.metadataReport().tables(),
+        schema.tables().stream().map(Table::metadataReport).toList());
+  }
+
+  /**
+   * {@code users}, its key picked from its values, {@code segment}'s type set; {@code orders}, its
+   * key named and {@code ts} named its time column.
+   */
+  static Schema marked() {
+    Schema schema;
+    try (RootAllocator allocator = new RootAllocator()) {
+      BigIntVector userId = new BigIntVector("user_id", allocator);
+      VarCharVector segment = new VarCharVector("segment", allocator);
+      BigIntVector orderId = new BigIntVector("order_id", allocator);
+      TimeStampMicroVector ts = new TimeStampMicroVector("ts", allocator);
+      for (int i = 0; i < 3; i++) {
+        userId.setSafe(i, i + 1);
+        segment.setSafe(i, (i == 1 ? "b" : "a").getBytes(StandardCharsets.UTF_8));
+      }
+      for (int i = 0; i < 4; i++) {
+        orderId.setSafe(i, i + 1);
+        ts.setSafe(i, LocalDateTime.of(2024, 1, 1 + i, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000L);
+      }
+      userId.setValueCount(3); segment.setValueCount(3); orderId.setValueCount(4); ts.setValueCount(4);
+      Map<String, org.apache.arrow.vector.table.Table> tables = new LinkedHashMap<>();
+      tables.put("users", new org.apache.arrow.vector.table.Table(List.of(userId, segment)));
+      tables.put("orders", new org.apache.arrow.vector.table.Table(List.of(orderId, ts)));
+      try {
+        schema = Schema.fromData(tables).withPrimaryKey("orders", "order_id").withTimeColumn("orders", "ts")
+            .withStype("users", "segment", "categorical");
+      } finally {
+        tables.values().forEach(org.apache.arrow.vector.table.Table::close);
+      }
+    }
+    return schema;
   }
 }

@@ -442,6 +442,10 @@ def predict(
         raise
     answered = results.expect(finished.result, results.Predicted)
     metadata = json.loads(finished.take(answered.metadata))
+    if request._result_query is not None:
+        # What the query was, as the core wrote it: kept where the core
+        # said it itself.
+        metadata.setdefault('query', dict(request._result_query))
     if ranking:
         return _ranked(
             answered, _table(finished.take(answered.result)), metadata, given

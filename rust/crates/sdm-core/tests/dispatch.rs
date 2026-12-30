@@ -13,8 +13,8 @@ use sdm_contract::data::{
 };
 use sdm_contract::facts::PlatformFacts;
 use sdm_contract::ops::{
-    Capability, DescribeSource, Materialize, NamedTable, Operation, OperationResult, ProfileName,
-    ProfileSpec, QuerySchema, Seed, SourceDescription, SourceSpec, Span, ValidateQuery,
+    Capability, DescribeSource, HeldSchema, Materialize, NamedTable, Operation, OperationResult,
+    ProfileName, ProfileSpec, Seed, SourceDescription, SourceSpec, Span, ValidateQuery,
 };
 use sdm_contract::run::StartRun;
 use sdm_contract::{
@@ -80,6 +80,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -95,7 +96,8 @@ fn attachments_of(operation: &Operation) -> Attachments {
             (v.query, json(&"PREDICT t.c FOR EACH t.id")),
             (
                 v.schema,
-                json(&QuerySchema {
+                json(&HeldSchema {
+                    inference: None,
                     tables: vec![],
                     links: vec![],
                 }),
@@ -104,6 +106,8 @@ fn attachments_of(operation: &Operation) -> Attachments {
         Operation::DescribeSource(d) => Attachments::from([(
             d.source,
             json(&SourceSpec {
+                input_policy: Default::default(),
+                timestamp_formats: Default::default(),
                 tables: vec![NamedTable {
                     name: "t".into(),
                     source: "t".into(),
@@ -111,6 +115,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
                 }],
                 primary_keys: BTreeMap::new(),
                 time_columns: BTreeMap::new(),
+                unique_columns: BTreeMap::new(),
                 relationships: None,
             }),
         )]),
@@ -131,6 +136,7 @@ fn attachments_of(operation: &Operation) -> Attachments {
 
 fn validate() -> Operation {
     Operation::ValidateQuery(ValidateQuery {
+        preview: false,
         query: AttachmentId(1),
         schema: AttachmentId(2),
         profile: ProfileSpec {
@@ -235,6 +241,14 @@ fn every_operation_dispatches_to_a_run() {
             samples_by_key_dtype: false,
             reads_nan_as_missing: false,
             derived_relations: false,
+            grouped_relations: false,
+            group_memberships: false,
+            group_member_reads: false,
+            group_member_paths: false,
+            grouped_parts: false,
+            derived_times: false,
+            stable_inference: false,
+            join_paths: false,
             neighbor_lookback: false,
             keys_optional: false,
             key_enforcement: false,
@@ -286,6 +300,14 @@ fn capabilities(optional: &[OptionalRequest]) -> ProviderCapabilities {
         samples_by_key_dtype: false,
         reads_nan_as_missing: false,
         derived_relations: false,
+        grouped_relations: false,
+        group_memberships: false,
+        group_member_reads: false,
+        group_member_paths: false,
+        grouped_parts: false,
+        derived_times: false,
+        stable_inference: false,
+        join_paths: false,
         neighbor_lookback: false,
         keys_optional: false,
         key_enforcement: false,
@@ -607,6 +629,8 @@ fn an_attachment_that_is_not_its_json_is_refused_without_its_text() {
 
 fn materialize(seed: Option<Seed>) -> Operation {
     Operation::Materialize(Materialize {
+        candidate_prediction: None,
+        context_indices: None,
         provider: ProviderChoice {
             capabilities: ProviderCapabilities {
                 opaque_vendor: None,
@@ -614,6 +638,14 @@ fn materialize(seed: Option<Seed>) -> Operation {
                 samples_by_key_dtype: false,
                 reads_nan_as_missing: false,
                 derived_relations: false,
+                grouped_relations: false,
+                group_memberships: false,
+                group_member_reads: false,
+                group_member_paths: false,
+                grouped_parts: false,
+                derived_times: false,
+                stable_inference: false,
+                join_paths: false,
                 neighbor_lookback: false,
                 keys_optional: false,
                 key_enforcement: false,
@@ -663,9 +695,7 @@ fn a_negative_seed_is_refused_by_the_core_and_a_seed_of_any_size_is_taken() {
         (ErrorKind::InvalidRequest, ErrorCode::InvalidRequest)
     );
     assert_eq!(err.fields["field"], sdm_contract::Detail::text("seed"));
-    // 2**70 passes the core's entry, which takes a seed of any size; this
-    // start names no entities, which the run refuses (tests/materialize.rs
-    // follows 2**70 to the sample it seeds).
+    // Valid seeds reach query validation. The empty schema has no table t.
     for seed in [
         Some(Seed::from(1_u128 << 70)),
         Some(Seed::from(0_u128)),
@@ -675,7 +705,7 @@ fn a_negative_seed_is_refused_by_the_core_and_a_seed_of_any_size_is_taken() {
         let mut run = start_with(operation.clone(), attachments_of(&operation)).unwrap();
         let err = run.next().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
-        assert_eq!(err.fields["field"], sdm_contract::Detail::text("indices"));
+        assert_eq!(err.fields["field"], sdm_contract::Detail::text("query"));
     }
 }
 
@@ -683,6 +713,8 @@ fn a_negative_seed_is_refused_by_the_core_and_a_seed_of_any_size_is_taken() {
 fn describe_named(tables: &[(&str, &str)]) -> Result<sdm_core::Run, CoreError> {
     let operation = describe(duckdb());
     let spec = SourceSpec {
+        input_policy: Default::default(),
+        timestamp_formats: Default::default(),
         tables: tables
             .iter()
             .map(|(name, source)| NamedTable {
@@ -693,6 +725,7 @@ fn describe_named(tables: &[(&str, &str)]) -> Result<sdm_core::Run, CoreError> {
             .collect(),
         primary_keys: BTreeMap::new(),
         time_columns: BTreeMap::new(),
+        unique_columns: BTreeMap::new(),
         relationships: None,
     };
     start(
@@ -741,12 +774,12 @@ fn tables_named_wrongly_are_refused_before_anything_is_fetched() {
 /// A `validate_query` run of `query` over one table `t` with a time column,
 /// under `facts`.
 fn validate_run(query: &str, facts: HostFacts) -> Result<sdm_core::Run, CoreError> {
-    let schema: QuerySchema = serde_json::from_value(serde_json::json!({
-        "tables": [{"name": "t", "columns": [
-            {"name": "id", "dtype": "int", "stype": "ID"},
-            {"name": "c", "dtype": "int", "stype": "categorical"},
-            {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-         "primary_key": "id", "time_column": "ts", "end_time_column": null}],
+    let schema: HeldSchema = serde_json::from_value(serde_json::json!({
+        "tables": [{"name": "t", "source": {"source": ["t"]}, "columns": [
+            {"name": "id", "dtype": "int", "stype": "ID", "stype_before_key": null},
+            {"name": "c", "dtype": "int", "stype": "categorical", "stype_before_key": null},
+            {"name": "ts", "dtype": "time", "stype": "timestamp", "stype_before_key": null}],
+         "primary_key": ["id"], "time_column": "ts"}],
         "links": [],
     }))
     .unwrap();

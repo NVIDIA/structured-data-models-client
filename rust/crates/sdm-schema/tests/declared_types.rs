@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, NullArray, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use sdm_contract::catalog::CatalogColumn;
 use sdm_contract::ops::Dtype;
@@ -90,8 +90,9 @@ fn a_declared_unsupported_type_is_refused_by_name_whatever_the_values() {
 #[test]
 fn a_refused_column_type_names_the_column_its_table_and_its_type() {
     let declared = previewed(Some(Dtype::Unsupported)).unwrap_err();
-    let read = previewed_as(None, Arc::new(NullArray::new(2))).unwrap_err();
-    for (refused, column_type) in [(declared, "VARIANT"), (read, "Null")] {
+    let unsupported = Arc::new(arrow_array::Date64Array::from(vec![1, 2]));
+    let read = previewed_as(None, unsupported).unwrap_err();
+    for (refused, column_type) in [(declared, "VARIANT"), (read, "Date64")] {
         assert_eq!(refused.sentence, Sentence::ColumnTypeUnsupported);
         assert_eq!(refused.fields["rule"], Detail::text("column_type"));
         assert_eq!(refused.fields["column"], Detail::text("profile"));
@@ -101,4 +102,54 @@ fn a_refused_column_type_names_the_column_its_table_and_its_type() {
         );
         assert_eq!(refused.fields["column_type"], Detail::text(column_type));
     }
+}
+
+/// A catalog that flags no column as part of the key and declares the key
+/// only as a constraint, as Databricks's and Snowflake's do: a primary key
+/// of several columns is still kept whole, in the constraint's order
+/// (`composite-keys.md`).
+#[test]
+fn a_primary_key_of_several_columns_declared_only_as_a_constraint_is_kept() {
+    use sdm_contract::catalog::{CatalogKey, KeyKind};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("offer_id", DataType::Int64, false),
+        Field::new("product_id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 2])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1, 2, 1])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let column = |name: &str| CatalogColumn {
+        name: name.to_owned(),
+        declared_type: String::new(),
+        not_null: true,
+        primary_key: false,
+        key_nullable: false,
+        unique: false,
+        dtype: None,
+    };
+    let previewed = infer::preview(
+        "offers",
+        &"offers".into(),
+        &[column("offer_id"), column("product_id"), column("label")],
+        &[CatalogKey {
+            kind: KeyKind::Primary,
+            columns: vec!["product_id".into(), "offer_id".into()],
+            index: None,
+            enforced: false,
+        }],
+        &schema,
+        &[batch],
+        &NoTimes,
+        infer::Floats::NanValue,
+    )
+    .unwrap();
+    let table = infer::finish_unchecked(previewed).unwrap();
+    assert_eq!(table.primary_key, ["product_id", "offer_id"]);
 }

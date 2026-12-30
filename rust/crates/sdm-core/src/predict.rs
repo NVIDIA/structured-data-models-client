@@ -36,9 +36,9 @@ use sdm_contract::ops::{ModelEndpoint, OperationResult, Predicted};
 use sdm_contract::run::Endpoint;
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_request::predict::{
-    Notice, Part, absent, absent_notice, bad_response, body, by_step, call_starts, empty, layout,
-    left_out, merge, nothing_to_score, numbered_from, predict_rows, preflight, prepare, refused,
-    steps_unexplained, table,
+    Notice, Part, absent, absent_notice, bad_response, by_step, call_starts, empty, into_body,
+    layout, left_out, merge, nothing_to_score, numbered_from, predict_rows, preflight, prepare,
+    refused, steps_unexplained, table,
 };
 use sdm_request::serving::{self, Failure};
 use sdm_wire::json::{self, Value};
@@ -168,7 +168,7 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
         // The request's calls: the state's payload, then each later call's
         // (`main`'s multi-call `predict`), each with the id drawn for it.
         let mut calls = vec![LaterCall {
-            payload: inputs.payload.clone(),
+            payload: std::mem::take(&mut inputs.payload),
             request_id: inputs.request_id.clone(),
         }];
         calls.extend(inputs.batches.take().unwrap_or_default());
@@ -182,8 +182,8 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     // and the answers put together as its `_by_step` puts them.
     let mut steps = vec![(
         1,
-        inputs.payload.clone(),
-        inputs.query.clone(),
+        std::mem::take(&mut inputs.payload),
+        std::mem::take(&mut inputs.query),
         inputs.request_id.clone(),
     )];
     steps.extend(later);
@@ -202,16 +202,10 @@ pub(crate) async fn run(asker: Asker, mut inputs: Inputs) -> Result<OperationRes
     let mut outputs = Vec::new();
     let mut rows = 0usize;
     for (step, payload, query, request_id) in steps {
-        let asked = Inputs {
-            query,
-            forecast: None,
-            ranking: None,
-            batches: None,
-            ..inputs.clone()
-        };
+        inputs.query = query;
         let done = one(
             &asker,
-            &asked,
+            &inputs,
             vec![LaterCall {
                 payload,
                 request_id,
@@ -432,9 +426,22 @@ pub(crate) async fn one(
         // plan is listed whole (`_numbered_across_calls`), then each call's
         // rows counted.
         let mut bodies = Vec::with_capacity(payloads.len());
-        for (payload, request_id) in payloads.iter().zip(&ids) {
-            bodies.push(body(
+        for (payload, request_id) in payloads.iter_mut().zip(&ids) {
+            // Decoding IDs and explanations needs the scoring data and
+            // schema. Move the much larger context into the outgoing call.
+            let layout = sdm_request::frame_session::subset(
                 payload,
+                &[
+                    "model",
+                    "task",
+                    "schema",
+                    "predict",
+                    "client_entity_key",
+                    "client_generated_keys",
+                ],
+            );
+            bodies.push(into_body(
+                std::mem::replace(payload, layout),
                 &inputs.model,
                 request_id,
                 &outputs,

@@ -164,6 +164,72 @@ fn the_caller_s_limit_counts_the_wrapped_envelope_at_its_boundary() {
     assert!(!written(&refused).contains(SECRET));
 }
 
+/// A call past the limit is refused listing each table with its bytes and
+/// its share of the call before wrapping, largest first: the examples are
+/// counted with the entity table the call names, the two halves together.
+///
+/// Assumptions:
+/// - The call names `users` its entity table; each half holds examples,
+///   `users` and `orders`.
+/// - Hand count, each table as the call writes it: `{"rows":[[1]]}` and
+///   `{"rows":[[2]]}` are 14 bytes, `{"rows":[[1,2],[3,4]]}` 22 and
+///   `{"rows":[]}` 11. So `users` is 4 × 14 = 56 bytes and `orders`
+///   22 + 11 = 33. The whole call is 266 bytes: 56 / 266 is 21.1% and
+///   33 / 266 is 12.4%, rounded to a tenth.
+#[test]
+fn a_call_past_the_limit_lists_each_table_with_its_share_of_the_bytes() {
+    let call = concat!(
+        r#"{"task":{"entity_table_names":["users"]},"#,
+        r#""context":{"instance_table":{"rows":[[1]]},"related_tables":{"users":{"rows":[[1]]},"orders":{"rows":[[1,2],[3,4]]}}},"#,
+        r#""predict":{"instance_table":{"rows":[[2]]},"related_tables":{"users":{"rows":[[2]]},"orders":{"rows":[]}}}}"#
+    );
+    assert_eq!(call.len(), 266);
+    let wrapped = envelope(call, u64::MAX).unwrap().len() as u64;
+    let refused = envelope(call, 1).unwrap_err();
+    assert_eq!(refused.sentence, Sentence::ServingPastLimit);
+    assert_eq!(refused.fields["bytes"], count(wrapped));
+    let texts = |values: &[&str]| {
+        Detail::List(
+            values
+                .iter()
+                .map(|v| Scalar::Utf8((*v).to_owned()))
+                .collect(),
+        )
+    };
+    assert_eq!(refused.fields["tables"], texts(&["users", "orders"]));
+    assert_eq!(
+        refused.fields["table_bytes"],
+        Detail::List(vec![Scalar::UInt64(56), Scalar::UInt64(33)])
+    );
+    assert_eq!(
+        refused.fields["table_shares"],
+        texts(&["users 56 bytes (21.1%)", "orders 33 bytes (12.4%)"])
+    );
+}
+
+/// A Tabular call names no table: its one table is listed as `the table`,
+/// its bytes grouped by thousands.
+///
+/// Assumptions:
+/// - The context's table is `{"rows":"x…x"}` with 1,478 `x`: 1,489 bytes;
+///   the predict half's `{"rows":[]}` is 11, so the table is 1,500 bytes.
+/// - The whole call is 1,561 bytes: 1,500 / 1,561 is 96.1%.
+#[test]
+fn a_call_that_names_no_table_lists_its_one_table_as_the_table() {
+    let call = format!(
+        r#"{{"context":{{"instance_table":{{"rows":"{}"}}}},"predict":{{"instance_table":{{"rows":[]}}}}}}"#,
+        "x".repeat(1478)
+    );
+    assert_eq!(call.len(), 1561);
+    let refused = envelope(&call, 1).unwrap_err();
+    assert_eq!(
+        refused.fields["table_shares"],
+        Detail::List(vec![Scalar::Utf8(
+            "the table 1,500 bytes (96.1%)".to_owned()
+        )])
+    );
+}
+
 #[test]
 fn the_utf8_envelope_keeps_number_tokens_and_exactly_counts_the_sent_bytes() {
     let call = r#"{"x":"é😀","n":-0,"i":1844674407370955161600000,"f":1e+10}"#;

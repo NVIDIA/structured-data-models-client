@@ -27,6 +27,60 @@ with SDMClient(url='http://localhost:8000') as client:
 
 The model can score rows absent from the labelled half.
 
+### Check accuracy and classify new flowers
+
+All 150 flowers in the Iris dataset have a known species. Use 120 as labelled
+examples and hide the species of the other 30 to measure accuracy. Then use
+all 150 labelled flowers to classify two new ones in a single call.
+
+This example requires `scikit-learn` for the dataset and a Kumo Tabular endpoint.
+The dataset is sorted by species, so shuffle it before assigning IDs.
+
+```python
+import pandas as pd
+from sklearn.datasets import load_iris
+from sdm_client import KumoTabular, PredictiveQuery, Schema, SDMClient
+
+iris = load_iris()
+features = ['SepalLength', 'SepalWidth', 'PetalLength', 'PetalWidth']
+flowers = pd.DataFrame(iris.data, columns=features)
+flowers['Species'] = iris.target_names[iris.target]
+flowers = flowers.sample(frac=1, random_state=42, ignore_index=True)
+flowers['ID'] = flowers.index
+
+schema = Schema.from_data({'Flowers': flowers}, primary_keys={'Flowers': 'ID'})
+query = PredictiveQuery('PREDICT Flowers.Species FOR EACH Flowers.ID', schema)
+model = KumoTabular()
+new_flowers = pd.DataFrame(
+    [[301, 5.1, 3.5, 1.4, 0.2], [302, 6.7, 3.1, 5.6, 2.4]],
+    columns=['ID', *features],
+)
+
+with SDMClient(url='http://localhost:8000') as client:
+    report = query.accuracy_report(
+        client, model=model, held_back=30, random_seed=42
+    )
+    print(f'Accuracy on {report.held_back} flowers was {report.score:.1%}')
+
+    request = query.materialize(predict=new_flowers, model=model)
+    results = client.predict(request, model=model).to_pandas()
+    print(results[['id', 'prediction']])
+```
+
+During the accuracy check, the SDK excludes the 30 test IDs from context
+and sends their measurements without `Species`. It compares predictions with
+the known answers locally. The score describes this split.
+
+Give each new flower a unique ID unused in `flowers`. Match the feature
+names, types and units (centimetres), and omit `Species`. Pass the whole
+batch together or use a single row to classify one flower.
+
+`materialize(predict=...)` requires a single in-memory table. With
+`Schema.from_source`, both SQL and custom Sources reject `predict=`. For
+rows already in the source, use `indices=` with `KumoRelational()`. For new
+rows, load the labelled examples into memory and use `Schema.from_data` as
+above.
+
 ## Several related tables
 
 Describe the tables, ask in PQL, and name the entities to score.
@@ -58,6 +112,23 @@ with SDMClient(url='http://localhost:8001') as client:
 labelled examples in history, samples each entity's neighbourhood and encodes
 the result. This expensive work uses a separate call.
 
+Pass `context_indices` to choose eligible examples independently of the rows
+being scored. The client selects these entities before sampling, then applies
+the query's filters and removes rows without labels. For a static target it
+also removes every scored ID from context, including across prediction batches.
+An empty usable selection raises an error; omitting `context_indices` keeps
+the default selection. The option works for both Tabular and Relational:
+
+```python
+request = PredictiveQuery(
+    'PREDICT Customers.Segment FOR EACH Customers.CustomerKey', schema
+).materialize(indices=[95, 80, 12], context_indices=[76, 77, 80, 82, 83])
+```
+
+Here customer 80 is scored and cannot be context. Any selected customer with
+no `Segment` is also excluded. `num_context_samples` can further limit the
+remaining examples.
+
 **Pick a window your data can support.** An example's features come from
 before its anchor and its label from the window after it, so a query over
 `0, 30, days` needs a dataset spanning comfortably more than 30 days. A
@@ -69,6 +140,26 @@ days` covers `(anchor, anchor + 30 days]`: a row at the anchor itself does not
 count, one a day later does, one exactly thirty days later does, one thirty-one
 days later does not. If you compute the same aggregate to check a baseline,
 reversing either edge changes every number.
+
+A column prediction can return a linked ID as a category, for example
+`PREDICT Products.CategoryKey FOR EACH Products.ProductKey`. The request
+hides that answer column and its links in both directions before sampling,
+for context products as well as scored products. The client warns with
+`TARGET_HIDDEN`, naming the link the model cannot follow. Products with missing
+categories can be scored. Answers come only from categories represented in
+the usable context, and no usable context produces a client error. A target
+cannot be part of its table's primary key, which would reveal the answer.
+A column on an example's own row that equals the answer on every labelled
+example sent, where the answers hold two values or more, may be a copy of the
+answer: the client warns with `TARGET_COPY`, naming the column, and still
+shows the column to the model.
+
+A query reaches a column of another table through the links. Where more than
+one route reaches it, the query writes the path, such as
+`Sales.StoreKey -> Stores.StoreKey -> Stores.Region`. A window over a table
+with several dates names one with `ON`.
+[Writing a query across tables](../reference/queries.md) gives these rules,
+and how to predict for each value of a column.
 
 ## Tables that stay in the warehouse
 
@@ -108,12 +199,93 @@ Leave `tables` out to take every table the source holds.
 Each is described from the catalog, which on a warehouse costs seconds per table, so on a large schema name the ones you need.
 Each key is then checked against every row, in one statement that scans each table once, because Databricks and Snowflake do not enforce a declared key.
 A key that repeats a value in more than 1% of rows is refused, as `Schema.from_data` refuses one; `check_keys=False` skips the scan and the check.
+Below that, the schema warns (`KEY_REPEATS`), and each run keeps the first row the source returns for a repeated key, for the whole run.
+The run reports the rows it left out, and a prediction for such a key answers from the kept row.
+A longer path that passes through such a table keeps each key's first row too, and the run says how many rows it dropped, as `[customers: 1 of 201 rows dropped (1 with a repeated primary key)]`.
+On a database such a path is read a table at a time, not in one statement.
+
+With `check_keys=False` you vouch for the keys.
+A key that repeats then gives wrong labels, with no warning.
+If order 5 is held by two rows, of amounts 1.0 and 100.0, customer 5's 30-day total over orders 5, 15 and 25 is 103.0, where checked keys keep the first row and give 3.0.
+A longer path through a table whose key repeats is refused instead, naming the key.
+
+A link points at a table's primary key, or at a column declared unique.
+When sales name products by a code rather than by the key, declare the code
+unique and link to it:
+
+```python
+from sdm_client import Relationship
+
+schema = Schema.from_source(
+    source,
+    {'Products': 'products', 'Sales': 'sales'},
+    primary_keys={'Products': 'ProductKey', 'Sales': 'SaleKey'},
+    unique_columns={'Products': ['ProductCode']},
+    relationships=[Relationship('Sales', 'ProductCode', 'Products', 'ProductCode')],
+)
+```
+
+A link to any other column is refused when the schema is built, and the
+message names the column to declare. A value repeated in a unique column
+stops the run when a query uses that column. A sale whose code is missing, or
+matches no product, counts for no product: the run goes on and reports these
+sales under `UNLINKED_ROWS`. `schema.with_unique_columns('Products',
+['ProductCode'])` declares the column on an existing schema. Java provides
+`FromSourceOptions.builder().uniqueColumns("Products", "ProductCode")` and
+`schema.withUniqueColumns("Products", "ProductCode")`.
 A schema's tables all come from one source.
 A semantic model, such as a Databricks metric view or a Snowflake semantic view, is a source of its own, and brings its tables, keys and relationships: `Schema.from_source(source.semantic_model('sales_metrics'))`.
 Its expressions run as SQL under your credentials, so a column calling anything but a standard built-in SQL function is left out with a message; `semantic_model(name, trust_expressions=True)` keeps it when you trust whoever wrote the model.
 A metric view's `filter` limits every read of its source table; one on a joined table is refused, since only a regular view with that `WHERE` clause can hold it.
 Its measures stay in the query, but the columns a measure over one table aggregates join the schema.
 `schema.conversion_notes` holds one note per simple measure naming the aggregation that matches it, such as `SUM(order_lines.LineTotal, 0, 30, days)` for `revenue`; the notes are for reading, and their wording is not part of the contract.
+
+### How the two guess
+
+`Schema.from_data` and `Schema.from_source` guess keys, links and types by different rules, so the same tables can come out differently.
+Take `customers(cid, age)` and `orders(order_id, cid, status, promotion_id)`, where `status` holds five codes and no table is keyed by `promotion_id`.
+In memory and on DuckDB they come out as:
+
+| | `Schema.from_data` | `Schema.from_source` |
+|---|---|---|
+| Key of `customers` | `cid` | none |
+| Link from `orders.cid` | to `customers.cid` | none |
+| Type of `orders.status` | numerical | categorical |
+| Type of `orders.promotion_id` | numerical | ID |
+
+Declare the keys, links and types that matter, and both agree:
+
+```python
+import duckdb
+import pandas as pd
+from sdm_client import DuckDBSource, Relationship, Schema
+
+frames = {
+    'customers': pd.DataFrame({'cid': range(1, 41), 'age': [20 + i % 30 for i in range(40)]}),
+    'orders': pd.DataFrame(
+        {
+            'order_id': range(1, 201),
+            'cid': [1 + i % 40 for i in range(200)],
+            'status': [1 + i % 5 for i in range(200)],
+            'promotion_id': [100 + i % 7 for i in range(200)],
+        }
+    ),
+}
+connection = duckdb.connect()
+for name, frame in frames.items():
+    connection.execute(f'CREATE TABLE {name} AS SELECT * FROM frame')
+
+declared = {
+    'primary_keys': {'customers': 'cid', 'orders': 'order_id'},
+    'relationships': [Relationship('orders', 'cid', 'customers', 'cid')],
+}
+for schema in (
+    Schema.from_data(frames, **declared),
+    Schema.from_source(DuckDBSource(connection), **declared),
+):
+    schema['orders']['status'].stype = 'categorical'
+    schema['orders']['promotion_id'].stype = 'ID'
+```
 
 ## Asking the same context several questions
 
@@ -133,6 +305,29 @@ itself names. Any row a later call scores that was not held back is sitting
 in that context with its answer attached, and the answer comes back
 flattered. Unlike the one-shot route, nothing can be done about it
 afterwards, because the context cannot be changed once pinned.
+
+For a grouped or composite entity, use the same IDs you give to
+`materialize`. A tuple such as `('West', '007')` holds out that combination
+at every training date. Pass a timezone-aware timestamp to identify an
+instant during a repeated hour.
+
+Use exact strings for text IDs in both `holdout` and scoring calls. Mixing
+numeric types or decimal scales can change how an ID is written when calls
+are split into batches. Relational `fit` rejects a holdout if the IDs
+resolve differently when interpreted individually and as one batch.
+
+Tabular sessions store timestamps to the microsecond and fractional
+decimal IDs as double-precision numbers. Holding out an ID excludes all
+rows with that encoded key.
+
+For `materialize(predict=...)`, keep the ID type consistent across tables.
+When a decimal column and a floating-point column are both sent as numbers,
+the SDK excludes every ID that matches at double precision. This can leave
+no training rows. A mixed batch or a large unsigned integer can make an ID
+column travel as text. For text IDs, preserve the exact spelling, including
+leading zeros and decimal places. The strings `"5"` and `"5.00"` identify
+different rows. Explicit `indices` and `context_indices` select the original
+IDs. Use distinct text IDs when finer precision matters.
 
 ## A model served on Databricks
 
@@ -234,12 +429,15 @@ brings PyTorch, on Python 3.11 or later. It covers both `KumoTabular` and
 
 ## Which rows get scored
 
-A query says *what* to predict. It never says *which rows*.
+A relational query can name the rows to score. For example,
+`FOR customers.id IN (1, 2)` scores customers 1 and 2 when you omit
+`indices`. With `indices=[2, 3]`, only customer 2 is scored.
+Use `FOR EACH` with explicit indices to choose the rows at call time.
 
 | You want to score | Schema | Use |
 |---|---|---|
 | existing rows | single table | `materialize(indices=[...])` |
-| new rows supplied separately | single table | `Request(context=…, predict=…)` or `materialize(predict=…)` |
+| [new rows supplied separately](#check-accuracy-and-classify-new-flowers) | one in-memory table | `Request(context=…, predict=…)` or `materialize(predict=…)` |
 | existing entities | multiple related tables | `materialize(indices=[...])` |
 
 There is no all-rows default, because it would silently score a whole table.
@@ -314,3 +512,61 @@ Both use several calls. A ranking over fifty candidates uses fifty calls.
 `request.context_rows` and `request.predict_rows` count the rows actually
 sent. Neither can be pinned with `fit()` because each part needs the context
 that supplies its own labels, while a session pins one context.
+
+
+### Predict for a composite primary key
+
+A budget table is keyed by store and month together. Declare such a key as a
+tuple. A list is refused, because a list names separate things. `None` in
+place of a key says the table has none. A link to the key pairs each column
+with the column it names:
+
+```python
+schema = Schema.from_data(
+    {'Stores': stores, 'Budget': budget, 'Sales': sales},
+    primary_keys={'Stores': 'StoreKey', 'Budget': ('StoreKey', 'Month'), 'Sales': 'SaleKey'},
+    relationships=[
+        Relationship('Budget', 'StoreKey', 'Stores', 'StoreKey'),
+        Relationship('Sales', {'StoreKey': 'StoreKey', 'Month': 'Month'}, 'Budget'),
+    ],
+)
+```
+
+A link of several columns is never inferred from names, so give it. In Java,
+write it as `Relationship.of("Sales", Map.of("StoreKey", "StoreKey", "Month",
+"Month"), "Budget")`.
+
+To predict for each budget row, name both columns in their declared order.
+The query defaults to Kumo Relational. Supply one tuple per prediction in Python or
+one ordered list per prediction in Java, such as `List.of(List.of("S1", 3))`.
+Each prediction returns the store and month in the same order and types.
+
+```python
+request = PredictiveQuery(
+    'PREDICT Budget.Target FOR EACH Budget.(StoreKey, Month)', schema
+).materialize(indices=[('S1', 3), ('S1', 4)])
+```
+
+## Checking a model on the past
+
+`accuracy_report` holds back rows of the query's past whose answer is known.
+It predicts them with their answers hidden, and compares. Here it checks the
+order count of [Several related tables](#several-related-tables):
+
+```python
+with SDMClient(url='http://localhost:8001') as client:
+    report = query.accuracy_report(client, model=KumoRelational(), held_back=10)
+print(report.metric, report.score, report.held_back, report.anchor_time)
+print(report.rows.head(3))  # id, actual, predicted
+```
+
+A yes-or-no or class prediction scores the share predicted right. A number
+scores the mean absolute error. For a time window, pass [`data_coverage`](../reference/date-rules.md)
+to score the latest complete period or check a specific `anchor_time`.
+Without confirmed coverage, the report warns that answers may be incomplete.
+
+`random_seed`, 42 by default, draws the rows, and `held_back` is 100 by default. The report
+calls the model once per 10,000 held-back rows, and counts the calls in
+`report.model_calls`. A forecast and a ranking are refused before any read.
+In Java, call `query.accuracyReport(client, schema,
+AccuracyOptions.builder(SdmClient.KUMO_RELATIONAL).heldBack(10).build())`.

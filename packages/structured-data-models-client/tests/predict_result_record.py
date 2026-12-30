@@ -1112,15 +1112,20 @@ def observe(spec: dict[str, Any]) -> dict[str, Any]:
             details = details if isinstance(details, dict) else {}
             out['fields'] = {k: details.get(k) for k in ('field', 'reason')}
         else:
+            # The endpoint's metadata, and apart from it what the result
+            # says of its query.
+            metadata = dict(result.metadata)
+            query = metadata.pop('query', None)
             out = {
                 'stage': 'predict',
                 'outcome': 'result',
                 'model': result.model,
                 'outputs': list(result.outputs),
+                'query': query,
                 'metadata': _finite(
-                    json.loads(json.dumps(result.metadata, default=str))
+                    json.loads(json.dumps(metadata, default=str))
                 )
-                if _shallow(result.metadata)
+                if _shallow(metadata)
                 else {'depth_or_width': 'past what is recorded'},
                 'notices': notices,
                 **_frame(result),

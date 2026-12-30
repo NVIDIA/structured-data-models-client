@@ -216,7 +216,9 @@ def observe(
                 observed['opening'] = opening(str(error))
                 observed['remedy'] = remedy(str(error))
             observed['calls'] = [
-                _rows_sent(body) for _, _, body in received.requests
+                _rows_sent(body)
+                for method, path, body in received.requests
+                if method == 'POST' and path.endswith('/predictions')
             ]
     finally:
         cleanup()

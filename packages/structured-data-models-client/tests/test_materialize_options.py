@@ -28,6 +28,7 @@ from sdm_client import (
     StructuredDataError,
 )
 from sdm_client._rust import codec
+from sdm_client._rust.errors import render
 
 QUERY = 'PREDICT SUM(orders.price, 0, 30, days) FOR EACH users.user_id'
 BINARY = 'PREDICT COUNT(orders.*, 0, 30, days) > 0 FOR EACH users.user_id'
@@ -304,10 +305,10 @@ def test_entities_that_do_not_cast_are_the_caller_s_error_on_the_core(
 @pytest.mark.parametrize(
     ('tables', 'key'),
     [
-        (None, ['user_id']),
+        (None, ('user_id',)),
         ({'users': 'users', 'orders': 'orders'}, ('user_id',)),
     ],
-    ids=['every-table-list', 'tables-named-tuple'],
+    ids=['every-table-tuple', 'tables-named-tuple'],
 )
 def test_a_key_of_one_column_as_a_sequence_is_pinned_on_both_routes(
     tables: Any, key: Any
@@ -350,22 +351,165 @@ def test_a_zoned_anchor_time_is_read_at_its_utc_instant() -> None:
     assert codec.timestamp(1, 'ns', 'UTC')['zone'] == 'UTC'
 
 
+class AnchoredShop:
+    """`query` over the shop, in DuckDB or as frames read from it: its
+    labels, and the payload it sends, at an anchor time."""
+
+    def __init__(self, route: str, query: str = QUERY) -> None:
+        connection = _connection()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            schema = (
+                Schema.from_source(DuckDBSource(connection))
+                if route == 'duckdb'
+                else Schema.from_data(
+                    {
+                        name: connection.table(name).df()
+                        for name in ('users', 'orders')
+                    }
+                )
+            )
+        self.query = PredictiveQuery(query, schema)
+
+    def answer(self, call: str, anchor: Any) -> Any:
+        """What `call`, `labels` or `materialize`, gives at `anchor`."""
+        if call == 'materialize':
+            return self.sent(anchor_time=anchor)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            labels = self.query.labels(10, anchor_time=anchor)
+        return labels.to_dict('records')
+
+    def sent(self, **options: Any) -> Any:
+        """The payload `materialize()` builds for users 0 and 1."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = self.query.materialize(indices=[0, 1], **options)
+        return json.loads(json.dumps(request._payloads[0], default=str))
+
+
+@pytest.mark.parametrize('call', ['labels', 'materialize'])
+@pytest.mark.parametrize('route', ['duckdb', 'frames'])
+@pytest.mark.parametrize(
+    'text', ['2024-03-01', '2024-03-01 12:30', '2024-03-01T05:00:00-05:00']
+)
+def test_an_anchor_time_given_as_text_is_that_timestamp(
+    call: str, route: str, text: str
+) -> None:
+    """A date given as text anchors labels and requests as
+    `pandas.Timestamp(text)` does.
+
+    Assumptions:
+    - The shop, in DuckDB or as frames read from it.
+    """
+    shop = AnchoredShop(route)
+
+    assert shop.answer(call, text) == shop.answer(call, pd.Timestamp(text))
+
+
+@pytest.mark.parametrize('call', ['labels', 'materialize'])
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45', '3000-01-01'])
+def test_an_anchor_time_text_that_is_no_date_is_refused(
+    call: str, text: str
+) -> None:
+    """Text that is no date is refused as an invalid request that quotes
+    it.
+
+    Assumptions:
+    - The shop in DuckDB.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        AnchoredShop('duckdb').answer(call, text)
+
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert repr(text) in str(raised.value)
+
+
+@pytest.mark.parametrize('route', ['duckdb', 'frames'])
+@pytest.mark.parametrize(
+    'text', ['2023-12-01', '2023-12-01 12:30', '2023-12-01T05:00:00-05:00']
+)
+def test_a_context_anchor_time_given_as_text_is_that_timestamp(
+    route: str, text: str
+) -> None:
+    """A date given as text for `context_anchor_time` builds the request
+    `pandas.Timestamp(text)` builds.
+
+    Assumptions:
+    - The shop, in DuckDB or as frames read from it, anchored at `ANCHOR`.
+    """
+    shop = AnchoredShop(route)
+
+    given = shop.sent(anchor_time=ANCHOR, context_anchor_time=text)
+
+    assert given == shop.sent(
+        anchor_time=ANCHOR, context_anchor_time=pd.Timestamp(text)
+    )
+
+
+@pytest.mark.parametrize('text', ['soon', '', '2024-13-45', '1500-01-01'])
+def test_a_context_anchor_time_text_that_is_no_date_is_refused(
+    text: str,
+) -> None:
+    """Text that is no date is refused for `context_anchor_time` as an
+    invalid request that quotes it and names the option.
+
+    Assumptions:
+    - The shop in DuckDB, anchored at `ANCHOR`.
+    """
+    with pytest.raises(StructuredDataError) as raised:
+        AnchoredShop('duckdb').sent(
+            anchor_time=ANCHOR, context_anchor_time=text
+        )
+
+    assert raised.value.code == 'INVALID_REQUEST'
+    assert repr(text) in str(raised.value)
+    assert 'context_anchor_time' in str(raised.value)
+
+
+#: Order 3 dated outside the years 1677 to 2262, `ts` stored each way.
 OUT_OF_RANGE = {
-    'date 0001': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, DATE '0001-01-01' + (order_id * 7)::INTEGER AS ts FROM orders",
-    'date 3000': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, DATE '3000-01-01' + (order_id * 7)::INTEGER AS ts FROM orders",
+    'date 0001': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = 3 THEN DATE '0001-01-01' ELSE ts::DATE END AS ts FROM orders",
+    'date 3000': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = 3 THEN DATE '3000-01-01' ELSE ts::DATE END AS ts FROM orders",
     'timestamptz 3000': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = 3 THEN TIMESTAMPTZ '3000-01-01 00:00:00+00' ELSE ts::TIMESTAMPTZ END AS ts FROM orders",
-    'text 0001': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, strftime(DATE '0001-01-01' + (order_id * 7)::INTEGER, '%Y-%m-%d') AS ts FROM orders",
+    'text 0001': "CREATE OR REPLACE TABLE orders AS SELECT order_id, user_id, price, CASE WHEN order_id = 3 THEN '0001-01-01' ELSE strftime(ts, '%Y-%m-%d') END AS ts FROM orders",
 }
 
 
+def _asked(*setup: str) -> tuple[list[Any], list[str]]:
+    """``QUERY``'s payloads over the ``shop`` base and ``setup``, and what
+    was said on the way."""
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter('always')
+        schema = Schema.from_source(DuckDBSource(_connection(*setup)))
+        request = PredictiveQuery(QUERY, schema).materialize(
+            indices=[0, 1], anchor_time=ANCHOR
+        )
+    payloads = json.loads(json.dumps(request.payloads, default=str))
+    return payloads, [str(w.message) for w in said]
+
+
 @pytest.mark.parametrize('kind', sorted(OUT_OF_RANGE))
-def test_a_time_past_nanoseconds_is_refused_on_both_routes_under_its_code(
+def test_a_time_past_nanoseconds_is_left_out_and_said_under_its_code(
     kind: str,
 ) -> None:
-    setup = OUT_OF_RANGE[kind]
-    with pytest.raises(StructuredDataError) as core:
-        _materialize(setup)
-    assert core.value.code == 'VALUE_OUT_OF_RANGE'
+    """An order dated outside the years 1677 to 2262 is left out of the
+    request and said once under TIME_VALUES_UNREAD; the run goes on.
+
+    Assumptions:
+    - Only order 3 is dated outside those years, however `ts` is stored.
+    - The same question without order 3 is the request with it left out.
+    """
+    got, said = _asked(OUT_OF_RANGE[kind])
+    want, _ = _asked(
+        OUT_OF_RANGE[kind], 'DELETE FROM orders WHERE order_id = 3'
+    )
+
+    assert got == want
+    far = render(
+        'time_values_far', {'table': 'orders', 'column': 'orders.ts', 'rows': 1}
+    )
+    assert said.count(f'[TIME_VALUES_UNREAD] {far}') == 1, said
 
 
 def _refusal_of(**options: Any) -> StructuredDataError:

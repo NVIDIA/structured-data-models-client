@@ -10,20 +10,17 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, TimestampNanosecondType};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, TimestampNanosecondArray};
+use sdm_contract::graph::GraphLink;
 use sdm_engine::frames::{Snapshot, TemporalWindow};
-use sdm_engine::graph::{Edge, Graph, Table};
+use sdm_engine::graph::{Graph, Table};
 use sdm_engine::labels::{self, Aggregation, Bounds, Values};
 
 fn integers(values: Vec<i64>) -> ArrayRef {
     Arc::new(Int64Array::from(values))
 }
 
-fn snapshot() -> (Edge, Snapshot) {
-    let edge = Edge {
-        src: "orders".into(),
-        fkey: "user_id".into(),
-        dst: "users".into(),
-    };
+fn snapshot() -> (GraphLink, Snapshot) {
+    let edge = GraphLink::one("orders", "user_id", "users", "id");
     let graph = Graph {
         tables: vec![
             Table {
@@ -32,6 +29,8 @@ fn snapshot() -> (Edge, Snapshot) {
                 columns: vec![],
                 primary_key: Some("id".into()),
                 time_column: None,
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -41,6 +40,8 @@ fn snapshot() -> (Edge, Snapshot) {
                 columns: vec![],
                 primary_key: Some("id".into()),
                 time_column: Some("time".into()),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
 
                 end_time_column: None,
             },
@@ -96,6 +97,7 @@ fn local_labels_keep_coarse_second_order_and_original_rows_without_resampling() 
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2, 1, 3]),
             &[TemporalWindow {
                 lower: Some(0),
@@ -148,6 +150,7 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 1]),
             &[
                 TemporalWindow {
@@ -190,13 +193,16 @@ fn unbounded_and_empty_windows_do_not_revive_sanitized_rows() {
     );
 }
 
+/// Through a link of a table to itself, each key reaches the rows whose
+/// link names it, as a source's join does: node 1, its own parent, once
+/// for key 1, with node 2; node 3 for key 2; never node 2's own row.
+///
+/// Assumptions:
+/// - Nodes 1, 2 and 3 name parents 1, 1 and 2; every time is within the
+///   window.
 #[test]
-fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
-    let edge = Edge {
-        src: "nodes".into(),
-        fkey: "parent".into(),
-        dst: "nodes".into(),
-    };
+fn a_temporal_self_edge_reaches_the_rows_naming_each_key() {
+    let edge = GraphLink::one("nodes", "parent", "nodes", "id");
     let graph = Graph {
         tables: vec![Table {
             name: "nodes".into(),
@@ -204,6 +210,8 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             columns: vec![],
             primary_key: Some("id".into()),
             time_column: Some("time".into()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],
@@ -226,6 +234,7 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2]),
             &[TemporalWindow {
                 lower: None,
@@ -234,10 +243,8 @@ fn a_temporal_self_edge_keeps_initial_seeds_then_new_nodes_per_example() {
             &["id".into()],
         )
         .unwrap();
-    // Native mapper starts with every seed and deduplicates only within
-    // its example. Row 1 remains separately present in examples 0 and 1.
-    assert_eq!(selected.source_rows, [0, 1, 1, 2]);
-    assert_eq!(selected.batch, [0, 1, 0, 1]);
+    assert_eq!(selected.source_rows, [0, 1, 2]);
+    assert_eq!(selected.batch, [0, 0, 1]);
 }
 
 #[test]
@@ -245,17 +252,18 @@ fn malformed_window_alignment_or_edge_is_rejected() {
     let (edge, snapshot) = snapshot();
     assert!(
         snapshot
-            .temporal_rows(&edge, &integers(vec![1]), &[], &[])
+            .temporal_rows(&edge, "time", &integers(vec![1]), &[], &[])
             .is_err()
     );
-    let missing = Edge {
-        fkey: "absent".into(),
+    let missing = GraphLink {
+        child_columns: vec!["absent".into()],
         ..edge
     };
     assert!(
         snapshot
             .temporal_rows(
                 &missing,
+                "time",
                 &integers(vec![1]),
                 &[TemporalWindow {
                     lower: None,
@@ -273,6 +281,7 @@ fn temporal_link_labels_use_the_same_rows_exact_window_and_first_seen_order() {
     let selected = snapshot
         .temporal_rows(
             &edge,
+            "time",
             &integers(vec![1, 2, 3]),
             &[TemporalWindow {
                 lower: Some(0),
@@ -348,6 +357,8 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
             columns: vec![],
             primary_key: None,
             time_column: Some("time".into()),
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
 
             end_time_column: None,
         }],
@@ -368,4 +379,23 @@ fn no_primary_key_tables_count_only_time_drops_and_clean_tables_do_not_warn() {
         assert_eq!(counts.null_times, usize::from(times[1].is_none()));
         assert_eq!(snapshot.dropped_summary().is_none(), times[1].is_some());
     }
+}
+
+#[test]
+fn only_the_requested_keys_excluded_for_time_are_attributed_to_sanitization() {
+    use sdm_contract::{Detail, Scalar, Sentence};
+    let (_, snapshot) = snapshot();
+    let error = snapshot
+        .entity_rows("orders", &integers(vec![11, 404, 15]))
+        .unwrap_err();
+    let ids = |keys: &[i64]| Detail::List(keys.iter().copied().map(Scalar::Int64).collect());
+    assert_eq!(error.sentence, Sentence::FrameTaskReferences);
+    assert_eq!(error.fields["keys"], ids(&[404, 15]));
+    assert_eq!(error.fields["missing_time_keys"], ids(&[15]));
+    // The loss in orders is not evidence for the absence of a user.
+    let error = snapshot
+        .entity_rows("users", &integers(vec![404]))
+        .unwrap_err();
+    assert_eq!(error.sentence, Sentence::NotInTable);
+    assert_eq!(error.fields["keys"], ids(&[404]));
 }

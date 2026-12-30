@@ -36,11 +36,23 @@ def _profile(profile: str) -> dict[str, Any]:
 
 
 def validate(
-    text: str, schema: dict[str, Any], profile: str
-) -> tuple[bool, list[str], list[dict[str, Any]], QueryFacts | None]:
-    """Return validity, diagnostics, deferred warnings and resolved query facts.
+    text: str,
+    schema: dict[str, Any],
+    profile: str,
+    *,
+    defer_refusal_warnings: bool = False,
+    preview: bool = False,
+) -> tuple[
+    bool, list[str], list[dict[str, Any]], QueryFacts | None, str, str | None
+]:
+    """Return validity, diagnostics, deferred warnings, resolved query facts,
+    the core's remedy of a refusal in this client's words (`` <words>``,
+    or empty where it gives none), and the refusal's reason (``None``
+    where none fits).
 
     Query text and schema travel as attachments rather than control messages.
+    Internal profile selection can defer refusal warnings until it settles
+    which validation supplies the final result.
     """
     from sdm_client._rust import codec
 
@@ -50,8 +62,10 @@ def validate(
         'schema': 2,
         'profile': _profile(profile),
     }
+    if preview:
+        operation['preview'] = True
     attachments = {
-        1: codec.attachment(text),
+        1: codec.attachment(codec.question(text)),
         2: codec.attachment(schema),
     }
     kept: list[dict[str, Any]] = []
@@ -66,13 +80,36 @@ def validate(
         # Preserve warnings emitted before a later validation error.
         errors.warn_held(kept)
         raise
-    if not result.accepted:
+    if not result.accepted and not defer_refusal_warnings:
         # A refused query has no later result on which to emit warnings.
         errors.warn_held(kept)
         kept = []
-    reasons = [
-        diagnostic.message
+    refusals = [
+        diagnostic
         for diagnostic in result.diagnostics
         if diagnostic.severity == 'error'
     ]
-    return result.accepted, reasons, kept, result.query
+    remedy = next(
+        (
+            f' {errors.said(diagnostic.remedy)}'
+            for diagnostic in refusals
+            if diagnostic.remedy is not None
+        ),
+        '',
+    )
+    reason = next(
+        (
+            diagnostic.refusal_reason
+            for diagnostic in refusals
+            if diagnostic.refusal_reason is not None
+        ),
+        None,
+    )
+    return (
+        result.accepted,
+        [diagnostic.message for diagnostic in refusals],
+        kept,
+        result.query,
+        remedy,
+        reason,
+    )

@@ -459,11 +459,6 @@ pub fn edge_reason_text(edge: &Edge, reason: &EdgeReason) -> String {
              primary key or remove the link before proceeding.",
             edge.target
         ),
-        EdgeReason::KeyIsPrimary => format!(
-            "Cannot treat the primary key of table '{}' as a foreign key. Remove either the \
-             primary key or the link before proceeding.",
-            edge.source
-        ),
         EdgeReason::NotNumberOrString { dtype } => format!(
             "{shown} is invalid as foreign key must be a number or string (got '{}')",
             dtype_name(*dtype)

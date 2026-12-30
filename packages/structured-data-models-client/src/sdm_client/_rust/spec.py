@@ -10,14 +10,13 @@ it stands (the structure design's fix A).
 holds it under, its source's name of the table, its columns' data types,
 meanings and what each meant before the schema joined on it, with what the
 source said of each column it was asked of (``Column._source``), its key,
-time column and repeated keys, and the links. Nothing the core answered
+time columns and repeated keys, and the links. Nothing the core answered
 earlier is merged in: a schema built by hand, unpickled, copied or
 described on the old route is written as it stands, and the core reads
 from the source the facts of a column that carries none.
 
-:func:`query_schema` writes the contract's ``QuerySchema`` that
-``validate_query`` takes, from the same schema, with no object of the old
-PQL package (the structure design's rule 11).
+``validate_query`` takes the same ``HeldSchema``: the core builds the
+query's graph of tables, keys and links from it.
 """
 
 from __future__ import annotations
@@ -49,6 +48,8 @@ def held_schema(schema: Schema) -> dict[str, Any]:
                     else str(column._stype_before_key)
                 ),
             }
+            if column.timestamp_format is not None:
+                written['timestamp_format'] = column.timestamp_format
             if column._source is not None:
                 written['source'] = column._source.to_contract()
             columns.append(written)
@@ -63,9 +64,20 @@ def held_schema(schema: Schema) -> dict[str, Any]:
                 dict(c) for c in getattr(table, '_calculated_columns', ())
             ],
         }
+        later = getattr(table, 'later_time_columns', ())
+        if later:
+            # Sent back every time, or the core drops them.
+            held['later_time_columns'] = list(later)
+        unique = getattr(table, 'unique_columns', ())
+        if unique:
+            # Sent back every time, as the later time columns are.
+            held['unique_columns'] = list(unique)
         repeated = getattr(table, 'duplicate_keys', None)
         if repeated is not None:
             held['duplicate_keys'] = codec.integer('u64', int(repeated))
+        undated = getattr(table, '_null_time_rows', None)
+        if undated is not None:
+            held['null_time_rows'] = codec.integer('u64', int(undated))
         tables.append(held)
     return {
         'tables': tables,
@@ -78,13 +90,3 @@ def _links(schema: Schema) -> list[list[dict[str, str]]]:
     from sdm_client.schema import links_of
 
     return links_of(schema)
-
-
-def query_schema(schema: Schema) -> dict[str, Any]:
-    r"""``schema`` as the contract's ``QuerySchema``
-    (func:`sdm_client.schema.query_schema`, the one translation of a schema
-    into the query language's, which the old route's definition is built
-    from too)."""
-    from sdm_client.schema import query_schema as written
-
-    return written(schema)

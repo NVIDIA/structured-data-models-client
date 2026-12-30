@@ -9,7 +9,13 @@ from __future__ import annotations
 import os
 import warnings
 from datetime import date, datetime
-from decimal import Context, FloatOperation, InvalidOperation, getcontext
+from decimal import (
+    Context,
+    Decimal,
+    FloatOperation,
+    InvalidOperation,
+    getcontext,
+)
 from typing import Any
 
 import numpy as np
@@ -17,10 +23,12 @@ import pandas as pd
 
 from sdm_client._rust import NativeBoundaryError
 from sdm_client._rust.direct import _call
+from sdm_client._rust.direct_dtypes import check_integer_ids
 from sdm_client.core.warnings import SDMWarning, caller_stacklevel
 from sdm_client.errors import StructuredDataError
 from sdm_client.materializers.tabular import _asking, _is_whole, _rows
 from sdm_client.request import Request
+from sdm_client.wire.dtypes import infer_tfm_dtype, serialize_column
 
 
 def _integer(value: int) -> dict[str, Any]:
@@ -28,6 +36,8 @@ def _integer(value: int) -> dict[str, Any]:
 
 
 def _expand(source: pd.Series, indices: list[Any], entity: str) -> list[int]:
+    if pd.api.types.is_integer_dtype(source.dtype):
+        check_integer_ids(entity, indices)
     # Dictionary equality and hashing consume the actual native key owners.
     # Its integer group identities are observations, not sampled positions.
     groups: dict[Any, int] = {}
@@ -171,14 +181,66 @@ def _missing(indices: list[Any], ordinals: list[int], entity: str) -> None:
     )
 
 
+def _overlap(source: pd.Series, supplied: pd.Series) -> pd.Series:
+    # A float can stand for several fractional decimal IDs. Compare just
+    # these mixed keys at model precision. Never round a large integer.
+    kinds = {
+        pd.api.types.infer_dtype(column, skipna=True)
+        for column in (source, supplied)
+    }
+    # Text IDs and integers beyond int64 can both widen a whole
+    # column to text. Match the transmitted spelling first.
+    if kinds != {'string'} and (
+        infer_tfm_dtype(supplied) == 'string'
+        or infer_tfm_dtype(source) == 'string'
+    ):
+        names = pd.Series(
+            serialize_column(source, 'string'), index=source.index, dtype=object
+        )
+        scored = serialize_column(supplied, 'string')
+        matches = names.isin(set(scored))
+        found = set(names[matches])
+        # Only unmatched spellings need the existing native comparison.
+        remaining = {
+            value
+            for value, text in zip(supplied, scored, strict=True)
+            if text not in found
+        }
+        if not remaining:
+            return matches
+        # Native isin can round adjacent large integers to one float,
+        # or try to coerce new text IDs to the storage type in Arrow.
+        return matches | source.astype(object).isin(remaining)
+    # An object column containing integers and floats also encodes as float64.
+    if 'decimal' not in kinds or kinds.isdisjoint(
+        {'floating', 'mixed-integer-float'}
+    ):
+        return source.isin(set(supplied))
+
+    def key(value: Any) -> Any:
+        if (
+            isinstance(value, Decimal)
+            and value.is_finite()
+            and value.copy_abs() < 2**53
+        ):
+            return float(value)
+        return value
+
+    ids = {key(value) for value in supplied}
+    return pd.Series(
+        [key(value) in ids for value in source], index=source.index, dtype=bool
+    )
+
+
 def _filtered(
     frame: pd.DataFrame,
     known: Any,
     excluded: list[int],
     *,
     assign: bool = False,
+    allowed: list[int] | None = None,
 ) -> pd.DataFrame:
-    if (
+    if allowed is not None or (
         _passive_frame(frame)
         and type(known) is pd.Series
         and not known.attrs
@@ -189,6 +251,7 @@ def _filtered(
             {
                 'known': known.tolist(),
                 'excluded': excluded,
+                'allowed': allowed,
             },
         )['positions']
         # An ordinary Boolean Series has no user hooks; retain its native owner
@@ -476,6 +539,7 @@ def materialize(
     query: Any,
     *,
     indices: Any = None,
+    context_indices: Any = None,
     predict: pd.DataFrame | None = None,
     num_context_samples: int | None = None,
     task: str | None = None,
@@ -490,8 +554,17 @@ def materialize(
     entity_label = f'{table}.{entity}'
     frame = _rows(schema[table])
     requested = list(indices) if predict is None else None
-    selected = _ordinary_selection(
-        frame, entity, target, requested, predict, num_context_samples
+    allowed = (
+        None
+        if context_indices is None
+        else _expand(frame[entity], list(context_indices), entity_label)
+    )
+    selected = (
+        _ordinary_selection(
+            frame, entity, target, requested, predict, num_context_samples
+        )
+        if allowed is None
+        else None
     )
     decision = None
     if selected is not None:
@@ -509,7 +582,11 @@ def materialize(
         predict = frame.iloc[scored].drop(columns=[target])
         if selected is None:
             candidates = _filtered(
-                frame, frame[target].notna(), scored, assign=True
+                frame,
+                frame[target].notna(),
+                scored,
+                assign=True,
+                allowed=allowed,
             )
         else:
             mask = np.zeros(len(frame), dtype=bool)
@@ -518,15 +595,21 @@ def materialize(
         remedy = 'Pass num_context_samples to choose how many, or select the rows yourself.'
     else:
         candidates = frame
-        if selected is not None:
+        if allowed is not None:
+            known = frame[target].notna()
+            if entity in predict.columns:
+                known &= ~_overlap(frame[entity], predict[entity])
+            candidates = _filtered(frame, known, [], allowed=allowed)
+        elif selected is not None:
             mask = np.zeros(len(frame), dtype=bool)
             mask[selected['candidates']] = True
             candidates = frame[mask]
         elif entity in frame.columns and entity in predict.columns:
-            keys = set(predict[entity])
-            if keys:
-                candidates = _filtered(frame, ~frame[entity].isin(keys), [])
-        if selected is None and target in candidates:
+            if not predict.empty:
+                candidates = _filtered(
+                    frame, ~_overlap(frame[entity], predict[entity]), []
+                )
+        if selected is None and allowed is None and target in candidates:
             candidates = _filtered(candidates, candidates[target].notna(), [])
         remedy = (
             'This route takes no num_context_samples, so choose the '

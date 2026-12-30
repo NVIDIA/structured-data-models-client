@@ -101,6 +101,11 @@ public final class ModelEndpointException extends StructuredDataException {
         status, message, code instanceof String text ? text : null, details);
   }
 
+  /** This refusal saying {@code message} instead: its status, code and details kept. */
+  ModelEndpointException reworded(String message) {
+    return new ModelEndpointException(status, message, code(), details(), kind(), retryable());
+  }
+
   /** This refusal carrying {@code more} in its details. */
   ModelEndpointException with(Map<String, Object> more) {
     Map<String, Object> details = new LinkedHashMap<>(details());

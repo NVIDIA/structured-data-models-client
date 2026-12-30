@@ -354,7 +354,7 @@ def test_public_composite_session_preserves_key_parts(overlap):
     scores.loc[2, ['a', 'b']] = [2, 100]  # Swapped components.
     scores.loc[3, 'a'] = 9999  # Same second component, different first.
     context = data if overlap else data.assign(a=data['a'] + 1000)
-    request = direct(context, scores, ['a', 'b'])
+    request = direct(context, scores, ('a', 'b'))
     _, said, endpoint = session_answer(request, request)
     assert any('1 of the 4 rows' in message for message in said) is overlap
     assert endpoint.created[0]['schema']['instance_table']['primary_key'] == [

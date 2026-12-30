@@ -18,6 +18,7 @@ from urllib.request import url2pathname
 import pandas as pd
 import pyarrow as pa
 
+from sdm_connectors._csv import read_csv
 from sdm_connectors.sql import (
     ConnectorError,
     driver_guard,
@@ -57,6 +58,8 @@ def read(
     *,
     format: str | None = None,
     storage_options: dict[str, Any] | None = None,
+    csv_text_columns: Sequence[str] = (),
+    csv_missing_values: Mapping[str, Sequence[str]] | None = None,
 ) -> pd.DataFrame:
     r"""Read one flat table from a CSV or Parquet file.
 
@@ -70,6 +73,11 @@ def read(
             say which it is.
         storage_options: For an ``s3://`` path, passed to ``s3fs``, e.g. an
             endpoint or an explicit credential.
+        csv_text_columns: Keep these columns as text even when every value
+            looks numeric. Padded integers like ``007`` already stay text.
+        csv_missing_values: Additional exact missing markers by column, e.g.
+            ``{'amount': ['NA']}``. Empty fields are always missing. Other
+            columns keep ``NA`` as text.
 
     Returns:
         The rows as a ``pd.DataFrame``.
@@ -84,21 +92,23 @@ def read(
     path = _as_path_str(path)
     if path.startswith('s3://'):
         require_driver('s3', 's3fs', 's3fs')
-        return _read_file(path, storage_options=storage_options, format=format)
-    _require_local_path(path)
-    if storage_options is not None:
-        raise ConnectorError(
-            f'storage_options applies to an s3:// path, not to the local '
-            f'path {path!r}',
-            code='INVALID_CONNECTOR_ARGS',
-            details={'path': path},
-        )
-    parsed = urlparse(path)
-    if parsed.scheme == 'file':
-        # Read as the path it names: through urllib a missing file is a
-        # URLError, not the FileNotFoundError a plain path gives.
-        path = url2pathname(parsed.path)
-    return _read_file(path, format=format)
+    else:
+        _require_local_path(path)
+        if storage_options is not None:
+            raise ConnectorError(
+                f'storage_options applies to an s3:// path, not to the local '
+                f'path {path!r}',
+                code='INVALID_CONNECTOR_ARGS',
+                details={'path': path},
+            )
+        parsed = urlparse(path)
+        if parsed.scheme == 'file':
+            # Read as the path it names: through urllib a missing file is a
+            # URLError, not the FileNotFoundError a plain path gives.
+            path = url2pathname(parsed.path)
+    return _read_file(
+        path, storage_options, format, csv_text_columns, csv_missing_values
+    )
 
 
 def _query_handle(connection: Any) -> tuple[Any, bool]:
@@ -664,8 +674,10 @@ def _is_null(value: Any) -> bool:
 
 def _read_file(
     path: str,
-    storage_options: dict[str, Any] | None = None,
-    format: str | None = None,
+    storage_options: dict[str, Any] | None,
+    format: str | None,
+    csv_text_columns: Sequence[str],
+    csv_missing_values: Mapping[str, Sequence[str]] | None,
 ) -> pd.DataFrame:
     if format is None:
         resolved = _resolve_format(path, storage_options)
@@ -683,13 +695,13 @@ def _read_file(
         missing_as_not_found=True,
         path=path,
     ):
-        # A blank in an integer column makes pandas promote the whole column
-        # to float64 as it parses, rounding every value past 2**53 before the
-        # frame exists. A null-aware backend keeps the integer an integer.
-        # Parquet needs this as much as CSV does: a file whose integer column
-        # is nullable arrives as float64 whatever its values, so an id past
-        # 2**53 is already wrong by the time the wire rules could catch it.
         if resolved == 'parquet':
+            if csv_text_columns or csv_missing_values:
+                raise ConnectorError(
+                    'CSV column rules require CSV input',
+                    code='INVALID_CONNECTOR_ARGS',
+                )
+            # A nullable integer promoted to float64 can lose bits above 2**53.
             return _narrow_nullable_dtypes(
                 pd.read_parquet(
                     path,
@@ -697,10 +709,14 @@ def _read_file(
                     dtype_backend='numpy_nullable',
                 )
             )
-        return _narrow_nullable_dtypes(
-            pd.read_csv(
-                path,
-                storage_options=storage_options,
-                dtype_backend='numpy_nullable',
-            )
+        table = read_csv(
+            path, storage_options, csv_text_columns, csv_missing_values
         )
+        dtypes = {
+            **_NULLABLE_INTEGER_DTYPES,
+            pa.bool_(): pd.BooleanDtype(),
+            pa.float64(): pd.Float64Dtype(),
+            pa.string(): pd.StringDtype(storage='pyarrow'),
+            pa.large_string(): pd.StringDtype(storage='pyarrow'),
+        }
+        return _narrow_nullable_dtypes(table.to_pandas(types_mapper=dtypes.get))

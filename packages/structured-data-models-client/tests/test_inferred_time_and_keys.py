@@ -90,16 +90,16 @@ def test_naming_one_of_two_timestamps_resolves_what_inference_declined():
     assert schema['t'].time_column == 'last_login'
 
 
-def test_the_primary_key_is_not_taken_as_the_time_column():
-    """The checked route refuses this pairing; the stype route must not make
-    it by another door."""
+def test_a_timestamp_key_orders_its_table():
+    """A key of one timestamp column keeps meaning a timestamp and can be the
+    table's time, by either route (`date-keys.md`)."""
     frame = pd.DataFrame({'k': [1, 2], 'v': [1.0, 2.0]})
     schema = Schema.from_data({'t': frame}, primary_keys={'t': 'k'})
 
     schema['t']['k'].dtype = 'timestamp[us]'
     schema['t']['k'].stype = 'timestamp'
 
-    assert schema['t'].time_column is None
+    assert schema['t'].time_column == 'k'
 
 
 def test_a_column_is_not_compared_by_the_table_it_belongs_to():
@@ -696,7 +696,7 @@ def test_the_composite_key_the_warning_names_is_one_the_client_takes():
         part.strip().strip("'")
         for part in recommended.split(', which is')[0].split(',')
     ]
-    schema['acct'].primary_key = ['ACCOUNT_ID', *columns]
+    schema['acct'].primary_key = ('ACCOUNT_ID', *columns)
 
 
 def test_a_key_the_time_column_alone_distinguishes_is_not_told_to_use_it():

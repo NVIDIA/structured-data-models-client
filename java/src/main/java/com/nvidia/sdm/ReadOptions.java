@@ -4,13 +4,17 @@
 
 package com.nvidia.sdm;
 
+import java.util.Map;
+import java.util.Set;
+
 /** File decoding and S3 access options. Credentials are never included in diagnostics. */
 public final class ReadOptions {
   /** File format; omitted means CSV extension or a Parquet file/dataset. */
   public enum Format { CSV, PARQUET }
   /** Optional CSV column types; values never become executable SQL. */
   public enum CsvType { STRING, INT64, UINT64, FLOAT64, BOOLEAN }
-  private final java.util.Map<String, CsvType> csvTypes;
+  private final Map<String, CsvType> csvTypes;
+  private final Map<String, Set<String>> csvMissingValues;
   private final Format format;
   private final String profile;
   private final String region;
@@ -20,7 +24,8 @@ public final class ReadOptions {
   private final java.net.URI endpoint;
 
   private ReadOptions(Builder builder) {
-    csvTypes = java.util.Map.copyOf(builder.csvTypes);
+    csvTypes = Map.copyOf(builder.csvTypes);
+    csvMissingValues = builder.csvMissingValues;
     format = builder.format;
     profile = builder.profile;
     region = builder.region;
@@ -30,7 +35,8 @@ public final class ReadOptions {
     endpoint = builder.endpoint;
   }
   public static Builder builder() { return new Builder(); }
-  public java.util.Map<String, CsvType> csvTypes() { return csvTypes; }
+  public Map<String, CsvType> csvTypes() { return csvTypes; }
+  public Map<String, Set<String>> csvMissingValues() { return csvMissingValues; }
   public Format format() { return format; }
   public String profile() { return profile; }
   public String region() { return region; }
@@ -39,7 +45,8 @@ public final class ReadOptions {
   String sessionToken() { return sessionToken; }
   java.net.URI endpoint() { return endpoint; }
   public static final class Builder {
-    private java.util.Map<String, CsvType> csvTypes = java.util.Map.of();
+    private Map<String, CsvType> csvTypes = Map.of();
+    private Map<String, Set<String>> csvMissingValues = Map.of();
     private Format format;
     private String profile;
     private String region;
@@ -48,7 +55,14 @@ public final class ReadOptions {
     private String sessionToken;
     private java.net.URI endpoint;
     private Builder() {}
-    public Builder csvTypes(java.util.Map<String, CsvType> value) { csvTypes = java.util.Map.copyOf(value); return this; }
+    public Builder csvTypes(Map<String, CsvType> value) { csvTypes = Map.copyOf(value); return this; }
+    /** Additional exact missing markers per CSV column. Empty fields are always missing. */
+    public Builder csvMissingValues(Map<String, Set<String>> values) {
+      Map<String, Set<String>> copy = new java.util.HashMap<>();
+      values.forEach((column, markers) -> copy.put(column, Set.copyOf(markers)));
+      csvMissingValues = Map.copyOf(copy);
+      return this;
+    }
     public Builder format(Format value) { format = value; return this; }
     /** Profile understood by DuckDB's AWS SDK credential chain. */
     public Builder profile(String value) { profile = value; return this; }

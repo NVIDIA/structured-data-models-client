@@ -10,6 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{Field, Schema, TimeUnit};
 use indexmap::IndexMap;
+use sdm_contract::names::{INSTANCE_ID, INSTANCE_TABLE};
 use sdm_contract::split::{Half, Selection};
 use sdm_contract::{CoreError, Detail, Sentence};
 use sdm_engine::time::{Civil, Instant};
@@ -211,7 +212,7 @@ fn bounds(tables: &IndexMap<String, Table>) -> Result<Option<(i128, i128)>, Core
     let mut out: Option<(i128, i128)> = None;
     for table in tables.values() {
         for row in &table.rows {
-            let pair = match row.get("instance_id") {
+            let pair = match row.get(INSTANCE_ID) {
                 Some(Cell::Int(n)) => Some((i128::from(*n), i128::from(*n))),
                 Some(Cell::Float(n)) => {
                     if n.abs() >= i128::MAX as f64 {
@@ -231,7 +232,7 @@ fn bounds(tables: &IndexMap<String, Table>) -> Result<Option<(i128, i128)>, Core
 fn shift(tables: &mut IndexMap<String, Table>, offset: i128) -> Result<(), CoreError> {
     for table in tables.values_mut() {
         for row in &mut table.rows {
-            match row.get_mut("instance_id") {
+            match row.get_mut(INSTANCE_ID) {
                 Some(Cell::Int(n)) => {
                     *n = i64::try_from(
                         i128::from(*n)
@@ -250,7 +251,7 @@ fn shift(tables: &mut IndexMap<String, Table>, offset: i128) -> Result<(), CoreE
                         || d as i128 != offset
                         || !adjusted.is_finite()
                         || residual != 0.0
-                        || (table.columns["instance_id"] == Dtype::Float32
+                        || (table.columns[INSTANCE_ID] == Dtype::Float32
                             && f64::from(adjusted as f32) != adjusted)
                     {
                         return Err(invalid("adjusted floating instance ID is not exact"));
@@ -373,8 +374,8 @@ pub fn read(payloads: &[&[u8]], half: Half, selection: &Selection) -> Result<Out
         tables.insert(
             String::new(),
             table(
-                field(schema, "instance_table")?,
-                half.and_then(|h| h.get("instance_table")),
+                field(schema, INSTANCE_TABLE)?,
+                half.and_then(|h| h.get(INSTANCE_TABLE)),
             )?,
         );
         let related = object(field(schema, "related_tables")?)?;

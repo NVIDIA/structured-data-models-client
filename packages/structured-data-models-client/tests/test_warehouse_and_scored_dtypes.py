@@ -82,7 +82,8 @@ def test_text_in_a_numeric_column_is_refused():
     message = str(raised.value)
     assert raised.value.code == 'INVALID_REQUEST'
     assert "column 'score'" in message
-    assert 'pd.to_numeric' in message
+    assert 'NumericConversion' in message
+    assert 'pd.to_numeric' not in message
 
 
 def test_the_refusal_names_both_what_was_declared_and_what_arrived():
@@ -231,7 +232,7 @@ def test_a_composite_key_over_decimals_materializes():
     outright on warehouse data."""
 
     schema = warehouse_schema(
-        primary_keys={'users': 'USERID', 'ratings': ['USERID', 'RID']}
+        primary_keys={'users': 'USERID', 'ratings': ('USERID', 'RID')}
     )
     request = PredictiveQuery(
         'PREDICT users.AGE FOR EACH users.USERID', schema

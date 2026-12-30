@@ -249,10 +249,10 @@
     },
     {
       "id": "fallback.repeated-key",
-      "exit": "Text comparisons refuse fallback when the provider has not declared compatible text ordering",
+      "exit": "Text comparisons refuse fallback when the provider compares text itself in a request it answers and has not declared compatible text ordering",
       "request_of": "repeated-key.region",
       "capabilities": {"withhold": ["repeated_key"], "fallback": {"max_rows": 1000, "max_bytes": 1048576}},
-      "error": {"code": "INVALID_REQUEST", "kind": "invalid_request", "retryable": false, "fields": {"field": "fallback_text_order", "request": "repeated_key"}}
+      "error": {"code": "UNSUPPORTED_REQUEST", "kind": "unsupported", "retryable": false, "fields": {"field": "fallback_text_order", "request": "repeated_key", "rule": "fallback"}}
     },
     {
       "id": "fallback.preview",

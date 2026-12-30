@@ -7,8 +7,27 @@ explanation.
 result = client.predict(request, model=KumoRelational())
 result.to_pandas()  # always a frame
 result.explanations.gradients  # empty unless the model returned structured gradients
-result.metadata  # whatever the endpoint reported
+result.metadata  # what the endpoint reported, and on the relational model the query
 ```
+
+## The query a result answered
+
+A result of a predictive query on the relational model says what it answered, under `result.metadata['query']`:
+
+```python
+result.metadata['query']
+# {'text': "PREDICT SUM(Sales.Amount WHERE Sales.Channel = 'web', 0, 30, days) FOR EACH Customers.CustomerKey WHERE Customers.Segment = 'a'",
+#  'entity': 'Customers.CustomerKey',
+#  'filters': ["Customers.Segment = 'a'", "Sales.Channel = 'web'"],
+#  'window': [{'start': 0, 'end': 30, 'unit': 'days'}],
+#  'on': ['Sales.SaleDate'],
+#  'anchor_time': '2024-04-29T00:00:00'}
+```
+
+`filters` lists the entity filter and each aggregation's filter.
+`window` and `on` give each aggregation's window and the date it counts by.
+`anchor_time` is the time the predictions are made at.
+Java reads the same under `query` in `result.metadata()`.
 
 ## How many rows come back
 
@@ -26,6 +45,49 @@ Ranking is the exception to the row-per-answer rule: expanding the candidates
 would make `row_index` no longer identify a row, so they arrive under
 `rankings`, and under `prediction` when that is asked for, as a list per
 entity. Three entities ranked `TOP 3` come back as three rows, not nine.
+
+## Predict sales and units for the same promotions
+
+One paid order for three items at $20 each adds $60 to sales and three to
+units sold. Counting orders would give one. Use a separate sum for each
+measure, with the same promotions, filter and dates.
+
+```text
+PREDICT SUM(Sales.amount WHERE Sales.status = 'Paid', 0, 1, months)
+FOR EACH Promotions.id
+```
+
+```text
+PREDICT SUM(Sales.units WHERE Sales.status = 'Paid', 0, 1, months)
+FOR EACH Promotions.id
+```
+
+In this example, `Sales.promotion_id` links to `Promotions.id`. Amounts are
+in US dollars. The time column `Sales.month` labels each month with its first
+day at midnight UTC. June has closed, so both queries predict July.
+
+Run the [example](../../examples/local/promotion_forecast.py) from the
+repository root with a connected client and a stable snapshot of the data.
+
+```python
+from examples.local.promotion_forecast import promotion_forecast
+
+rows = promotion_forecast(
+    client, schema, [7, 8],
+    last_closed_month='2026-06-01',
+    data_coverage={'Sales': [['2024-10-01', '2026-07-01']]},
+)
+```
+
+The example builds and checks both requests before sending either. When
+the promotions fit in one batch, two valid measures take two model calls.
+Each row identifies the promotion, month, measure and unit. Match by ID
+within the checked month, even if the replies arrive in different orders.
+
+If a prediction is missing, its value stays blank and `error` explains why.
+A predicted zero stays zero. If the SDK rejects a request or an incomplete
+response, the error applies to that measure. The other measure can still
+succeed.
 
 ## A ranking can hold fewer than k candidates
 
@@ -160,6 +222,7 @@ Tabular entries contain `instance`, with `columns` and `gradients[output][column
 Relational entries contain `related`, mapping table names to `rows`, `columns` and `gradients[output][row][column]`.
 Related rows contain the values sent to the model; meaningful source keys appear in `keys`, while generated transport keys stay hidden.
 The entity's own table is included; the synthetic question row is not.
+For a prediction per group, the entity's own row is the group's row, which carries each grouping value in a column `__kumo_group_<column>`.
 Context examples receive no gradients.
 A sampled row reached through multiple paths has one gradient per output/column, not one per path.
 
@@ -209,6 +272,24 @@ Individual tables expose `table.metadata_report()`.
 Reports provide immutable records, `to_text()`, `to_pandas()` and `print()`; `schema.print_metadata()` and `schema.print_links()` are shortcuts.
 They do not read source rows, infer new metadata or change the schema.
 Java provides corresponding `metadataReport()`, `linkReport()` and `toText()` methods with immutable records.
+
+The metadata report says where each type and key came from.
+Here `Schema.from_data` inferred everything, then `schema['Sales']['Channel'].stype = 'categorical'` declared one type:
+
+```text
+Sales
+  SaleKey: int64, ID, type inferred (primary key, inferred)
+  CustomerKey: int64, ID, type inferred
+  Amount: float64, numerical, type inferred
+  Channel: string, categorical, type declared
+  SaleDate: timestamp[us], timestamp, type inferred (time column)
+```
+
+`type declared` means you set the semantic type; `type inferred` means the client chose it.
+A key marked `inferred` is one the client picked, rather than you or the source's own primary key.
+`to_pandas()` holds the same in the columns `stype_inferred` and `primary_key_inferred`.
+A schema built by hand, `Schema(tables, relationships)`, records no origin: `stype_inferred` is `None`, and the text names none.
+Java reads them as `ColumnMetadata.stypeInferred()` and `TableMetadata.primaryKeyInferred()`.
 
 ### Context column associations
 

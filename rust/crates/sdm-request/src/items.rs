@@ -57,6 +57,28 @@ fn entity(v: &Entity) -> Result<PrimitiveOption, CoreError> {
         Entity::Float(v) => PrimitiveOption::Value(Scalar::Float64(*v)),
         Entity::Text(v) => PrimitiveOption::Value(Scalar::Utf8(v.clone())),
         Entity::Written(v) => value(v)?,
+        Entity::Temporal(v) => PrimitiveOption::Value(v.clone()),
+        Entity::Tuple(token, dtype) => {
+            let keys: ArrayRef = Arc::new(StringArray::from(vec![token.as_str()]));
+            let tuple = crate::temporal_ids::tuple_column(&keys, dtype)?;
+            let tuple = tuple
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| invalid("invalid tuple ID"))?;
+            PrimitiveOption::Array(
+                tuple
+                    .columns()
+                    .iter()
+                    .map(|a| {
+                        let scalar = match crate::temporal_ids::read(a.as_ref(), 0) {
+                            Some(v) => v,
+                            None => crate::tabular::raw(a, 0)?,
+                        };
+                        Ok(PrimitiveOption::Value(scalar))
+                    })
+                    .collect::<Result<_, CoreError>>()?,
+            )
+        }
     })
 }
 fn encoded(
@@ -122,7 +144,37 @@ pub fn project(
         let Some(column) = base.column_by_name(name) else {
             continue;
         };
-        if name == "id" && base.column_by_name("id_as_written").is_some() {
+        if name == "id"
+            && part
+                .rows
+                .iter()
+                .any(|row| matches!(row.id, Entity::Tuple(..)))
+        {
+            let encoded = part
+                .rows
+                .iter()
+                .map(|row| {
+                    let value = entity(&row.id)?;
+                    let tag = if matches!(row.id, Entity::Tuple(..)) {
+                        "tuple"
+                    } else {
+                        "id"
+                    };
+                    Ok(serde_json::json!({(tag): value}).to_string())
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            add(
+                name,
+                ItemEncoding::Entity,
+                Arc::new(StringArray::from(encoded)),
+            );
+        } else if name == "id"
+            && (base.column_by_name("id_as_written").is_some()
+                || part
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.id, Entity::Temporal(_))))
+        {
             add(
                 name,
                 ItemEncoding::Value,
@@ -141,10 +193,28 @@ pub fn project(
     if ranking {
         if outputs.iter().any(|s| s == "prediction") {
             let mut values = ListBuilder::new(Int64Builder::new());
-            for row in positions {
-                let row = row
+            for (answer, row) in part.rows.iter().zip(positions) {
+                let all = row
                     .as_ref()
                     .ok_or_else(|| invalid("ranking lacks candidate positions"))?;
+                let selected;
+                let row = if let Answer::Written(Value::Array(positions)) = &answer.prediction {
+                    selected = positions
+                        .iter()
+                        .map(|v| match v {
+                            Value::Number(n) => n
+                                .parse::<i64>()
+                                .map_err(|_| invalid("invalid selected candidate")),
+                            _ => Err(invalid("invalid selected candidate")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if selected.iter().any(|p| !all.contains(p)) {
+                        return Err(invalid("selected candidate has no score"));
+                    }
+                    &selected
+                } else {
+                    all
+                };
                 for position in row {
                     if *position < 0 {
                         return Err(invalid("negative original candidate position"));

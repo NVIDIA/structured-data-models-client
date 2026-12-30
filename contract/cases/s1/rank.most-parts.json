@@ -88,6 +88,6 @@
     "error": "StructuredDataError",
     "code": "INVALID_REQUEST"
   },
-  "why": "A ranking over more candidates than MOST_PARTS (200), refused before anything is gathered",
+  "why": "A ranking refuses 201 distinct candidates before candidate requests are built; the separate candidate limit is 200",
   "source": "Correctness case rank.most-parts using the shop fixture."
 }

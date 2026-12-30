@@ -93,7 +93,8 @@ databricks = [
     "databricks-sdk>=0.89,<1.0",
 ]
 postgres = [
-    "psycopg[binary]>=3.1",
+    # Earlier binary loaders can wrap large intervals into valid day counts.
+    "psycopg[binary]>=3.3.11",
 ]
 # `sdm_connectors.databricks.lakebase`. Plain psycopg, since the binary wheel's
 # OpenSSL aborts on Databricks' aarch64 FIPS hosts; 0.89 added `postgres`.

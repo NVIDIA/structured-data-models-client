@@ -18,7 +18,8 @@
 use std::collections::BTreeMap;
 
 use sdm_contract::facts::{InstantRange, PlatformFacts};
-use sdm_contract::ops::{ProfileName, ProfileSpec, QuerySchema, Severity};
+use sdm_contract::graph::SchemaGraph;
+use sdm_contract::ops::{HeldSchema, ProfileName, ProfileSpec, Severity};
 use sdm_contract::pql::{NodeKind, PqlLiteral};
 use sdm_contract::{CoreWarning, HostFacts, Scalar, Unit};
 use sdm_core::pql::{DATE_LITERAL_DAY_FIRST, resolve, validate};
@@ -59,27 +60,29 @@ fn facts(range: Option<InstantRange>) -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: range,
+        memory: None,
     }
 }
 
 /// The inventory's `shop` tables, as `pql_adapter.rs` describes them.
-fn shop() -> QuerySchema {
-    serde_json::from_value(json!({
+fn shop() -> SchemaGraph {
+    let held: HeldSchema = serde_json::from_value(json!({
         "tables": [
-            {"name": "orders", "columns": [
+            {"name": "orders", "source": {"source": ["orders"]}, "columns": [
                 {"name": "order_id", "dtype": "int", "stype": "ID"},
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "price", "dtype": "float", "stype": "numerical"},
                 {"name": "ts", "dtype": "time", "stype": "timestamp"}],
-             "primary_key": "order_id", "time_column": "ts", "end_time_column": null},
-            {"name": "users", "columns": [
+             "primary_key": ["order_id"], "time_column": "ts", "end_time_column": null},
+            {"name": "users", "source": {"source": ["users"]}, "columns": [
                 {"name": "user_id", "dtype": "int", "stype": "ID"},
                 {"name": "age", "dtype": "int", "stype": "numerical"},
                 {"name": "country", "dtype": "string", "stype": "categorical"}],
-             "primary_key": "user_id", "time_column": null, "end_time_column": null}],
+             "primary_key": ["user_id"], "time_column": null, "end_time_column": null}],
         "links": [[{"table": "orders", "column": "user_id"}, {"table": "users", "column": "user_id"}]],
     }))
-    .unwrap()
+    .unwrap();
+    sdm_schema::graph::from_held(&held).unwrap()
 }
 
 fn profile(name: ProfileName) -> Profile {
@@ -317,7 +320,7 @@ fn node_order_decides_between_an_out_of_range_and_another_bad_literal() {
     );
     // A D8 literal built first is still refused by name.
     let error = validate(
-        &filtered("orders.ts > 20240101-01-01 AND orders.ts < 1600-01-01"),
+        filtered("orders.ts > 20240101-01-01 AND orders.ts < 1600-01-01"),
         &shop(),
         &relational,
         &declared,
@@ -334,7 +337,7 @@ fn node_order_decides_between_an_out_of_range_and_another_bad_literal() {
 /// warnings the reading gave.
 fn read_literal(literal: &str, facts: &HostFacts) -> (Option<String>, Vec<CoreWarning>) {
     let validation = resolve(
-        &filtered(&format!("orders.ts > {literal}")),
+        filtered(&format!("orders.ts > {literal}")),
         &shop(),
         &profile(ProfileName::Relational),
         facts,

@@ -1141,12 +1141,12 @@ fn the_session_fills_only_the_parts_the_source_leaves_out() {
 }
 
 #[test]
-fn snowflake_declares_what_the_old_clients_sampler_does() {
+fn snowflake_declares_its_sampling_and_schema_capabilities() {
     let capabilities = declared(&named());
     // The draw orders by `HASH(key, seed)`: repeatable for a named seed.
     assert_eq!(capabilities.sampling, Determinism::SeededStable);
     assert_eq!(capabilities.null_order, Some(NullOrder::Last));
-    assert!(capabilities.neighbor_lookback);
+    assert!(!capabilities.neighbor_lookback);
     assert!(!capabilities.sample_rows);
     assert!(!capabilities.keys_optional);
     // The schema's hybrid tables are asked before a key is counted.

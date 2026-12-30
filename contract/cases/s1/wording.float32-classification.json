@@ -81,11 +81,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "materialize",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "materialize"
   },
-  "why": "FX-1: a categorical double target holding a value past float32's range is refused, with pandas' RuntimeWarning from the cast beside the refusal, as the reference gives it",
+  "why": "Finite categorical double values retain their original float64 identities, including values above float32's range. The public contract test checks exact classes and labels without an overflow warning. Numeric regression retains its separate float32 boundary.",
   "source": "Correctness case wording.float32-classification using the shop fixture."
 }

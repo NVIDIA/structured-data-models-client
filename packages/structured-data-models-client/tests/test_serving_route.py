@@ -223,7 +223,15 @@ def _assert_refusal(error: Any, status: int, code: str | None) -> None:
     assert error.__cause__ is None
 
 
-def test_envelope_passes_through_sdk_and_result_keeps_entity_ids() -> None:
+def test_envelope_passes_through_sdk_and_result_keeps_entity_ids(
+    answered_metadata: Any,
+) -> None:
+    """The envelope passes through the SDK whole; the result keeps the
+    entity ids, no endpoint metadata, and says what its query was.
+
+    Assumptions:
+    - The scripted serving endpoint answers 1.0 per row.
+    """
     request = _materialized()
     result, received = _predict(request)
     assert not isinstance(result, Exception), result
@@ -235,7 +243,8 @@ def test_envelope_passes_through_sdk_and_result_keeps_entity_ids() -> None:
     for field in ('context', 'predict', 'schema', 'task'):
         assert call[field] == request.payloads[0][field], field
     assert call['model'] == result.model == 'kumo-relational'
-    assert result.metadata == {}
+    assert answered_metadata(result.metadata) == {}
+    assert result.metadata['query']['entity'] == 'users.user_id'
     assert result.outputs == tuple(call['output']['fields'])
     assert [item.row_index for item in result.items] == [0, 1]
     assert body.startswith(b'{"dataframe_records":[{"request_json":"{')

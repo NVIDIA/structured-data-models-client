@@ -34,6 +34,7 @@ from sdm_client import (
     Schema,
     SDMClient,
 )
+from sdm_client._rust.errors import render
 from sdm_client.core.databricks_serving import DatabricksServingTransport
 from sdm_client.errors import (
     MissingExtraError,
@@ -450,6 +451,12 @@ def test_an_error_body_in_the_response_is_an_error_named_by_its_code(
 
 
 def test_an_oversized_request_is_refused_before_it_is_sent():
+    """A request over the limit is refused before anything is sent, in the
+    words the core's route uses for it, its details naming the endpoint.
+
+    Assumptions:
+    - The payload is no call, so it has no tables to share the bytes out.
+    """
     workspace = Workspace()
     transport = DatabricksServingTransport(
         ENDPOINT, workspace, max_request_bytes=200
@@ -460,14 +467,20 @@ def test_an_oversized_request_is_refused_before_it_is_sent():
     assert error.value.details['limit'] == 200
     assert error.value.details['bytes'] > 200
     assert workspace.serving_endpoints.calls == []
-    # The advice also covers directly supplied context and prediction rows,
-    # without assuming a predictive-query sampling parameter.
-    assert 'context rows' in str(error.value)
-    assert 'rows to score' in str(error.value)
+    assert error.value.details['endpoint'] == ENDPOINT
+    assert error.value.message == render(
+        'serving_past_limit', error.value.details
+    )
 
 
 def test_default_gateway_limit_accepts_exact_bytes_then_refuses_one_more():
-    """Check the client guard, not a hosted gateway or model's acceptance."""
+    """The default limit takes a request of exactly its size and refuses
+    one byte more, saying both numbers and the endpoint.
+
+    Assumptions:
+    - This checks the client's guard, not a hosted gateway or model.
+    - The payload is no call, so it has no tables to share the bytes out.
+    """
     limit = 16_000_000
 
     def encoded_size(payload):
@@ -499,7 +512,14 @@ def test_default_gateway_limit_accepts_exact_bytes_then_refuses_one_more():
         with pytest.raises(StructuredDataError) as error:
             transport.predict(payload)
         assert error.value.code == 'INVALID_REQUEST'
-        assert error.value.details == {'bytes': limit + 1, 'limit': limit}
+        assert error.value.details == {
+            'endpoint': ENDPOINT,
+            'bytes': limit + 1,
+            'limit': limit,
+            'tables': [],
+            'table_bytes': [],
+            'table_shares': [],
+        }
         assert len(workspace.serving_endpoints.calls) == 1
     finally:
         transport.close()
@@ -516,6 +536,117 @@ def test_the_size_counted_is_the_wrapped_envelope_not_the_payload():
     )
     with pytest.raises(StructuredDataError):
         transport.predict(payload)
+
+
+def two_tables() -> Any:
+    """A question over users and their purchases, for KumoRelational."""
+    users = pd.DataFrame(
+        {'uid': range(10), 'seg': ['x' if i % 2 else 'y' for i in range(10)]}
+    )
+    # User u buys every u % 4 + 1 days, so their counts differ.
+    days = [(u, day) for u in range(10) for day in range(0, 200, u % 4 + 1)]
+    buys = pd.DataFrame(
+        {
+            'bid': range(len(days)),
+            'uid': [u for u, _ in days],
+            'ts': pd.Timestamp('2023-01-01')
+            + pd.to_timedelta([day for _, day in days], 'D'),
+        }
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        shop = Schema.from_data(
+            {'users': users, 'buys': buys},
+            primary_keys={'users': 'uid', 'buys': 'bid'},
+            time_columns={'buys': 'ts'},
+            relationships=[Relationship('buys', 'uid', 'users', 'uid')],
+        )
+        return PredictiveQuery(
+            'PREDICT COUNT(buys.*, 0, 30, days) FOR EACH users.uid', shop
+        ).materialize(model=KumoRelational(), indices=[1, 2])
+
+
+def scored(sent: dict[str, Any]) -> dict[str, Any]:
+    """A relational answer of 1.0 for each row the call scores."""
+    rows = sent['predict']['instance_table']['rows']
+    return {
+        'object': 'prediction.response',
+        'id': 'pred',
+        'model': 'kumo-relational',
+        'metadata': {},
+        'predictions': [
+            {'id': str(row[0]), 'row_index': i, 'prediction': 1.0}
+            for i, row in enumerate(rows)
+        ],
+    }
+
+
+#: Each question, the model it is put to, and the endpoint's answer.
+SIZED = {
+    'tabular': lambda: (
+        asked(),
+        'kumo-tabular',
+        tabular_answer(['[3]', '[7]']),
+    ),
+    'relational': lambda: (two_tables(), KumoRelational(), scored),
+}
+
+
+@pytest.mark.parametrize('kind', sorted(SIZED))
+def test_a_refusal_for_size_says_what_the_core_s_route_says(kind: str):
+    """Refused for its size, a call is said in the same words and with the
+    same fields by this host's transport as by the core's route: the
+    endpoint, its bytes, the limit, and each table's bytes and share,
+    largest first.
+
+    Assumptions:
+    - The host is given the call the core wrote; both refuse it one byte
+      under its size.
+    - The call is ASCII, so both count the same bytes.
+    """
+    request, model, answer = SIZED[kind]()
+    client, endpoints = opened(answer=answer)
+    client.predict(request, model=model)
+    (sent,) = endpoints.calls
+    call = json.loads(sent['dataframe_records'][0]['request_json'])
+    size = len(
+        json.dumps(
+            {'dataframe_records': sent['dataframe_records']},
+            separators=(',', ':'),
+        )
+    )
+    workspace = Workspace(answer=answer)
+    on_core = SDMClient.__new__(SDMClient)
+    on_core._start(
+        DatabricksServingTransport(
+            ENDPOINT, workspace, max_request_bytes=size - 1
+        )
+    )
+    host = DatabricksServingTransport(
+        ENDPOINT, workspace, max_request_bytes=size - 1
+    )
+
+    with pytest.raises(StructuredDataError) as core:
+        on_core.predict(request, model=model)
+    with pytest.raises(StructuredDataError) as own:
+        host.predict(call)
+
+    assert core.value._sentence == 'serving_past_limit'
+    assert own.value.code == core.value.code == 'INVALID_REQUEST'
+    assert own.value.message == core.value.message
+    fields = (
+        'endpoint',
+        'bytes',
+        'limit',
+        'tables',
+        'table_bytes',
+        'table_shares',
+    )
+    assert {name: own.value.details[name] for name in fields} == {
+        name: core.value.details[name] for name in fields
+    }
+    assert core.value.details['bytes'] == size
+    assert workspace.serving_endpoints.calls == []
 
 
 # --- opening one ------------------------------------------------------------

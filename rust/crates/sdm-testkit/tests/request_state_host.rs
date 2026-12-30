@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use sdm_testkit::bases;
 use sdm_testkit::case::{self, Case};
 use sdm_testkit::host::{self, Answer};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -64,4 +64,64 @@ fn ranking_preserves_unique_candidate_order_on_duckdb() {
 #[test]
 fn ranking_preserves_unique_candidate_order_on_sqlite() {
     repeats("sqlite");
+}
+
+#[test]
+fn candidate_limit_counts_distinct_values_before_reading_or_predicting() {
+    let contract = root().join("contract");
+    let bases = bases::load(&contract.join("bases.yaml")).unwrap();
+    let original: Value = serde_json::from_str(
+        &std::fs::read_to_string(contract.join("cases/s1/rank.repeated-candidates.json")).unwrap(),
+    )
+    .unwrap();
+    for database in ["duckdb", "sqlite"] {
+        let run = |input: Value| {
+            let case: Case = serde_json::from_value(input).unwrap();
+            match database {
+                "duckdb" => host::run(&case, &bases),
+                _ => host::run_sqlite(&case, &bases, &root()),
+            }
+            .unwrap()
+        };
+        let mut validation = original.clone();
+        validation["until"] = json!("from_source");
+        validation["core"]
+            .as_object_mut()
+            .unwrap()
+            .remove("materialize");
+        validation["core"]
+            .as_object_mut()
+            .unwrap()
+            .remove("predict");
+        let described = run(validation);
+        for count in [199, 200, 201] {
+            let mut input = original.clone();
+            input["until"] = json!("materialize");
+            input["core"].as_object_mut().unwrap().remove("predict");
+            input["input"]["materialize"]["candidates"] =
+                json!((0..count).chain(0..count).collect::<Vec<_>>());
+            let observed = run(input);
+            if count <= 200 {
+                assert!(
+                    matches!(observed.answer, Answer::Materialized(_)),
+                    "{database}: {count} candidates did not materialize"
+                );
+            } else {
+                let Answer::Error { code, fields, .. } = observed.answer else {
+                    panic!("{database}: 201 distinct candidates were not refused");
+                };
+                assert_eq!(code, "INVALID_REQUEST");
+                assert_eq!(
+                    fields.get("rule").map(String::as_str),
+                    Some("candidates_limit")
+                );
+                assert_eq!(
+                    observed.fetches, described.fetches,
+                    "{database}: an excessive ranking read candidate data"
+                );
+                assert!(!observed.operations.iter().any(|op| op == "predict"));
+                assert!(observed.materialized.is_none());
+            }
+        }
+    }
 }

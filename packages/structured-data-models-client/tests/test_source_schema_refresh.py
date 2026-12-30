@@ -173,21 +173,23 @@ def test_rebuilt_schema_reads_new_type_and_keeps_declared_meaning(connection):
 
 # Accepted edits for historical dtype spellings, independently specified from
 # the public semantic-type and join-family rules. Other combinations refuse.
+# Whole numbers may be a time column, read as `YYYYMMDD` dates (step 8).
 EDITABLE_TYPES = {
-    'int64': ('key', 'meaning', 'link'),
-    'int32': ('key', 'meaning', 'link'),
-    'int': ('key', 'meaning', 'link'),
-    'int16': ('key', 'meaning', 'link'),
-    'byte': ('key', 'meaning'),
+    'int64': ('key', 'time', 'meaning', 'link'),
+    'int32': ('key', 'time', 'meaning', 'link'),
+    'int': ('key', 'time', 'meaning', 'link'),
+    'int16': ('key', 'time', 'meaning', 'link'),
+    'byte': ('key', 'time', 'meaning'),
     'float64': ('key', 'meaning', 'link'),
     'float32': ('key', 'meaning', 'link'),
     'float': ('key', 'meaning', 'link'),
-    'timestamp[s]': ('time',),
-    'timestamp[ms]': ('time',),
-    'timestamp[us]': ('time',),
-    'timestamp[ns]': ('time',),
-    'date': ('time',),
-    'time': ('time',),
+    # A key of one date or timestamp column (`date-keys.md`).
+    'timestamp[s]': ('key', 'time'),
+    'timestamp[ms]': ('key', 'time'),
+    'timestamp[us]': ('key', 'time'),
+    'timestamp[ns]': ('key', 'time'),
+    'date': ('key', 'time'),
+    'time': ('key', 'time'),
     'string': ('key', 'time', 'meaning'),
     'bool': (),  # Cannot construct a Boolean ID column.
     'decimal(9, 2)': ('key', 'time', 'meaning'),
@@ -223,14 +225,21 @@ def test_added_column_edits_follow_declared_dtype_rules(
         return
     apply()
     table = schema['orders']
+    # A column of whole numbers timing its table keeps what it means.
+    timed = (
+        'ID'
+        if initial == 'ID' and dtype.startswith(('int', 'byte'))
+        else 'timestamp'
+    )
     assert (
         table.primary_key,
         table.time_column,
         table['extra'].stype,
         len(schema.relationships),
     ) == {
-        'key': ('extra', 'ts', 'ID', 1),
-        'time': ('order_id', 'extra', 'timestamp', 1),
+        # A date or timestamp key keeps meaning a time (`date-keys.md`).
+        'key': ('extra', 'ts', 'ID' if initial == 'ID' else 'timestamp', 1),
+        'time': ('order_id', 'extra', timed, 1),
         'meaning': ('order_id', 'ts', 'categorical', 1),
         'link': ('order_id', 'ts', 'ID', 2),
     }[edit]
@@ -318,7 +327,6 @@ def test_known_unsupported_dtype_rejects_supported_meanings(
     [
         ('unsupported', 'key'),
         ('unsupported', 'time'),
-        ('byte', 'time'),
         ('uuid', 'key'),
         ('json', 'link'),
     ],

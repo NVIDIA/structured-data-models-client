@@ -197,7 +197,7 @@ class InMemoryProviderExampleTest {
 
   static List<Object> keys(DataRequest.KeySet keys) {
     List<Object> values = new ArrayList<>();
-    try (ArrowReader reader = keys.reader()) {
+    try (ArrowReader reader = keys.openReader()) {
       while (reader.loadNextBatch()) {
         VectorSchemaRoot root = reader.getVectorSchemaRoot();
         for (int at = 0; at < root.getRowCount(); at++) values.add(root.getVector(0).getObject(at));

@@ -107,6 +107,12 @@ fn full() -> StatePayload {
         related_tables: Named(vec![(text("t"), rows)]),
     };
     StatePayload {
+        client_entity_key: Some(sdm_wire::payload::TemporalKey {
+            table: "snapshots".into(),
+            column: "snapshot_key".into(),
+            dtype: sdm_contract::ColumnType::Date32,
+            exact_number: false,
+        }),
         client_analysis_delta: None,
         client_generated_keys: Default::default(),
         model: text("m"),

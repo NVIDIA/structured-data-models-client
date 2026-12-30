@@ -8,6 +8,7 @@ import static com.nvidia.sdm.RelationalTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.nvidia.sdm.internal.ArrowData;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -58,6 +60,71 @@ class WarehouseSessionTest {
   static MaterializeOptions.Builder asked(Object... ids) {
     return MaterializeOptions.builder().indices(ids).randomSeed(7).numContextSamples(20)
         .anchorTime(LocalDate.of(2024, 6, 1));
+  }
+
+  @Test void wholeDoubleInCompositeKeyMatchesTheIntegerUsedToScoreIt() throws Exception {
+    try (Connection connection = DriverManager.getConnection("jdbc:duckdb:");
+        Statement sql = connection.createStatement();
+        Endpoint endpoint = new Endpoint(); SdmClient client = endpoint.client()) {
+      long id = 1L << 60; // Exact as a double, but its shortest decimal spells a different integer.
+      sql.execute("CREATE TABLE sales(code DOUBLE, tenant VARCHAR, price DOUBLE)");
+      sql.execute("INSERT INTO sales VALUES (" + id + ", 'a', 1), (" + id + ", 'b', 2), (3, 'a', 3)");
+      Schema schema = Schema.fromSource(DuckDbSource.of(connection))
+          .withPrimaryKey("sales", "code", "tenant").withStype("sales", "price", "numerical");
+      var query = PredictiveQuery.parse("PREDICT sales.price FOR EACH sales.(code, tenant)");
+      var opening = query.materialize(schema, asked(List.of(3L, "a")).build());
+      for (Number code : List.<Number>of(id, (double) id)) {
+        var held = List.of(List.of(code, "a"));
+        var scored = query.materialize(schema, asked(held.toArray()).build());
+        client.fit(opening, SdmClient.KUMO_RELATIONAL, held).close();
+        var predicted = instance(payload(scored, 0), "predict");
+        int key = ((List<?>) predicted.get("columns")).indexOf("__kumo_entity_ref_0");
+        var kept = rows(instance(endpoint.created.get(endpoint.created.size() - 1), "context"));
+        assertEquals(1, kept.size());
+        assertNotEquals(rows(predicted).get(0).get(key), kept.get(0).get(key));
+      }
+    }
+  }
+
+  @Test void textHoldoutRejectsIdsThatDependOnBatching() throws Exception {
+    String wide = Double.toString(0.2f);
+    checkTextHoldout(List.of(0.2f), List.of("0.2"), wide);
+    checkTextHoldout(List.of(10_000_000_000L, 0.3), List.of("1e+10", "0.3"), "10000000000");
+    checkTextHoldout(List.of(new BigDecimal("1E+2"), "extra"), List.of("1E+2", "extra"), "100");
+    checkTextHoldout(List.of(0.2f, 0.3), List.of(wide, "0.3"), "0.2");
+    checkTextHoldout(List.of(new BigDecimal("5.0"), new BigDecimal("6.00")),
+        List.of("5.00", "6.00"), "5.0");
+  }
+
+  private static void checkTextHoldout(List<?> held, List<String> expected, String keep) throws Exception {
+    try (Connection connection = open("duckdb"); Statement sql = connection.createStatement();
+        Endpoint endpoint = new Endpoint(); SdmClient client = endpoint.client()) {
+      sql.execute("ALTER TABLE users ADD COLUMN code VARCHAR");
+      List<String> codes = new java.util.ArrayList<>(expected);
+      codes.add(keep);
+      codes.add("other");
+      try (PreparedStatement set = connection.prepareStatement("UPDATE users SET code = ? WHERE user_id % ? = ?")) {
+        for (int i = 0; i < codes.size(); i++) {
+          set.setString(1, codes.get(i)); set.setInt(2, codes.size()); set.setInt(3, i);
+          set.executeUpdate();
+        }
+      }
+      Schema schema = schema("duckdb", connection).withStype("users", "code", "categorical");
+      Request request = PredictiveQuery.parse("PREDICT COUNT(orders.*, 0, 30, days) FOR EACH users.code")
+          .materialize(schema, asked(held.toArray()).contextIndices(codes.toArray()).numContextSamples(codes.size()).build());
+      if (held.size() > 1) {
+        StructuredDataException error = assertThrows(StructuredDataException.class,
+            () -> client.fit(request, SdmClient.KUMO_RELATIONAL, held));
+        assertTrue(error.getMessage().contains("holdout ID changes"));
+        assertTrue(endpoint.created.isEmpty());
+      }
+      client.fit(request, SdmClient.KUMO_RELATIONAL, held.size() == 1 ? held : expected).close();
+      Map<String, Object> predicted = instance(payload(request, 0), "predict");
+      int key = ((List<?>) predicted.get("columns")).indexOf("__kumo_entity_ref_0");
+      assertEquals(expected, rows(predicted).stream().map(row -> row.get(key)).toList());
+      var kept = rows(instance(endpoint.created.get(0), "context"));
+      assertEquals(Set.of(keep, "other"), Set.copyOf(kept.stream().map(row -> row.get(key)).toList()));
+    }
   }
 
   @ParameterizedTest @ValueSource(strings = {"duckdb", "sqlite"})

@@ -47,6 +47,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -76,6 +77,7 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> DescribedColumn {
         },
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -99,9 +101,12 @@ fn described() -> SourceDescription {
             ],
             primary_key: vec!["user_id".into()],
             time_column: None,
+            later_time_columns: Vec::new(),
+            unique_columns: Vec::new(),
             end_time_column: None,
             time_column_inferred: None,
             duplicate_keys: None,
+            null_time_rows: None,
         }],
         links: vec![],
     }
@@ -124,6 +129,7 @@ fn held(description: &SourceDescription) -> HeldSchema {
                         name: c.name.clone(),
                         dtype: Some(c.dtype.wire_name().into()),
                         stype: c.stype,
+                        timestamp_format: c.timestamp_format.clone(),
                         stype_before_key: c.stype_before_key,
                         source: Some(SourceFacts {
                             relation: t.source.clone(),
@@ -139,8 +145,11 @@ fn held(description: &SourceDescription) -> HeldSchema {
                     .collect(),
                 primary_key: t.primary_key.clone(),
                 time_column: t.time_column.clone(),
+                later_time_columns: t.later_time_columns.clone(),
+                unique_columns: t.unique_columns.clone(),
                 end_time_column: t.end_time_column.clone(),
                 duplicate_keys: t.duplicate_keys.clone(),
+                null_time_rows: t.null_time_rows.clone(),
             })
             .collect(),
         links: description.links.clone(),

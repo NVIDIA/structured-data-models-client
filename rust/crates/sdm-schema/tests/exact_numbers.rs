@@ -33,6 +33,7 @@ fn plain(name: &str, dtype: Dtype, received: ColumnType, stype: Stype) -> Descri
         received,
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -65,9 +66,12 @@ fn table(name: &str, columns: Vec<DescribedColumn>, key: Option<&str>) -> Descri
         columns,
         primary_key: key.map(Into::into).into_iter().collect(),
         time_column: None,
+        later_time_columns: Vec::new(),
+        unique_columns: Vec::new(),
         end_time_column: None,
         time_column_inferred: None,
         duplicate_keys: Some(Scalar::UInt64(0)),
+        null_time_rows: None,
     }
 }
 

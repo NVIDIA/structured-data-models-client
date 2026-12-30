@@ -211,16 +211,24 @@ POSTGRES: list[tuple[str, list[str]]] = [
                 "'1 year 2 mons -3 days 04:05:06.789'",
                 "'-1 days -00:00:01'",
                 "'00:00:00.000001'",
+                "'-999999999 days'",
+                "'999999999 days 23:59:59.999999'",
+                "'1000000000 days -00:00:00.000001'",
+                "'1000000000:00:00.000001'",
                 'NULL',
             )
         ],
     ),
-    # psycopg's C loader sums the days in 32 bits, so this one wraps.
+    # A 32-bit year-to-day conversion would silently produce -545490560 days.
     (
-        'interval past a timedelta, wrapped',
+        'interval past a 32-bit day count',
         [_rows('interval', "'-178000000 years'")],
     ),
     ('interval past a timedelta', [_rows('interval', "'-5000000 years'")]),
+    (
+        'interval[] past a 32-bit day count',
+        [_rows('interval[]', "ARRAY['178000000 years'::interval]")],
+    ),
     (
         'interval, iso_8601',
         ["SET IntervalStyle = 'iso_8601'", _rows('interval', "'1 day'")],
@@ -588,7 +596,9 @@ REFUSED = {
     'timestamptz infinity',
     'time 24:00',
     'timetz 24:00',
+    'interval past a 32-bit day count',
     'interval past a timedelta',
+    'interval[] past a 32-bit day count',
     'interval, iso_8601',
     'interval, sql_standard',
     'date[] infinity',

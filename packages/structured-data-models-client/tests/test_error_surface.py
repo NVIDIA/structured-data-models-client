@@ -563,7 +563,10 @@ def test_a_window_the_parser_refuses_keeps_its_own_words():
             'PREDICT COUNT(child.*, -5, 30, days) FOR EACH parent.ID',
             windowed_schema(),
         ).materialize(indices=[1], model=KumoRelational())
-    assert 'aggregation in the past' in str(raised.value)
+    message = str(raised.value)
+    assert 'looks back from the prediction time' in message, message
+    assert 'such as 0, 30, days' in message, message
+    assert 'WHERE COUNT(child.*, -30, 0, days) > 0' in message, message
 
 
 # --- a request no path can send --------------------------------------------
@@ -629,10 +632,15 @@ def test_a_wrong_argument_is_reported_as_this_client_reports_things(call):
 
 
 def test_a_primary_key_that_is_not_a_name_is_reported_the_same_way():
+    """A key given as a number is refused, saying a key names one column.
+
+    Assumptions:
+    - The key is given to `from_data` as the integer 1.
+    """
     import pandas as pd
 
     from sdm_client import Schema
 
     frame = pd.DataFrame({'id': range(5), 'x': [1.0] * 5})
-    with pytest.raises(StructuredDataError, match='names a column'):
+    with pytest.raises(StructuredDataError, match='names one column'):
         Schema.from_data({'t': frame}, primary_keys={'t': 1})

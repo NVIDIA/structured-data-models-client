@@ -7,6 +7,7 @@ package com.nvidia.sdm;
 import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
+import java.util.Map;
 import java.util.Optional;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -40,6 +41,11 @@ public interface Source {
 
   /** What this source answers; read once at the start of each operation, before any request. */
   Capabilities capabilities();
+
+  /** Catalog labels "secret" and "personal" by physical table and column, without reading rows. */
+  default Map<String, Map<String, String>> columnSensitivity() {
+    return Map.of();
+  }
 
   /**
    * Answers one request with every row it asks for, as an Arrow reader the library closes.

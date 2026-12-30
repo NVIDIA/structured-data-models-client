@@ -165,6 +165,37 @@ def test_historical_schema_preserves_declarations_and_edits(name: str) -> None:
     assert_saved_schema(pickle.loads(pickle.dumps(loaded)), name)
 
 
+@pytest.mark.parametrize('name', ('two-tables', 'edited'))
+def test_a_historical_schema_answers_a_query_as_a_rebuilt_one(
+    name: str,
+) -> None:
+    r"""A schema pickled before the core made a schema's edits validates and
+    materializes a query, and gathers what the same schema built now
+    gathers."""
+    from sdm_client import PredictiveQuery, Schema
+
+    loaded = pickle.loads((PICKLES / f'{name}.pkl').read_bytes())
+    rebuilt = Schema(dict(loaded.tables), list(loaded.relationships))
+    query = (
+        'PREDICT users.score FOR EACH users.age'
+        if name == 'edited'
+        else 'PREDICT COUNT(orders.*, 0, 2, days) FOR EACH users.user_id'
+    )
+
+    users = loaded['users']
+    indices = list(users.data[users.primary_key].iloc[:2])
+
+    def gathered(schema: Any) -> Any:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            request = PredictiveQuery(query, schema).materialize(
+                indices=indices, anchor_time=pd.Timestamp('2024-01-08')
+            )
+        return request._payloads
+
+    assert gathered(loaded) == gathered(rebuilt)
+
+
 def _described_on_the_core(schema: Any) -> bool:
     from sdm_client.schema import _described_on_the_core as described
 
@@ -287,8 +318,10 @@ def test_an_edited_core_built_schema_round_trips_its_state() -> None:
     assert loaded['buyers']['age'].stype_declared is True
     assert loaded['orders'].primary_key == ('order_id',)
     assert 'price' not in loaded['orders'].columns
+    # A name no column or path up the links holds is refused (whole
+    # numbers, such as user_id, may time a table since step 8).
     with pytest.raises(StructuredDataError) as refused:
-        loaded['orders'].time_column = 'user_id'
+        loaded['orders'].time_column = 'nothing'
     assert refused.value.details['field'] == 'time_column'
     loaded['orders'].time_column = 'ts'
     assert loaded['orders'].time_column == 'ts'

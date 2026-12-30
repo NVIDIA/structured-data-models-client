@@ -17,6 +17,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pytest
+from step_reads import withhold_join_paths
 
 from sdm_client import (
     DatabricksSource,
@@ -25,6 +26,13 @@ from sdm_client import (
     Schema,
     SQLiteSource,
 )
+
+
+@pytest.fixture(autouse=True)
+def _step_by_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    r"""The fake warehouse answers the step-by-step reads' statements."""
+    withhold_join_paths(monkeypatch)
+
 
 ROOT = Path(__file__).resolve().parents[3]
 _spec = importlib.util.spec_from_file_location(

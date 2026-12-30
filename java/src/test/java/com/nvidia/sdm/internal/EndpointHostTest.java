@@ -229,6 +229,28 @@ class EndpointHostTest {
         () -> Host.run(Map.of("op", "test", "test", "fail", "error", 1), attachments));
   }
 
+  /**
+   * An internal error says the core's own message after its sentence, which is the same for every
+   * internal error.
+   *
+   * <p>Assumptions: the library is the test-only build; the error's message names what failed.
+   */
+  @Test
+  void anInternalErrorCarriesTheCoresMessage() {
+    TestOps.required();
+    Map<String, Object> error = new LinkedHashMap<>();
+    error.put("kind", "internal");
+    error.put("code", "INTERNAL_ERROR");
+    error.put("sentence", "internal");
+    error.put("message", "a join lost its key column");
+    error.put("retryable", false);
+    StructuredDataException raised = assertThrows(StructuredDataException.class,
+        () -> Host.run(Map.of("op", "test", "test", "fail", "error", 1), Map.of(1, TestOps.json(error))));
+    assertEquals("INTERNAL_ERROR", raised.code());
+    assertEquals("the core failed; this is a defect, not a problem with the request: a join lost its key column",
+        raised.getMessage());
+  }
+
   @Test
   void anEndpointsRefusalIsRaisedUnderItsStatusAndItsOwnCode() {
     Object[][] cases = {

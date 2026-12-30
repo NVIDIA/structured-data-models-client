@@ -6,6 +6,7 @@ package com.nvidia.sdm;
 
 import com.nvidia.sdm.internal.ArrowTabular;
 import com.nvidia.sdm.internal.Host;
+import com.nvidia.sdm.internal.Indices;
 import com.nvidia.sdm.internal.Json;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -63,7 +64,10 @@ final class RelationalSessions {
       int id = attachments.size() + 1;
       attachments.put(id, pinned); op.put("pinned", id);
     }
-    return Host.run(op, attachments, new Host.Call(null, client.tabularTransport(), Map.of()));
+    // A fit's session creation is explained by its model's adapter, as in Python's frame sessions.
+    boolean fit = action.equals("fit");
+    Host.Model model = client.modelCalls(fit ? (String) input.get("model") : null, fit);
+    return Host.run(op, attachments, new Host.Call(null, model, Map.of()));
   }
 
   static FittedModel fit(SdmClient client, Request request, String model, List<?> holdout, List<String> outputs) {
@@ -76,6 +80,11 @@ final class RelationalSessions {
     Map<String, Object> input = new LinkedHashMap<>();
     input.put("action", "fit"); input.put("model", model); input.put("outputs", outputs);
     input.put("question", question(request)); input.put("holdout", Map.of("rows", keys));
+    List<?> batch = Indices.holdout(holdout);
+    if (!batch.equals(holdout)) {
+      input.put("batch_holdout", Map.of("rows",
+          batch.stream().map(v -> List.of(ArrowTabular.key(v))).toList()));
+    }
     input.put("windowed", request.targetMovesWithTime()); input.put("request_id", SdmClient.requestId());
     input.put("inference_asked", request.inferenceAsked());
     try (Host.Finished finished = run(client, input, request, null)) {

@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Reviewed SkillSpector exceptions for sdm-tabular, applied by the NVSkills
+# Tier 1 runner. Suppressed findings stay in the report JSON, marked
+# `suppressed: true` with the reason below. Each rule matches only the shape
+# of a TP4 finding reviewed in structured-data-models-client#132 (pipeline
+# 87733093), not TP4 as a whole. A TP4 finding that names something an example
+# actually does, other than calling the documented local endpoint, still
+# fails. Re-review when SKILL.md's description or its examples change.
+version: 2
+rules:
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: does not *"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The "behavior" reported is something an
+      example does not do: a snippet that reads explanations or lists models
+      "does not" score rows. Something an example leaves out is not hidden
+      behavior.
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: code does not *"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The same omission finding, worded "code does
+      not": one snippet does not show the whole question. Something an
+      example leaves out is not hidden behavior.
+  - id: "TP4"
+    path: "SKILL.md"
+    message: "*but code also performs: uses *localhost:8000*"
+    reason: >-
+      Reviewed 2026-12-18 (#132). The examples call a NIM at
+      http://localhost:8000, and the description names the other way too:
+      SDMClient.in_process() with no NIM. Both are documented in SKILL.md, so
+      the URL is not undeclared behavior.

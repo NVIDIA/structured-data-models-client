@@ -29,6 +29,7 @@ mod key_text;
 mod keys;
 pub mod kit;
 mod mt19937;
+mod path;
 mod pg_values;
 pub mod plan;
 mod postgres;
@@ -175,6 +176,18 @@ impl Databases {
 }
 
 impl DataLayer for Databases {
+    fn iso_membership_windows(&self, capabilities: &ProviderCapabilities) -> bool {
+        // Both dialects convert text to an instant in window comparisons.
+        matches!(
+            capabilities.database.as_deref(),
+            Some(duckdb::NAME | sqlite::NAME)
+        )
+    }
+
+    fn negative_neighbors_unbounded(&self, capabilities: &ProviderCapabilities) -> bool {
+        view_dialect(capabilities).is_some_and(SqlDialect::negative_neighbors_unbounded)
+    }
+
     fn view_kind(
         &self,
         capabilities: &ProviderCapabilities,
@@ -584,11 +597,21 @@ fn in_namespace(request: &DataRequest, namespace: &[String]) -> DataRequest {
         return request;
     }
     for relation in request.relations_mut() {
-        if relation.source.len() == 1 {
-            relation.source.splice(0..0, namespace.iter().cloned());
-        }
+        qualify(relation, namespace);
     }
     request
+}
+
+/// `relation` and every relation read inside it, at any depth (a grouping
+/// of a membership relation reads the tables of its steps), each of one
+/// part read under `namespace`.
+fn qualify(relation: &mut Relation, namespace: &[String]) {
+    if relation.source.len() == 1 {
+        relation.source.splice(0..0, namespace.iter().cloned());
+    }
+    for nested in relation.nested_mut() {
+        qualify(nested, namespace);
+    }
 }
 
 /// Refuses, by name, a namespace of more parts than the dialect's sources

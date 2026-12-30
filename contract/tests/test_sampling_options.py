@@ -161,7 +161,8 @@ def test_native_requests_show_each_option_effect(
     the native request on each database, num_hops=1 leaves lines out and
     3 reaches shipments, three hops out; num_neighbors=[4] holds each
     scored user to 4 of its 10
-    orders and [2, 2] each to 2; [0] leaves orders out; use_prediction_time
+    orders and [2, 2] each to 2; [0] leaves orders out; [-1] is refused
+    before any request; use_prediction_time
     is sent; exclude_cols_dict drops the column it names; a context anchor
     two months early labels no context example after it; an entity anchor
     is each user's signup time; and each account reaches its own owner
@@ -190,12 +191,16 @@ def test_native_requests_show_each_option_effect(
         'orders'
         not in sent('sample.num-neighbors.zero')['predict']['related_tables']
     )
-    # num_neighbors=[-1]: no neighbour on DuckDB, every neighbour on SQLite
-    # (its LIMIT -1), a provider failure on Postgres.
-    minus_one = 'sample.num-neighbors.minus-one'
-    if database != 'postgres':
-        reached = 'orders' in sent(minus_one)['predict']['related_tables']
-        assert reached == (database == 'sqlite')
+    # num_neighbors=[-1] is refused at materialize on every database, and
+    # nothing is sent to the endpoint.
+    minus_one = core_run(database)['sample.num-neighbors.minus-one' + on]
+    assert minus_one['outcome'] == {
+        'code': 'INVALID_REQUEST',
+        'error': 'StructuredDataError',
+        'result': 'refusal',
+        'stage': 'materialize',
+    }
+    assert minus_one['public']['payloads'] == []
     assert sent('sample.use-prediction-time')['inference'][
         'use_prediction_time'
     ]
@@ -361,11 +366,6 @@ def test_sampling_option_outcomes_and_native_operations(case_key: str) -> None:
     assert line['identity']['native_loaded'] and line['core'] is not None
     case, _ = cases()[case_key.split('@')[0]]
     operations = set(case['core'])
-    if (
-        case['id'] == 'sample.num-neighbors.minus-one'
-        and database == 'postgres'
-    ):
-        operations.discard('predict')
     assert operations <= set(line['identity']['operations'])
     if expected['result'] == 'success':
         _sent(case_key)

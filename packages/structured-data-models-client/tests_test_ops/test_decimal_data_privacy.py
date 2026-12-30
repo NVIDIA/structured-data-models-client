@@ -121,8 +121,9 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         'setup': [
             'ALTER TABLE users ALTER user_id TYPE DECIMAL(18, 0)',
             'ALTER TABLE orders ALTER user_id TYPE DECIMAL(18, 0)',
+            *_users_column('f', 'DECIMAL(18, 0)', [NUMBER, '1']),
         ],
-        'indices': [0, int(NUMBER)],
+        'indices': [0, 99],
     },
     'describe: a decimal declared the time column': {
         'setup': [
@@ -197,6 +198,11 @@ def test_no_sentinel_of_the_family_reaches_anything_written(
         with C._watching(monkeypatch, capfd) as seen:
             error = _answered(seen, _call(SCENARIOS[name]))
         assert seen.leaks() == [], name
+        if 'indices' in SCENARIOS[name]:
+            assert error is not None
+            assert error.details['keys'] == [99]
+            assert error.details['table'] == 'users'
+            assert '99' in str(error)
         if error is not None:
             # The core's error, never one the bridge makes in its place.
             assert any(where == 'core error' for where, _ in seen.texts), (

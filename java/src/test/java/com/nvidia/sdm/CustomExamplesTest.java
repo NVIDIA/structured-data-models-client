@@ -173,6 +173,26 @@ class CustomExamplesTest {
     }
   }
 
+  @Test void suppliedExamplesFollowBothColumnsOfAnOfferLink() throws Exception {
+    Schema schema = Schema.fromSource(new CompositeKeysTest.CompositeSource(), CompositeKeysTest.timed());
+    // Lines 0 and 6 both name offer 0, for products 0 and 1 respectively.
+    try (var allocator = new RootAllocator();
+         var context = arrow(allocator, Map.of("columns", List.of("ENTITY", "TARGET"),
+             "rows", List.of(List.of(0, 5.0))), "regression");
+         var predict = arrow(allocator, Map.of("columns", List.of("ENTITY"),
+             "rows", List.of(List.of(6))), "")) {
+      var request = schema.materializeExamples(RelationalTask.regression("lines"), context, predict,
+          ExamplesOptions.builder().numNeighbors(List.of(10)).build());
+      var payload = payload(request, 0);
+      for (String side : List.of("context", "predict")) {
+        var tables = object(object(payload.get(side)).get("related_tables"));
+        assertTrue(tables.containsKey("offers"), side);
+        assertEquals(List.of(side.equals("context") ? 1.0 : 2.0),
+            normalized(column(object(tables.get("offers")), "price")));
+      }
+    }
+  }
+
   static byte[] forecastAnswer(byte[] bytes) {
     try {
       Map<String,Object> call=object(Json.read(bytes)),table=instance(call,"predict");

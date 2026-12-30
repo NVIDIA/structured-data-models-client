@@ -19,11 +19,18 @@ public final class Column {
   private final String name;
   private final String dtype;
   private final String stype;
+  private final String timestampFormat;
   private final String stypeBeforeKey;
   private final Map<String, Object> source;
 
   Column(
       String name, String dtype, String stype, String stypeBeforeKey, Map<String, Object> source) {
+    this(name, dtype, stype, stypeBeforeKey, source, null);
+  }
+
+  Column(String name, String dtype, String stype, String stypeBeforeKey,
+      Map<String, Object> source, String timestampFormat) {
+    this.timestampFormat = timestampFormat;
     this.name = Objects.requireNonNull(name, "name");
     this.dtype = dtype;
     this.stype = stype;
@@ -46,6 +53,11 @@ public final class Column {
     return stype;
   }
 
+  /** Explicit date pattern or Unix epoch unit, when configured. */
+  public java.util.Optional<String> timestampFormat() {
+    return java.util.Optional.ofNullable(timestampFormat);
+  }
+
   String stypeBeforeKey() {
     return stypeBeforeKey;
   }
@@ -59,12 +71,13 @@ public final class Column {
     return other instanceof Column column
         && name.equals(column.name)
         && Objects.equals(dtype, column.dtype)
-        && Objects.equals(stype, column.stype);
+        && Objects.equals(stype, column.stype)
+        && Objects.equals(timestampFormat, column.timestampFormat);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(name, dtype, stype);
+    return Objects.hash(name, dtype, stype, timestampFormat);
   }
 
   @Override

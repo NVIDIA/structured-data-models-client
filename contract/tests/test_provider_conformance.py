@@ -264,6 +264,65 @@ def judged(report: dict[str, Any]) -> dict[str, list[str]]:
 # --- controls -----------------------------------------------------------------
 
 
+@pytest.mark.parametrize('rows', [0, 5])
+@pytest.mark.parametrize('fault', [None, 'truncate'])
+def test_the_kit_repages_a_streamed_source_answer(
+    rows: int, fault: str | None
+) -> None:
+    import pyarrow as pa
+    from sdm_client import Source
+    from sdm_client._rust.host_providers import HostProvider
+    from sdm_client._rust.run import Page
+    from sdm_client.provider import Capabilities, Scan
+
+    class Batches(Source):
+        calls = 0
+
+        def capabilities(self) -> Capabilities:
+            return Capabilities()
+
+        def answer(self, request: Any, expected: Any) -> Any:
+            assert isinstance(request, Scan)
+            self.calls += 1
+            table = pa.table({'id': pa.array(range(rows), type=pa.int64())})
+            return pa.RecordBatchReader.from_batches(
+                table.schema, table.to_batches(max_chunksize=3)
+            )
+
+    source = Batches()
+    provider = HostProvider(source)
+    runner = _module('provider_kit_runner', KIT)
+    path = runner.ProviderPath(provider, page_rows=2, fault=fault, inject=None)
+    initial = {
+        'request': {
+            'request': 'scan',
+            'table': {'source': ['items']},
+            'columns': ['id'],
+            'filters': [],
+        },
+        'plan': {},
+    }
+    step = initial
+    pages = []
+    while True:
+        answer = path(step, {})
+        pages.append(
+            pa.table(answer.data if isinstance(answer, Page) else answer)
+        )
+        if not isinstance(answer, Page):
+            break
+        step = {**initial, 'continuation': answer.continuation}
+    kept = rows - 1 if fault == 'truncate' and rows else rows
+    assert pa.concat_tables(pages).to_pydict() == {'id': list(range(kept))}
+    assert [page.num_rows for page in pages] == (
+        [2, 2, 1] if kept == 5 else [2, 2] if kept == 4 else [0]
+    )
+    assert path.fetched == ['scan'] * len(pages)
+    assert source.calls == 1
+    assert not provider._streams
+    assert 'continuation' not in initial
+
+
 def test_the_expected_answers_are_the_dataset_s() -> None:
     r"""Control: every committed answer is the one ``record.py`` computes
     from the dataset, and each says how it was checked (``hand``, with why,

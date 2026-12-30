@@ -172,6 +172,20 @@ def test_the_mean_is_sent_when_it_is_asked_for(requests_mock):
     assert body['output']['prediction_statistic'] == 'mean'
 
 
+def test_the_mean_asked_for_is_the_output_type_too():
+    """The mean asked for, with no `output_type` set, is the output type
+    the request's inference config carries.
+
+    Assumptions:
+    - `COUNT` is a regression over the shop's frames; no inference config
+      is given.
+    """
+    request = asked(prediction_statistic='mean')
+
+    inference = request.payloads[0]['inference']
+    assert inference['inference_config']['output_type'] == 'mean'
+
+
 @pytest.mark.parametrize(
     'options, statistic',
     [({}, 'median'), ({'prediction_statistic': 'mean'}, 'mean')],
@@ -235,7 +249,7 @@ def test_output_type_is_refused_and_points_at_the_option(requests_mock):
             'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 2 '
             'FOR EACH people.user_id',
             'mean',
-            'applies only to a regression, and this question is a ranking',
+            "prediction_statistic doesn't apply to ranking queries",
         ),
     ],
     ids=['an unknown statistic', 'a classification', 'a ranking'],
@@ -243,6 +257,25 @@ def test_output_type_is_refused_and_points_at_the_option(requests_mock):
 def test_a_statistic_that_cannot_be_reported_is_refused(query, statistic, said):
     with pytest.raises(StructuredDataError, match=said) as error:
         asked(query, prediction_statistic=statistic)
+    assert error.value.code == 'INVALID_REQUEST'
+
+
+@pytest.mark.parametrize(
+    'option', [{'prediction_statistic': 'mean'}, {'lag_timesteps': 2}]
+)
+def test_an_option_a_ranking_has_no_use_for_is_refused_by_name(option):
+    """A ranking is ordered by how likely each candidate is: it reports no
+    statistic, and its own past is no feature of one candidate's
+    question (Q4, owner, 2 Dec)."""
+    (name,) = option
+    with pytest.raises(StructuredDataError) as error:
+        asked(
+            'PREDICT LIST_DISTINCT(orders.item, 0, 30, days) RANK TOP 2 '
+            'FOR EACH people.user_id',
+            candidates=[0, 1],
+            **option,
+        )
+    assert f"{name} doesn't apply to ranking queries" in str(error.value)
     assert error.value.code == 'INVALID_REQUEST'
 
 

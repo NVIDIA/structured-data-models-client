@@ -9,7 +9,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -75,8 +78,88 @@ public final class ArrowData {
     return new Aligned(new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator), allocator);
   }
 
+  /**
+   * {@code reader}'s batches, read whole once, as a reader that opens more readers of them: itself
+   * when it is one already, else its batches as IPC bytes in the library's allocator, the reader
+   * closed.
+   */
+  public static Rereadable rereadable(ArrowReader reader) {
+    return reader instanceof Rereadable already
+        ? already
+        : new Rereadable(ipc(reader), allocator());
+  }
+
+  /** The Arrow IPC stream {@code bytes} as a reader that opens more readers of it. */
+  public static Rereadable rereadable(byte[] bytes, BufferAllocator allocator) {
+    return new Rereadable(bytes, allocator);
+  }
+
+  /**
+   * A reader of Arrow IPC bytes that reads them once itself and opens any number of other readers
+   * of them ({@link #open}), each from the first batch and independent of the others, so they may
+   * be read in any order, together. Closing it closes every reader it opened that is still open.
+   */
+  public static final class Rereadable extends Aligned {
+    private final byte[] bytes;
+    private final Set<ArrowReader> open =
+        Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean closed;
+
+    private Rereadable(byte[] bytes, BufferAllocator allocator) {
+      super(new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator), allocator);
+      this.bytes = bytes;
+    }
+
+    /** A new reader of the same batches, from the first; closing it is the caller's or this one's. */
+    public synchronized ArrowReader open() {
+      if (closed) {
+        throw new IllegalStateException("a key set is read only while its request is answered");
+      }
+      Opened reader = new Opened(this, bytes, allocator);
+      open.add(reader);
+      return reader;
+    }
+
+    private synchronized void forget(ArrowReader reader) {
+      open.remove(reader);
+    }
+
+    @Override
+    protected void closeReadSource() throws IOException {
+      List<ArrowReader> left;
+      synchronized (this) {
+        closed = true;
+        left = new ArrayList<>(open);
+        open.clear();
+      }
+      try {
+        super.closeReadSource();
+      } finally {
+        for (ArrowReader reader : left) {
+          reader.close();
+        }
+      }
+    }
+  }
+
+  /** A reader {@link Rereadable#open} opened, which it forgets once closed. */
+  private static final class Opened extends Aligned {
+    private final Rereadable from;
+
+    Opened(Rereadable from, byte[] bytes, BufferAllocator allocator) {
+      super(new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator), allocator);
+      this.from = from;
+    }
+
+    @Override
+    protected void closeReadSource() throws IOException {
+      from.forget(this);
+      super.closeReadSource();
+    }
+  }
+
   /** A reader handing over another's batches, each buffer copied to an allocation of its own. */
-  private static final class Aligned extends ArrowReader {
+  private static class Aligned extends ArrowReader {
     private final ArrowReader source;
 
     Aligned(ArrowReader source, BufferAllocator allocator) {

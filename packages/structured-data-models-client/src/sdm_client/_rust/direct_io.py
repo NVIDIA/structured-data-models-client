@@ -131,5 +131,19 @@ class DirectOperations:
         self, series: pd.Series, dtype: str
     ) -> list[dict[str, Any]] | None:
         if not self.passive(series, dtype):
-            return None
+            # Only plain boxed floats can use the batch path without invoking
+            # caller-defined conversions or changing the order of errors.
+            if not (
+                dtype in ('float32', 'float64')
+                and self.passive_owner(series)
+                and series.dtype == object
+                and all(
+                    type(v) in (float, np.float32, np.float64)
+                    or v is None
+                    or v is pd.NA
+                    for v in series
+                )
+            ):
+                return None
+            series = series.astype('Float64')
         return self._column('encode_direct_column', series, dtype)['values']

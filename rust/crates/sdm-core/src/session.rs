@@ -5,6 +5,7 @@
 //! Session operations over values retained by the host between calls.
 
 use sdm_contract::direct::DirectInput;
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::ops::OperationResult;
 use sdm_contract::run::Endpoint;
 use sdm_contract::session::{
@@ -67,8 +68,14 @@ pub(crate) fn prepare_fit(
         policy::pinned_metadata(&request.bound, &request.columns, &request.primary_key)?;
     let context = take_value(&mut attached, request.context)?;
     let keys = policy::encoded_keys(&context, &request.primary_key)?;
-    let holdout: SessionKeys = take_json(&mut attached, request.holdout)?;
-    let selected = policy::filter_holdout(&keys.rows, &holdout.rows)?;
+    let holdout: sdm_contract::session::TabularHoldout = take_json(&mut attached, request.holdout)?;
+    let selected = policy::tabular_holdout(
+        &keys.rows,
+        holdout.rows,
+        &request.primary_key,
+        &request.columns,
+        &holdout.numeric_text,
+    )?;
     let surviving = SessionKeys {
         rows: selected
             .retained_rows
@@ -77,7 +84,7 @@ pub(crate) fn prepare_fit(
             .collect(),
     };
     let context = policy::select_encoded_rows(context, &selected.retained_rows)?;
-    payload.set("context", object([("instance_table", context)]));
+    payload.set("context", object([(INSTANCE_TABLE, context)]));
     payload.set("metadata", metadata(request.request_id));
     let column_analysis = Some(crate::columns::compute(std::slice::from_ref(&payload))?);
     crate::columns::expose(asker, column_analysis.as_deref(), &request.bound.outputs)?;
@@ -201,7 +208,7 @@ pub(crate) fn prepare_score(
     }
     let table = take_value(&mut attached, request.predict)?;
     let mut payload = object([
-        ("predict", object([("instance_table", table)])),
+        ("predict", object([(INSTANCE_TABLE, table)])),
         (
             "output",
             object([(

@@ -65,6 +65,7 @@ fn facts() -> HostFacts {
             strftime_pads_year: false,
         },
         date_literal_range: None,
+        memory: None,
     }
 }
 
@@ -1030,8 +1031,8 @@ fn a_classification_s_default_outputs_and_its_answer_as_its_target_s_type() {
 }
 
 /// The adapter's checks of the context (`_preflight`), before any call: a
-/// context with no rows, a classification with more classes than the model
-/// takes or a single one refused; a regression's constant context given as
+/// context with no rows or a single class refused; a deployment decides
+/// how many classes it takes. A regression's constant context is given as
 /// a notice naming the target as the host words it, and answered.
 #[test]
 fn the_context_is_checked_before_the_call() {
@@ -1055,10 +1056,23 @@ fn the_context_is_checked_before_the_call() {
         empty.fields["context_rows"],
         Detail::Scalar(Scalar::UInt64(0))
     );
-    let eleven: Vec<String> = (0..11).map(|i| format!(r#"[{i},"c{i}"]"#)).collect();
-    let many = refused(with_context(MULTICLASS, &format!("[{}]", eleven.join(","))));
-    assert_eq!(many.fields["classes"], Detail::Scalar(Scalar::UInt64(11)));
-    assert_eq!(many.fields["limit"], Detail::Scalar(Scalar::UInt64(10)));
+    let eighteen: Vec<String> = (0..18).map(|i| format!(r#"[{i},"c{i}"]"#)).collect();
+    let classes: Vec<String> = (0..18).map(|i| format!(r#""c{i}""#)).collect();
+    let task = MULTICLASS.replace(r#"["a"]"#, &format!("[{}]", classes.join(",")));
+    let mut many = predict_run_with(
+        REQUEST_STATE_VERSION,
+        with_context(&task, &format!("[{}]", eighteen.join(","))),
+        "kumo-relational",
+        &[],
+        true,
+    )
+    .unwrap();
+    let (_, body) = call(&mut many);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["task"]["target"]["classes"].as_array().unwrap().len(),
+        18
+    );
     let one = refused(with_context(MULTICLASS, r#"[[0,"a"],[1,null],[2,"a"]]"#));
     assert_eq!(
         one.fields["classes_in_context"],

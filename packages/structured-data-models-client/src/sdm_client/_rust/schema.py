@@ -28,11 +28,16 @@ def from_source(
     source: Any,
     tables: Mapping[str, str] | None,
     *,
-    primary_keys: Mapping[str, str | Sequence[str]] | None,
-    time_columns: Mapping[str, str | None] | None,
+    primary_keys: Mapping[str, str | Sequence[str] | None] | None,
+    time_columns: Mapping[str, str | Sequence[str] | None] | None,
     relationships: Sequence[Relationship] | None,
     check_keys: bool,
+    reviewed: Any = None,
     columns: Mapping[str, Sequence[str]] | None = None,
+    column_permissions: Mapping[str, Mapping[str, str | Mapping[str, str]]]
+    | None = None,
+    timestamp_formats: Mapping[str, Mapping[str, str]] | None = None,
+    unique_columns: Mapping[str, Sequence[str] | None] | None = None,
 ) -> Schema:
     r"""The schema of the tables named, or of every table, of the DuckDB,
     SQLite or Postgres ``source``, described on the core; of a table
@@ -52,13 +57,13 @@ def from_source(
             a ``Relationship``, which the contract cannot carry; a source
             holding no table, named as the reference names it.
     """
-    from sdm_client.schema import Relationship
 
     # A table is named by a str (P1B-74, the owner's): JSON would write
     # another key as its text, so the host refuses it before the run.
     for field, by_table in (
         ('primary_keys', primary_keys),
         ('time_columns', time_columns),
+        ('unique_columns', unique_columns),
     ):
         if any(not isinstance(table, str) for table in by_table or {}):
             raise StructuredDataError(
@@ -68,7 +73,18 @@ def from_source(
             )
     # Each table's source a relation of one part, its name never split on
     # a dot (contract v26, design choice 12).
-    spec = {
+    from sdm_client._rust.inputs import policy
+
+    decisions = policy(column_permissions, source.column_sensitivity())
+    if reviewed:
+        decisions['reviewed'] = reviewed
+    spec: dict[str, Any] = {
+        **({'input_policy': decisions} if decisions else {}),
+        **(
+            {'timestamp_formats': timestamp_formats}
+            if timestamp_formats
+            else {}
+        ),
         'tables': [
             {
                 'name': name,
@@ -82,32 +98,21 @@ def from_source(
             for name, named in (tables or {}).items()
         ],
         'primary_keys': {
-            table: codec.given_key(key)[0]
+            table: codec.given_key(key, table, 'primary_keys')[0]
             for table, key in (primary_keys or {}).items()
         },
         'time_columns': {
-            table: codec.given_name_or_none(named)
+            table: codec.given_time_columns(named)
             for table, named in (time_columns or {}).items()
         },
     }
+    if unique_columns:
+        spec['unique_columns'] = {
+            table: codec.given_names(named)
+            for table, named in unique_columns.items()
+        }
     if relationships is not None:
-        links = list(relationships)
-        for link in links:
-            if not isinstance(link, Relationship):
-                raise StructuredDataError(
-                    f'a relationship must be a Relationship, got '
-                    f'{type(link).__name__}: {link!r}. Build one with '
-                    f'Relationship(source_table, source_column, '
-                    f'target_table, target_column)',
-                    code='INVALID_REQUEST',
-                )
-        given: Any = [
-            [
-                {'table': link.source_table, 'column': link.source_column},
-                {'table': link.target_table, 'column': link.target_column},
-            ]
-            for link in links
-        ]
+        given: Any = [codec.given_link(link) for link in relationships]
         spec['relationships'] = given
     choice, provider = host_providers.chosen(source)
     operation = {
@@ -129,6 +134,9 @@ def from_source(
     schema = build(
         cls, source, json.loads(finished.take(described.description))
     )
+    from sdm_client.schema import _set_timestamp_formats
+
+    _set_timestamp_formats(schema, timestamp_formats)
     schema._conversion_notes = conversion_notes(described.notes, schema)
     return schema
 
@@ -166,7 +174,7 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
     from sdm_client._rust.results import SourceFacts
     from sdm_client.core.warnings import SDMWarning
     from sdm_client.materializers.sources import wire_dtype
-    from sdm_client.schema import Column, Relationship, SourceTable
+    from sdm_client.schema import Column, SourceTable, relationships_of
 
     built: dict[str, SourceTable] = {}
     for table in described['tables']:
@@ -192,9 +200,14 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             made = Column.__new__(Column)
             for field, value in (
                 ('name', column['name']),
+                ('timestamp_format', column.get('timestamp_format')),
                 ('dtype', dtype),
                 ('stype', column['stype']),
-                ('untyped', False),
+                (
+                    'untyped',
+                    column['received']['type'] == 'null'
+                    and not (column.get('catalog') or {}).get('dtype'),
+                ),
                 ('stype_declared', column['name'] in timed),
                 ('_stype_before_key', column['stype_before_key']),
                 ('_source', SourceFacts.of_described(column, table['source'])),
@@ -227,6 +240,16 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
         )
         object.__setattr__(table_shape, 'time_column', table['time_column'])
         object.__setattr__(
+            table_shape,
+            '_later_time_columns',
+            tuple(table.get('later_time_columns', ())),
+        )
+        object.__setattr__(
+            table_shape,
+            '_unique_columns',
+            tuple(table.get('unique_columns', ())),
+        )
+        object.__setattr__(
             table_shape, 'end_time_column', table.get('end_time_column')
         )
         duplicates = table['duplicate_keys']
@@ -237,16 +260,16 @@ def build(cls: type[Schema], source: Any, described: dict[str, Any]) -> Schema:
             if duplicates is None
             else int(codec.decode_scalar(duplicates)),
         )
-        built[name] = table_shape
-    links = [
-        Relationship(
-            source_table=foreign['table'],
-            source_column=foreign['column'],
-            target_table=referenced['table'],
-            target_column=referenced['column'],
+        # The rows with no date the core counted, where it counted them;
+        # held for the core, which leaves them out as frames do.
+        undated = table.get('null_time_rows')
+        object.__setattr__(
+            table_shape,
+            '_null_time_rows',
+            None if undated is None else int(codec.decode_scalar(undated)),
         )
-        for foreign, referenced in described['links']
-    ]
+        built[name] = table_shape
+    links = relationships_of(described)
     # The core gave the schema's warnings as it assembled it; building the
     # object repeats none of them.
     with warnings.catch_warnings():

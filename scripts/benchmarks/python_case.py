@@ -5,6 +5,7 @@
 """Public Python benchmark child. Import/provenance probes run in separate processes."""
 
 import argparse
+import dataclasses
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -333,10 +334,187 @@ def run(args):
     )
 
 
+def peak_rss_bytes():
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if platform.system() == 'Darwin' else peak * 1024
+
+
+def scale(args):
+    """One label read of a cost-at-scale shape (`tests/scale_shapes.py`)
+    over the DuckDB file `args.data`, timed, with each label's digest and,
+    with `--check`, its agreement with the direct DuckDB computation."""
+    import struct
+    import sys
+    import warnings
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    import duckdb
+    import pandas as pd
+    from sdm_client import (
+        DuckDBSource,
+        KumoRelational,
+        PredictiveQuery,
+        Relationship,
+        Schema,
+    )
+
+    sys.path.insert(0, str(Path(args.tests)))
+    import scale_shapes
+
+    held = scale_shapes.SHAPES[args.shape]
+    connection = duckdb.connect(args.data, read_only=True)
+    if args.threads:
+        # One thread reads the rows in one order on every run, so a float
+        # sum, added in the order the rows arrive, is the same bit for bit.
+        connection.execute(f'SET threads = {args.threads}')
+    reads = returned = totals = 0
+    if args.custom:
+        # A source of one's own that answers only describe and scan, over
+        # the same tables held in memory; loading them is not timed.
+        from generated_sources import InMemorySource
+        from sdm_client.provider import Fallback
+
+        class ScanOnly(InMemorySource):
+            # The tests' 10,000,000-row fallback ceiling, raised past
+            # these tables, so the client answers the rest from scans.
+            def capabilities(self):
+                return dataclasses.replace(
+                    super().capabilities(),
+                    fallback=Fallback(max_rows=2**40, max_bytes=2**40),
+                )
+
+            def answer(self, request, expected):
+                nonlocal reads, returned
+                result = super().answer(request, expected)
+                if request.name == 'scan':
+                    reads += 1
+                    returned += result.num_rows
+                return result
+
+        source = ScanOnly(
+            {
+                name: connection.execute(
+                    f'SELECT * FROM "{name}"'
+                ).to_arrow_table()
+                for name in held['tables']
+            }
+        )
+    else:
+        source = DuckDBSource(connection)
+    with ExitStack() as hooks, warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        if not args.custom:
+            from sdm_client._rust.sql_kit import KitRun
+
+            execute = KitRun._run
+
+            def measured(kit, plan, request, binds):
+                nonlocal reads, returned, totals
+                result = execute(kit, plan, request, binds)
+                reads += 1
+                returned += result.num_rows
+                totals += json.loads(request)['request'] == 'path_totals'
+                return result
+
+            hooks.enter_context(patch.object(KitRun, '_run', measured))
+            if args.steps:
+                declared = KitRun._cores_capabilities
+
+                def steps(kit):
+                    # Override the public flag when wire capabilities merge.
+                    return {**declared(kit), 'join_paths': False}
+
+                hooks.enter_context(
+                    patch.object(KitRun, '_cores_capabilities', steps)
+                )
+        started = time.perf_counter()
+        schema = Schema.from_source(
+            source,
+            primary_keys=held['keys'],
+            time_columns={'facts': 'ts'},
+            relationships=[Relationship(*link) for link in held['links']],
+        )
+        reads = returned = totals = 0
+        described = time.perf_counter()
+        request = PredictiveQuery(
+            scale_shapes.query(args.shape, args.target, args.open), schema
+        ).materialize(
+            indices=[held['predict']],
+            model=KumoRelational(),
+            anchor_time=pd.Timestamp(args.predict_at),
+            num_context_samples=args.context,
+        )
+        finished = time.perf_counter()
+        peak = peak_rss_bytes()
+    if args.steps and totals:
+        raise RuntimeError('The step-by-step run used source totals')
+    table = request.payloads[0]['context']['instance_table']
+    rows = pd.DataFrame(table['rows'], columns=table['columns'])
+    anchors = pd.to_datetime(rows['__kumo_anchor_time'])
+    if anchors.dt.tz is not None:
+        anchors = anchors.dt.tz_localize(None)
+    got = pd.DataFrame(
+        {
+            'entity': rows['__kumo_entity_ref_0'],
+            'anchor': anchors,
+            'label': rows['TARGET'].astype(float),
+        }
+    )
+    digest = hashlib.sha256()
+    for entity, anchor, label in got.itertuples(index=False):
+        digest.update(f'{entity}|{anchor.value}|'.encode())
+        digest.update(struct.pack('<f', label))
+    disagreeing = None
+    if args.check:
+        exact = scale_shapes.TARGETS[args.target][1]
+        want = scale_shapes.oracle(connection, args.shape, args.target, got)
+        disagreeing = sum(
+            not scale_shapes.agrees(label, value, magnitude, exact)
+            for label, (value, magnitude) in zip(
+                got['label'], want, strict=True
+            )
+        )
+    print(
+        json.dumps(
+            {
+                'entry_epoch_seconds': ENTRY_EPOCH,
+                'status': 'passed',
+                'shape': args.shape,
+                'target': args.target,
+                'open': args.open,
+                'describe_seconds': described - started,
+                'materialize_seconds': finished - described,
+                'examples': len(got),
+                'labels_sha256': digest.hexdigest(),
+                'disagreeing': disagreeing,
+                'materialize_reads': reads,
+                'path_totals_reads': totals,
+                'materialize_rows_returned': returned,
+                'process_highwater_rss_bytes': peak,
+            }
+        )
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--workload', default='tabular-session')
+    # relational-duckdb-scale only.
+    parser.add_argument('--data')
+    parser.add_argument('--tests')
+    parser.add_argument('--shape')
+    parser.add_argument('--target')
+    parser.add_argument('--open', action='store_true')
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--predict-at', default='2024-01-01')
+    parser.add_argument('--context', type=int, default=None)
+    parser.add_argument('--threads', type=int, default=None)
+    parser.add_argument('--steps', action='store_true')
+    parser.add_argument('--custom', action='store_true')
     for name, default in [
         ('rows', 1000),
         ('scores', 10),
@@ -350,6 +528,8 @@ def main():
     args = parser.parse_args()
     if args.probe:
         print(json.dumps(probe()))
+    elif args.workload == 'relational-duckdb-scale':
+        scale(args)
     else:
         run(args)
 

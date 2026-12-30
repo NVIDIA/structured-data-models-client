@@ -141,7 +141,13 @@ def test_duckdb_timestamp_storage_and_conversion_boundaries() -> None:
         value for key, value in finite.items() if key.startswith('SELECT ')
     ]
     assert len(sql_casts) == 3
-    assert all(error.startswith('ConversionException') for error in sql_casts)
+    # DuckDB 2.0.1 takes the earliest BC literal its TIMESTAMP_S holds, which
+    # DuckDB 1 and 2.0.0 refused; every other literal past int64 is refused
+    # by all of them.
+    refused = [error for error in sql_casts if error != 'accepted']
+    version = tuple(int(part) for part in duckdb.__version__.split('.')[:3])
+    assert len(refused) == (2 if version >= (2, 0, 1) else 3), sql_casts
+    assert all(error.startswith('ConversionException') for error in refused)
     assert facts['duration_and_date64'] == {
         'd (duration[s]) stored then read': 'month_day_nano_interval',
         'm (duration[ms]) stored then read': 'month_day_nano_interval',
@@ -159,6 +165,12 @@ def test_timestamp_schema_facts(name: str) -> None:
 
 @pytest.mark.parametrize('name', list(BY_NAME))
 def test_timestamp_failure_stage_and_code(name: str) -> None:
+    """Each vector ends where its value rules say: read first, predicted,
+    or refused at materialize under its code.
+
+    Assumptions:
+    - `users.f` is the users' own time column; `orders.ts` the orders'.
+    """
     got = core(name)['outcome']
     if name in READ_FIRST:
         assert (got['result'], got['stage'], got.get('error')) == (
@@ -168,22 +180,10 @@ def test_timestamp_failure_stage_and_code(name: str) -> None:
         )
         assert got['code'] not in (None, 'INTERNAL_ERROR')
         return
-    # A nanosecond infinity is a finite instant when widened to microseconds.
-    # The upper bound in a time column rounds outside the supported ns range.
-    valid = (
-        name.endswith('.finite')
-        or ('TIMESTAMP_NS' in name and not name.startswith('time.'))
-        or name == 'time.TIMESTAMP_NS.-infinity'
-    )
-    if name == 'time.TIMESTAMP_NS.max':
-        valid = int(duckdb.__version__.split('.')[0]) < 2
-        if not valid:
-            with duckdb.connect() as connection:
-                [(us,)] = connection.execute(
-                    "SELECT epoch_us(CAST('2262-04-11 23:47:16.854775806'::TIMESTAMP_NS AS TIMESTAMP))"
-                ).fetchall()
-            assert us * 1000 > 2**63 - 1
-    if valid:
+    valid = name.endswith('.finite') or 'TIMESTAMP_NS' in name
+    # A date of the time column outside the years 1677 to 2262 is left out
+    # of the run and reported (`time_values_far`, ruling 13).
+    if valid or (name.startswith('time.') and name not in TIME_BOUNDS):
         assert got == {'result': 'success', 'stage': 'predict'}
         return
     assert (got['result'], got['stage'], got.get('error')) == (
@@ -194,6 +194,17 @@ def test_timestamp_failure_stage_and_code(name: str) -> None:
     if name in TIME_BOUNDS:
         assert got['code'] == 'PROVIDER_ERROR'
         assert got['request'] == 'time_bounds'
+    elif BY_NAME[name]['column'] == 'users.f':
+        # A far date in the entity table's own time column leaves its row
+        # out, reported, and the entity asked for is refused as frames
+        # refuse it.
+        assert got['code'] == 'INVALID_REQUEST'
+        assert 'had no usable time' in got['message']
+        said = [text for _, text in core(name)['warnings']['materialize']]
+        assert any(
+            text.startswith('[TIME_VALUES_UNREAD] users.f holds a date outside')
+            for text in said
+        ), said
     else:
         assert got['code'] == PAST_NANOSECONDS
 

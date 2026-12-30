@@ -14,6 +14,7 @@ use sdm_contract::direct::{
     ColumnFlags, DirectInference, EncodedDirectBody, EncodedTableShape, FloatStorage,
     PrimitiveOption, TabularColumn, TabularColumns,
 };
+use sdm_contract::names::INSTANCE_TABLE;
 use sdm_contract::ops::{DescribedTable, Dtype, SourceDescription, Stype};
 use sdm_contract::{CoreError, CoreWarning, Detail, Scalar, Sentence};
 use sdm_wire::json::Value;
@@ -98,7 +99,7 @@ pub fn resolve_dtype(
     Ok(DtypeResolution { dtype })
 }
 
-fn raw(array: &ArrayRef, row: usize) -> Result<Scalar, CoreError> {
+pub(crate) fn raw(array: &ArrayRef, row: usize) -> Result<Scalar, CoreError> {
     if array.is_null(row) {
         return Ok(Scalar::Null);
     }
@@ -315,6 +316,13 @@ fn nullable_whole(
             .iter()
             .any(|v| matches!(v,Scalar::Float64(v) if !v.is_finite()))
     {
+        for batch in batches {
+            crate::payload::check_column(
+                "input",
+                batch.schema().field(at).name(),
+                batch.column(at),
+            )?;
+        }
         return Err(invalid(Sentence::DirectNullableCast)
             .with_field("ordinal", Detail::Scalar(Scalar::UInt64(at as u64))));
     }
@@ -342,6 +350,12 @@ pub fn encode_column(
             ));
         }
         let schema = batch.schema();
+        if matches!(
+            dtype,
+            Dtype::Float32 | Dtype::Float64 | Dtype::Int32 | Dtype::Int64
+        ) {
+            crate::payload::check_column("input", schema.field(0).name(), batch.column(0))?;
+        }
         let native = storage::read(schema.field(0))?;
         for row in 0..batch.num_rows() {
             let cell = encoded_cell(
@@ -400,6 +414,9 @@ fn widths(
     for (name, arrived) in arriving {
         if let Some(before) = dtypes.get(name).copied() {
             let at = scoring.first().and_then(|b| b.schema().index_of(name).ok());
+            if at.is_some_and(|at| crate::direct::all_missing(scoring, at)) {
+                continue;
+            }
             let retain = if matches!(before, Dtype::Int32 | Dtype::Int64)
                 && matches!(arrived, Dtype::Float32 | Dtype::Float64)
             {
@@ -538,6 +555,17 @@ pub fn envelope(
         .ok_or_else(|| {
             invalid(Sentence::DirectSchemaMissing).with_field("name", Detail::text(entity))
         })?;
+    for (at, (name, dtype)) in arriving.iter().enumerate() {
+        crate::direct::scored_arrow_column(
+            table,
+            native_schema,
+            name,
+            *dtype,
+            supports,
+            scoring,
+            at,
+        )?;
+    }
     let dtypes = widths(table, Some(native_schema), scoring, arriving, storage)?;
     schema_columns(
         table,
@@ -691,6 +719,12 @@ pub fn encode_table(
         })?;
         let mut position = 0;
         for batch in batches {
+            if matches!(
+                dtype,
+                Dtype::Float32 | Dtype::Float64 | Dtype::Int32 | Dtype::Int64
+            ) {
+                crate::payload::check_column("input", name, batch.column(at))?;
+            }
             let native = storage::read(batch.schema().field(at))?;
             for row in 0..batch.num_rows() {
                 rows[position].push(encoded_cell(
@@ -748,14 +782,14 @@ pub fn body(
                 ),
             ]),
         ),
-        ("schema", object([("instance_table", instance)])),
+        ("schema", object([(INSTANCE_TABLE, instance)])),
         (
             "context",
-            object([("instance_table", encode_table(plan, context, float_text)?)]),
+            object([(INSTANCE_TABLE, encode_table(plan, context, float_text)?)]),
         ),
         (
             "predict",
-            object([("instance_table", encode_table(plan, scoring, float_text)?)]),
+            object([(INSTANCE_TABLE, encode_table(plan, scoring, float_text)?)]),
         ),
         (
             "output",
@@ -817,7 +851,7 @@ pub fn check_body(
         || payload.get("task") != Some(&task)
         || payload.get("schema")
             != Some(&object([(
-                "instance_table",
+                INSTANCE_TABLE,
                 instance_schema(&body.columns, &body.primary_key),
             )]))
         || payload.get("output")
@@ -838,7 +872,7 @@ pub fn check_body(
     let table = |half: &str, shape: &EncodedTableShape| -> Result<(), CoreError> {
         let table = payload
             .get(half)
-            .and_then(|v| v.get("instance_table"))
+            .and_then(|v| v.get(INSTANCE_TABLE))
             .ok_or_else(protocol)?;
         if !matches!(payload.get(half),Some(Value::Object(fields)) if fields.len()==1)
             || !matches!(table,Value::Object(fields) if fields.len()==3)
@@ -909,6 +943,8 @@ fn entity_text(value: &Entity, float_text: fn(f64) -> String) -> String {
         }
         Entity::Written(Value::Text(s)) => s.clone(),
         Entity::Written(v) => String::from_utf8_lossy(&v.to_bytes()).into_owned(),
+        Entity::Tuple(key, _) => key.clone(),
+        Entity::Temporal(v) => serde_json::to_string(v).expect("scalar is serializable"),
     }
 }
 fn entity_scalar(value: &Entity) -> Scalar {
@@ -919,6 +955,8 @@ fn entity_scalar(value: &Entity) -> Scalar {
         Entity::Text(s) => Scalar::Utf8(s.clone()),
         Entity::Written(Value::Bool(v)) => Scalar::Bool(*v),
         Entity::Written(v) => Scalar::Utf8(String::from_utf8_lossy(&v.to_bytes()).into_owned()),
+        Entity::Tuple(key, _) => Scalar::Utf8(key.clone()),
+        Entity::Temporal(v) => v.clone(),
     }
 }
 

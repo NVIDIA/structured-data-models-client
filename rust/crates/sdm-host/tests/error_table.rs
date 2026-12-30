@@ -40,6 +40,7 @@ fn start_message(operation: TestOperation) -> Vec<u8> {
                 strftime_pads_year: false,
             },
             date_literal_range: None,
+            memory: None,
         },
         operation: sdm_contract::ops::Operation::Test(operation),
     })))

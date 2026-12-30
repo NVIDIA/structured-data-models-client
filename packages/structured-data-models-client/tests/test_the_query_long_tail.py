@@ -74,8 +74,15 @@ def _payloads(request: Request | StructuredDataError) -> list[Any]:
     [
         'EVALUATE ' + COUNT,
         'EXPLAIN ' + COUNT,
-        COUNT.replace('FOR EACH users.user_id', 'FOR users.user_id = 3'),
-        COUNT.replace('FOR EACH users.user_id', 'FOR users.user_id IN (5, 6)'),
+        # The list names every index: it narrows nothing (D6).
+        COUNT.replace(
+            'FOR EACH users.user_id', 'FOR users.user_id IN (0, 1, 5, 6)'
+        ),
+        # Any number of IDs: 1001 was refused as over a limit of 1000.
+        COUNT.replace(
+            'FOR EACH users.user_id',
+            f'FOR users.user_id IN ({", ".join(map(str, range(1001)))})',
+        ),
     ],
 )
 def test_a_prefix_or_the_entities_named_gather_the_plain_query_s_request(
@@ -210,8 +217,14 @@ def _predicted(
     ],
 )
 def test_response_item_metadata_and_explanation_are_preserved(
-    explanation: Any, metadata: Any
+    explanation: Any, metadata: Any, answered_metadata: Any
 ) -> None:
+    """An item's metadata and explanation are kept as answered, and the
+    result's metadata is the endpoint's, with its query beside.
+
+    Assumptions:
+    - The endpoint answers one item, with or without each.
+    """
     request = _gathered(COUNT, indices=[0])
     assert isinstance(request, Request), request
     item = {
@@ -238,7 +251,8 @@ def test_response_item_metadata_and_explanation_are_preserved(
         ].values.tolist() == [[0.25, 0.75]]
         assert result.to_pandas()['id'].tolist() == [0]
         assert result.to_pandas()['prediction'].tolist() == [True]
-        assert result.metadata == {'served_by': 'a'}
+        assert answered_metadata(result.metadata) == {'served_by': 'a'}
+        assert result.metadata['query']['text'] == COUNT
         assert result.explanation == (expected_explanation or None)
         missing = (
             ('explanation',)

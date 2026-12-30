@@ -15,10 +15,19 @@ import org.junit.jupiter.api.Test;
 
 class AutomaticBatchSessionTest {
   static Request request() throws Exception {
+    return request(false);
+  }
+  static Request request(boolean alternateContext) throws Exception {
     Map<String,Object> fixture=object(Json.read(Files.readAllBytes(Path.of("../tests/fixtures/batch-sessions/scenarios.json"))));
+    Map<String,Object> contextData=new LinkedHashMap<>(object(fixture.get("context")));
+    if(alternateContext) {
+      List<List<Object>> changed=new ArrayList<>(rows(contextData));
+      List<Object> first=new ArrayList<>(changed.get(0));first.set(1,42.0);
+      changed.set(0,first);contextData.put("rows",changed);
+    }
     try(RootAllocator allocator=new RootAllocator();
         var users=arrow(allocator,object(object(fixture.get("tables")).get("users")),"");
-        var context=arrow(allocator,object(fixture.get("context")),"regression");
+        var context=arrow(allocator,contextData,"regression");
         var predict=arrow(allocator,object(fixture.get("predict")),"regression")) {
       Schema schema=Schema.fromData(Map.of("users",users)).withPrimaryKey("users","id").withStype("users","value","numerical");
       return schema.materializeExamples(RelationalTask.regression("users"),context,predict,ExamplesOptions.builder().rowsPerCall(1).build());
@@ -109,13 +118,29 @@ class AutomaticBatchSessionTest {
     assertEquals(sent.get(0),sent.get(1));
   }
   @Test void differentContextsStayStateless() throws Exception {
-    Schema schema=RelationalTest.fixture(false,false);
-    Request request=PredictiveQuery.parse(RelationalTest.SCALAR).materialize(schema,
-      RelationalTest.options(1L,2L,3L).rowsPerCall(1).numContextSamples(100).build());
-    assertNotEquals(object(Json.read(request.payloads().get(0).getBytes())).get("context"),object(Json.read(request.payloads().get(1).getBytes())).get("context"));
+    Request original=request(),alternate=request(true);
+    var state=original.materialized().snapshotState();
+    Map<Integer,byte[]> attachments=new LinkedHashMap<>();
+    original.materialized().attachments().forEach((id,value)->attachments.put(id,(byte[])value));
+    var second=object(((List<?>)state.get("batches")).get(0));
+    int payloadId=((Number)second.get("payload")).intValue();
+    var payload=new LinkedHashMap<>(object(Json.read(attachments.get(payloadId))));
+    // Both contexts come from valid supplied examples. The public API does not combine
+    // requests, so assemble this differing-context batch fixture from its retained parts.
+    payload.put("context",object(Json.read(alternate.payloadBytes().get(1))).get("context"));
+    attachments.put(payloadId,Json.write(payload));
+    Request combined=new Request(original.schema(),
+        com.nvidia.sdm.internal.MaterializedRequest.restored(state,attachments),original.query(),
+        new com.nvidia.sdm.internal.Results.ExampleFacts("users","regression",false,1),List.of());
+    Request request=Request.readFrom(new java.io.ByteArrayInputStream(saved(combined)));
+    List<Object> contexts=new ArrayList<>();
+    for(String body:request.payloads()) contexts.add(object(Json.read(body.getBytes())).get("context"));
+    assertNotEquals(contexts.get(0),contexts.get(1));
+    assertEquals(contexts.get(0),contexts.get(2));
     try(Endpoint endpoint=new Endpoint("ok"); SdmClient client=endpoint.client()) {
       assertEquals(3,client.predict(request,SdmClient.KUMO_RELATIONAL).rows());
-      assertEquals(0,endpoint.creates);assertEquals(3,endpoint.scores);
+      assertEquals(0,endpoint.creates);assertEquals(3,endpoint.scores);assertEquals(0,endpoint.deletes);
+      assertEquals(contexts,endpoint.scoredBodies.stream().map(body->body.get("context")).toList());
     }
   }
   @Test @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="SDM_RELATIONAL_URL",matches=".+")

@@ -205,7 +205,7 @@ def equivalent_raw_observations(old, new, fixture):
         except ValueError:
             return None
 
-    def adjust(frame, source, key, schema):
+    def adjust(frame, source, key, schema, raw):
         if key not in frame['columns']:
             return
         source_key = source['columns'].index(key)
@@ -226,13 +226,14 @@ def equivalent_raw_observations(old, new, fixture):
                     continue
                 wanted = declared[source['columns'].index(column)]
                 dtype = schema.get(column, '')
-                if (
-                    wanted is None
-                    and dtype in ('float', 'double', 'float32', 'float64')
-                    and row[at] == {'float': 'nan'}
-                ):
-                    row[at] = None
-                    notes.add('nullable numeric missingness')
+                if wanted is None and row[at] == {'float': 'nan'}:
+                    if dtype in ('float', 'double', 'float32', 'float64'):
+                        row[at] = None
+                        notes.add('nullable numeric missingness')
+                    elif dtype == 'string' and raw.get(column) == 'str':
+                        # Pandas 3 uses NaN for missing values in its str dtype.
+                        row[at] = None
+                        notes.add('nullable string missingness')
                 spec = source.get('types', {}).get(column, '')
                 if (
                     spec in {'list<float32>', 'list<float64>'}
@@ -283,7 +284,8 @@ def equivalent_raw_observations(old, new, fixture):
         key = fixture['primary_keys'][name]
         for record, reading in ((old, a), (new, b)):
             schema = dict(reading['schema'])
-            adjust(reading['data'], source, key, schema)
+            raw = dict(reading.get('raw_schema', []))
+            adjust(reading['data'], source, key, schema, raw)
             request = (record.get('semantic') or {}).get('request')
             # Only public pre-wire single-table inspection, never wire payloads.
             if (
@@ -292,7 +294,7 @@ def equivalent_raw_observations(old, new, fixture):
                 and set(request) == {'context', 'predict', 'target', 'task'}
             ):
                 for half in ('context', 'predict'):
-                    adjust(request[half], source, key, schema)
+                    adjust(request[half], source, key, schema, raw)
         if difference(a['data'], b['data'], exact) is not None:
             continue
         if len(a['schema']) != len(b['schema']):

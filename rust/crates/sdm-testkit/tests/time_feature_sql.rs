@@ -63,20 +63,15 @@ fn observed() -> Vec<(Case, Observed)> {
 fn family_cases_execute_with_expected_outcomes_and_encodable_results() {
     for (case, seen) in observed() {
         let (outcome, code) = seen.answer.outcome();
-        assert_eq!(outcome, case.expect.outcome, "{}", case.id);
-        // Month/day/nanosecond intervals are refused at Arrow admission.
-        let expected_code = if case.id == "time.feature-interval" {
-            Some("UNSUPPORTED_TYPE".to_owned())
-        } else if matches!(
-            case.id.as_str(),
-            "time.text-one-bad-value" | "time.text-us-date"
-        ) {
-            // DuckDB timestamp casts fail in the provider, not in the engine.
-            Some("PROVIDER_ERROR".to_owned())
-        } else {
-            case.expect.code.clone()
+        // These cases record the historical DuckDB cast. The common reader
+        // accepts unambiguous US dates and refuses malformed text itself.
+        let expected = match case.id.as_str() {
+            "time.text-us-date" => ("success", None),
+            "time.text-one-bad-value" => ("refusal", Some("UNSUPPORTED_REQUEST")),
+            "time.feature-interval" => ("refusal", Some("UNSUPPORTED_TYPE")),
+            _ => (case.expect.outcome.as_str(), case.expect.code.as_deref()),
         };
-        assert_eq!(code, expected_code, "{}", case.id);
+        assert_eq!((outcome, code.as_deref()), expected, "{}", case.id);
         let driver = seen.driver.as_ref().expect("real DuckDB execution");
         let statements = driver["capture"]["statements"].as_array().unwrap();
         assert!(!statements.is_empty(), "{}: no database reads", case.id);
@@ -116,12 +111,12 @@ fn ran(seen: &Observed, stage: &str) -> Vec<String> {
         .collect()
 }
 
-/// Each answered case reads its time column through a cast to `TIMESTAMP`
-/// wherever it bounds or orders by it: the range of times, both bounds of
-/// the label window, and the neighbors' upper bound and newest-first order.
+/// Native dates keep UTC pushdown. Text dates keep key pruning but
+/// are parsed before windows and ordering, including US dates.
 #[test]
-fn each_time_column_is_cast_in_every_bound_and_order() {
-    let mut checked = 0;
+fn each_time_column_is_normalized_to_utc_in_every_bound_and_order() {
+    let (mut native, mut parsed) = (0, 0);
+    let mut iso = None;
     for (case, seen) in observed() {
         if seen.answer.outcome().0 != "success" {
             continue;
@@ -131,11 +126,50 @@ fn each_time_column_is_cast_in_every_bound_and_order() {
         } else {
             "ts"
         };
-        let cast = format!(r#"CAST(t."{time}" AS TIMESTAMP)"#);
+        let utc = |column: &str| {
+            format!(
+                "CASE WHEN CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' ELSE CAST({column} AS TIMESTAMP) END BETWEEN TIMESTAMP '1677-09-21 00:12:43.145225' AND TIMESTAMP '2262-04-11 23:47:16.854775' THEN CASE WHEN typeof({column}) = 'TIMESTAMP WITH TIME ZONE' THEN CAST(CAST({column} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS) ELSE CAST({column} AS TIMESTAMP_NS) END END"
+            )
+        };
+        let cast = utc(&format!(r#"t."{time}""#));
         let materialized = ran(&seen, "materialize");
         let reads = |text: &str| materialized.iter().any(|sql| sql.contains(text));
+        if case.id.starts_with("time.text-") {
+            assert!(reads(&format!(
+                r#"SELECT "{time}" FROM "orders" WHERE "{time}" IS NOT NULL"#
+            )));
+            assert!(reads(r#"ON t."user_id" = s."key""#));
+            assert!(!reads(&format!(r#"MIN("{time}")"#)));
+            assert!(!reads(&format!(r#"CAST(t."{time}" AS TIMESTAMP"#)));
+            // The US-date case originally stopped at materialization.
+            // Compare the actual training labels and histories to ISO.
+            let payload = &seen.materialized.as_ref().unwrap()["payload"];
+            match case.id.as_str() {
+                "time.text-iso-date" => iso = Some(payload.clone()),
+                "time.text-us-date" => {
+                    let expected = iso.as_ref().unwrap();
+                    for field in ["schema", "context", "predict"] {
+                        assert!(payload[field].is_object());
+                        assert_eq!(payload[field], expected[field], "{field}");
+                    }
+                }
+                _ => {}
+            }
+            parsed += 1;
+            continue;
+        }
+        let range = [("MIN", "min_raw"), ("MAX", "max_raw")].map(|(extreme, raw)| {
+            [
+                format!(r#"{extreme}("{time}") AS {raw}"#),
+                format!(
+                    "WHEN 'TIMESTAMP WITH TIME ZONE' THEN TRY(CAST(CAST({raw} AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS TIMESTAMP_NS))"
+                ),
+            ]
+        });
         assert!(
-            reads(&format!(r#"MIN(CAST("{time}" AS TIMESTAMP)) as min_date"#)),
+            materialized
+                .iter()
+                .any(|sql| range.iter().flatten().all(|text| sql.contains(text))),
             "{}: the range of times",
             case.id
         );
@@ -154,7 +188,7 @@ fn each_time_column_is_cast_in_every_bound_and_order() {
             "{}: newest first",
             case.id
         );
-        checked += 1;
+        native += 1;
     }
-    assert_eq!(checked, 9);
+    assert_eq!((native, parsed), (7, 3));
 }

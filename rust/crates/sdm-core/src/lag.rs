@@ -11,16 +11,15 @@
 //! anchor is moved back by `n` windows' ends (`anchor_time - n * offset`,
 //! the offset the window's end, a month's by the calendar as pandas moves
 //! one), and the rows of each table the target aggregates from there are
-//! read once, after the moved anchor plus that table's window's start and
-//! not after it plus `n` times its window's end (`_sample_query_data`'s
-//! `_by_time`, one statement per table, as the reference runs it), for the
-//! context's examples and the entities predicted for, in that order. The
+//! read once, from the oldest lag's start through the newest lag's end,
+//! for context and prediction examples in that order. The
 //! target is the query's as `to_autoregressive_query` leaves it: a `NOT`
 //! around the whole target dropped, any other target (a condition, a
 //! logical operation, a filtered aggregation) labelled whole. Column `__kumo_arl<k>__` is
 //! the target over step `n - 1 - k`'s window, whose anchor is the moved one
 //! plus that many windows' ends: `__kumo_arl0__` the window just before
-//! each example's own.
+//! each example's own. For a compound target mixing calendar and fixed
+//! windows, there is no single offset. See [`Dates`].
 //!
 //! Each step's target is labelled as the reference's executor labels it
 //! there (`execute` with `filter_na=False` over a query whose aggregation
@@ -78,7 +77,7 @@ pub(crate) fn window(
     anchors: &[i64],
 ) -> Result<Window, CoreError> {
     let shifted = shifted(steps, end, anchors)?;
-    let (starts, ends) = reach(steps, start, end, &shifted)?;
+    let (starts, ends) = reach(steps, end, start, end, &shifted)?;
     Ok(Window {
         shifted,
         starts,
@@ -93,26 +92,37 @@ pub(crate) fn shifted(steps: u64, end: Offset, anchors: &[i64]) -> Result<Vec<i6
     anchors.iter().map(|a| back.add_to(*a, FIELD)).collect()
 }
 
-/// The window a table's rows are read in for the lags, from each moved
-/// anchor in `shifted`: after it plus `start`, not after it plus `steps`
-/// times `end`, the table's own window (`time_offset_dict`'s
-/// `(start, lag_timesteps * end)`).
-pub(crate) fn reach(
+/// A shorter table window still advances by the full target stride.
+/// Multiplying its own end by the number of steps cuts off the newest lag.
+fn reach(
     steps: u64,
+    stride: Offset,
     start: Offset,
     end: Offset,
     shifted: &[i64],
 ) -> Result<(Vec<i64>, Vec<i64>), CoreError> {
-    let reach = times(end, steps)?;
     let starts = shifted
         .iter()
         .map(|a| start.add_to(*a, FIELD))
         .collect::<Result<_, _>>()?;
-    let ends = shifted
-        .iter()
-        .map(|a| reach.add_to(*a, FIELD))
-        .collect::<Result<_, _>>()?;
+    let ends = if end == stride {
+        // Preserve calendar multiplication, including month-end clamping.
+        stepped(steps, stride, shifted)?
+    } else {
+        let step = times(stride, steps - 1)?;
+        shifted
+            .iter()
+            .map(|a| end.add_to(step.add_to(*a, FIELD)?, FIELD))
+            .collect::<Result<_, _>>()?
+    };
     Ok((starts, ends))
+}
+
+/// The anchors of step `step` from the moved anchors in `shifted`: each
+/// plus `step` windows' ends, the target's (`end`).
+pub(crate) fn stepped(step: u64, end: Offset, shifted: &[i64]) -> Result<Vec<i64>, CoreError> {
+    let step = times(end, step)?;
+    shifted.iter().map(|a| step.add_to(*a, FIELD)).collect()
 }
 
 /// The target over examples anchored at the times it is given, from the
@@ -120,16 +130,105 @@ pub(crate) fn reach(
 /// aggregates).
 pub(crate) type AtAnchors = dyn Fn(&[i64]) -> Result<Target, CoreError> + Send + Sync;
 
-/// What a request's lags are computed from, read once the context is
-/// labelled; [`Lag::columns`] computes the columns of the examples a
-/// payload sends.
+/// Calendar and fixed offsets can switch order from one example to the next.
+/// Keep the established stepping rule for ordinary queries. For mixed units,
+/// walk backwards from the example, ending every window at or before the
+/// previous cutoff. Retain only the endpoints, not a matrix of lag dates.
+pub(crate) struct Dates {
+    steps: u64,
+    oldest: Vec<i64>,
+    rule: Rule,
+}
+
+enum Rule {
+    Regular(Offset),
+    Mixed {
+        anchors: Vec<i64>,
+        ends: [Offset; 2],
+    },
+}
+
+fn previous(at: i64, ends: &[Offset]) -> Result<i64, CoreError> {
+    ends.iter().try_fold(at, |cutoff, offset| {
+        Ok(cutoff.min(offset.negated().add_to(at, FIELD)?))
+    })
+}
+
+impl Dates {
+    pub fn new(steps: u64, ends: &[Offset], anchors: Vec<i64>) -> Result<Self, CoreError> {
+        match ends {
+            [end] => Ok(Self {
+                steps,
+                oldest: shifted(steps, *end, &anchors)?,
+                rule: Rule::Regular(*end),
+            }),
+            [fixed, calendar] => {
+                // Each step goes back at least this many months. Refuse
+                // impossible counts before walking any examples.
+                if let Some(&at) = anchors.first() {
+                    times(*calendar, steps)?.negated().add_to(at, FIELD)?;
+                }
+                let mut oldest = anchors.clone();
+                for _ in 0..steps {
+                    for at in &mut oldest {
+                        *at = previous(*at, ends)?;
+                    }
+                }
+                Ok(Self {
+                    steps,
+                    oldest,
+                    rule: Rule::Mixed {
+                        anchors,
+                        ends: [*fixed, *calendar],
+                    },
+                })
+            }
+            _ => Err(crate::run::internal("a lag needs its target's window ends")),
+        }
+    }
+
+    pub fn bounds(&self, start: Offset, end: Offset) -> Result<(Vec<i64>, Vec<i64>), CoreError> {
+        match &self.rule {
+            Rule::Regular(stride) => reach(self.steps, *stride, start, end, &self.oldest),
+            Rule::Mixed { anchors, ends } => {
+                let starts = self
+                    .oldest
+                    .iter()
+                    .map(|t| start.add_to(*t, FIELD))
+                    .collect::<Result<_, _>>()?;
+                let stops = anchors
+                    .iter()
+                    .map(|t| {
+                        let newest = previous(*t, ends)?;
+                        Ok(end.add_to(newest, FIELD)?.min(*t))
+                    })
+                    .collect::<Result<_, CoreError>>()?;
+                Ok((starts, stops))
+            }
+        }
+    }
+
+    /// The same dates drive the nested masks and the actual lag features.
+    pub fn newest_first(&self) -> impl Iterator<Item = Result<Vec<i64>, CoreError>> + '_ {
+        let mut current = match &self.rule {
+            Rule::Regular(_) => Vec::new(),
+            Rule::Mixed { anchors, .. } => anchors.clone(),
+        };
+        (0..self.steps).rev().map(move |k| match &self.rule {
+            Rule::Regular(end) => stepped(k, *end, &self.oldest),
+            Rule::Mixed { ends, .. } => {
+                for at in &mut current {
+                    *at = previous(*at, ends)?;
+                }
+                Ok(current.clone())
+            }
+        })
+    }
+}
+
+/// What a request's lags are computed from, read once the context is labelled.
 pub(crate) struct Lag {
-    pub steps: u64,
-    /// The target's window's end, by which each step moves.
-    pub end: Offset,
-    /// Each example's moved anchor ([`shifted`]): the context's examples,
-    /// then the entities predicted for.
-    pub shifted: Vec<i64>,
+    pub dates: Dates,
     /// The target, as `to_autoregressive_query` makes it, at given anchors.
     pub target: Box<AtAnchors>,
 }
@@ -144,17 +243,12 @@ impl Lag {
     /// narrows the context. A call takes its slice with
     /// [`LagColumn::rows`], so each column's type is the request's.
     pub fn columns(&self, kept: &[usize]) -> Result<Vec<LagColumn>, CoreError> {
-        let examples = self.shifted.len();
-        (0..self.steps)
-            .map(|k| {
-                // Column k is step steps - 1 - k, anchored that many windows'
-                // ends after the moved anchor.
-                let step = times(self.end, self.steps - 1 - k)?;
-                let anchors = self
-                    .shifted
-                    .iter()
-                    .map(|a| step.add_to(*a, FIELD))
-                    .collect::<Result<Vec<_>, _>>()?;
+        self.dates
+            .newest_first()
+            .zip(0..)
+            .map(|(anchors, k)| {
+                let anchors = anchors?;
+                let examples = anchors.len();
                 let target = (self.target)(&anchors)?;
                 // Each value on its own example: the labels are those of the
                 // examples `mask` marks, in order (see the module).
@@ -185,7 +279,7 @@ impl Lag {
                             LagValues::Empty(values.len())
                         }
                     }
-                    Labels::Int(_) | Labels::Text(_) => {
+                    Labels::Int(_) | Labels::Text(_) | Labels::Float64(_) => {
                         return Err(CoreError::new(
                             Sentence::Internal,
                             "a lagged target is neither a number nor a condition",
@@ -193,7 +287,7 @@ impl Lag {
                     }
                 };
                 Ok(LagColumn {
-                    name: format!("__kumo_arl{k}__"),
+                    name: sdm_contract::names::lag(k),
                     values,
                 })
             })
@@ -231,9 +325,11 @@ mod tests {
     ) -> Lag {
         let examples = shifted.len();
         Lag {
-            steps,
-            end,
-            shifted,
+            dates: Dates {
+                steps,
+                oldest: shifted,
+                rule: Rule::Regular(end),
+            },
             target: Box::new(move |anchors: &[i64]| {
                 let ends = anchors
                     .iter()
@@ -459,17 +555,14 @@ mod tests {
         assert_eq!(kept[0].rows(&[1]).values, LagValues::Bool(vec![None]));
     }
 
-    /// A table aggregated over a shorter window than the whole target's
-    /// (`COUNT(..., 0, 30, days) > 0 AND SUM(..., 0, 60, days) > 3`): the
-    /// anchors move back by the target's end, 60 days a step, and that
-    /// table's rows are read from there to its own end times the steps
-    /// (`time_offset_dict`'s `(start, lag_timesteps * end)`).
+    /// Orders cover days (80, 110] and (140, 170]. Stopping at day
+    /// 140 would lose every order in the newest lag.
     #[test]
-    fn each_table_is_read_over_its_own_window_from_the_target_s_moved_anchor() {
-        let moved = shifted(2, days(60), &[200 * DAY]).unwrap();
-        assert_eq!(moved, [80 * DAY]);
-        let (starts, ends) = reach(2, days(0), days(30), &moved).unwrap();
-        assert_eq!((starts, ends), (vec![80 * DAY], vec![140 * DAY]));
+    fn a_shorter_table_window_moves_by_the_target_stride() {
+        let dates = Dates::new(2, &[days(60)], vec![200 * DAY]).unwrap();
+        assert_eq!(dates.oldest, [80 * DAY]);
+        let (starts, ends) = dates.bounds(days(0), days(30)).unwrap();
+        assert_eq!((starts, ends), (vec![80 * DAY], vec![170 * DAY]));
     }
 
     /// A month's window is moved by the calendar, as pandas moves it: from

@@ -34,6 +34,7 @@ public final class NativeError extends StructuredDataException {
         Messages.details(error),
         error.get("kind") == null ? null : String.valueOf(error.get("kind")),
         Boolean.TRUE.equals(error.get("retryable")),
+        error.get("refusal_reason") instanceof String reason ? reason : null,
         null);
     this.message = message;
   }

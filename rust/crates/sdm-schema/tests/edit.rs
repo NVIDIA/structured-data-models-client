@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sdm_contract::ops::{
     ColumnRef, DescribedColumn, DescribedTable, Dtype, Given, SchemaEdit, SourceDescription, Stype,
+    TimeColumns,
 };
-use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, Scalar};
+use sdm_contract::{ColumnType, CoreError, Detail, ErrorCode, Scalar, Sentence};
 use sdm_schema::edit::{self, Edited};
 
 /// The language's answer, as `sdm-core` passes it: the schema's tests hold
@@ -49,6 +50,7 @@ fn column(name: &str, dtype: Dtype, stype: Stype) -> DescribedColumn {
         },
         dtype,
         stype,
+        timestamp_format: None,
         stype_before_key: None,
         nullable: true,
         unique: false,
@@ -93,9 +95,12 @@ fn shop() -> SourceDescription {
                 columns: users,
                 primary_key: vec!["user_id".into()],
                 time_column: Some("signup".into()),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
+                null_time_rows: None,
             },
             DescribedTable {
                 calculated_columns: vec![],
@@ -104,9 +109,12 @@ fn shop() -> SourceDescription {
                 columns: orders,
                 primary_key: vec!["order_id".into()],
                 time_column: Some("ts".into()),
+                later_time_columns: Vec::new(),
+                unique_columns: Vec::new(),
                 end_time_column: None,
                 time_column_inferred: None,
                 duplicate_keys: Some(Scalar::UInt64(0)),
+                null_time_rows: None,
             },
         ],
         links: vec![vec![at("orders", "user_id"), at("users", "user_id")]],
@@ -153,7 +161,7 @@ fn key(table: &str, key: Option<&[&str]>) -> SchemaEdit {
 fn time(table: &str, column: Option<&str>) -> SchemaEdit {
     SchemaEdit::TimeColumn {
         table: table.into(),
-        column: Given::Value(column.map(Into::into)),
+        column: Given::Value(column.map(|name| TimeColumns::One(name.into()))),
     }
 }
 
@@ -176,12 +184,16 @@ fn links(given: &[(&str, &str, &str, &str)]) -> SchemaEdit {
 
 #[test]
 fn a_key_set_marks_its_column_and_gives_the_old_key_back() {
-    // `schema['users'].primary_key = 'age'`: age is an identifier, what it
-    // meant kept; user_id, no longer the key, means what it meant (the
-    // schema joins on a link's foreign key, not the key it names); the
-    // table's repeats are uncounted (`_adopt_key` on a table in its
-    // source).
-    let done = made(shop(), &key("users", Some(&["age"]))).unwrap();
+    // A link names user_id: moving the key would leave it pointing at a
+    // column neither the key nor declared unique, so it is refused.
+    let error = made(shop(), &key("users", Some(&["age"]))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    // `schema['users'].primary_key = 'age'` once no link names user_id: age
+    // is an identifier, what it meant kept; user_id, no longer the key,
+    // means what it meant; the table's repeats are uncounted (`_adopt_key`
+    // on a table in its source).
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    let done = made(unlinked, &key("users", Some(&["age"]))).unwrap();
     let users = table(&done.description, "users");
     assert_eq!(users.primary_key, ["age"]);
     assert_eq!(users.duplicate_keys, None);
@@ -195,16 +207,6 @@ fn a_key_set_marks_its_column_and_gives_the_old_key_back() {
     );
     assert_eq!(done.declared, None);
     assert!(done.warnings.is_empty());
-    // The foreign key orders names stays one until the link goes.
-    assert_eq!(
-        meaning(&done.description, "orders", "user_id"),
-        (Stype::Id, Some(Stype::Numerical))
-    );
-    let unlinked = made(done.description, &links(&[])).unwrap();
-    assert_eq!(
-        meaning(&unlinked.description, "orders", "user_id"),
-        (Stype::Numerical, None)
-    );
 }
 
 #[test]
@@ -244,17 +246,17 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
     for (edit, why) in [
         (key("users", Some(&[])), "empty"),
         (key("users", Some(&["nope"])), "a column the table lacks"),
-        (
-            key("users", Some(&["signup"])),
-            "a time column, which no key holds",
-        ),
-        (key("orders", Some(&["ts"])), "the time column"),
         (key("nope", Some(&["age"])), "a table the schema lacks"),
     ] {
         let result = made(shop(), &edit);
         assert!(result.is_err(), "{why}");
         refused(result, "primary_key");
     }
+    // A date or timestamp column, even the time column, is a key
+    // (`date-keys.md`), once no link names the old one.
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    assert!(made(unlinked.clone(), &key("users", Some(&["signup"]))).is_ok());
+    assert!(made(shop(), &key("orders", Some(&["ts"]))).is_ok());
     // A value no contract type holds (a set, a number) is refused as the
     // reference refuses it.
     refused(
@@ -267,17 +269,20 @@ fn a_key_the_reference_refuses_is_refused_at_the_assignment() {
         ),
         "primary_key",
     );
-    // A column that is the time column is refused for that, not its type,
-    // where the type would identify a row: text named both.
-    let mut text_time = shop();
+    // A column that is the time column may be the key too (step 8): text
+    // named both stays the time.
+    let mut text_time = unlinked;
     text_time.tables[0].time_column = Some("country".into());
-    let error = made(text_time, &key("users", Some(&["country"]))).unwrap_err();
-    assert_eq!(error.fields.get("column"), Some(&Detail::text("country")));
+    let done = made(text_time, &key("users", Some(&["country"]))).unwrap();
+    let users = table(&done.description, "users");
+    assert_eq!(users.primary_key, ["country"]);
+    assert_eq!(users.time_column.as_deref(), Some("country"));
 }
 
 #[test]
 fn a_composite_key_is_taken_as_the_reference_takes_it() {
-    let done = made(shop(), &key("users", Some(&["user_id", "age"]))).unwrap();
+    let unlinked = made(shop(), &links(&[])).unwrap().description;
+    let done = made(unlinked, &key("users", Some(&["user_id", "age"]))).unwrap();
     assert_eq!(
         table(&done.description, "users").primary_key,
         ["user_id", "age"]
@@ -303,8 +308,8 @@ fn a_time_column_set_means_a_timestamp_the_caller_chose() {
         meaning(&done.description, "users", "country").0,
         Stype::Timestamp
     );
-    // A foreign key named as the time column means a timestamp before the
-    // schema joins on it, and stays an identifier (`_mark_key_columns`).
+    // A date foreign key named as the time column keeps meaning a
+    // timestamp: it travels folded (`date-keys.md`).
     let mut shop = shop();
     shop.tables[1].columns[1] = column("user_id", Dtype::Date, Stype::Id);
     shop.tables[1].columns[1].stype_before_key = Some(Stype::Timestamp);
@@ -312,8 +317,27 @@ fn a_time_column_set_means_a_timestamp_the_caller_chose() {
     let done = made(shop, &time("orders", Some("user_id"))).unwrap();
     assert_eq!(
         meaning(&done.description, "orders", "user_id"),
-        (Stype::Id, Some(Stype::Timestamp))
+        (Stype::Timestamp, None)
     );
+}
+
+/// A time column moved to another column forgets the schema's count of
+/// rows with no date, counted of the column before; set to the column it
+/// was, it keeps it.
+///
+/// Assumptions:
+/// - [`shop`] whose users hold 2 rows with no `signup`.
+#[test]
+fn a_time_column_moved_forgets_its_count_of_rows_with_no_date() {
+    let mut counted = shop();
+    counted.tables[0].null_time_rows = Some(Scalar::UInt64(2));
+    let kept = made(counted.clone(), &time("users", Some("signup"))).unwrap();
+    assert_eq!(
+        table(&kept.description, "users").null_time_rows,
+        Some(Scalar::UInt64(2))
+    );
+    let moved = made(counted, &time("users", Some("seen"))).unwrap();
+    assert_eq!(table(&moved.description, "users").null_time_rows, None);
 }
 
 #[test]
@@ -330,13 +354,20 @@ fn a_time_column_cleared_changes_nothing_else() {
 
 #[test]
 fn a_time_column_the_reference_refuses_is_refused_at_the_assignment() {
-    for edit in [
-        time("users", Some("nope")),
-        time("users", Some("user_id")),
-        time("users", Some("age")),
-        time("nope", Some("signup")),
-    ] {
+    for edit in [time("users", Some("nope")), time("nope", Some("signup"))] {
         refused(made(shop(), &edit), "time_column");
+    }
+    // The key, and whole numbers written `YYYYMMDD`, may time the table
+    // (step 8): each keeps what it means.
+    for column in ["user_id", "age"] {
+        let done = made(shop(), &time("users", Some(column))).unwrap();
+        let users = table(&done.description, "users");
+        assert_eq!(users.time_column.as_deref(), Some(column));
+        assert_eq!(users.primary_key, ["user_id"]);
+        assert_ne!(
+            meaning(&done.description, "users", column).0,
+            Stype::Timestamp
+        );
     }
     refused(
         made(
@@ -477,6 +508,7 @@ fn the_relationships_are_checked_settled_and_warned_of() {
     .unwrap();
     let codes: Vec<&str> = done.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["TABLES_NAME_EACH_OTHER"]);
+    // A link to a column neither the key nor declared unique is refused.
     for refused_links in [
         links(&[("orders", "user_id", "users", "age")]),
         links(&[("orders", "nope", "users", "user_id")]),
@@ -496,7 +528,7 @@ fn a_refused_edit_changes_nothing() {
     // a host that keeps its schema on a refusal keeps the reference's.
     let bad = links(&[
         ("orders", "order_id", "users", "user_id"),
-        ("orders", "user_id", "users", "age"),
+        ("orders", "user_id", "users", "nope"),
     ]);
     assert!(made(shop(), &bad).is_err());
     let bad = key("users", Some(&["age", "nope"]));
@@ -521,6 +553,7 @@ fn a_schema_held_with_its_facts_reads_as_the_description() {
 #[test]
 fn standalone_declarations_check_meaning_before_compatibility() {
     let mut input = sdm_contract::ops::CheckColumn {
+        timestamp_format: None,
         name: "amount".into(),
         dtype: Some("string".into()),
         stype: Given::Value("nonsense".into()),
@@ -621,6 +654,7 @@ fn compatibility_ledger_names_each_semantic_assignment_contract() {
     for stype in types {
         let (name, dtype, accepted) = expected(stype);
         let input = sdm_contract::ops::CheckColumn {
+            timestamp_format: None,
             name: "feature".into(),
             dtype: Some(dtype.into()),
             stype: Given::Value(name.into()),
@@ -727,4 +761,94 @@ fn link_removal_reconsiders_only_engine_chosen_time() {
         .unwrap()
         .description;
     assert_eq!(table(&removed, "users").time_column, None);
+}
+
+/// An edit that leaves out a later time column, or gives it a meaning
+/// other than a timestamp, is refused, as leaving out the time column is.
+///
+/// Assumptions:
+/// - Users' time columns are `signup`, then `seen`, both dates.
+#[test]
+fn a_later_time_column_left_out_or_retyped_is_refused() {
+    let both = SchemaEdit::TimeColumn {
+        table: "users".into(),
+        column: Given::Value(Some(TimeColumns::Several(vec![
+            "signup".into(),
+            "seen".into(),
+        ]))),
+    };
+    let timed = made(shop(), &both).unwrap().description;
+    let left_out = SchemaEdit::LeaveOut {
+        table: "users".into(),
+        column: Given::Value("seen".into()),
+    };
+    let refused = made(timed.clone(), &left_out).unwrap_err();
+    assert_eq!(refused.sentence, Sentence::LeftOutTimeColumn);
+    let refused = made(timed, &stype("users", "seen", "text")).unwrap_err();
+    assert_eq!(refused.sentence, Sentence::SchemaRefinement);
+}
+
+/// `schema['users'].unique_columns = [...]` with `columns` given.
+fn unique(columns: Given<Option<Vec<String>>>) -> SchemaEdit {
+    SchemaEdit::UniqueColumns {
+        table: "users".into(),
+        columns,
+    }
+}
+
+/// An edit sets a table's unique columns, after which a relationship may
+/// point at one; clearing a column a relationship points at is refused,
+/// and clearing one no relationship points at leaves the table none.
+///
+/// Assumptions:
+/// - Users hold `age`, which is not their key; orders link to users.
+#[test]
+fn unique_columns_are_set_and_cleared_by_an_edit() {
+    let age = Given::Value(Some(vec!["age".to_owned()]));
+    let declared = made(shop(), &unique(age)).unwrap().description;
+    assert_eq!(table(&declared, "users").unique_columns, ["age"]);
+    let to_age = links(&[("orders", "user_id", "users", "age")]);
+    let linked = made(declared.clone(), &to_age).unwrap().description;
+    let error = made(linked, &unique(Given::Value(None))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    let cleared = made(declared, &unique(Given::Value(None)))
+        .unwrap()
+        .description;
+    assert!(table(&cleared, "users").unique_columns.is_empty());
+}
+
+/// Unique columns given as no list of names, or naming no column of the
+/// table, are refused at the edit.
+///
+/// Assumptions:
+/// - Users hold no `nope`.
+#[test]
+fn unique_columns_that_name_no_column_are_refused_at_the_edit() {
+    for (columns, sentence) in [
+        (Given::Unreadable, Sentence::ColumnNotAName),
+        (
+            Given::Value(Some(vec!["nope".to_owned()])),
+            Sentence::NoColumn,
+        ),
+    ] {
+        let error = made(shop(), &unique(columns)).unwrap_err();
+        assert_eq!(error.sentence, sentence);
+        refused(Err(error), "unique_columns");
+    }
+}
+
+/// A key moved off a column a relationship points at is refused, naming
+/// the relationship; that column declared unique first, the move is taken.
+///
+/// Assumptions:
+/// - Orders link to `users.user_id`, the users' key.
+#[test]
+fn a_key_moved_off_a_linked_column_needs_it_unique() {
+    let error = made(shop(), &key("users", Some(&["age"]))).unwrap_err();
+    assert_eq!(error.sentence, Sentence::LinkNotTheKey);
+    assert_eq!(error.fields["target_column"], Detail::text("user_id"));
+    let user_id = Given::Value(Some(vec!["user_id".to_owned()]));
+    let declared = made(shop(), &unique(user_id)).unwrap().description;
+    let moved = made(declared, &key("users", Some(&["age"]))).unwrap();
+    assert_eq!(table(&moved.description, "users").primary_key, ["age"]);
 }

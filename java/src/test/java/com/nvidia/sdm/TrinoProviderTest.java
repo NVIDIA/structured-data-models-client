@@ -16,6 +16,7 @@ import com.nvidia.sdm.provider.Capabilities;
 import com.nvidia.sdm.provider.DataRequest;
 import com.nvidia.sdm.provider.DataRequest.FilterKind;
 import com.nvidia.sdm.provider.FailureFacts;
+import com.nvidia.sdm.provider.OptionalRequest;
 import com.nvidia.sdm.provider.ProviderFailure;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -177,6 +178,56 @@ class TrinoProviderTest {
     assertEquals(wanted, got);
   }
 
+  /**
+   * Answered by Trino, {@code neighbors}, {@code time_bounds} and {@code column_ranges} give the
+   * request the client's fallback gives, byte for byte.
+   */
+  @ParameterizedTest(name = "{0}: {1}")
+  @MethodSource("queries")
+  void theSourcesOwnAnswersAreTheClients(String declared, Map<String, Object> scenario)
+      throws Exception {
+    Set<FilterKind> kinds = declared.equals("every kind") ? EVERY : NO_OR_NO_SUBQUERY;
+    TrinoSource trinoSource = new TrinoSource(trino, CATALOG, schemaName, kinds, 1_000);
+    Recording own = new Recording(trinoSource);
+    // The same source with the three requests left to the client's in-memory fallback.
+    Capabilities left =
+        Capabilities.builder()
+            .answers(
+                OptionalRequest.PREVIEW,
+                OptionalRequest.COUNT_ROWS,
+                OptionalRequest.SAMPLE_ENTITIES,
+                OptionalRequest.LOOKUP)
+            .filters(kinds.toArray(FilterKind[]::new))
+            .maxKeysPerRequest(1_000)
+            .fallback(10_000_000, 1L << 31)
+            .fallbackTextOrder(Capabilities.TextOrder.BINARY_UTF8)
+            .namespace(List.of(CATALOG, schemaName))
+            .build();
+    assertEquals(
+        trinoSource.capabilities(),
+        left.toBuilder()
+            .answers(
+                OptionalRequest.NEIGHBORS, OptionalRequest.TIME_BOUNDS, OptionalRequest.COLUMN_RANGES)
+            .build());
+    Source leftToTheClient =
+        new Source() {
+          @Override
+          public Capabilities capabilities() {
+            return left;
+          }
+
+          @Override
+          public ArrowReader answer(
+              DataRequest request, Optional<Schema> expected, BufferAllocator allocator)
+              throws Exception {
+            return trinoSource.answer(request, expected, allocator);
+          }
+        };
+    assertEquals(
+        materialize(leftToTheClient, scenario).payloads(), materialize(own, scenario).payloads());
+    assertTrue(own.asked.stream().anyMatch(r -> r.name().equals("neighbors")));
+  }
+
   @Test
   void aKeySetPastTheKeyLimitReachesTheSourceInLookupsOfIt() throws Exception {
     Map<String, Object> scenario =
@@ -260,6 +311,52 @@ class TrinoProviderTest {
     }
     // Any other failure is read by its message alone.
     assertEquals(Optional.empty(), source.failure(new IllegalStateException("down")).facts());
+  }
+
+  /**
+   * The source answers lookup and sample_entities, which compare text, so it declares how Trino
+   * orders text; without that, a text key was refused as UNSUPPORTED_REQUEST before anything was
+   * read.
+   */
+  @Test
+  void textKeysAreAnsweredSinceTheSourceDeclaresItsTextOrder() throws Exception {
+    Recording source = new Recording(new TrinoSource(trino, CATALOG, schemaName));
+    try {
+      run("CREATE TABLE " + qualified("people") + " (pid VARCHAR, age BIGINT)");
+      run("CREATE TABLE " + qualified("visits") + " (vid BIGINT, pid VARCHAR, spent DOUBLE, at TIMESTAMP(6))");
+      List<String> people = new ArrayList<>(), visits = new ArrayList<>();
+      for (int i = 0; i < 30; i++) people.add(String.format("('p%02d', %d)", i, 20 + i));
+      for (int i = 0; i < 600; i++)
+        visits.add(String.format(
+            "(%d, 'p%02d', %d.5, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL '%d' DAY)",
+            i, i % 30, i % 7, i % 120));
+      run("INSERT INTO " + qualified("people") + " VALUES " + String.join(", ", people));
+      run("INSERT INTO " + qualified("visits") + " VALUES " + String.join(", ", visits));
+      var schema =
+          com.nvidia.sdm.Schema.fromSource(
+                  source,
+                  FromSourceOptions.builder()
+                      .table("people")
+                      .table("visits")
+                      .primaryKey("people", "pid")
+                      .primaryKey("visits", "vid")
+                      .timeColumn("visits", "at")
+                      .build())
+              .withRelationships(List.of(new Relationship("visits", "pid", "people", "pid")));
+      Request request =
+          PredictiveQuery.parse("PREDICT SUM(visits.spent, 0, 30, days) FOR EACH people.pid")
+              .materialize(
+                  schema,
+                  MaterializeOptions.builder()
+                      .indices(List.of("p01", "p02"))
+                      .anchorTime(LocalDate.of(2024, 4, 1))
+                      .build());
+      assertEquals("available", request.contextReport().status());
+      assertFalse(source.lookupKeys.isEmpty(), "text seeds reach the source");
+    } finally {
+      run("DROP TABLE IF EXISTS " + qualified("people"));
+      run("DROP TABLE IF EXISTS " + qualified("visits"));
+    }
   }
 
   @Test

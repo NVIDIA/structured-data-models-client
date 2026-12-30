@@ -166,14 +166,16 @@ def test_a_list_distinct_the_model_cannot_serve_is_refused():
     assert 'foreign key column' in message
 
 
-def test_the_same_query_ranked_is_refused_the_same_way():
+def test_the_same_query_ranked_asks_for_its_candidates():
+    """A ranking of a column that is not a key is answered one candidate
+    at a time (`aggregation-types.md`), so it needs the candidates."""
     message = refuse(
         'PREDICT LIST_DISTINCT(ratings.TAG, 0, 30, days) RANK TOP 5 '
         'FOR EACH users.USERID',
         graph(timed=True),
         KumoRelational(),
     )
-    assert 'multilabel' in message
+    assert 'candidates' in message
 
 
 def test_a_column_with_no_table_to_point_at_is_refused():
@@ -316,9 +318,9 @@ def test_the_advice_that_message_gives_is_a_query_that_answers():
 # --- every reason at once, not one per round -------------------------------
 
 
-def test_a_static_ranked_query_over_the_cap_reports_both_reasons():
-    """Reporting only the first sends a caller to fix it and be refused again
-    for the second, which is the shape of defect this file is about."""
+def test_a_static_ranked_query_is_refused_for_its_time_not_its_size():
+    """A top-k past the model's own limit is not a reason to refuse once the
+    candidates are named, so only the missing time range is reported."""
     message = refuse(
         'PREDICT LIST_DISTINCT(ratings.MOVIEID) RANK TOP 100 '
         'FOR EACH users.USERID',
@@ -326,18 +328,39 @@ def test_a_static_ranked_query_over_the_cap_reports_both_reasons():
         KumoRelational(),
     )
     assert 'without a time range is not supported' in message
-    assert 'exceeds maximum' in message
+    assert 'exceeds maximum' not in message
 
 
-def test_the_cap_alone_is_still_reported_alone():
+def test_a_large_top_k_asks_only_for_the_candidates():
     message = refuse(
         'PREDICT LIST_DISTINCT(ratings.MOVIEID, 0, 30, days) RANK TOP 100 '
         'FOR EACH users.USERID',
         graph(timed=True),
         KumoRelational(),
     )
-    assert 'exceeds maximum' in message
+    assert 'candidates=' in message
+    assert 'exceeds maximum' not in message
     assert 'without a time range' not in message
+
+
+@pytest.mark.parametrize(
+    ('entities', 'written'),
+    [
+        ('users.USERID = (1, 2)', 'FOR users.USERID IN (1, 2)'),
+        ('users.USERID IN 5', 'FOR users.USERID = 5'),
+    ],
+)
+def test_entity_ids_with_the_other_operator_say_what_to_write(
+    entities, written
+):
+    """`=` takes one ID and `IN` a list; written the other way round the
+    query is not PQL, and the refusal says exactly what to write."""
+    message = refuse(
+        f'PREDICT COUNT(ratings.*, 0, 30, days) FOR {entities}',
+        graph(timed=True),
+        KumoRelational(),
+    )
+    assert message.endswith(f'Write {written} instead.'), message
 
 
 @pytest.mark.parametrize(

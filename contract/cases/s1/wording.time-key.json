@@ -47,11 +47,9 @@
     }
   },
   "expect": {
-    "outcome": "refusal",
-    "stage": "from_source",
-    "error": "StructuredDataError",
-    "code": "INVALID_REQUEST"
+    "outcome": "success",
+    "stage": "from_source"
   },
-  "why": "G15: a time column that is the table's primary key is refused naming the column and the table",
+  "why": "G15: a time column that is the table's primary key is taken, the key read as the time too (step 8)",
   "source": "Correctness case wording.time-key using the shop fixture."
 }
