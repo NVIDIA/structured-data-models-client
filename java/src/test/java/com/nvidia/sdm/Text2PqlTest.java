@@ -217,6 +217,13 @@ class Text2PqlTest {
 
   @ParameterizedTest
   @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+      "sales.amount > 25, and promotions.name = 'spring' should be excluded|"
+          + "sales.amount <= 25 OR promotions.name != 'spring'|sales.amount > 25 AND promotions.name != 'spring'",
+      "(sales.amount > 25 AND promotions.name = 'spring') should be excluded|"
+          + "sales.amount > 25 AND promotions.name != 'spring'|sales.amount <= 25 OR promotions.name != 'spring'",
+      "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100) should be excluded|"
+          + "promotions.name != 'spring' OR (sales.amount >= 10 AND sales.amount <= 100)|"
+          + "promotions.name = 'spring' AND sales.amount >= 10 AND sales.amount <= 100",
       "not promotions.name = 'spring' and sales.amount > 25|promotions.name != 'spring' OR sales.amount <= 25|"
           + "promotions.name != 'spring' AND sales.amount > 25",
       "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)|"
@@ -617,7 +624,8 @@ class Text2PqlTest {
   @ParameterizedTest
   @CsvSource(delimiter = '|', value = {
       "order_day|sales.ship_day|= 5", "ship_day|sales.ship_day|= 5", "ship_day|ship_day|= 5",
-      "ship_day|sales.ship_day|is 5", "ship_day|sales.ship_day|IN (5, 6)", "order_day|sales.ship_day|IN (5, 6)"
+      "ship_day|sales.ship_day|at least 5", "ship_day|sales.ship_day|is 5",
+      "ship_day|sales.ship_day|IN (5, 6)", "order_day|sales.ship_day|IN (5, 6)"
   })
   void aFilterKeyCannotJustifyTheGroupingLink(String role, String field, String comparison) throws Exception {
     try (var db = QueryFixtures.shop(false)) {
@@ -626,7 +634,7 @@ class Text2PqlTest {
           {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["dates.id"],
            "filters":{"sales.ship_day":"%s"}}
           """.formatted(comparison.startsWith("IN") ? "5, 6" : "5");
-      String predicate = comparison.equals("is 5") ? "= 5" : comparison;
+      String predicate = comparison.replace("is ", "= ").replace("at least ", ">= ");
       String query = "PREDICT SUM(sales." + role + " -> sales.amount WHERE sales.ship_day " + predicate + ", "
           + "0, 30, days) FOR EACH dates.id";
       String evidence = """

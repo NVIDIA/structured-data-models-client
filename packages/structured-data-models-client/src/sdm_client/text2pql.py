@@ -1371,10 +1371,7 @@ def _verify_comparisons(
         while operators and (priority is None or operators[-1][0] >= priority):
             operands[-2:] = [_join(operators.pop()[1], operands[-2:])]
         if priority is None and operands:
-            expected = operands.pop()
-            if _PASSIVE_EXCLUSION.match(question, end):
-                expected = _invert(expected)
-            check(expected, block, unresolved)
+            check(operands.pop(), block, unresolved)
             block.clear()
 
     end = depth = 0
@@ -1388,6 +1385,7 @@ def _verify_comparisons(
         join = re.fullmatch(
             r'[\s)]*(?:,\s*)?(and|or|but)\b[\s(]*(?:not\b[\s(]*)?', prefix
         )
+        separate = bool(join and (',' in prefix or join[1] == 'but'))
         if operands and join:
             depth -= prefix.count(')')
             while negated and negated[-1] > depth:
@@ -1432,6 +1430,15 @@ def _verify_comparisons(
         explicit.add(name)
         block.add(name)
         end = match.end()
+        if passive := _PASSIVE_EXCLUSION.match(question, end):
+            # In "A, and B should be excluded" only B is excluded.
+            # A closing parenthesis instead scopes the exclusion to its group.
+            closed = passive[0].count(')')
+            if closed:
+                reduce_to(2 * (depth - closed + 1))
+            elif not separate:
+                reduce_to(0)
+            operands[-1] = _invert(operands[-1])
     reduce_to()
     text = _PERIOD.sub(' ', _without_literals(question).casefold())
     for name, phrase in filters.items():
@@ -1956,7 +1963,7 @@ def _role_question(question: str, plan: _Plan) -> str:
     # Leave a separate mention for grouping or the event clock intact.
     pattern = _filter_pattern(
         names,
-        r'(?=\s*(?:[=<>]|!=|(?:is|equals?|between|above|below)\b|(?:not\s+)?in\s*\())',
+        rf'(?=\s*(?:[=<>]|!=|(?:is|equals?|between|{"|".join(_OPERATOR)})\b|(?:not\s+)?in\s*\())',
     )
     return pattern.sub(lambda m: ' ' if m[1] else m[0], question)
 

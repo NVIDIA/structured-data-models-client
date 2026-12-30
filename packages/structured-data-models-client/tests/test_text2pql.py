@@ -3221,6 +3221,7 @@ def test_a_clarification_can_replace_a_shifted_window(chat):
         ('ship_date_id', 'orders.ship_date_id', '= 28'),
         ('ship_date_id', 'ship_date_id', '= 28'),
         ('ship_date_id', 'orders.ship_date_id', 'is 28'),
+        ('ship_date_id', 'orders.ship_date_id', 'at least 28'),
         ('ship_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
         ('order_date_id', 'orders.ship_date_id', 'IN (28, 29)'),
     ],
@@ -3238,7 +3239,7 @@ def test_a_filter_key_cannot_justify_the_grouping_link(
         relationships=DATE_LINKS,
         time_columns={'orders': 'ts'},
     )
-    predicate = '= 28' if comparison == 'is 28' else comparison
+    predicate = comparison.replace('is ', '= ').replace('at least ', '>= ')
     pql = (
         f'PREDICT SUM(orders.{role} -> orders.amount WHERE orders.ship_date_id {predicate}, '
         '0, 30, days) FOR EACH dates.date_id'
@@ -3885,6 +3886,24 @@ def test_exclusion_scope_does_not_force_the_opposite_filter(chat, clause, op):
 @pytest.mark.parametrize(
     'condition,wrong,correct,filters',
     [
+        (
+            "orders.amount > 25, and orders.item = 'x' should be excluded",
+            "orders.amount <= 25 OR orders.item != 'x'",
+            "orders.amount > 25 AND orders.item != 'x'",
+            {'orders.item': 'x', 'orders.amount': '25'},
+        ),
+        (
+            "(orders.amount > 25 AND orders.item = 'x') should be excluded",
+            "orders.amount > 25 AND orders.item != 'x'",
+            "orders.amount <= 25 OR orders.item != 'x'",
+            {'orders.item': 'x', 'orders.amount': '25'},
+        ),
+        (
+            "orders.item = 'x' AND (orders.amount < 10 OR orders.amount > 100) should be excluded",
+            "orders.item != 'x' OR (orders.amount >= 10 AND orders.amount <= 100)",
+            "orders.item = 'x' AND orders.amount >= 10 AND orders.amount <= 100",
+            {'orders.item': 'x', 'orders.amount': '10'},
+        ),
         (
             "not orders.item = 'x' and orders.amount > 25",
             "orders.item != 'x' OR orders.amount <= 25",

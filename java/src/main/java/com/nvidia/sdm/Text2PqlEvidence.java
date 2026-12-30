@@ -235,11 +235,6 @@ final class Text2PqlEvidence {
         "Preserve the requested comparisons and their AND/OR grouping.");
   }
 
-  private void checkClause(Expression condition, Filter expected, Set<String> fields, Scope scope, int end) {
-    if (PASSIVE_EXCLUSION.matcher(question).region(end, question.length()).lookingAt()) expected = invert(expected);
-    check(condition, expected, fields, scope);
-  }
-
   private static void reduceTo(int priority, ArrayDeque<Operator> operators, ArrayDeque<Filter> operands) {
     while (!operators.isEmpty() && operators.peek().priority() >= priority)
       operands.push(join(operators.pop().op(), List.of(operands.pop(), operands.pop())));
@@ -252,7 +247,8 @@ final class Text2PqlEvidence {
     filters.keySet().forEach(name -> names.add(Text2Pql.column(name)));
     // Only the use as a predicate is masked. A separate mention can still select the link.
     var predicate = filterPattern(names,
-        "(?=\\s*(?:[=<>]|!=|(?:is|equals?|between|above|below)\\b|(?:not\\s+)?in\\s*\\())");
+        "(?=\\s*(?:[=<>]|!=|(?:is|equals?|between|" + String.join("|", OPERATORS.keySet())
+            + ")\\b|(?:not\\s+)?in\\s*\\())");
     return predicate.matcher(question)
         .replaceAll(m -> m.group(1) == null ? java.util.regex.Matcher.quoteReplacement(m.group()) : " ");
   }
@@ -281,10 +277,12 @@ final class Text2PqlEvidence {
       String name = names.get(match.group(1));
       String prefix = Text2Pql.withoutLiterals(question.substring(end, match.start())).toLowerCase(Locale.ROOT);
       var connector = CONNECTOR.matcher(prefix);
+      boolean separate = false;
       if (!operands.isEmpty() && connector.matches()) {
         depth -= (int) prefix.chars().filter(c -> c == ')').count();
         while (!negated.isEmpty() && negated.peek() > depth) negated.pop();
         // Within a pair of parentheses AND binds more tightly than OR.
+        separate = prefix.contains(",") || connector.group(1).equals("but");
         boolean or = connector.group(1).equals("or");
         int priority = 2 * depth + (or ? 0 : 1);
         reduceTo(priority, operators, operands);
@@ -292,7 +290,7 @@ final class Text2PqlEvidence {
         prefix = prefix.substring(connector.end(1));
       } else {
         reduceTo(Integer.MIN_VALUE, operators, operands);
-        if (!operands.isEmpty()) checkClause(condition, operands.pop(), block, scope, end);
+        if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
         block.clear();
         depth = 0;
         negated.clear();
@@ -320,9 +318,18 @@ final class Text2PqlEvidence {
       block.add(name);
       explicit.add(name);
       end = match.end();
+      var passive = PASSIVE_EXCLUSION.matcher(question).region(end, question.length());
+      if (passive.lookingAt()) {
+        // In "A, and B should be excluded" only B is excluded.
+        // A closing parenthesis instead scopes the exclusion to its group.
+        int closed = (int) passive.group().chars().filter(c -> c == ')').count();
+        if (closed > 0) reduceTo(2 * (depth - closed + 1), operators, operands);
+        else if (!separate) reduceTo(0, operators, operands);
+        operands.push(invert(operands.pop()));
+      }
     }
     reduceTo(Integer.MIN_VALUE, operators, operands);
-    if (!operands.isEmpty()) checkClause(condition, operands.pop(), block, scope, end);
+    if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
     String text = Text2PqlTime.withoutPeriods(Text2Pql.withoutLiterals(question)).toLowerCase(Locale.ROOT);
     filters.forEach((name, phrase) -> {
       if (!explicit.contains(name)) verifySpoken(condition, text, phrase, name);
