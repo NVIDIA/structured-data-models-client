@@ -259,12 +259,33 @@ final class Text2PqlEvidence {
     return Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields + ")(?!\\w)" + predicate);
   }
 
+  /** Keep alternatives together in "A, but B or C should be excluded". */
+  private Set<Integer> exclusionBoundaries(Pattern pattern) {
+    var boundaries = new HashSet<Integer>();
+    var match = pattern.matcher(question);
+    int start = 0, end = 0;
+    while (match.find()) {
+      if (match.group(1) == null) continue;
+      String prefix = Text2Pql.withoutLiterals(question.substring(end, match.start())).toLowerCase(Locale.ROOT);
+      var join = CONNECTOR.matcher(prefix);
+      if (!join.matches()) start = 0;
+      else if (join.group(1).equals("but") || (join.group(1).equals("and") && prefix.contains(",")))
+        start = match.start();
+      end = match.end();
+      if (start > 0 && PASSIVE_EXCLUSION.matcher(question).region(end, question.length()).lookingAt())
+        boundaries.add(start);
+    }
+    return boundaries;
+  }
+
   /** Check symbolic clauses as a whole, including parentheses and precedence. */
   private void verifyComparisons(Expression condition) {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
-    var match = filterPattern(filters.keySet(), "\\s*(<=|>=|!=|<>|=|<|>)\\s*("
-        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")").matcher(question);
+    var pattern = filterPattern(filters.keySet(), "\\s*(<=|>=|!=|<>|=|<|>)\\s*("
+        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
+    var boundaries = exclusionBoundaries(pattern);
+    var match = pattern.matcher(question);
     var explicit = new HashSet<String>();
     var block = new HashSet<String>();
     var operands = new ArrayDeque<Filter>();
@@ -277,14 +298,13 @@ final class Text2PqlEvidence {
       String name = names.get(match.group(1));
       String prefix = Text2Pql.withoutLiterals(question.substring(end, match.start())).toLowerCase(Locale.ROOT);
       var connector = CONNECTOR.matcher(prefix);
-      boolean separate = false;
       if (!operands.isEmpty() && connector.matches()) {
         depth -= (int) prefix.chars().filter(c -> c == ')').count();
         while (!negated.isEmpty() && negated.peek() > depth) negated.pop();
-        // Within a pair of parentheses AND binds more tightly than OR.
-        separate = prefix.contains(",") || connector.group(1).equals("but");
+        // Within parentheses a clause boundary binds below OR, then AND.
         boolean or = connector.group(1).equals("or");
-        int priority = 2 * depth + (or ? 0 : 1);
+        int priority = 3 * depth;
+        if (!boundaries.contains(match.start())) priority += or ? 1 : 2;
         reduceTo(priority, operators, operands);
         operators.push(new Operator(priority, or != (negated.size() % 2 != 0) ? "OR" : "AND"));
         prefix = prefix.substring(connector.end(1));
@@ -320,11 +340,11 @@ final class Text2PqlEvidence {
       end = match.end();
       var passive = PASSIVE_EXCLUSION.matcher(question).region(end, question.length());
       if (passive.lookingAt()) {
-        // In "A, and B should be excluded" only B is excluded.
-        // A closing parenthesis instead scopes the exclusion to its group.
+        // Exclude a closed group or the alternatives after a boundary.
+        // In "(A) or (B) should be excluded" both alternatives matter.
         int closed = (int) passive.group().chars().filter(c -> c == ')').count();
-        if (closed > 0) reduceTo(2 * (depth - closed + 1), operators, operands);
-        else if (!separate) reduceTo(0, operators, operands);
+        reduceTo(closed > 0 ? 3 * (depth - closed + 1) : 1, operators, operands);
+        if (!operators.isEmpty() && operators.peek().op().equals("OR")) reduceTo(1, operators, operands);
         operands.push(invert(operands.pop()));
       }
     }

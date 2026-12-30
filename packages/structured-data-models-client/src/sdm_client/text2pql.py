@@ -1339,6 +1339,28 @@ def _filter_pattern(names: Iterable[str], predicate: str) -> re.Pattern[str]:
     )
 
 
+_CONNECTOR = re.compile(r'[\s)]*(?:,\s*)?(and|or|but)\b[\s(]*(?:not\b[\s(]*)?')
+
+
+def _exclusion_boundaries(pattern: re.Pattern[str], question: str) -> set[int]:
+    """Keep alternatives together in 'A, but B or C should be excluded'."""
+    boundaries: set[int] = set()
+    start = end = 0
+    for match in pattern.finditer(question):
+        if not match[1]:
+            continue
+        prefix = _without_literals(question[end : match.start()]).casefold()
+        join = _CONNECTOR.fullmatch(prefix)
+        if not join:
+            start = 0
+        elif join[1] == 'but' or (join[1] == 'and' and ',' in prefix):
+            start = match.start()
+        end = match.end()
+        if start and _PASSIVE_EXCLUSION.match(question, end):
+            boundaries.add(start)
+    return boundaries
+
+
 def _verify_comparisons(
     question: str,
     filters: dict[str, str],
@@ -1374,6 +1396,7 @@ def _verify_comparisons(
             check(operands.pop(), block, unresolved)
             block.clear()
 
+    boundaries = _exclusion_boundaries(pattern, question)
     end = depth = 0
     unresolved = False
     negated: list[int] = []
@@ -1382,16 +1405,15 @@ def _verify_comparisons(
             continue
         name = fields[match[1].casefold()]
         prefix = _without_literals(question[end : match.start()]).casefold()
-        join = re.fullmatch(
-            r'[\s)]*(?:,\s*)?(and|or|but)\b[\s(]*(?:not\b[\s(]*)?', prefix
-        )
-        separate = bool(join and (',' in prefix or join[1] == 'but'))
+        join = _CONNECTOR.fullmatch(prefix)
         if operands and join:
             depth -= prefix.count(')')
             while negated and negated[-1] > depth:
                 negated.pop()
-            # Within a pair of parentheses AND binds more tightly than OR.
-            priority = 2 * depth + int(join[1] != 'or')
+            # Within parentheses a clause boundary binds below OR, then AND.
+            priority = 3 * depth
+            if match.start() not in boundaries:
+                priority += 1 if join[1] == 'or' else 2
             reduce_to(priority)
             is_or = (join[1] == 'or') != bool(len(negated) % 2)
             operators.append((priority, 'OR' if is_or else 'AND'))
@@ -1431,13 +1453,12 @@ def _verify_comparisons(
         block.add(name)
         end = match.end()
         if passive := _PASSIVE_EXCLUSION.match(question, end):
-            # In "A, and B should be excluded" only B is excluded.
-            # A closing parenthesis instead scopes the exclusion to its group.
+            # Exclude a closed group or the alternatives after a boundary.
+            # In "(A) or (B) should be excluded" both alternatives matter.
             closed = passive[0].count(')')
-            if closed:
-                reduce_to(2 * (depth - closed + 1))
-            elif not separate:
-                reduce_to(0)
+            reduce_to(3 * (depth - closed + 1) if closed else 1)
+            if operators and operators[-1][1] == 'OR':
+                reduce_to(1)
             operands[-1] = _invert(operands[-1])
     reduce_to()
     text = _PERIOD.sub(' ', _without_literals(question).casefold())
