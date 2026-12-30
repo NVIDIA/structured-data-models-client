@@ -176,6 +176,12 @@ repeat the intermediate keys. Check all stated roles and reject any
 conflict. If several roles fit and the question leaves the choice open,
 ask which to use. Still verify the measure, filters, grouping and period.
 
+## GROUPING_ATTRIBUTE
+
+The group is an attribute of a directly linked table. Use the implicit link.
+Put the attribute only after FOR EACH. Use plan.target directly in the
+aggregate without a path.
+
 ## GROUPING_CHOICES
 
 Use one of grouping_choices inside the aggregate for the requested role.

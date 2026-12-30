@@ -1539,6 +1539,8 @@ def test_reviewer_must_confirm_the_time_of_a_related_measure(chat, clock):
         'Count distinct user_id values by segment in the next 30 days.', schema
     )
     task = json.loads(chat.last_request.json()['messages'][-1]['content'])
+    draft = json.loads(chat.request_history[2].json()['messages'][1]['content'])
+    assert 'implicit link' in draft['instruction']
     assert set(task['time_choices']) == {'users.joined', 'orders.at'}
     assert task['window_column'] == 'orders.at'
     assert result.status == ('ready' if clock == 'orders.at' else 'clarify')
@@ -3711,27 +3713,6 @@ def test_numeric_lists_need_evidence_beyond_a_sample(chat, phrase, valid):
             '>= 10 AND orders.amount <= 20',
         ),
         (
-            'instead of order count where amount above 25',
-            'amount',
-            '25',
-            '<= 25',
-            '> 25',
-        ),
-        (
-            'for users without a coupon where orders.amount > 25',
-            'amount',
-            '25',
-            '<= 25',
-            '> 25',
-        ),
-        (
-            'for users who will not churn with amount above 25',
-            'amount',
-            '25',
-            '<= 25',
-            '> 25',
-        ),
-        (
             'where amount is more than 10 but less than 20',
             'amount',
             'more than 10',
@@ -3809,6 +3790,37 @@ def test_filter_keeps_the_requested_rows(
 
 
 @pytest.mark.parametrize(
+    'clause,op',
+    [
+        ('excluding amounts above 25', '<='),
+        ('excluding purchases above 25', '<='),
+        ('excluding any order above 25', '<='),
+        ('excluding orders that are above 25', '<='),
+        ('Do not include orders above 25', '<='),
+        ('excluding purchases where orders.amount > 25', '<='),
+        ('instead of order count where amount above 25', '>'),
+        ('for users without a coupon where orders.amount > 25', '>'),
+        ('for users who will not churn with amount above 25', '>'),
+    ],
+)
+def test_exclusion_scope_does_not_force_the_opposite_filter(chat, clause, op):
+    pql = PQL.replace("orders.item = 'b'", f'orders.amount {op} 25')
+    script(
+        chat,
+        dict(PLAN, filters={'orders.amount': '25'}),
+        dict(ANSWER, pql=pql),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        f'Total amount per user in the next 30 days. {clause}.',
+        Schema.from_data(tables(), **OPTIONS),
+        max_steps=3,
+    )
+    assert result.query and result.query.text == pql
+    assert result.validation_errors == 0
+
+
+@pytest.mark.parametrize(
     'condition,wrong,correct,filters',
     [
         (
@@ -3826,6 +3838,24 @@ def test_filter_keeps_the_requested_rows(
                 'orders.amount': '5',
                 'orders.user_id': '0',
             },
+        ),
+        (
+            'excluding orders where orders.user_id = 0',
+            'orders.user_id = 0',
+            'orders.user_id != 0',
+            {'orders.user_id': '0'},
+        ),
+        (
+            "(in dollars) excluding (orders.amount < 10 OR orders.amount > 100) AND orders.item = 'x'",
+            "orders.amount >= 10 AND orders.amount <= 100 OR orders.item != 'x'",
+            "orders.amount >= 10 AND orders.amount <= 100 AND orders.item = 'x'",
+            {'orders.item': 'x', 'orders.amount': '10'},
+        ),
+        (
+            "excluding orders where (orders.amount < 10 OR orders.amount > 100) AND orders.item = 'x'",
+            "orders.amount >= 10 AND orders.amount <= 100 AND orders.item = 'x'",
+            "NOT ((orders.amount < 10 OR orders.amount > 100) AND orders.item = 'x')",
+            {'orders.item': 'x', 'orders.amount': '10'},
         ),
         (
             "orders.item = 'x' AND (orders.amount < 10 OR orders.amount > 100)",

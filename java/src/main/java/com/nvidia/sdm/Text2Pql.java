@@ -405,6 +405,11 @@ final class Text2Pql {
         full.put("instruction", PROMPTS.get("GROUPING_CHOICES").strip());
       });
     }
+    if (plan.aggregate() != null && plan.groups().size() == 1 && chains.size() == 1 && chains.get(0).size() == 1) {
+      String[] group = plan.groups().get(0).split("\\.", 2);
+      if (!schema.table(group[0]).primaryKey().contains(group[1]))
+        full.put("instruction", PROMPTS.get("GROUPING_ATTRIBUTE").strip());
+    }
     if (!chains.isEmpty() && !full.containsKey("grouping_choices")) full.put("grouping_paths", chains);
     if (plan.series() != null) full.put("output", PROMPTS.get("SERIES_OUTPUT"));
     else if (plan.aggregate() != null) full.put("output", "One result per group for the entire interval.");

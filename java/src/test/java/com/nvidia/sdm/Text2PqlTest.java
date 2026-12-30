@@ -165,9 +165,6 @@ class Text2PqlTest {
       "where amount is above 10 but below 20|sales.amount|10|> 10|> 10 AND sales.amount < 20",
       "where amount is no less than 10 and no more than 20|sales.amount|10|>= 10|>= 10 AND sales.amount <= 20",
       "where amount should not be below 10 or above 20|sales.amount|10|>= 10 OR sales.amount > 20|>= 10 AND sales.amount <= 20",
-      "instead of order count where amount above 25|sales.amount|25|<= 25|> 25",
-      "for users without a coupon where sales.amount > 25|sales.amount|25|<= 25|> 25",
-      "for users who will not churn with amount above 25|sales.amount|25|<= 25|> 25",
       "where amount is more than 10 but less than 20|sales.amount|more than 10|> 10|> 10 AND sales.amount < 20",
       "where sales.amount > 1,000|sales.amount|1,000|> 1|> 1000",
       "where amount is at least 10 and at most 20|sales.amount|at least 10|>= 10|>= 10 AND sales.amount <= 20",
@@ -196,11 +193,40 @@ class Text2PqlTest {
   }
 
   @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "excluding amounts above 25|<=", "excluding purchases above 25|<=", "excluding any sale above 25|<=",
+      "excluding sales that are above 25|<=", "Do not include sales above 25|<=",
+      "excluding purchases where sales.amount > 25|<=", "instead of order count where amount above 25|>",
+      "for users without a coupon where sales.amount > 25|>", "for users who will not churn with amount above 25|>"
+  })
+  void exclusionScopeDoesNotForceTheOppositeFilter(String clause, String op) throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String plan = PLAN.replace("promotions.name", "sales.amount").replace("spring", "25");
+      String query = QUERY.replace("promotions.name = 'spring'", "sales.amount " + op + " 25");
+      var result = new Text2Pql(QUESTION.replace("for spring", clause), null, 3, List.of(),
+          new Script(plan, draft(query), ACCEPT)).run(schema);
+      assertEquals("ready", result.status(), result.message());
+      assertEquals(query, result.query().text());
+      assertEquals(0, result.validationErrors());
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
       "not promotions.name = 'spring' and sales.amount > 25|promotions.name != 'spring' OR sales.amount <= 25|"
           + "promotions.name != 'spring' AND sales.amount > 25",
       "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)|"
           + "promotions.name = 'spring' OR (sales.amount < 10 OR sales.amount > 100)|",
+      "(in dollars) excluding (sales.amount < 10 OR sales.amount > 100) AND promotions.name = 'spring'|"
+          + "sales.amount >= 10 AND sales.amount <= 100 OR promotions.name != 'spring'|"
+          + "sales.amount >= 10 AND sales.amount <= 100 AND promotions.name = 'spring'",
+      "excluding sales where (sales.amount < 10 OR sales.amount > 100) AND promotions.name = 'spring'|"
+          + "sales.amount >= 10 AND sales.amount <= 100 AND promotions.name = 'spring'|"
+          + "NOT ((sales.amount < 10 OR sales.amount > 100) AND promotions.name = 'spring')",
+      "excluding sales where (sales.sale_id >= 100 AND sales.amount >= 5) OR sales.customer_id = 0|"
+          + "sales.sale_id < 100 OR sales.amount < 5 OR sales.customer_id != 0|"
+          + "(sales.sale_id < 100 OR sales.amount < 5) AND sales.customer_id != 0",
       "sales.sale_id >= 100 AND (sales.amount >= 5 OR sales.customer_id = 0)|"
           + "(sales.sale_id >= 100 AND sales.amount >= 5) OR sales.customer_id = 0|"
   })
@@ -209,7 +235,7 @@ class Text2PqlTest {
       var schema = QueryFixtures.described("duckdb", db, false);
       String filters = condition.contains("sale_id")
           ? "\"sales.sale_id\":\"100\",\"sales.amount\":\"5\",\"sales.customer_id\":\"0\""
-          : "\"promotions.name\":\"spring\",\"sales.amount\":\"" + (correct == null ? "10" : "25") + "\"";
+          : "\"promotions.name\":\"spring\",\"sales.amount\":\"" + (condition.contains("25") ? "25" : "10") + "\"";
       String plan = PLAN.replace("\"promotions.name\":\"spring\"", filters);
       String expected = QUERY.replace("promotions.name = 'spring'", correct == null ? condition : correct);
       String question = QUESTION.replace("for spring", "where " + condition);
@@ -354,6 +380,23 @@ class Text2PqlTest {
       assertTrue(review.contains("\"sale_promotions.sale_id\":\"sales.sale_id\""));
       assertTrue(review.contains("\"sale_promotions.promotion_id\":\"promotions.promotion_id\""));
       assertFalse(review.contains("\"sales.promotion_id\":\"promotions.promotion_id\""));
+    }
+  }
+
+  @Test
+  void useTheImplicitLinkForADirectParentAttribute() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("frames", db, false);
+      String plan = """
+          {"action":"plan","target":"sales.amount","aggregate":"SUM","group_by":["customers.gender"],"filters":{}}
+          """;
+      String query = "PREDICT SUM(sales.amount, 0, 30, days) FOR EACH customers.gender";
+      var script = new Script(plan, draft(query), ACCEPT);
+      var result = new Text2Pql("Total amount by gender over the next 30 days.",
+          null, 3, List.of(), script).run(schema);
+      assertEquals("ready", result.status(), result.message());
+      assertTrue(script.requests.get(1).contains("implicit link"));
+      assertEquals(query, result.query().text());
     }
   }
 

@@ -120,21 +120,24 @@ final class Text2PqlEvidence {
   private static final Pattern EXCLUSION = Pattern.compile(
       "(?iU)(?<![\\w.])(?:exclud(?:e|ing)|ignor(?:e|ing)|except(?: for)?|without|omit(?:ting)?)\\s+"
           + "([\\w.\\s]*)$");
-  private static final Pattern CONNECTOR = Pattern.compile("(?U)[\\s)]*(and|or)\\b[\\s(]*(?:not\\b[\\s(]*)?");
+  private static final Pattern CONNECTOR = Pattern.compile("(?U)[\\s)]*(?:,\\s*)?(and|or|but)\\b[\\s(]*(?:not\\b[\\s(]*)?");
   private static final Pattern OPEN = Pattern.compile("(?U)\\bnot\\b\\s*\\(|\\(");
   private static final Pattern LOCAL_NOT = Pattern.compile("(?U)\\bnot\\s+$");
   private static final Set<String> FUNCTION_WORDS = Set.of(
       "a", "an", "the", "any", "all", "where", "with", "whose", "is");
 
-  private boolean excluded(String prefix, String name) {
+  private enum Scope { INCLUDE, EXCLUDE, UNRESOLVED }
+
+  private Scope scope(String prefix, String name) {
     var match = EXCLUSION.matcher(prefix);
-    if (!match.find()) return false;
+    if (!match.find()) return Text2Pql.negated(prefix) ? Scope.UNRESOLVED : Scope.INCLUDE;
     var words = name.replaceAll("([a-z])([A-Z])", "$1 $2").toLowerCase(Locale.ROOT);
     var allowed = new HashSet<>(List.of(words.split("[._ ]+")));
     allowed.add(event.toLowerCase(Locale.ROOT));
     allowed.addAll(List.of(name.toLowerCase(Locale.ROOT).split("\\.")));
     return Pattern.compile("(?U)\\w+").matcher(match.group(1)).results()
-        .allMatch(m -> allowed.contains(m.group()) || FUNCTION_WORDS.contains(m.group()));
+        .allMatch(m -> allowed.contains(m.group()) || FUNCTION_WORDS.contains(m.group()))
+        ? Scope.EXCLUDE : Scope.UNRESOLVED;
   }
 
   private sealed interface Filter permits Test, Junction {}
@@ -152,6 +155,13 @@ final class Text2PqlEvidence {
     return terms.size() == 1 ? terms.iterator().next() : new Junction(op, terms);
   }
 
+  private static Filter invert(Filter filter) {
+    if (filter instanceof Test t)
+      return new Test(INVERSE.getOrDefault(t.op(), "unknown"), t.name(), t.value());
+    var j = (Junction) filter;
+    return join(j.op().equals("AND") ? "OR" : "AND", j.terms().stream().map(Text2PqlEvidence::invert).toList());
+  }
+
   private static List<Expression> literals(Expression predicate) {
     var args = predicate.arguments();
     if (args.size() == 2 && args.get(1).operation().equals("ARRAY")) return args.get(1).arguments();
@@ -161,6 +171,10 @@ final class Text2PqlEvidence {
   /** Project the native predicate onto the fields of one explicit clause. */
   private static Filter nativeFilter(Expression condition, Set<String> fields) {
     String op = condition.operation();
+    if (op.equals("NOT") && condition.arguments().size() == 1) {
+      Filter child = nativeFilter(condition.arguments().get(0), fields);
+      return child == null ? null : invert(child);
+    }
     List<Filter> parts = new ArrayList<>();
     if (op.equals("AND") || op.equals("OR")) {
       for (Expression child : condition.arguments()) {
@@ -181,31 +195,36 @@ final class Text2PqlEvidence {
     return join("OR", parts);
   }
 
-  private Filter spokenFilter(String text, String phrase, String name) {
+  private void verifySpoken(Expression condition, String text, String phrase, String name) {
     // Never transfer an aggregate threshold onto an event with the same number.
     Map<String, Integer> counts = new HashMap<>();
     NUMBER.matcher(text).results().forEach(m -> counts.merge(m.group(), 1, Integer::sum));
     var cited = NUMBER.matcher(phrase).results().map(m -> m.group())
         .filter(n -> counts.getOrDefault(n, 0) == 1).toList();
-    if (cited.isEmpty()) return null;
+    if (cited.isEmpty()) return;
     var matches = COMPARISON.matcher(text).results().limit(2).toList();
-    if (matches.size() != 1) return null; // Do not enforce a partial reading.
+    if (matches.size() != 1) return; // Do not enforce a partial reading.
     var match = matches.get(0);
-    if (cited.stream().anyMatch(n -> !n.equals(match.group(3)) && !n.equals(match.group(7)))) return null;
-    boolean exclude = excluded(text.substring(0, match.start()), name);
-    boolean or = "or".equals(match.group(4));
+    if (cited.stream().anyMatch(n -> !n.equals(match.group(3)) && !n.equals(match.group(7)))) return;
+    Scope scope = scope(text.substring(0, match.start()), name);
     String left = OPERATORS.get(match.group(2));
-    var first = new Test((match.group(1) != null) != exclude ? INVERSE.get(left) : left, name, decimal(match.group(3)));
-    if (match.group(4) == null) return first;
-    // "not below X or above Y" excludes both tails of the range.
-    boolean invert = exclude != (match.group(1) != null && or && match.group(5) == null);
-    String right = OPERATORS.get(match.group(6));
-    var second = new Test((match.group(5) != null) != invert ? INVERSE.get(right) : right, name, decimal(match.group(7)));
-    return join(or != invert ? "OR" : "AND", List.of(first, second));
+    Filter test = new Test(match.group(1) != null ? INVERSE.get(left) : left, name, decimal(match.group(3)));
+    if (match.group(4) != null) {
+      // "not below X or above Y" excludes both tails of the range.
+      boolean or = match.group(4).equals("or");
+      boolean negateBoth = match.group(1) != null && or && match.group(5) == null;
+      String right = OPERATORS.get(match.group(6));
+      var second = new Test((match.group(5) != null) != negateBoth ? INVERSE.get(right) : right,
+          name, decimal(match.group(7)));
+      test = join(or && !negateBoth ? "OR" : "AND", List.of(test, second));
+    }
+    check(condition, scope == Scope.EXCLUDE ? invert(test) : test, Set.of(name), scope);
   }
 
-  private static void check(Expression condition, Filter expected, Set<String> names) {
-    Text2Pql.require(expected.equals(nativeFilter(condition, names)),
+  private static void check(Expression condition, Filter expected, Set<String> names, Scope scope) {
+    Filter actual = nativeFilter(condition, names);
+    // Even if scope is unclear, only a full complement preserves the bounds.
+    Text2Pql.require(expected.equals(actual) || scope == Scope.UNRESOLVED && invert(expected).equals(actual),
         "Preserve the requested comparisons and their AND/OR grouping.");
   }
 
@@ -214,19 +233,23 @@ final class Text2PqlEvidence {
       operands.push(join(operators.pop().op(), List.of(operands.pop(), operands.pop())));
   }
 
+  static Pattern comparisons(Set<String> names) {
+    String fields = names.stream().map(Pattern::quote).collect(java.util.stream.Collectors.joining("|"));
+    return Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields
+        + ")\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
+  }
+
   /** Check symbolic clauses as a whole, including parentheses and precedence. */
   private void verifyComparisons(Expression condition) {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
-    String fields = filters.keySet().stream().map(Pattern::quote).collect(java.util.stream.Collectors.joining("|"));
-    var pattern = Pattern.compile("(?iU)" + Text2Pql.LITERAL.pattern() + "|(?<![\\w.])(" + fields
-        + ")\\s*(<=|>=|!=|<>|=|<|>)\\s*(" + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
-    var match = pattern.matcher(question);
+    var match = comparisons(filters.keySet()).matcher(question);
     var explicit = new HashSet<String>();
     var block = new HashSet<String>();
     var operands = new ArrayDeque<Filter>();
     var operators = new ArrayDeque<Operator>();
     int end = 0, depth = 0;
+    Scope scope = Scope.INCLUDE;
     var negated = new ArrayDeque<Integer>();
     while (match.find()) {
       if (match.group(1) == null) continue;
@@ -244,13 +267,19 @@ final class Text2PqlEvidence {
         prefix = prefix.substring(connector.end(1));
       } else {
         reduceTo(Integer.MIN_VALUE, operators, operands);
-        if (!operands.isEmpty()) check(condition, operands.pop(), block);
+        if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
         block.clear();
         depth = 0;
         negated.clear();
-        // Without parentheses the exclusion covers the whole clause.
-        if (excluded(prefix.replaceFirst("[ (]+$", " "), name))
-          negated.push(prefix.stripTrailing().endsWith("(") ? 1 : 0);
+        prefix = prefix.substring(prefix.lastIndexOf(')') + 1);
+        // A local NOT is handled below. "Excluding ... where (A OR B) AND C"
+        // excludes the full clause, not just the first group.
+        String before = prefix.replaceFirst("[ (]+$", "").replaceFirst("\\bnot$", "").stripTrailing();
+        scope = scope(before + " ", name);
+        if (scope == Scope.EXCLUDE) {
+          boolean clause = Pattern.compile("\\b(?:where|with|whose)$").matcher(before).find();
+          negated.push(!clause && prefix.stripTrailing().endsWith("(") ? 1 : 0);
+        }
       }
       var open = OPEN.matcher(prefix);
       while (open.find()) {
@@ -268,13 +297,10 @@ final class Text2PqlEvidence {
       end = match.end();
     }
     reduceTo(Integer.MIN_VALUE, operators, operands);
-    if (!operands.isEmpty()) check(condition, operands.pop(), block);
+    if (!operands.isEmpty()) check(condition, operands.pop(), block, scope);
     String text = Text2PqlTime.withoutPeriods(Text2Pql.withoutLiterals(question)).toLowerCase(Locale.ROOT);
     filters.forEach((name, phrase) -> {
-      if (!explicit.contains(name)) {
-        var test = spokenFilter(text, phrase, name);
-        if (test != null) check(condition, test, Set.of(name));
-      }
+      if (!explicit.contains(name)) verifySpoken(condition, text, phrase, name);
     });
   }
 
@@ -310,7 +336,8 @@ final class Text2PqlEvidence {
   private void collect(Expression condition, Map<String, Set<String>> used,
       String context) {
     var args = condition.arguments();
-    if (condition.operation().equals("AND") || condition.operation().equals("OR")) {
+    if (condition.operation().equals("AND") || condition.operation().equals("OR")
+        || condition.operation().equals("NOT") && args.size() == 1) {
       for (var arg : args) collect(arg, used, context);
       return;
     }

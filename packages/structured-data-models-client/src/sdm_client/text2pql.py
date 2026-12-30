@@ -1194,12 +1194,13 @@ _EXCLUSION = re.compile(
 )
 
 
-def _excluded(prefix: str, name: str, event: str) -> bool:
+def _excluded(prefix: str, name: str, event: str) -> bool | None:
+    """Leave ambiguous negation scope to semantic review, never assume inclusion."""
     match = _EXCLUSION.search(prefix)
     if not match:
-        return False
+        return None if _NEGATION.search(prefix) else False
     words = set(re.findall(r'\w+', match[1]))
-    return words <= {
+    allowed = {
         'a',
         'an',
         'the',
@@ -1213,6 +1214,7 @@ def _excluded(prefix: str, name: str, event: str) -> bool:
         *name.casefold().split('.'),
         *_words(name.replace('.', ' ')).split(),
     }
+    return True if words <= allowed else None
 
 
 @dataclass(frozen=True)
@@ -1235,11 +1237,21 @@ def _join(op: str, parts: Sequence[_Filter]) -> _Filter:
     return next(iter(terms)) if len(terms) == 1 else _Filter(op, terms=terms)
 
 
+def _invert(test: _Filter) -> _Filter:
+    if test.terms:
+        op = 'OR' if test.op == 'AND' else 'AND'
+        return _join(op, [_invert(term) for term in test.terms])
+    return _Filter(_INVERSE.get(test.op, 'unknown'), test.name, test.value)
+
+
 def _native_filter(
     condition: QueryExpression, fields: set[str]
 ) -> _Filter | None:
     """Project the native predicate onto the fields of one explicit clause."""
     op, args = condition.operation, condition.arguments
+    if op == 'NOT' and len(args) == 1:
+        part = _native_filter(args[0], fields)
+        return _invert(part) if part else None
     if op in ('AND', 'OR'):
         parts = [
             part
@@ -1270,7 +1282,7 @@ def _native_filter(
 
 def _spoken_filter(
     text: str, phrase: str, name: str, event: str
-) -> _Filter | None:
+) -> tuple[_Filter, bool] | None:
     # A result threshold and an event filter can use the same number.
     numbers = Counter(_NUMBER.findall(text))
     cited = {n for n in _NUMBER.findall(phrase) if numbers[n] == 1}
@@ -1282,26 +1294,36 @@ def _spoken_filter(
     match = matches[0]
     if cited.difference((match[3], match[7])):
         return None  # A fragment cannot establish the entire condition.
-    exclude = _excluded(text[: match.start()], name, event)
+    exclusion = _excluded(text[: match.start()], name, event)
     join = match[4]
     # "not below X or above Y" excludes both tails of the range.
     scope = bool(match[1] and join == 'or' and not match[5])
     left = _OPERATOR[match[2]]
     first = _Filter(
-        _INVERSE[left] if bool(match[1]) != exclude else left,
+        _INVERSE[left] if match[1] else left,
         name,
         Decimal(match[3].replace(',', '')),
     )
-    if not join:
-        return first
-    right = _OPERATOR[match[6]]
-    invert = exclude != scope
-    second = _Filter(
-        _INVERSE[right] if bool(match[5]) != invert else right,
-        name,
-        Decimal(match[7].replace(',', '')),
+    test = first
+    if join:
+        right = _OPERATOR[match[6]]
+        second = _Filter(
+            _INVERSE[right] if bool(match[5]) != scope else right,
+            name,
+            Decimal(match[7].replace(',', '')),
+        )
+        test = _join(
+            'OR' if join == 'or' and not scope else 'AND', [first, second]
+        )
+    return (_invert(test) if exclusion else test), exclusion is None
+
+
+def _comparison_pattern(filters: dict[str, str]) -> re.Pattern[str]:
+    return re.compile(
+        rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
+        rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
+        re.IGNORECASE,
     )
-    return _join('OR' if (join == 'or') != invert else 'AND', [first, second])
 
 
 def _verify_comparisons(
@@ -1312,18 +1334,18 @@ def _verify_comparisons(
 ) -> None:
     """Check symbolic clauses as a whole, including parentheses and precedence."""
     fields = {name.casefold(): name for name in filters}
-    pattern = re.compile(
-        rf'{_LITERAL.pattern}|(?<![\w.])({"|".join(map(re.escape, filters))})\s*(<=|>=|!=|<>|=|<|>)\s*'
-        rf'({_LITERAL.pattern}|{_NUMBER.pattern})',
-        re.IGNORECASE,
-    )
+    pattern = _comparison_pattern(filters)
     explicit: set[str] = set()
     block: set[str] = set()
     operands: list[_Filter] = []
     operators: list[tuple[int, str]] = []
 
-    def check(expected: _Filter, names: set[str]) -> None:
-        if _native_filter(condition, names) != expected:
+    def check(expected: _Filter, names: set[str], uncertain: bool) -> None:
+        actual = _native_filter(condition, names)
+        # Even if scope is unclear, only a full complement preserves the bounds.
+        if actual != expected and not (
+            uncertain and actual == _invert(expected)
+        ):
             raise StructuredDataError(
                 'Preserve the requested comparisons and their AND/OR grouping.',
                 code='INVALID_REQUEST',
@@ -1333,23 +1355,26 @@ def _verify_comparisons(
         while operators and (priority is None or operators[-1][0] >= priority):
             operands[-2:] = [_join(operators.pop()[1], operands[-2:])]
         if priority is None and operands:
-            check(operands.pop(), block)
+            check(operands.pop(), block, unresolved)
             block.clear()
 
     end = depth = 0
+    unresolved = False
     negated: list[int] = []
     for match in pattern.finditer(question):
         if not match[1]:  # Skip quoted values that contain a comparison.
             continue
         name = fields[match[1].casefold()]
         prefix = _without_literals(question[end : match.start()]).casefold()
-        join = re.fullmatch(r'[\s)]*(and|or)\b[\s(]*(?:not\b[\s(]*)?', prefix)
+        join = re.fullmatch(
+            r'[\s)]*(?:,\s*)?(and|or|but)\b[\s(]*(?:not\b[\s(]*)?', prefix
+        )
         if operands and join:
             depth -= prefix.count(')')
             while negated and negated[-1] > depth:
                 negated.pop()
             # Within a pair of parentheses AND binds more tightly than OR.
-            priority = 2 * depth + int(join[1] == 'and')
+            priority = 2 * depth + int(join[1] != 'or')
             reduce_to(priority)
             is_or = (join[1] == 'or') != bool(len(negated) % 2)
             operators.append((priority, 'OR' if is_or else 'AND'))
@@ -1358,9 +1383,17 @@ def _verify_comparisons(
             reduce_to()
             depth = 0
             negated.clear()
-            if _excluded(prefix.rstrip(' (') + ' ', name, event):
-                # Without parentheses the exclusion covers the whole clause.
-                negated.append(int(prefix.rstrip().endswith('(')))
+            prefix = prefix.rpartition(')')[2]
+            # A local NOT is handled below. "Excluding ... where (A OR B)
+            # AND C" excludes the full clause, not just the first group.
+            before = re.sub(r'\bnot$', '', prefix.rstrip(' (')).rstrip()
+            exclusion = _excluded(before + ' ', name, event)
+            unresolved = exclusion is None
+            if exclusion:
+                clause = re.search(r'\b(?:where|with|whose)$', before)
+                negated.append(
+                    1 if not clause and prefix.rstrip().endswith('(') else 0
+                )
         for token in re.findall(r'\bnot\b\s*\(|\(', prefix):
             depth += 1
             if token.startswith('not'):
@@ -1386,7 +1419,7 @@ def _verify_comparisons(
         if name not in explicit and (
             test := _spoken_filter(text, phrase, name, event)
         ):
-            check(test, {name})
+            check(test[0], {name}, test[1])
 
 
 @dataclass
@@ -1726,14 +1759,14 @@ def _grouping_choices(
     task: dict[str, Any], schema: Schema, plan: _Plan, paths: list[list[str]]
 ) -> None:
     """Show aggregate paths separately from the event's configured clock."""
-    if (
-        not plan.aggregate
-        or not paths
-        or (len(paths) == 1 and len(paths[0]) == 1)
-    ):
+    if not plan.aggregate or not paths:
         return
-    group = plan.group_by[0].partition('.')[0]
+    group, _, column = plan.group_by[0].partition('.')
     keys = _as_key_tuple(schema[group].primary_key)
+    if len(paths) == 1 and len(paths[0]) == 1:
+        if len(plan.group_by) == 1 and column not in keys:
+            task['instruction'] = _prompts['GROUPING_ATTRIBUTE'].strip()
+        return
     if plan.group_by != [f'{group}.{key}' for key in keys]:
         return
     event = plan.target.partition('.')[0]
@@ -1904,6 +1937,11 @@ def _grouping(
 ) -> tuple[list[str], dict[str, list[str]]] | str:
     """Check the proposed path and identify branch choices still needing evidence."""
     question = task['question']
+    # A literal test on a foreign key neither selects nor rejects its link.
+    if plan.filters:
+        question = _comparison_pattern(plan.filters).sub(
+            lambda m: ' ' if m[1] else m[0], question
+        )
     written = _paths(candidate, facts.resolved_text or candidate.text)
     issue = _related_choice(
         candidate, plan, question, written['WHERE'] + written['ON']
@@ -1934,7 +1972,9 @@ def _grouping(
         checked.update(options)
         # Grouping can reuse the very same link as a filter or window.
         # It never eliminates that link from the other role's choices.
-        issue = _date_question(task, options, clock, filters)
+        issue = _date_question(
+            dict(task, question=question), options, clock, filters
+        )
         if issue:
             return issue
     selected: list[str] = []
