@@ -124,6 +124,9 @@ final class Text2PqlEvidence {
       "(?iU)[\\s)]*(?:(?:should|must|will)\\s+not\\s+be\\s+included|"
           + "(?:(?:should|must|will)\\s+be|is|are)\\s+"
           + "(?:excluded|ignored|removed|omitted|filtered out|left out|not included))\\b");
+  // In a membership list commas separate values, even without spaces.
+  private static final Pattern LIST_VALUE = Pattern.compile(Text2Pql.LITERAL.pattern() + "|-?\\d+(?:\\.\\d+)?");
+  private static final String LIST_ITEM = "(?:" + LIST_VALUE.pattern() + ")";
   private static final Pattern CONNECTOR = Pattern.compile("(?U)[\\s)]*(?:,\\s*)?(and|or|but)\\b[\\s(]*(?:not\\b[\\s(]*)?");
   private static final Pattern OPEN = Pattern.compile("(?U)\\bnot\\b\\s*\\(|\\(");
   private static final Pattern LOCAL_NOT = Pattern.compile("(?U)\\bnot\\s+$");
@@ -149,6 +152,11 @@ final class Text2PqlEvidence {
   private record Test(String op, String name, Object value) implements Filter {}
   private record Junction(String op, Set<Filter> terms) implements Filter {}
   private record Operator(int priority, String op) {}
+
+  private static Test comparison(String name, String op, String token) {
+    Object value = Text2Pql.LITERAL.matcher(token).matches() ? token.substring(1, token.length() - 1) : decimal(token);
+    return new Test(op.equals("<>") ? "!=" : op, name, value);
+  }
 
   private static Filter join(String op, List<Filter> parts) {
     // Associativity and order are immaterial. Never flatten across AND/OR.
@@ -282,8 +290,9 @@ final class Text2PqlEvidence {
   private void verifyComparisons(Expression condition) {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
-    var pattern = filterPattern(filters.keySet(), "\\s*(<=|>=|!=|<>|=|<|>)\\s*("
-        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")");
+    var pattern = filterPattern(filters.keySet(), "\\s*(?:(<=|>=|!=|<>|=|<|>)\\s*("
+        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")|((?:not\\s+)?in)\\s*\\(\\s*("
+        + LIST_ITEM + "(?:\\s*,\\s*" + LIST_ITEM + ")*+)\\s*\\))");
     var boundaries = exclusionBoundaries(pattern);
     var match = pattern.matcher(question);
     var explicit = new HashSet<String>();
@@ -331,10 +340,18 @@ final class Text2PqlEvidence {
       }
       boolean localNot = LOCAL_NOT.matcher(prefix).find();
       boolean exclude = negated.size() % 2 != 0;
-      String op = match.group(2).equals("<>") ? "!=" : match.group(2);
-      String token = match.group(3);
-      Object value = Text2Pql.LITERAL.matcher(token).matches() ? token.substring(1, token.length() - 1) : decimal(token);
-      operands.push(new Test(exclude != localNot ? INVERSE.get(op) : op, name, value));
+      Filter test;
+      if (match.group(4) != null) {
+        // Keep the entire list as one operand so its parentheses cannot
+        // change the scope of a surrounding exclusion.
+        var values = new ArrayList<Filter>();
+        LIST_VALUE.matcher(match.group(5)).results().forEach(v -> values.add(comparison(name, "=", v.group())));
+        test = join("OR", values);
+        localNot ^= match.group(4).toLowerCase(Locale.ROOT).startsWith("not");
+      } else {
+        test = comparison(name, match.group(2), match.group(3));
+      }
+      operands.push(exclude != localNot ? invert(test) : test);
       block.add(name);
       explicit.add(name);
       end = match.end();

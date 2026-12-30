@@ -233,6 +233,12 @@ class Text2PqlTest {
           + "promotions.name = 'spring' AND sales.amount >= 10 AND sales.amount <= 100",
       "(sales.amount > 25, but promotions.name = 'spring' should be excluded)|"
           + "sales.amount <= 25 OR promotions.name != 'spring'|sales.amount > 25 AND promotions.name != 'spring'",
+      "(sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id = 0) should be excluded|"
+          + "sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id != 0|"
+          + "NOT (sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id = 0)",
+      "sales.amount >= 5 AND sales.sale_id NOT IN (100, 101) AND sales.customer_id = 0|"
+          + "sales.amount >= 5 AND sales.sale_id IN (100, 101) AND sales.customer_id = 0|"
+          + "sales.amount >= 5 AND sales.sale_id != 100 AND sales.sale_id != 101 AND sales.customer_id = 0",
       "not promotions.name = 'spring' and sales.amount > 25|promotions.name != 'spring' OR sales.amount <= 25|"
           + "promotions.name != 'spring' AND sales.amount > 25",
       "promotions.name = 'spring' AND (sales.amount < 10 OR sales.amount > 100)|"
@@ -255,6 +261,7 @@ class Text2PqlTest {
       String filters = condition.contains("sale_id")
           ? "\"sales.sale_id\":\"100\",\"sales.amount\":\"5\",\"sales.customer_id\":\"0\""
           : "\"promotions.name\":\"spring\",\"sales.amount\":\"" + (condition.contains("25") ? "25" : "10") + "\"";
+      if (condition.contains("IN (100, 101)")) filters = filters.replace("\"100\"", "\"100, 101\"");
       String plan = PLAN.replace("\"promotions.name\":\"spring\"", filters);
       String expected = QUERY.replace("promotions.name = 'spring'", correct == null ? condition : correct);
       String question = QUESTION.replace("for spring", "where " + condition);

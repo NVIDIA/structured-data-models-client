@@ -1339,6 +1339,20 @@ def _filter_pattern(names: Iterable[str], predicate: str) -> re.Pattern[str]:
     )
 
 
+# In a membership list commas separate values, even without spaces.
+_LIST_VALUE = re.compile(rf'{_LITERAL.pattern}|-?\d+(?:\.\d+)?')
+_LIST_ITEM = rf'(?:{_LIST_VALUE.pattern})'
+
+
+def _comparison(name: str, op: str, token: str) -> _Filter:
+    value = (
+        token[1:-1]
+        if _LITERAL.fullmatch(token)
+        else Decimal(token.replace(',', ''))
+    )
+    return _Filter('!=' if op == '<>' else op, name, value)
+
+
 _CONNECTOR = re.compile(r'[\s)]*(?:,\s*)?(and|or|but)\b[\s(]*(?:not\b[\s(]*)?')
 
 
@@ -1371,7 +1385,8 @@ def _verify_comparisons(
     fields = {name.casefold(): name for name in filters}
     pattern = _filter_pattern(
         filters,
-        rf'\s*(<=|>=|!=|<>|=|<|>)\s*({_LITERAL.pattern}|{_NUMBER.pattern})',
+        rf'\s*(?:(<=|>=|!=|<>|=|<|>)\s*({_LITERAL.pattern}|{_NUMBER.pattern})'
+        rf'|((?:not\s+)?in)\s*\(\s*({_LIST_ITEM}(?:\s*,\s*{_LIST_ITEM})*)\s*\))',
     )
     explicit: set[str] = set()
     block: set[str] = set()
@@ -1439,16 +1454,20 @@ def _verify_comparisons(
                 negated.append(depth)
         local_not = bool(re.search(r'\bnot\s+$', prefix))
         exclude = bool(len(negated) % 2)
-        op = '!=' if match[2] == '<>' else match[2]
-        token = match[3]
-        value = (
-            token[1:-1]
-            if _LITERAL.fullmatch(token)
-            else Decimal(token.replace(',', ''))
-        )
-        operands.append(
-            _Filter(_INVERSE[op] if exclude != local_not else op, name, value)
-        )
+        if match[4]:
+            # Keep the entire list as one operand so its parentheses cannot
+            # change the scope of a surrounding exclusion.
+            test = _join(
+                'OR',
+                [
+                    _comparison(name, '=', v)
+                    for v in _LIST_VALUE.findall(match[5])
+                ],
+            )
+            local_not ^= match[4].casefold().startswith('not')
+        else:
+            test = _comparison(name, match[2], match[3])
+        operands.append(_invert(test) if exclude != local_not else test)
         explicit.add(name)
         block.add(name)
         end = match.end()
@@ -1466,9 +1485,9 @@ def _verify_comparisons(
     text = _PERIOD.sub(' ', _without_literals(question).casefold())
     for name, phrase in filters.items():
         if name not in explicit and (
-            test := _spoken_filter(text, phrase, name, event)
+            spoken := _spoken_filter(text, phrase, name, event)
         ):
-            check(test[0], {name}, test[1])
+            check(spoken[0], {name}, spoken[1])
 
 
 @dataclass

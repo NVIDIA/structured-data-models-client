@@ -3932,6 +3932,22 @@ def test_exclusion_scope_does_not_force_the_opposite_filter(chat, clause, op):
             {'orders.item': 'x', 'orders.amount': '25'},
         ),
         (
+            "(orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item = 'x') should be excluded",
+            "orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item != 'x'",
+            "NOT (orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item = 'x')",
+            {
+                'orders.user_id': '1, 2',
+                'orders.amount': '25',
+                'orders.item': 'x',
+            },
+        ),
+        (
+            "orders.amount > 25 AND orders.item NOT IN ('x', 'y')",
+            "orders.amount > 25 AND orders.item IN ('x', 'y')",
+            "orders.amount > 25 AND orders.item != 'x' AND orders.item != 'y'",
+            {'orders.amount': '25', 'orders.item': "'x', 'y'"},
+        ),
+        (
             "not orders.item = 'x' and orders.amount > 25",
             "orders.item != 'x' OR orders.amount <= 25",
             "orders.item != 'x' AND orders.amount > 25",
