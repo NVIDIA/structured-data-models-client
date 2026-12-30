@@ -291,7 +291,7 @@ final class Text2PqlEvidence {
     var names = new java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
     filters.keySet().forEach(name -> names.put(name, name));
     var pattern = filterPattern(filters.keySet(), "\\s*(?:(<=|>=|!=|<>|=|<|>)\\s*("
-        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")|((?:not\\s+)?in)\\s*\\(\\s*("
+        + Text2Pql.LITERAL.pattern() + "|" + NUMBER.pattern() + ")|(?:is\\s+)?((?:not\\s+)?(?:in|one\\s+of))\\s*\\(\\s*("
         + LIST_ITEM + "(?:\\s*,\\s*" + LIST_ITEM + ")*+)\\s*\\))");
     var boundaries = exclusionBoundaries(pattern);
     var match = pattern.matcher(question);
@@ -360,8 +360,10 @@ final class Text2PqlEvidence {
         // Exclude a closed group or the alternatives after a boundary.
         // In "(A) or (B) should be excluded" both alternatives matter.
         int closed = (int) passive.group().chars().filter(c -> c == ')').count();
-        // Outer parentheses do not change the scope inside the clause.
-        int alternatives = 3 * Math.max(0, depth - closed) + 1;
+        // An unmatched close means part of the group escaped parsing.
+        // Inverting just the recognized terms would change its meaning.
+        Text2Pql.require(closed <= depth, "Clarify which conditions to exclude as a group.");
+        int alternatives = 3 * (depth - closed) + 1;
         reduceTo(closed > 0 ? alternatives + 2 : alternatives, operators, operands);
         if (!operators.isEmpty() && operators.peek().op().equals("OR")) reduceTo(alternatives, operators, operands);
         operands.push(invert(operands.pop()));

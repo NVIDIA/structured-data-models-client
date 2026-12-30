@@ -1386,7 +1386,8 @@ def _verify_comparisons(
     pattern = _filter_pattern(
         filters,
         rf'\s*(?:(<=|>=|!=|<>|=|<|>)\s*({_LITERAL.pattern}|{_NUMBER.pattern})'
-        rf'|((?:not\s+)?in)\s*\(\s*({_LIST_ITEM}(?:\s*,\s*{_LIST_ITEM})*)\s*\))',
+        r'|(?:is\s+)?((?:not\s+)?(?:in|one\s+of))\s*'
+        rf'\(\s*({_LIST_ITEM}(?:\s*,\s*{_LIST_ITEM})*)\s*\))',
     )
     explicit: set[str] = set()
     block: set[str] = set()
@@ -1475,8 +1476,14 @@ def _verify_comparisons(
             # Exclude a closed group or the alternatives after a boundary.
             # In "(A) or (B) should be excluded" both alternatives matter.
             closed = passive[0].count(')')
-            # Outer parentheses do not change the scope inside the clause.
-            alternatives = 3 * max(0, depth - closed) + 1
+            # An unmatched close means part of the group escaped parsing.
+            # Inverting just the recognized terms would change its meaning.
+            if closed > depth:
+                raise StructuredDataError(
+                    'Clarify which conditions to exclude as a group.',
+                    code='INVALID_REQUEST',
+                )
+            alternatives = 3 * (depth - closed) + 1
             reduce_to(alternatives + 2 if closed else alternatives)
             if operators and operators[-1][1] == 'OR':
                 reduce_to(alternatives)

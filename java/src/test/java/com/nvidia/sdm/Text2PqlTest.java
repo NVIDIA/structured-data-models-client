@@ -233,7 +233,7 @@ class Text2PqlTest {
           + "promotions.name = 'spring' AND sales.amount >= 10 AND sales.amount <= 100",
       "(sales.amount > 25, but promotions.name = 'spring' should be excluded)|"
           + "sales.amount <= 25 OR promotions.name != 'spring'|sales.amount > 25 AND promotions.name != 'spring'",
-      "(sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id = 0) should be excluded|"
+      "(sales.sale_id is one of (100, 101) AND sales.amount >= 5 AND sales.customer_id = 0) should be excluded|"
           + "sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id != 0|"
           + "NOT (sales.sale_id IN (100, 101) AND sales.amount >= 5 AND sales.customer_id = 0)",
       "sales.amount >= 5 AND sales.sale_id NOT IN (100, 101) AND sales.customer_id = 0|"
@@ -261,7 +261,7 @@ class Text2PqlTest {
       String filters = condition.contains("sale_id")
           ? "\"sales.sale_id\":\"100\",\"sales.amount\":\"5\",\"sales.customer_id\":\"0\""
           : "\"promotions.name\":\"spring\",\"sales.amount\":\"" + (condition.contains("25") ? "25" : "10") + "\"";
-      if (condition.contains("IN (100, 101)")) filters = filters.replace("\"100\"", "\"100, 101\"");
+      if (condition.contains("(100, 101)")) filters = filters.replace("\"100\"", "\"100, 101\"");
       String plan = PLAN.replace("\"promotions.name\":\"spring\"", filters);
       String expected = QUERY.replace("promotions.name = 'spring'", correct == null ? condition : correct);
       String question = QUESTION.replace("for spring", "where " + condition);
@@ -270,6 +270,20 @@ class Text2PqlTest {
       assertEquals("ready", result.status(), result.message());
       assertEquals(expected, result.query().text());
       assertEquals(1, result.validationErrors());
+    }
+  }
+
+  @Test
+  void unverifiedGroupCannotExcludeOnlyTheLastTerm() throws Exception {
+    try (var db = QueryFixtures.shop(false)) {
+      var schema = QueryFixtures.described("duckdb", db, false);
+      String question = QUESTION.replace("for spring",
+          "where (promotions.name matches (spring) AND sales.amount > 25) should be excluded");
+      String plan = PLAN.replace("\"spring\"", "\"spring\",\"sales.amount\":\"25\"");
+      var partial = QUERY.replace("'spring'", "'spring' AND sales.amount <= 25");
+      var result = new Text2Pql(question, null, 3, List.of(), new Script(plan, draft(partial), ACCEPT)).run(schema);
+      assertNull(result.query());
+      assertTrue(result.validationErrors() > 0);
     }
   }
 

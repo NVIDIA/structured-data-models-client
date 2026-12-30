@@ -3932,7 +3932,7 @@ def test_exclusion_scope_does_not_force_the_opposite_filter(chat, clause, op):
             {'orders.item': 'x', 'orders.amount': '25'},
         ),
         (
-            "(orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item = 'x') should be excluded",
+            "(orders.user_id is in (1, 2) AND orders.amount > 25 AND orders.item = 'x') should be excluded",
             "orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item != 'x'",
             "NOT (orders.user_id IN (1, 2) AND orders.amount > 25 AND orders.item = 'x')",
             {
@@ -4013,6 +4013,26 @@ def test_explicit_filter_logic_across_columns(
     )
     assert result.query and result.query.text == answer['pql']
     assert result.validation_errors == 1
+
+
+def test_unverified_group_cannot_exclude_only_the_last_term(chat):
+    question = (
+        'Total amount per user in the next 30 days where '
+        '(orders.order_id matches (100) AND orders.amount > 25) should be excluded.'
+    )
+    partial = PQL.replace(
+        "orders.item = 'b'", 'orders.order_id = 100 AND orders.amount <= 25'
+    )
+    script(
+        chat,
+        dict(PLAN, filters={'orders.order_id': '100', 'orders.amount': '25'}),
+        dict(ANSWER, pql=partial),
+        dict(action='accept', evidence='30 days'),
+    )
+    result = SDMClient.text2pql(
+        question, Schema.from_data(tables(), **OPTIONS), max_steps=3
+    )
+    assert result.query is None and result.validation_errors > 0
 
 
 @pytest.mark.parametrize(
