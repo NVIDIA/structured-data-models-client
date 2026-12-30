@@ -10,6 +10,7 @@ One Python client for NVIDIA's structured-data foundation models.
 - **[Writing a query across tables](reference/queries.md):** paths, `ON`,
   predicting for each group of one column, several columns or several
   tables, `MIN`, `MAX` and sums of keys, and nested aggregations
+- [Turn a question into PQL](reference/text2pql.md) with a chat model
 - **[Prediction output](reference/prediction-output.md):** returned data and
   joins
 - **[Stability](reference/stability.md):** public APIs, versioning and

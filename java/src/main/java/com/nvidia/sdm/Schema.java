@@ -135,7 +135,7 @@ public final class Schema {
   }
 
   @SuppressWarnings("unchecked")
-  private Map<String, Object> approvedRoles() {
+  Map<String, Object> approvedRoles() {
     return inference == null ? Map.of() : (Map<String, Object>) inference.getOrDefault("input_roles", Map.of());
   }
 

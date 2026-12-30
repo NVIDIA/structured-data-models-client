@@ -81,6 +81,7 @@ from sdm_client.sources import (
 )
 from sdm_client.static_range import StaticRangeTarget
 from sdm_client.summaries import ExplanationSummarizer
+from sdm_client.text2pql import Text2PQLResult
 from sdm_client.validation import (
     QueryColumn,
     QueryEntity,
@@ -93,6 +94,7 @@ __all__ = [
     'AccuracyReport',
     'InferenceConfig',
     'ExplanationSummarizer',
+    'Text2PQLResult',
     'RelationalTask',
     'StaticRangeTarget',
     'ForecastInput',

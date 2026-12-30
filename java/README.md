@@ -36,6 +36,20 @@ The explicit `ColumnExplanations(payload)` constructor also runs that Rust analy
 
 This pre-2.0 API change replaces the earlier direct gradient accessor: use `result.explanations().gradients()` where previous snapshots used `result.explanations()`.
 
+## Draft PQL from a question
+
+Use [Text2PQL](../docs/reference/text2pql.md#java) with a configured schema and
+an OpenAI-compatible chat endpoint. The endpoint receives graph metadata
+and can receive sampled filter values. Supply only authorized data.
+
+```java
+var result = SdmClient.text2pql("Predict total sales per customer for the next 30 days.", schema);
+System.out.println(result.query() == null ? result.message() : result.query().text());
+```
+
+Review the query before prediction. When the status is `clarify`, pass
+the user's answer to `result.clarify(answer, schema)` and check the new status.
+
 ## Check PQL before choosing IDs
 
 Given an existing schema, validate relational PQL without reading rows or calling a model.
