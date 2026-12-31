@@ -118,7 +118,11 @@ fn of(columns: Vec<(&str, ArrayRef)>) -> Result<infer::InferredTable, String> {
         arrays.push(array);
     }
     let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
+    from_batch(RecordBatch::try_new(schema, arrays).unwrap())
+}
+
+fn from_batch(batch: RecordBatch) -> Result<infer::InferredTable, String> {
+    let schema = batch.schema();
     let catalog: Vec<CatalogColumn> = schema
         .fields()
         .iter()
@@ -154,6 +158,19 @@ fn day(days: i64) -> i64 {
 
 fn stamps(values: &[Option<i64>]) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from(values.to_vec()))
+}
+
+#[test]
+fn a_timestamp_named_like_the_table_does_not_tie_with_a_valid_key() {
+    let batch = RecordBatch::try_from_iter([
+        ("thing", stamps(&[Some(day(0)), Some(day(1))])),
+        ("things", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+    ])
+    .unwrap();
+    let table = from_batch(batch).unwrap();
+    assert_eq!(table.primary_key, ["things"]);
+    assert!(table.tied_keys.is_empty());
+    assert_eq!(table.time_column.as_deref(), Some("thing"));
 }
 
 /// Table `things` of `rows` rows: `thing_id`, then each named timestamp,
