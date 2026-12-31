@@ -35,6 +35,28 @@ def connection():
         yield conn
 
 
+@pytest.mark.parametrize('constraint', ['', 'UNIQUE'])
+def test_unique_timestamp_is_a_time_column_even_when_its_name_matches_the_table(
+    connection, constraint
+):
+    # T matches the singular of the alias ts.
+    connection.execute(
+        f'CREATE TABLE events_by_time (T TIMESTAMP {constraint}, category INTEGER)'
+    )
+    connection.execute(
+        "INSERT INTO events_by_time VALUES ('2024-01-01', 1), ('2024-01-02', 1)"
+    )
+    source = DuckDBSource(connection)
+    tables = {'ts': 'events_by_time'}
+    table = Schema.from_source(source, tables)['ts']
+    assert table.primary_key is None
+    assert table.time_column == 'T'
+
+    with pytest.raises(StructuredDataError) as error:
+        Schema.from_source(source, tables, primary_keys={'ts': 'T'})
+    assert error.value.details['reason'] == 'key_cannot_identify'
+
+
 def describe(connection, *, key_type='BIGINT', rebuilt=False):
     for statement in SHOP:
         connection.execute(

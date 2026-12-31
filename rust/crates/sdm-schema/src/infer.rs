@@ -17,6 +17,7 @@ use sdm_contract::data::{EXACT_NUMBER_MARKED, EXACT_NUMBER_MARKER, Relation};
 use sdm_contract::ops::{Dtype, ExactNumber, SourceFacts, Stype};
 use sdm_contract::{ColumnType, CoreError, Detail, Scalar, Sentence, Unit};
 
+use crate::assemble::can_identify;
 use crate::names;
 use crate::not_yet;
 pub use crate::values::Floats;
@@ -906,11 +907,9 @@ fn preview_with(
     // makes its column an identifier. A column left out is never the key.
     let held = |n: &&String| columns.iter().any(|c| &c.name == *n);
     let primary: Vec<String> = primary.iter().filter(held).cloned().collect();
-    let unique_columns: Vec<&String> = catalog
+    let unique_columns: Vec<_> = columns
         .iter()
-        .map(|c| &c.name)
-        .filter(|n| keyed.declared.contains(*n))
-        .filter(held)
+        .filter(|c| keyed.declared.contains(&c.name))
         .collect();
     let key_stated = match keying {
         Keying::Inferred { stated } => stated,
@@ -919,7 +918,7 @@ fn preview_with(
     let (key, tied_keys) = match (keying, primary.as_slice(), unique_columns.as_slice()) {
         (Keying::Never, _, _) => (None, Vec::new()),
         (_, [one], _) => (Some(one.clone()), Vec::new()),
-        (_, _, [one]) => (Some((*one).clone()), Vec::new()),
+        (_, _, [one]) if can_identify(one.dtype) => (Some(one.name.clone()), Vec::new()),
         _ => match guess_key(name, &columns, &samples) {
             Guess::Key(key) => (Some(key), Vec::new()),
             Guess::None => (None, Vec::new()),
@@ -1209,6 +1208,7 @@ fn guess_key(table: &str, columns: &[InferredColumn], samples: &[Vec<Option<Valu
         let lowered = table.to_lowercase();
         let singular = lowered.strip_suffix('s');
         candidates = (0..columns.len())
+            .filter(|&i| can_identify(columns[i].dtype))
             .filter(|&i| {
                 let column = columns[i].name.to_lowercase();
                 column == lowered || singular == Some(column.as_str())
